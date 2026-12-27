@@ -170,6 +170,8 @@ impl Hardware for Here {
     }
 
     fn forget(&self, va: u64) {
+        // Whoever changes the way to a table counts on it that all pointers to tables go as well. With `EFER.TCE`, which is off,
+        // AMD's CPUs would drop only those on the way to this address.
         x86::invlpg(va);
     }
 

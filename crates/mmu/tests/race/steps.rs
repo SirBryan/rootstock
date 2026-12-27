@@ -1,7 +1,7 @@
 //! `shadow` step by step on one CPU: what is seldom enough, or exact enough, to be spelled out.
 use crate::arm::{
-    Guest, MEMORY_ENDS, MEMORY_MOVED, PAGES_OF_TABLES, SPARE_TABLE, Space, TABLES_AT, WINDOWS,
-    is_plain,
+    COMMON, Guest, MEMORY_ENDS, MEMORY_MOVED, PAGES_OF_TABLES, SPARE_TABLE, Space, TABLES_AT,
+    WINDOWS, is_plain,
 };
 use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
 use mmu::{Access, Failed, Fault, Filled, Key, Op, Reason, Regime, Registers, Shadow, Shape};
@@ -372,6 +372,22 @@ fn what_lies_beyond_the_low_half_of_x86_is_done_by_hand() {
         .fill(&one.on, &regime, NEAR, Access::Read, false, false);
     assert_eq!(filled, Ok(Filled::Mapped));
     assert_eq!(one.reach(NEAR), Some(MEMORY));
+}
+
+#[test]
+fn a_closed_space_gets_no_page_of_the_kernels_own_by_what_another_has() {
+    const OWN: u64 = OPEN & !0x40 | 1 << 7 | NOT_GLOBAL;
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    let [own, open] = [COMMON, COMMON + PAGE];
+    one.set(own, MEMORY | OWN);
+    one.set(open, (MEMORY + PAGE) | OPEN | 1 << 7 | NOT_GLOBAL);
+    one.touch(own);
+    one.enter(1);
+    one.shadow.close(&one.on);
+    one.touch(open);
+    assert_eq!(one.shadow.low_end(), 1 << 47);
+    assert_eq!(one.reach(own), None);
 }
 
 #[test]
@@ -1039,6 +1055,40 @@ fn a_set_catches_up_on_the_tlbis_that_concern_it() {
     }
 }
 
+/// Of the `TLBI`s that a space missed, one that asks for no more than the one before is left out.
+#[test]
+fn a_missed_tlbi_is_not_left_out_for_one_that_asked_for_less() {
+    let first = (NEAR, PAGE);
+    // The ASID and the range of the first one, and the second one's, which is about the page at 5.
+    for (asid, (va, len), other) in [
+        (None, first, None),
+        (None, (NEAR + 5 * PAGE, PAGE), Some(2)),
+        (Some(3), (NEAR, 9 * PAGE), None),
+        (Some(3), (NEAR, 9 * PAGE), Some(2)),
+        (Some(3), (NEAR + 5 * PAGE, PAGE), Some(2)),
+        (Some(2), (NEAR + 6 * PAGE, PAGE), Some(2)),
+    ] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        one.enter(1);
+        // With a global one near it, a `TLBI` for any ASID is about all spaces.
+        for (n, global) in [(0, NOT_GLOBAL), (5, NOT_GLOBAL), (9, 0)] {
+            one.set(NEAR + n * PAGE, (MEMORY + n * PAGE) | OPEN | global);
+            one.touch(NEAR + n * PAGE);
+        }
+        one.set(NEAR + 5 * PAGE, 0);
+        one.enter(0);
+        one.invalidate(asid, va, len);
+        one.invalidate(other, NEAR + 5 * PAGE, PAGE);
+        one.enter(1);
+        assert_eq!(
+            one.reach(NEAR + 5 * PAGE),
+            None,
+            "{asid:?} {va:#x} {len:#x} {other:?}"
+        );
+    }
+}
+
 #[test]
 fn a_set_that_missed_many_tlbis_for_all_spaces_starts_empty() {
     let (machine, shape) = machine(true, 40);
@@ -1567,5 +1617,764 @@ fn a_block_that_was_written_whole_for_want_of_a_frame_is_kept_again() {
             assert_eq!(one.reach(KERNEL), None, "{how}");
             one.set(KERNEL, MEMORY | OPEN);
         }
+    }
+}
+
+/// A page that everyone may read and nobody may write, in one address space.
+const LIBRARY: u64 = OPEN | 1 << 7 | NOT_GLOBAL;
+
+/// Pages of [`COMMON`]: two in the same 2 MiB, but not beside each other, and others.
+const LIBRARIES: [u64; 4] = [0, 5, 130, 700];
+
+/// The first space has [`LIBRARIES`], and the second may have the same ones by its own entry above.
+fn with_libraries<'a>(machine: &'a Machine, shape: Shape) -> One<'a> {
+    let mut one = One::new(machine, shape);
+    for n in LIBRARIES {
+        one.set(COMMON + n * PAGE, (MEMORY + n * PAGE) | LIBRARY);
+        one.touch(COMMON + n * PAGE);
+    }
+    one
+}
+
+/// Which of [`LIBRARIES`] are there without asking.
+fn there(one: &One<'_>) -> [bool; 4] {
+    LIBRARIES.map(|n| {
+        let at = one.reach(COMMON + n * PAGE);
+        assert!(at.is_none_or(|at| at == MEMORY + n * PAGE), "{n}: {at:x?}");
+        at.is_some()
+    })
+}
+
+/// Where a space's entry is that leads to the table of [`COMMON`].
+fn link_of(machine: &Machine, space: u64) -> u64 {
+    let w = machine.world();
+    let near = w.guest.table_above(space as usize, NEAR);
+    near + (COMMON >> 25) * 8
+}
+
+#[test]
+fn one_fault_brings_what_another_space_has_of_the_same_table() {
+    for tags in [false, true] {
+        let (machine, shape) = machine(tags, 60);
+        let mut one = with_libraries(&machine, shape);
+        // One that may be written, and one for all spaces, which has a table apart.
+        for (n, more) in [(300, OPEN | NOT_GLOBAL), (400, OPEN | 1 << 7)] {
+            one.set(COMMON + n * PAGE, (MEMORY + n * PAGE) | more);
+            one.touch(COMMON + n * PAGE);
+        }
+        one.enter(1);
+        assert_eq!(there(&one), [false; 4]);
+        one.touch(COMMON);
+        assert_eq!(there(&one), [true; 4]);
+        for n in [300, 400] {
+            assert_eq!(one.reach(COMMON + n * PAGE), None, "{n}");
+        }
+        one.set(COMMON + 500 * PAGE, (MEMORY + 500 * PAGE) | OPEN | 1 << 7);
+        one.touch(COMMON + 500 * PAGE);
+        assert_eq!(one.reach(COMMON + 400 * PAGE), Some(MEMORY + 400 * PAGE));
+        // And one that comes later.
+        one.set(COMMON + 9 * PAGE, (MEMORY + 9 * PAGE) | LIBRARY);
+        one.touch(COMMON + 9 * PAGE);
+        one.enter(0);
+        assert_eq!(one.reach(COMMON + 9 * PAGE), Some(MEMORY + 9 * PAGE));
+        assert_eq!(there(&one), [true; 4]);
+    }
+}
+
+#[test]
+fn a_global_page_goes_from_all_spaces_with_a_tlbi_for_one() {
+    let global = OPEN | 1 << 7;
+    let [page, near, last] = [400, 401, 402].map(|n| COMMON + n * PAGE);
+    // The two spaces have the pages in common, or each in a table of its own, for a page that may be written.
+    for own in [None, Some(OPEN), Some(OPEN | NOT_GLOBAL)] {
+        // Which space is in use, and the ASID that the `TLBI` names. The third space and ASID have nothing to do with it.
+        for (inside, asid) in [0, 1, 3]
+            .into_iter()
+            .flat_map(|n| (1..4).map(move |m| (n, m)))
+        {
+            for len in [PAGE, 1 << 25] {
+                let (machine, shape) = machine(true, 60);
+                let mut one = with_libraries(&machine, shape);
+                one.set(page, (MEMORY + 400 * PAGE) | global);
+                one.set(near, (MEMORY + 401 * PAGE) | global);
+                for space in [0, 1] {
+                    one.enter(space);
+                    one.touch(page);
+                    one.touch(near);
+                    if let Some(bits) = own {
+                        one.set(last, (MEMORY + 402 * PAGE) | bits);
+                        one.touch(last);
+                    }
+                }
+                one.enter(inside);
+                let at = machine.world().guest.entry_of(0, page);
+                machine.world().tables.insert(at, 0);
+                one.invalidate(Some(asid), page & !(len - 1), len);
+                for space in [0, 1, 0] {
+                    one.enter(space);
+                    let how = format!("{own:x?} {inside} {asid} {len:#x} {space}");
+                    assert_eq!(one.reach(page), None, "{how}");
+                    one.touch(near);
+                    assert_eq!(one.reach(page), None, "{how}");
+                }
+            }
+        }
+    }
+}
+
+/// Two spaces have one table at addresses of their own, with a global page and another. A `TLBI` for the global one names the
+/// address in one of them, and an ASID that is neither's.
+#[test]
+fn a_global_page_is_known_at_each_address_that_its_table_is_at() {
+    let global = OPEN | 1 << 7;
+    // In which order the first space asks for the two, and the second one, which may ask for the other alone.
+    for (first, second) in [
+        ([1, 0], &[0][..]),
+        ([0, 1], &[0]),
+        ([1, 0], &[0, 1]),
+        ([0, 1], &[1, 0]),
+        ([1, 0], &[1]),
+    ] {
+        for later in [false, true] {
+            let (machine, shape) = machine(true, 60);
+            let mut one = One::new(&machine, shape);
+            one.set(COMMON, MEMORY | LIBRARY);
+            one.set(COMMON + PAGE, (MEMORY + PAGE) | global);
+            // The second one has it 32 MiB further on.
+            let other = COMMON + (1 << 25);
+            let table = machine.world().guest.entry_of(0, COMMON) & !(PAGE - 1);
+            let link = link_of(&machine, 1) + 8;
+            machine.world().tables.insert(link, table | 3);
+            if !later {
+                first.iter().for_each(|n| one.touch(COMMON + n * PAGE));
+            }
+            one.enter(1);
+            second.iter().for_each(|n| one.touch(other + n * PAGE));
+            if later {
+                one.enter(0);
+                first.iter().for_each(|n| one.touch(COMMON + n * PAGE));
+                one.enter(1);
+            }
+            for (space, va) in [(1, other), (0, COMMON)] {
+                machine.world().tables.insert(table + 8, 0);
+                one.invalidate(Some(3), va + PAGE, PAGE);
+                one.enter(space);
+                assert_eq!(one.reach(va + PAGE), None, "{first:?} {second:?} {later}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tlbi_for_all_libraries_takes_only_what_has_changed() {
+    for (inside, asid, change) in [
+        (0, Some(1), false),
+        (0, Some(2), true),
+        (1, Some(1), true),
+        (1, Some(3), false),
+        (1, None, true),
+    ] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = with_libraries(&machine, shape);
+        let pages = [400, 401].map(|n| (COMMON + n * PAGE, MEMORY + n * PAGE));
+        for (va, pa) in pages {
+            one.set(va, pa | OPEN | 1 << 7);
+            one.touch(va);
+        }
+        one.enter(1);
+        one.touch(COMMON);
+        one.touch(pages[0].0);
+        one.enter(inside);
+        if change {
+            one.set(pages[0].0, 0);
+        }
+        one.invalidate(asid, COMMON, 1 << 31);
+        for space in [inside, 1 - inside, inside] {
+            one.enter(space);
+            let how = format!("{inside} {asid:?} {space}");
+            assert_eq!(there(&one), [true; 4], "{how}");
+            let first = (!change).then_some(pages[0].1);
+            assert_eq!(
+                pages.map(|(va, _)| one.reach(va)),
+                [first, Some(pages[1].1)],
+                "{how}"
+            );
+        }
+    }
+}
+
+/// Nobody can write ARM's table unseen, then somebody does, and then nobody can again. A space that was away meanwhile sees that by
+/// the count alone.
+#[test]
+fn a_library_that_was_written_between_two_quiet_times_is_compared() {
+    for way in [None, Some(WINDOWS[0])] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = with_libraries(&machine, shape);
+        // It reads how a program gets to the table, and none of the entries there.
+        assert!(one.settle() < LIBRARIES.len() as u64);
+        let kept = machine.world().kept();
+        one.enter(1);
+        let page = COMMON + LIBRARIES[1] * PAGE;
+        one.write(way, page, 0);
+        assert_ne!(machine.world().kept(), kept, "{way:x?}");
+        one.invalidate(Some(2), COMMON, 1 << 25);
+        one.settle();
+        // The tables that the kernel writes by may be kept as well by now.
+        assert!(machine.world().kept()[0] >= kept[0], "{way:x?}");
+        one.enter(0);
+        assert_eq!(there(&one), [true, false, true, true], "{way:x?}");
+    }
+}
+
+#[test]
+fn who_gets_to_the_same_table_with_other_rights_has_nothing_of_it() {
+    // PXNTable, UXNTable, and the two of APTable.
+    for right in 59..63 {
+        let (machine, shape) = machine(true, 60);
+        let mut one = with_libraries(&machine, shape);
+        let link = link_of(&machine, 1);
+        let old = machine.world().tables[&link];
+        machine.world().tables.insert(link, old | 1 << right);
+        one.enter(1);
+        one.touch(COMMON);
+        assert_eq!(there(&one), [true, false, false, false], "bit {right}");
+        let by_program = machine.world().translate(0, COMMON, false, true, false);
+        assert_eq!(by_program.is_some(), right != 61, "bit {right}");
+        one.enter(0);
+        assert_eq!(there(&one), [true; 4], "bit {right}");
+    }
+}
+
+#[test]
+fn a_page_that_is_gone_does_not_come_back_by_what_another_space_has() {
+    // The space that is told, whether it is in use, and the page that the `TLBI` names.
+    for (told, inside, all) in [
+        (0, true, false),
+        (0, false, false),
+        (1, true, false),
+        (1, false, false),
+        (0, true, true),
+        (1, false, true),
+    ] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = with_libraries(&machine, shape);
+        one.enter(1);
+        one.touch(COMMON);
+        one.enter(if inside { told } else { 1 - told });
+        one.set(COMMON + 5 * PAGE, 0);
+        let asid = (!all).then_some([1, 2][told]);
+        one.invalidate(asid, COMMON + 5 * PAGE, PAGE);
+        one.enter(told);
+        assert_eq!(one.reach(COMMON + 5 * PAGE), None);
+        one.touch(COMMON);
+        assert_eq!(there(&one), [true, false, true, true]);
+        // The other one may have it until it is told, and not longer.
+        one.enter(1 - told);
+        if all {
+            assert_eq!(one.reach(COMMON + 5 * PAGE), None);
+        }
+        one.invalidate(Some([2, 1][told]), COMMON + 5 * PAGE, PAGE);
+        assert_eq!(one.reach(COMMON + 5 * PAGE), None);
+        one.touch(COMMON);
+        assert_eq!(there(&one), [true, false, true, true]);
+    }
+}
+
+#[test]
+fn a_space_that_leads_elsewhere_gets_nothing_new_of_the_table_it_had() {
+    for (inside, asid) in [
+        (true, None),
+        (true, Some(2)),
+        (false, None),
+        (false, Some(2)),
+    ] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = with_libraries(&machine, shape);
+        // All pages but one go.
+        for n in &LIBRARIES[1..] {
+            one.set(COMMON + n * PAGE, 0);
+            one.invalidate(None, COMMON + n * PAGE, PAGE);
+        }
+        one.touch(COMMON);
+        one.enter(1);
+        one.touch(COMMON);
+        assert_eq!(there(&one), [true, false, false, false]);
+        if !inside {
+            one.enter(0);
+        }
+        // The second space gets another table, and the `TLBI` is for the one page that it had by the old one.
+        let link = link_of(&machine, 1);
+        machine.world().tables.insert(link, SPARE_TABLE | 3);
+        one.invalidate(asid, COMMON, PAGE);
+        one.enter(0);
+        for n in LIBRARIES {
+            one.set(COMMON + n * PAGE, (MEMORY + n * PAGE) | LIBRARY);
+            one.touch(COMMON + n * PAGE);
+        }
+        one.enter(1);
+        assert_eq!(there(&one), [false; 4], "{inside}, {asid:?}");
+    }
+}
+
+#[test]
+fn a_tlbi_for_this_cpu_takes_a_table_that_a_space_no_longer_leads_to() {
+    for inside in [true, false] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = with_libraries(&machine, shape);
+        one.enter(1);
+        one.touch(COMMON);
+        let link = link_of(&machine, 1);
+        machine.world().tables.insert(link, 0);
+        if !inside {
+            one.enter(0);
+        }
+        // Of a page in another 2 MiB of the table.
+        one.invalidate_here(Op::Range {
+            asid: Some(2),
+            va: COMMON + 1500 * PAGE,
+            len: PAGE,
+        });
+        one.enter(1);
+        assert_eq!(there(&one), [false; 4], "{inside}");
+        one.enter(0);
+        assert_eq!(there(&one), [true; 4], "{inside}");
+    }
+}
+
+#[test]
+fn what_one_space_finds_gone_from_a_table_is_in_no_others_tlb() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = with_libraries(&machine, shape);
+    one.enter(1);
+    one.touch(COMMON);
+    assert_eq!(there(&one), [true; 4]);
+    one.enter(0);
+    one.set(COMMON + 5 * PAGE, 0);
+    one.look();
+    assert_eq!(there(&one), [true, false, true, true]);
+    // Another CPU asks this one only for what its tables have.
+    one.enter(1);
+    assert_eq!(there(&one), [true, false, true, true]);
+}
+
+#[test]
+fn a_page_that_may_be_written_leaves_the_others_their_table() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = with_libraries(&machine, shape);
+    one.enter(1);
+    one.touch(COMMON);
+    one.set(COMMON + 9 * PAGE, (MEMORY + 9 * PAGE) | OPEN | NOT_GLOBAL);
+    one.touch(COMMON + 9 * PAGE);
+    assert_eq!(there(&one), [true; 4]);
+    one.enter(0);
+    assert_eq!(one.reach(COMMON + 9 * PAGE), None);
+    assert_eq!(there(&one), [true; 4]);
+    // That table is the second one's own now: a `TLBI` for a page takes that, and nothing from those still in common.
+    one.enter(1);
+    for page in [5, 700] {
+        one.invalidate(Some(2), COMMON + page * PAGE, PAGE);
+    }
+    assert_eq!(there(&one), [true, false, true, true]);
+}
+
+#[test]
+fn tables_in_common_go_when_frames_run_out_and_no_set_leads_there() {
+    let (machine, shape) = machine(true, 16);
+    let mut one = with_libraries(&machine, shape);
+    for round in 0..40u64 {
+        let space = [0, 1, 3][round as usize % 3];
+        one.enter(space);
+        for n in LIBRARIES {
+            one.set(COMMON + n * PAGE, (MEMORY + n * PAGE) | LIBRARY);
+            one.touch(COMMON + n * PAGE);
+        }
+        assert_eq!(there(&one), [true; 4], "round {round}");
+        for va in [NEAR, FAR] {
+            one.set(va, (MEMORY + round * PAGE) | OPEN | NOT_GLOBAL);
+            one.invalidate(None, va, PAGE);
+            one.touch(va);
+            assert_eq!(one.reach(va), Some(MEMORY + round * PAGE), "round {round}");
+        }
+    }
+}
+
+#[test]
+fn a_table_that_is_for_more_than_a_tlbi_looks_through_is_no_ones_but_the_sets() {
+    // With pages of 64 KiB, one of ARM's tables is for 512 MiB.
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    let [first, middle, last] = [0xd_0000, 0xe_0000, 0xf_0000].map(|at| TABLES_AT + at);
+    let page = |n: u64| n << 16;
+    {
+        let mut w = machine.world();
+        w.tables.insert(first, middle | 3);
+        w.tables.insert(middle, last | 3);
+        for n in [0, 100] {
+            w.tables.insert(last + n * 8, (MEMORY + page(n)) | LIBRARY);
+        }
+    }
+    for asid in [7u16, 8] {
+        let registers = Registers {
+            sctlr: 1,
+            tcr: 17 | 17 << 16 | 1 << 14 | 1 << 30 | 5 << 32 | 1 << 36,
+            ttbr0: first | u64::from(asid) << 48,
+            ttbr1: 0,
+            mair: 0x04ff,
+            pa_bits: 38,
+        };
+        let regime = Regime::new(&registers).unwrap();
+        let key = Key { asid, table: first };
+        assert_eq!(one.shadow.enter(&one.on, &regime, key), Ok(()));
+        for n in [0, 100] {
+            assert_eq!(one.reach(page(n)), None, "{asid}: {n}");
+            let filled = one
+                .shadow
+                .fill(&one.on, &regime, page(n), Access::Read, false, false);
+            assert_eq!(filled, Ok(Filled::Mapped));
+            assert_eq!(one.reach(page(n)), Some(MEMORY + page(n)));
+        }
+    }
+}
+
+/// Some of these are looked for in the place of the first.
+#[test]
+fn two_tables_that_are_looked_for_in_the_same_place_are_not_mixed_up() {
+    for other in 1..26 {
+        let tables = [36, 36 + other].map(|n| TABLES_AT + n * PAGE);
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        let pages = [MEMORY, MEMORY + 20 * PAGE];
+        for (space, table) in tables.into_iter().enumerate() {
+            let link = link_of(&machine, space as u64);
+            let mut w = machine.world();
+            w.tables.insert(link, table | 3);
+            for n in [0, 5] {
+                let entry = (pages[space] + n * PAGE) | LIBRARY;
+                w.tables.insert(table + n * 8, entry);
+            }
+        }
+        for round in 0..3 {
+            for (space, page) in pages.into_iter().enumerate() {
+                one.enter(space);
+                let left = one.reach(COMMON);
+                assert!(left.is_none_or(|at| at == page), "{other}, round {round}");
+                for n in [0, 5] {
+                    one.touch(COMMON + n * PAGE);
+                    assert_eq!(one.reach(COMMON + n * PAGE), Some(page + n * PAGE));
+                }
+            }
+        }
+    }
+}
+
+/// The same table, by ways with other rights, in turns: neither space may do what only the other's way lets it.
+#[test]
+fn two_ways_to_one_table_take_turns_and_keep_their_rights() {
+    // One that all may read, one that the kernel alone may write, and one that all may.
+    let pages = [LIBRARY, OPEN & !0x40 | NOT_GLOBAL, OPEN | NOT_GLOBAL];
+    // The two of APTable: nothing for EL0, and no stores.
+    for right in [61, 62] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        for (n, bits) in (0..).zip(pages) {
+            one.set(COMMON + n * PAGE, (MEMORY + n * PAGE) | bits);
+        }
+        let link = link_of(&machine, 1);
+        let old = machine.world().tables[&link];
+        machine.world().tables.insert(link, old | 1 << right);
+        for round in 0..3 {
+            for (space, n) in [0, 1]
+                .into_iter()
+                .flat_map(|space| (0..3).map(move |n| (space, n)))
+            {
+                one.enter(space);
+                let va = COMMON + n * PAGE;
+                let is_limited = |bit| space == 1 && right == bit;
+                let (user, write) = (n != 1 && !is_limited(61), n != 0 && !is_limited(62));
+                let may = |user, write| {
+                    let mut w = machine.world();
+                    w.translate(0, va, write, user, true).is_some()
+                };
+                let look = || {
+                    let how = format!("bit {right}, round {round}, space {space}, page {n}");
+                    assert!(user || !may(true, false), "{how}: EL0 reads");
+                    assert!(write || !may(false, true), "{how}: EL1 writes");
+                    assert!(user && write || !may(true, true), "{how}: EL0 writes");
+                };
+                look();
+                one.touch(va);
+                look();
+            }
+        }
+    }
+}
+
+#[test]
+fn tables_that_come_and_go_in_common_are_never_the_wrong_ones() {
+    const TABLES: u64 = 20;
+    for (seed, frames) in [(1, 20), (2, 24), (3, 30), (4, 40), (5, 90)] {
+        let (machine, shape) = machine(seed % 2 == 0, frames);
+        let mut one = One::new(&machine, shape);
+        let table = |n: u64| TABLES_AT + (40 + n) * PAGE;
+        let page = |n: u64, at: u64| MEMORY + (n * 2048 + at) * PAGE;
+        for n in 0..TABLES {
+            for at in [0, 5, 700] {
+                let entry = page(n, at) | LIBRARY;
+                machine.world().tables.insert(table(n) + at * 8, entry);
+            }
+        }
+        let mut random = Random(seed);
+        // What each of three spaces has at each of four places of 32 MiB.
+        let spaces = [(0, 1), (1, 2), (3, 3)];
+        let mut has = [[0; 4]; 3];
+        let (mut brought, mut asked) = (0, 0);
+        for round in 0..3000 {
+            // Each round is a run of its own, as far as it matters how long one takes.
+            machine.world().steps = 0;
+            let which = random.below(3);
+            let (space, asid) = spaces[which];
+            let place = random.below(4);
+            let to = random.below(TABLES as usize) as u64;
+            if has[which][place] == 0 || random.one_in(6) {
+                has[which][place] = to + 1;
+                let link = link_of(&machine, space as u64) + place as u64 * 8;
+                machine.world().tables.insert(link, table(to) | 3);
+                let va = COMMON + ((place as u64) << 25);
+                one.invalidate((!random.one_in(4)).then_some(asid), va, PAGE);
+            }
+            one.enter(space);
+            for (place, n) in has[which].into_iter().enumerate() {
+                for at in [0, 5, 700] {
+                    let va = COMMON + ((place as u64) << 25) + at * PAGE;
+                    let right = n.checked_sub(1).map(|n| page(n, at));
+                    let there = one.reach(va);
+                    assert!(there.is_none() || there == right, "round {round}");
+                    brought += usize::from(there.is_some());
+                }
+            }
+            let va = COMMON + ((place as u64) << 25);
+            for at in [0, 5, 700] {
+                asked += usize::from(one.reach(va + at * PAGE).is_none());
+                one.touch(va + at * PAGE);
+                assert_eq!(
+                    one.reach(va + at * PAGE),
+                    Some(page(has[which][place] - 1, at))
+                );
+            }
+        }
+        assert!(
+            brought > 3000 && asked > 100,
+            "{frames}: {brought}, {asked}"
+        );
+    }
+}
+
+/// A space comes back whose tables in common were freed meanwhile, and are now for the kernel's half. If it looked through them for
+/// what may write, it would take that from the kernel's entries, and nobody would tell the TLB.
+#[test]
+fn a_space_that_comes_back_does_nothing_to_tables_that_are_others_by_now() {
+    let (machine, shape) = machine(true, 80);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    let libraries =
+        || (0..3).flat_map(|n| (0..16).map(move |piece| COMMON + (n << 25) + (piece << 21)));
+    for n in 0..3 {
+        let table = TABLES_AT + (40 + n) * PAGE;
+        for space in [0, 1] {
+            let link = link_of(&machine, space) + n * 8;
+            machine.world().tables.insert(link, table | 3);
+        }
+        for piece in 0..16 {
+            let entry = (MEMORY + (n * 16 + piece) * PAGE) | LIBRARY;
+            let at = table + piece * 128 * 8;
+            machine.world().tables.insert(at, entry);
+        }
+    }
+    libraries().for_each(|va| one.touch(va));
+    one.enter(1);
+    for n in 0..3 {
+        one.touch(COMMON + (n << 25));
+    }
+    assert!(libraries().all(|va| one.reach(va).is_some()));
+    // Another space, with pages that this vCPU is to keep only from now on.
+    one.enter(0);
+    one.settle();
+    // It loses its tables, so nobody but the first has these any more, and it needs room for others.
+    one.shadow.invalidate(&one.on, Op::Space(1));
+    one.shadow.finish(&one.on, 0);
+    for va in [NEAR, FAR] {
+        for piece in 0..16 {
+            let va = va + (piece << 21);
+            one.set(va, (MEMORY + piece * PAGE) | OPEN | NOT_GLOBAL);
+            one.touch(va);
+        }
+    }
+    // The next `TLBI` of all brings no more pages to keep, for which the whole TLB would be emptied.
+    one.look();
+    let kept = machine.world().kept();
+    // The kernel writes to a page of ARM's tables by many of its own.
+    let table = machine.world().guest.entry_of(0, KERNEL) & !(PAGE - 1);
+    let writes = |va| {
+        machine
+            .world()
+            .translate(0, va, true, false, true)
+            .is_some()
+    };
+    let windows = || (1..13).map(|piece| KERNEL + (piece << 21));
+    for va in windows() {
+        one.set(va, table | OPEN);
+        let regime = machine.world().guest.spaces[0].regime;
+        let filled = one
+            .shadow
+            .fill(&one.on, &regime, va, Access::Write, false, false);
+        assert_eq!(filled, Ok(Filled::Mapped));
+        assert!(writes(va), "{va:#x}");
+    }
+    assert_ne!(machine.world().kept(), kept);
+    one.enter(1);
+    one.look();
+    assert_eq!(machine.world().kept()[0], kept[0]);
+    for va in windows() {
+        assert!(
+            !writes(va),
+            "{va:#x}: a store to a table goes through unseen"
+        );
+    }
+}
+
+/// There are more tables that nobody has than are looked at at once. One of the rest is taken over before their turn comes.
+/// A page in each 2 MiB of six tables of libraries, which the first two spaces have: `place(table, piece)` is where.
+const MANY: [(u64, u64); 96] = {
+    let mut all = [(0, 0); 96];
+    let mut n = 0;
+    while n < 96 {
+        all[n] = (n as u64 / 16, n as u64 % 16);
+        n += 1;
+    }
+    all
+};
+
+const fn place((table, piece): (u64, u64)) -> u64 {
+    COMMON + (table << 25) + (piece << 21)
+}
+
+const fn page((table, piece): (u64, u64)) -> u64 {
+    MEMORY + (table * 16 + piece) * PAGE
+}
+
+fn make_many(machine: &Machine) {
+    for n in 0..6 {
+        for space in [0, 1] {
+            let link = link_of(machine, space) + n * 8;
+            let table = TABLES_AT + (40 + n) * PAGE;
+            machine.world().tables.insert(link, table | 3);
+        }
+    }
+    for (table, piece) in MANY {
+        let word = TABLES_AT + (40 + table) * PAGE + piece * 128 * 8;
+        let entry = page((table, piece)) | LIBRARY;
+        machine.world().tables.insert(word, entry);
+    }
+}
+
+/// The space gets 32 tables with pages of its own.
+fn fill_own(one: &mut One<'_>, space: usize) {
+    one.enter(space);
+    for piece in 0..16 {
+        for va in [NEAR, FAR] {
+            let page = page((100 + space as u64, piece)) | OPEN | NOT_GLOBAL;
+            one.set(va + (piece << 21), page);
+            one.touch(va + (piece << 21));
+        }
+    }
+}
+
+/// No page of the many leads elsewhere. How many of them are there.
+fn right(one: &One<'_>) -> usize {
+    let there = |at| {
+        let reached = one.reach(place(at));
+        assert!(reached.is_none_or(|pa| pa == page(at)), "{at:?}");
+        reached.is_some()
+    };
+    MANY.into_iter().filter(|&at| there(at)).count()
+}
+
+#[test]
+fn a_table_that_is_of_use_again_is_not_freed() {
+    let (machine, shape) = machine(true, 130);
+    let mut one = One::new(&machine, shape);
+    make_many(&machine);
+    MANY.iter().for_each(|&at| one.touch(place(at)));
+    one.enter(1);
+    (0..6).for_each(|n| one.touch(place((n, 0))));
+    one.enter(0);
+    // The first one's tables are freed, but for those that the other has as well.
+    one.shadow.invalidate(&one.on, Op::Space(1));
+    one.shadow.finish(&one.on, 0);
+    fill_own(&mut one, 0);
+    (0..6).for_each(|n| one.touch(place((n, 0))));
+    assert!(right(&one) > 6);
+    // The others need the frames of the rest.
+    for space in [3, 1, 3] {
+        fill_own(&mut one, space);
+        one.enter(0);
+        right(&one);
+    }
+}
+
+#[test]
+fn the_space_in_use_leaves_the_tables_that_are_freed() {
+    let (machine, shape) = machine(true, 130);
+    let mut one = One::new(&machine, shape);
+    make_many(&machine);
+    MANY.iter().for_each(|&at| one.touch(place(at)));
+    one.enter(1);
+    (0..6).for_each(|n| one.touch(place((n, 0))));
+    assert_eq!(right(&one), MANY.len());
+    // These need the frames of the first space, which has no more to give than what it had alone, and then those of some tables
+    // that both have had. Nobody goes to another space meanwhile.
+    fill_own(&mut one, 1);
+    assert!(right(&one) < MANY.len());
+}
+
+/// The kernel's half is in all spaces, and the CPU remembers the way to its tables for each by itself.
+#[test]
+fn a_block_in_place_of_a_table_of_the_kernels_is_seen_by_all_spaces() {
+    const BLOCK: u64 = 0x3_0000_0000;
+    for seed in 0..60 {
+        let (machine, shape) = machine_of(seed, true, 60, 1);
+        let mut one = One::new(&machine, shape);
+        one.touch_kernel();
+        one.reach(KERNEL);
+        one.enter(1);
+        let table = machine.world().guest.table_above(0, KERNEL);
+        let link = table + (KERNEL >> 25 & 2047) * 8;
+        machine.world().tables.insert(link, BLOCK | 0x441);
+        one.touch(KERNEL + 5 * PAGE);
+        one.invalidate(None, KERNEL, 1 << 25);
+        one.enter(0);
+        let there = one.reach(KERNEL);
+        assert!(
+            there.is_none_or(|pa| pa == BLOCK),
+            "seed {seed}: {there:x?}"
+        );
+    }
+}
+
+/// A CPU may go by the pointers to tables that it has read before, and here it does so in some of the runs.
+#[test]
+fn a_cpu_does_not_go_by_the_way_to_a_table_that_its_space_has_left() {
+    for seed in 0..60 {
+        let (machine, shape) = machine_of(seed, true, 60, 1);
+        let mut one = with_libraries(&machine, shape);
+        one.enter(1);
+        LIBRARIES.iter().for_each(|n| one.touch(COMMON + n * PAGE));
+        // Each fault has the CPU forget all ways. So the last one was for a page of the same table.
+        one.touch(COMMON);
+        // Now it has a table of its own in place of that one.
+        let own = COMMON + 9 * PAGE;
+        one.set(own, (MEMORY + 9 * PAGE) | OPEN | NOT_GLOBAL);
+        assert_eq!(one.fill(own), Ok(Filled::Mapped));
+        assert_eq!(one.reach(own), Some(MEMORY + 9 * PAGE), "seed {seed}");
     }
 }
