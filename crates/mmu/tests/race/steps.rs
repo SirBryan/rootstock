@@ -615,6 +615,67 @@ fn a_block_that_became_pages_goes_as_a_whole() {
 }
 
 #[test]
+fn a_tlbi_for_the_middle_of_a_block_finds_that_all_of_it_has_changed() {
+    let middle = NEAR + (7 << 21);
+    let within = |va, len| Op::Range {
+        asid: None,
+        va,
+        len,
+    };
+    for op in [Op::All, within(middle, PAGE), within(NEAR + PAGE, 3 << 23)] {
+        for same in [true, false] {
+            let (machine, shape) = machine(false, 40);
+            let mut one = One::new(&machine, shape);
+            let link = machine.world().guest.table_above(0, NEAR) + (NEAR >> 25) * 8;
+            let block = |at: u64| machine.world().tables.insert(link, at | 0x441);
+            block(0x2_0000_0000);
+            for n in 0..16 {
+                one.touch(NEAR + (n << 21));
+            }
+            block(if same { 0x2_0000_0000 } else { 0x3_0000_0000 });
+            one.invalidate_here(op);
+            for n in 0..16 {
+                assert_eq!(one.reach(NEAR + (n << 21)).is_some(), same, "{op:?}, {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_block_became_is_looked_at_piece_by_piece() {
+    // Its first 2 MiB stay as they were, but by pages now. Of the others some are mapped again, each for itself.
+    let piece = |n: u64| NEAR + (n << 21);
+    let pa = |va: u64| 0x2_0000_0000 + (va - NEAR);
+    let (machine, shape) = machine(false, 40);
+    let mut one = One::new(&machine, shape);
+    let link = machine.world().guest.table_above(0, NEAR) + (NEAR >> 25) * 8;
+    let table = machine.world().tables.insert(link, pa(NEAR) | 0x441);
+    for n in 0..16 {
+        one.touch(piece(n));
+    }
+    let pages = [0, 1, 7, 15].map(piece);
+    for va in pages {
+        one.set(va, pa(va) | OPEN);
+    }
+    let table = table.expect("a table was there");
+    machine.world().tables.insert(link, table);
+    // The first touch of one finds pages where the block was, and all of it goes.
+    one.invalidate_here(Op::All);
+    for n in 0..16 {
+        assert_eq!(one.reach(piece(n)), None, "{n}");
+    }
+    pages.into_iter().for_each(|va| one.touch(va));
+    one.set(piece(7), 0);
+    one.set(piece(15), (pa(piece(15)) + PAGE) | OPEN);
+    one.invalidate_here(Op::All);
+    let reached = pages.map(|va| one.reach(va));
+    assert_eq!(
+        reached,
+        [Some(pa(pages[0])), Some(pa(pages[1])), None, None]
+    );
+}
+
+#[test]
 fn with_translation_off_memory_is_mapped_at_its_own_address() {
     let (machine, shape) = machine(false, 16);
     let mut one = One::new(&machine, shape);

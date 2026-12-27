@@ -839,6 +839,12 @@ impl Shadow {
                 }
                 (table, 1)
             } else {
+                // The 2 MiB pages of a block are there together, as are those that a table has for one page of ARM's. So
+                // the first says it for all, if the range has it. A kernel maps all memory by blocks.
+                let first = at & !((1 << part_of(entry)) - 1);
+                if first != at && first >= part.0 {
+                    return;
+                }
                 ((word - view.pool) / WORDS, 2)
             };
             gone |= view.drop_where(h, table, here, loaded, differs(h, &mut walker));
