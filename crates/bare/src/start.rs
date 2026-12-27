@@ -9,11 +9,13 @@ use bare::{CASES, PROGRAMS};
 use crate::cpu::{Frame, raised};
 use crate::{cases, mmu, programs, psci};
 
-const STACK: usize = 0x8000;
+/// A case has the times of eight parts on it, 2 KiB each, and moves them about.
+const STACK: usize = 1 << STACK_BITS;
+const STACK_BITS: u32 = 16;
 pub(crate) const CPUS: usize = 8;
 
 /// A stack for each vCPU. Aligned, so that a stack pointer tells whose it is.
-#[repr(C, align(0x8000))]
+#[repr(C, align(0x10000))]
 struct Stacks(UnsafeCell<[[u8; STACK]; CPUS]>);
 // SAFETY: each vCPU uses its own.
 unsafe impl Sync for Stacks {}
@@ -56,7 +58,7 @@ global_asm!(
     "adrp x2, {stacks}",
     "add x2, x2, :lo12:{stacks}",
     "add x1, x1, #1",
-    "add x2, x2, x1, lsl #15",
+    "add x2, x2, x1, lsl #{stack_bits}",
     "msr spsel, #1",
     "mov sp, x2",
     // The bits that Armv8.0 has as one, no MMU, no caches, no alignment check but the stack's.
@@ -70,6 +72,7 @@ global_asm!(
     "isb",
     "ret",
     stacks = sym STACKS,
+    stack_bits = const STACK_BITS,
     set_up = sym set_up,
     first = sym first,
     other = sym mmu::other,
