@@ -2098,6 +2098,195 @@ fn who_was_made_to_leave_is_waited_for_whoever_comes_in_between() {
     });
 }
 
+/// A vCPU does a `TLBI` for a range, for itself alone, as a kernel does between programs with other libraries at the same addresses. At the
+/// next page that it comes to it gets all it had there back that its tables still lead to, and goes on there by links. Meanwhile
+/// something else comes to one of those pages, or it goes, and another vCPU says so in any way.
+#[test]
+fn what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is() {
+    let range = Drop::Pages {
+        va: 0,
+        count: PART / PAGE + PAGES,
+        asid: None,
+    };
+    let own = [Tlbi(range, All::Here), Dsb];
+    let runs = [Run(0), Run(PART), Run(PART + PAGE)];
+    let its_page = |asid| Drop::Page {
+        va: PART + PAGE,
+        asid,
+        last: true,
+    };
+    let write = |entry| Write(last(1) + 8, entry);
+    for global in [false, GLOBAL] {
+        let asid = if global { None } else { Some(1) };
+        let its = Drop::Pages {
+            va: PART,
+            count: 3,
+            asid,
+        };
+        let other = page(frame(9), global);
+        for (first, drop) in [
+            (write(other), its_page(asid)),
+            (write(other), its),
+            (write(other), Drop::All),
+            (write(0), its_page(asid)),
+            (Code(frame(5)), Drop::Code(frame(5))),
+        ] {
+            let change = [Await(1), first, Dsb, Tlbi(drop, EVERYWHERE), Dsb];
+            let there = [Do::Program(B)].iter().chain(&own).chain(&runs);
+            let there: Vec<Do> = there.copied().chain([Do::Program(A)]).collect();
+            for between in [&[][..], &there] {
+                hold(&History {
+                    words: tables(&[&[Some(0), Some(1)], &[Some(2), Some(3)], &[None]], global),
+                    cpus: vec![
+                        (
+                            A,
+                            [&runs[..], &[Tell], between, &own, &runs, &runs].concat(),
+                        ),
+                        (C, change.to_vec()),
+                        (A, runs.to_vec()),
+                    ],
+                    units: 48,
+                });
+            }
+        }
+    }
+}
+
+/// The same, and by the next page that it comes to the vCPU is another program, which has the same frames there or not. What it finds
+/// then is no word for the first one, whose `TLBI` by ASID it was not to hear of.
+#[test]
+fn what_a_vcpu_dropped_for_itself_does_not_come_back_by_another_programs_walk() {
+    let own = [
+        Tlbi(
+            Drop::Pages {
+                va: 0,
+                count: PART / PAGE + PAGES,
+                asid: None,
+            },
+            All::Here,
+        ),
+        Dsb,
+    ];
+    let runs = [Run(0), Run(PART), Run(PART + PAGE)];
+    let change = [
+        Await(1),
+        Write(last(1) + 8, page(frame(9), false)),
+        Dsb,
+        Tlbi(Drop::Asid(1), EVERYWHERE),
+        Dsb,
+        Tell,
+    ];
+    let mut words = tables(&[&[Some(0), Some(1)], &[Some(2), Some(3)], &[None]], false);
+    for n in 0..PAGES {
+        words.insert(last(3) + n * 8, page(frame(PAGES + n), false));
+    }
+    for waits in [&[Tell, Await(2)][..], &[Tell]] {
+        for back in [&[Run(0)][..], &runs] {
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &own,
+                            &[Do::Program(B)],
+                            waits,
+                            back,
+                            &[Do::Program(A)],
+                            &runs,
+                        ]
+                        .concat(),
+                    ),
+                    (C, change.to_vec()),
+                    (A, runs.to_vec()),
+                ],
+                units: 48,
+            });
+        }
+    }
+}
+
+/// Some of the pages that come back are found by other mappings than before: by a global one, by a block, or for one ASID alone. The `TLBI`
+/// that names another address of the block, or another ASID, is for them still, or no longer.
+#[test]
+fn what_comes_back_by_another_mapping_goes_with_the_tlbis_for_that() {
+    let range = Drop::Pages {
+        va: 0,
+        count: PART / PAGE + PAGES,
+        asid: None,
+    };
+    let own = [Tlbi(range, All::Here), Dsb];
+    let runs = [Run(0), Run(PART), Run(PART + PAGE)];
+    let large = |n| block(LARGE + n * PART, false);
+    let its = |at, asid| Drop::Page {
+        va: at,
+        asid,
+        last: true,
+    };
+    let page_of = |global| Write(last(1) + 8, page(frame(5), global));
+    // Page by page the block's first ones are what it leads to.
+    let mut pages = tables(&[&[Some(0), Some(1)], &[None], &[None]], false);
+    for n in 0..PAGES {
+        pages.insert(last(1) + n * 8, page(LARGE + n * PAGE, false));
+    }
+    let by_pages = |global| tables(&[&[Some(0), Some(1)], &[None], &[None]], global);
+    for (words, first, then, drop) in [
+        (
+            by_pages(false),
+            page_of(GLOBAL),
+            Write(last(1) + 8, page(frame(9), GLOBAL)),
+            its(PART + PAGE, Some(7)),
+        ),
+        (
+            by_pages(GLOBAL),
+            page_of(false),
+            Write(last(1) + 8, page(frame(9), false)),
+            its(PART + PAGE, Some(1)),
+        ),
+        (
+            pages,
+            Write(root(0) + 8, large(0)),
+            Write(root(0) + 8, large(1)),
+            its(PART + 3 * PAGE, None),
+        ),
+    ] {
+        hold(&History {
+            words,
+            cpus: vec![
+                (
+                    A,
+                    [
+                        &runs[..],
+                        &[Tell, Await(2)],
+                        &own,
+                        &runs,
+                        &[Tell],
+                        &runs,
+                        &runs,
+                    ]
+                    .concat(),
+                ),
+                (
+                    C,
+                    vec![
+                        Await(1),
+                        first,
+                        Dsb,
+                        Tell,
+                        Await(3),
+                        then,
+                        Dsb,
+                        Tlbi(drop, EVERYWHERE),
+                        Dsb,
+                    ],
+                ),
+            ],
+            units: 48,
+        });
+    }
+}
+
 /// The same for a page that is global, where both name an ASID that nobody runs.
 #[test]
 fn a_tlbi_for_a_global_page_waits_for_who_was_made_to_leave_by_the_one_before() {
