@@ -311,7 +311,8 @@ pub struct Cache {
     /// The memory of the code of EL0 and EL1, as `entries`, and what is free of it.
     codes: [Entries; 2],
     spaces: [Space; 2],
-    inner: Lock<Inner>,
+    /// On the heap, so that who makes a cache moves only a pointer about.
+    inner: Box<Lock<Inner>>,
 }
 
 /// How often something was put off because the lock was taken, at a place by a hash of what it was for. Those with one place count
@@ -809,7 +810,7 @@ impl Cache {
             returns: [const { AtomicU64::new(0) }; 3],
             runs: None,
             parts: places.parts.clone(),
-            inner: Lock::new(Inner {
+            inner: Box::new(Lock::new(Inner {
                 code,
                 tables: [user.tables, kernel.tables].map(|area| Pool::new(area, Waits::SPINNING)),
                 table_len,
@@ -847,7 +848,7 @@ impl Cache {
                 parts: [0; image::PARTS.len()],
                 most_notes: usize::MAX,
                 recent: Recent::new(),
-            }),
+            })),
         }
     }
 
@@ -889,24 +890,20 @@ impl Cache {
 
     /// The same cache, for vCPUs that the host may put off their CPUs: one that waits for others may leave its CPU to them.
     #[must_use]
-    pub fn waiting_by(self, waits: Waits) -> Cache {
-        let marks = self.runs.as_ref().map(|runs| runs.marks.clone());
-        let mut cache = Cache {
-            inner: self.inner.waiting_by(waits),
-            ..self
-        };
+    pub fn waiting_by(mut self, waits: Waits) -> Cache {
+        self.inner.wait_by(waits);
         {
-            let mut inner = cache.inner.lock();
-            for (space, pool) in cache.spaces.iter_mut().zip(&mut inner.code) {
+            let mut inner = self.inner.lock();
+            for (space, pool) in self.spaces.iter_mut().zip(&mut inner.code) {
                 assert!(pool.taken() == 0, "somebody has some of it");
                 // SAFETY: nobody has anything of it yet, and the pool lives as long as the cache.
                 *space = unsafe { pool.area.space(waits) };
                 pool.space = space.clone();
             }
         }
-        match marks {
-            Some(marks) => cache.with(marks),
-            None => cache,
+        match self.runs.as_ref().map(|runs| runs.marks.clone()) {
+            Some(marks) => self.with(marks),
+            None => self,
         }
     }
 

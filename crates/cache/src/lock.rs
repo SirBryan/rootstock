@@ -56,9 +56,9 @@ impl<T> Lock<T> {
         }
     }
 
-    /// The same lock, for vCPUs that wait so.
-    pub(crate) fn waiting_by(self, waits: Waits) -> Lock<T> {
-        Lock { waits, ..self }
+    /// From now on it is for vCPUs that wait so.
+    pub(crate) fn wait_by(&mut self, waits: Waits) {
+        self.waits = waits;
     }
 
     /// How its vCPUs wait.
@@ -198,7 +198,8 @@ mod tests {
                 yield_now();
             }
         }
-        let lock = Lock::new(0).waiting_by(Waits {
+        let mut lock = Lock::new(0);
+        lock.wait_by(Waits {
             name: || NAME.get(),
             pause: |_| {
                 if NAME.get() == WAITER {
@@ -230,7 +231,8 @@ mod tests {
     #[test]
     fn who_waits_is_told_who_has_the_lock() {
         static HOLDER: AtomicU32 = AtomicU32::new(0);
-        let lock = Lock::new(()).waiting_by(Waits {
+        let mut lock = Lock::new(());
+        lock.wait_by(Waits {
             name: || NAME.get(),
             pause: |holder| HOLDER.store(holder, Ordering::Relaxed),
         });
