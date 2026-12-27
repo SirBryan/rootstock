@@ -114,8 +114,10 @@ pub(crate) enum Drop {
         count: u64,
         asid: Option<u16>,
     },
-    /// The code in a frame: `IC IVAU`, and not a `TLBI`.
+    /// The code in a frame: `IC IVAU`, and not a `TLBI`. EL1's goes by the page.
     Code(u64),
+    /// The same, of EL0, which goes by the line.
+    Line(u64),
 }
 
 impl Drop {
@@ -123,7 +125,7 @@ impl Drop {
     fn table(self, of: u16, part: u64) -> bool {
         match self {
             Drop::All => true,
-            Drop::Code(_) | Drop::Pages { .. } => false,
+            Drop::Code(_) | Drop::Line(_) | Drop::Pages { .. } => false,
             Drop::Asid(asid) => asid == of,
             Drop::Page { va, asid, last } => {
                 !last && va / PART == part && asid.is_none_or(|asid| asid == of)
@@ -135,7 +137,7 @@ impl Drop {
     fn mapping(self, Mapping { of, at, len, .. }: &Mapping) -> bool {
         match self {
             Drop::All => true,
-            Drop::Code(_) => false,
+            Drop::Code(_) | Drop::Line(_) => false,
             Drop::Asid(asid) => *of == Some(asid),
             Drop::Page { va, asid, .. } => {
                 va / len == at / len && (of.is_none() || asid.is_none() || asid == *of)
@@ -151,7 +153,7 @@ impl Drop {
 
 impl Drop {
     fn code(self, of: u64) -> bool {
-        matches!(self, Drop::Code(frame) if frame == of)
+        matches!(self, Drop::Code(frame) | Drop::Line(frame) if frame == of)
     }
 }
 
@@ -332,7 +334,7 @@ impl Cpus {
         let then = each.map(|(cpu, tlb)| (all || cpu == by).then(|| tlb.without(drop)));
         let then = then.collect();
         self.pending.push(Pending { by, then });
-        if let Drop::Code(frame) = drop {
+        if let Drop::Code(frame) | Drop::Line(frame) = drop {
             let before = self.codes_before.iter().filter(|old| old.1 == frame);
             let mut may: Vec<_> = before.map(|old| (frame, old.2)).collect();
             may.push((frame, self.code(frame)));

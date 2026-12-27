@@ -111,9 +111,40 @@ fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
 }
 
+/// The code in a frame was written by the kernel, or by a program.
+fn recall(random: &mut Random, frame: u64) -> Drop {
+    let of = if random.one_in(2) {
+        Drop::Line
+    } else {
+        Drop::Code
+    };
+    of(frame)
+}
+
+/// The history, and where code is written the same with each `ic ivau` as EL0's.
+fn both_ways(history: &History) -> impl Iterator<Item = History> {
+    let mut by_lines = history.clone();
+    let mut any = false;
+    for does in by_lines.cpus.iter_mut().flat_map(|cpu| &mut cpu.1) {
+        if let Tlbi(drop, _) = does
+            && let Drop::Code(frame) = *drop
+            && frame != KERNEL_FRAME
+        {
+            (*drop, any) = (Drop::Line(frame), true);
+        }
+    }
+    [history.clone()].into_iter().chain(any.then_some(by_lines))
+}
+
 /// All orders with one switch or none, with [one page as many](super::turns::few) and without, and random ones: some thousands, or for as
 /// many seconds as the environment says.
 fn hold(history: &History) {
+    for history in both_ways(history) {
+        hold_this(&history);
+    }
+}
+
+fn hold_this(history: &History) {
     // Where nobody asks what is few, both ways are the same.
     let few_asked = Cell::new(true);
     for all_are_few in [false, true].into_iter().filter(|_| few_asked.get()) {
@@ -128,7 +159,7 @@ fn hold(history: &History) {
         });
         assert!(orders > 10, "{orders} orders");
     }
-    hold_some(history);
+    hold_some_of_this(history);
 }
 
 /// The same with branches that may have guesses, if it has any branch.
@@ -146,6 +177,12 @@ fn branching(history: &History) -> Option<History> {
 /// Some thousand random orders, and more while there is time: also alone, for what takes so many steps that one switch at each is too much. The
 /// environment says which, so that each run tries others.
 fn hold_some(history: &History) {
+    for history in both_ways(history) {
+        hold_some_of_this(&history);
+    }
+}
+
+fn hold_some_of_this(history: &History) {
     hold_these(history);
     if let Some(history) = branching(history) {
         hold_these(&history);
@@ -171,6 +208,12 @@ fn hold_these(history: &History) {
 /// `(each, most)` every `each` up to `most`, and the last ones as far as they get. For what takes several stops at the right
 /// places. What [`Start`] tells is what the others have to wait for.
 fn hold_stops(history: &History, order: &[(usize, usize, usize)], last: &[usize]) {
+    for history in both_ways(history) {
+        hold_stops_of_this(&history, order, last);
+    }
+}
+
+fn hold_stops_of_this(history: &History, order: &[(usize, usize, usize)], last: &[usize]) {
     // It is this one's turn then, and at the end of its step the first one's.
     let starts = |(_, list): &(Program, Vec<Do>)| list.iter().any(|does| matches!(does, Start));
     let starts = history.cpus.iter().position(starts);
@@ -1978,6 +2021,128 @@ fn a_page_that_changes_as_it_is_translated_is_translated_again() {
         ],
         units: 32,
     });
+}
+
+/// A program writes to code that others run, and says so by the line: its page stays awake, and those who are in it go on. From the
+/// `dsb` behind that on nobody runs what was there before, the one that wrote included, and until then all may.
+#[test]
+fn code_that_a_program_writes_is_run_by_nobody_from_the_dsb_on() {
+    let line = |n| Tlbi(Drop::Line(frame(n)), EVERYWHERE);
+    let write = |n| [Code(frame(n)), Dsb, line(n), Dsb];
+    let runs = [Run(0), Run(PAGE), Run(0), Run(4), Run(0)];
+    for global in [false, GLOBAL] {
+        // The third has the first one's page at another address.
+        let words = tables(&[&[Some(0)], &[Some(0)], &[None, Some(0)]], global);
+        for next in [
+            [&write(0)[..], &[Run(0)], &write(0), &[Run(0)]].concat(),
+            // An `isb` in between does nothing, and neither does another vCPU's `dsb`.
+            [&[Code(frame(0)), Dsb, line(0), Run(0), Dsb], &runs[..]].concat(),
+        ] {
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&[Run(0), Tell], &next[..]].concat()),
+                    (A, [&runs[..], &[Loop(0)]].concat()),
+                    (C, vec![Run(PART), Await(1), Dsb, Run(PART), Dsb, Run(PART)]),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// Two name the same line. The second `dsb` is not through before all are out of what the first one's took out.
+#[test]
+fn a_line_that_two_name_is_left_by_all_at_both_dsbs() {
+    let line = Tlbi(Drop::Line(frame(0)), EVERYWHERE);
+    hold(&History {
+        words: tables(&[&[Some(0)], &[Some(0)]], false),
+        cpus: vec![
+            (A, vec![Run(0), Code(frame(0)), Dsb, Tell, line, Dsb]),
+            (B, vec![Run(0), Await(1), line, Dsb, Run(0)]),
+            (A, vec![Run(0), Run(0), Loop(0)]),
+        ],
+        units: 32,
+    });
+}
+
+/// Code is written again before the `dsb` that the first `ic ivau` waits for, and others have made units of what was there in between.
+#[test]
+fn a_line_that_is_named_twice_is_compared_with_what_was_written_last() {
+    let line = Tlbi(Drop::Line(frame(0)), EVERYWHERE);
+    let write = Code(frame(0));
+    for between in [vec![], vec![Run(PAGE)], vec![Do::Program(B)]] {
+        hold(&History {
+            words: tables(&[&[Some(0)], &[Some(0)]], false),
+            cpus: vec![
+                (
+                    A,
+                    [
+                        &[Run(0), write, line, write],
+                        &between[..],
+                        &[Dsb, line, Dsb, Run(0)],
+                    ]
+                    .concat(),
+                ),
+                (A, vec![Run(0), Run(0), Run(0), Run(0)]),
+                (B, vec![Run(0), Run(PAGE), Run(0), Run(0)]),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// Lines of more pages than a vCPU notes, in one go, and it changes programs before the `dsb`.
+#[test]
+fn many_lines_that_are_named_before_one_dsb_are_all_gone_through() {
+    let frames = [0, 1, 2, 3, PAGES];
+    let writes = frames.map(|n| Code(frame(n)));
+    let lines = frames.map(|n| Tlbi(Drop::Line(frame(n)), EVERYWHERE));
+    let all = [0, PAGE, 2 * PAGE, 3 * PAGE, PART].map(Run);
+    let words = tables(&[&[Some(0), Some(1)], &[Some(0), Some(1)]], GLOBAL);
+    for goes in [&[][..], &[Do::Program(B)], &[Run(0), Do::Program(C)]] {
+        hold_some(&History {
+            words: words.clone(),
+            cpus: vec![
+                (
+                    A,
+                    [&all[..], &writes, &[Dsb], &lines, goes, &[Dsb, Tell]].concat(),
+                ),
+                (A, [&all[..], &all].concat()),
+                (B, [&all[..], &[Await(1)], &all].concat()),
+            ],
+            units: 64,
+        });
+    }
+}
+
+/// The kernel has named the page, so it is asleep. Before anybody compares it, or while somebody does with a copy from before, a program
+/// writes to a line of it.
+#[test]
+fn a_line_of_a_page_that_sleeps_counts_for_who_wakes_it() {
+    let write = Code(frame(0));
+    let [page, line] = [Drop::Code, Drop::Line].map(|of| Tlbi(of(frame(0)), EVERYWHERE));
+    for (first, then) in [(page, line), (line, page), (line, line)] {
+        for own in [vec![], vec![write, Dsb]] {
+            hold_this(&History {
+                words: tables(&[&[Some(0)], &[Some(0)]], false),
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &[Run(0), Tell],
+                            &own[..],
+                            &[first, Dsb, write, Dsb, then, Dsb, Run(0)],
+                        ]
+                        .concat(),
+                    ),
+                    (A, vec![Run(0), Await(1), Run(0), Run(0), Run(0)]),
+                    (B, vec![Run(0), Await(1), Run(0), Run(0)]),
+                ],
+                units: 32,
+            });
+        }
+    }
 }
 
 /// The caller's page is another one, and only this vCPU does a `TLBI`, for itself: nobody tells it to let go of anything.
@@ -5051,7 +5216,7 @@ fn kernel_step(random: &mut Random, global: bool, list: &mut Vec<Do>) {
         }
         7 => {
             let frame = frame(random.below(6));
-            list.extend([Code(frame), Dsb, Tlbi(Drop::Code(frame), All::Cpus)]);
+            list.extend([Code(frame), Dsb, Tlbi(recall(random, frame), All::Cpus)]);
         }
         _ => {}
     }
@@ -5291,7 +5456,12 @@ fn random_of_shapes(number: u64) -> History {
                 }
                 8 if changes => {
                     let frame = [frame(random.below(4)), LARGE][random.below(2) as usize];
-                    list.extend([Code(frame), Dsb, Tlbi(Drop::Code(frame), All::Cpus), Dsb]);
+                    list.extend([
+                        Code(frame),
+                        Dsb,
+                        Tlbi(recall(random, frame), All::Cpus),
+                        Dsb,
+                    ]);
                 }
                 8 => list.push(Sleep(0)),
                 _ => change(random, &mut list),

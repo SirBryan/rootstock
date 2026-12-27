@@ -146,6 +146,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/store/kept.rs UNITS",
             "mmu/shadow.rs MANY",
             "mmu/shadow/places.rs MOST_UPPER",
+            "monitor/codes.rs NAMED",
             "monitor/copies.rs LONG",
             "monitor/copies.rs SHORT",
             "monitor/copies.rs TURN",

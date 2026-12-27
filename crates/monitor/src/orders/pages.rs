@@ -1442,7 +1442,7 @@ impl Vcpu<'_> {
             }
         }
         match drop {
-            Drop::Code(frame) => {
+            Drop::Code(frame) | Drop::Line(frame) => {
                 let frame = frame_at(frame);
                 self.change(At::Changes(frame), |n| n + 1).await;
                 for page in numbers(self.load(At::ByFrame(frame)).await) {

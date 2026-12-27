@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use cache::store::{Act, File, Identity, Kept, PageDigest, Room, Sink};
 use cache::{
-    Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, Look, MARKS, Mapping,
-    MarkSet, Moment, PAGE, PlaceError, Said, Table, Waits, Walks,
+    Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, LINE, Level, Lines, Look,
+    MARKS, Mapping, MarkSet, Moment, PAGE, PlaceError, Said, Table, Waits, Walks,
 };
 use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, JMP, MapId, RegisterMap, Reloc, Row, SpaceId,
@@ -470,6 +470,9 @@ fn main() {
         "{:<44} {:>16} {:>16} {:>16}",
         "ns, fastest round (median)", "1 thread", "4 threads", "8 threads"
     );
+    if std::env::args().any(|arg| arg == "lines") {
+        return lines(&b);
+    }
     b.time(
         "place",
         (THREADS, PLACE_ROUNDS, PLACE_OPS),
@@ -759,6 +762,22 @@ fn nothing_to_drop(b: &Bench) {
     b.quiet();
 }
 
+/// A program's `ic ivau` and the `dsb` behind it, for lines whose words are the same as before.
+fn lines(b: &Bench) {
+    b.time(
+        "drop_lines, one line, 50 units",
+        (THREADS, 10, 1000),
+        || b.quiet(),
+        |_, n| {
+            let lines = Lines::of(key(0).frame + (n % 256) as u64 * LINE);
+            b.cache.drop_lines(&lines, |_, words| {
+                words.copy_from_slice(&COPY[..words.len()]);
+                true
+            });
+        },
+    );
+}
+
 fn drops(b: &Bench) {
     let quiet = || b.quiet();
     b.time(
@@ -799,6 +818,7 @@ fn drops(b: &Bench) {
             let _: Option<Found> = b.walk(0, &key(0), 0, 0);
         },
     );
+    lines(b);
 
     let timed = |run: &dyn Fn()| {
         let start = Instant::now();

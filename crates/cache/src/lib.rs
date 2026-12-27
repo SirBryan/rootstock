@@ -29,6 +29,7 @@ mod extents;
 mod frames;
 mod guesses;
 mod image;
+mod lines;
 mod links;
 mod lock;
 mod maps;
@@ -76,6 +77,7 @@ pub use guesses::SiteId;
 use guesses::Sites;
 pub use image::Image;
 use image::{View, block};
+pub use lines::{LINE, Lines};
 use links::{Links, displacement_of};
 pub use lock::Waits;
 use lock::{Guard, Line, Lock};
@@ -429,6 +431,8 @@ struct Inner {
     /// The frames with units whose bytes may be others since then. The units are right only for whoever finds
     /// that they are not, and all of their pages are asleep until then.
     changed: Frames<Changed>,
+    /// Where [`Cache::drop_lines`] is at work, once for each: units of there stay at their addresses, or it could pass some by.
+    compared: Vec<u64>,
     /// Where the last access by hand for a tag was, at a place by its ARM physical address.
     met: Box<[u64]>,
     lookups: Vec<Lookup>,
@@ -886,6 +890,7 @@ impl Cache {
                 runs: None,
                 tagged,
                 changed,
+                compared: Vec::new(),
                 met: alloc::vec![0; MET].into(),
                 lookups: Vec::new(),
                 asked: 0,
@@ -2238,7 +2243,7 @@ impl Inner {
     /// can be in them: a process that ends leaves the code of its program to the next. True if it did.
     /// They stay asleep: whether anybody may have them at all, `find` says.
     fn take_over(&mut self, key: &Key, moments: &Moments) {
-        if self.pages.contains_key(key) {
+        if self.pages.contains_key(key) || self.compared.contains(&(key.frame & !(PAGE - 1))) {
             return;
         }
         let idle = |(from, page): &(&Key, &Page)| {

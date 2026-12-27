@@ -138,6 +138,17 @@ impl Guest {
     fn cpus(&self) -> MutexGuard<'_, Cpus> {
         self.cpus.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Words of a page of code: all are the same.
+    fn copy(&self, frame: u64, to: &mut [u32]) {
+        step();
+        let code = u32::from(self.cpus().code(frame)) << 5;
+        to.fill(if frame == KERNEL_FRAME {
+            DSB
+        } else {
+            SVC | code
+        });
+    }
 }
 
 impl Tables for Guest {
@@ -673,13 +684,7 @@ impl Host for Own<'_> {
         page: &CodePage,
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<(), Fault> {
-        step();
-        let code = u32::from(self.guest.cpus().code(page.frame)) << 5;
-        to.fill(if page.frame == KERNEL_FRAME {
-            DSB
-        } else {
-            SVC | code
-        });
+        self.guest.copy(page.frame, to);
         Ok(())
     }
 
@@ -735,6 +740,15 @@ impl Host for Own<'_> {
         step();
         self.guest.cpus().tlbi(self.number, drop, all);
         let op = match drop {
+            Drop::Line(frame) => {
+                let guest = self.guest;
+                self.codes.name(self.shared, frame, |from, words| {
+                    guest.copy(cache::frame(from, PAGE_WORDS), words);
+                    true
+                });
+                self.finish_early();
+                return Next::Resume;
+            }
             Drop::Code(frame) => {
                 self.codes.queue(self.shared.cache.drop_frame(frame));
                 self.finish_early();
@@ -762,6 +776,11 @@ impl Host for Own<'_> {
 
     fn synchronize(&mut self, _: &mut Vcpu, _: u32) -> Next {
         self.list.pop_front();
+        let guest = self.guest;
+        self.codes.work_off(self.shared, |from, words| {
+            guest.copy(cache::frame(from, PAGE_WORDS), words);
+            true
+        });
         // As the shadow tables do it: whoever is reading ARM's tables may be at an old entry.
         for (cpu, other) in self.guest.each.iter().enumerate() {
             step();

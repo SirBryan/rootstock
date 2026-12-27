@@ -942,6 +942,7 @@ impl Monitor {
         let registers = system::paging(vcpu);
         self.translate(vcpu, &registers);
         vcpu.private.recalled = Private::NO_PAGE;
+        self.codes.work_off(shared(), copy);
     }
 
     /// Calls `each` with every aligned piece of `len` bytes from `va` on: where it is, how far that is from `va`, and its length of 1, 2, 4 or 8 bytes. An access of such a size to a multiple
@@ -1071,24 +1072,22 @@ impl Monitor {
                     Ok(pa) => pa,
                     Err(next) => return next,
                 };
+                if El::of(vcpu.private.ctx) == El::El0 {
+                    self.codes.name(shared(), pa, copy);
+                    return Next::Resume;
+                }
                 // Pages of either size may have been copied from there.
                 for size in [PAGE, cache::PAGE] {
                     let frame = cache::frame(pa, size as usize / 4);
                     self.codes.queue(cache().drop_frame(frame));
                 }
-                if El::of(vcpu.private.ctx) == El::El1 {
-                    vcpu.private.recalled = value & !(PAGE - 1);
-                }
+                vcpu.private.recalled = value & !(PAGE - 1);
             }
             // IC IALLUIS, IC IALLU
-            (0, IC, 1 | 5, 0) => self.codes.queue(cache().drop_changed(|key, first, words| {
-                let from = key.at(first);
-                (from..).step_by(4).zip(words).all(|(at, to)| {
-                    let word = self::word(at);
-                    *to = word.unwrap_or_default();
-                    word.is_some()
-                })
-            })),
+            (0, IC, 1 | 5, 0) => {
+                let read = |key: &cache::Key, first, words: &mut [u32]| copy(key.at(first), words);
+                self.codes.queue(cache().drop_changed(read));
+            }
             // DC by address, and by set and way: data and instructions are coherent, as they are on the
             // host.
             (0, IC, 6, 1) | (3, IC, 10..=14, 1) => {
@@ -1335,6 +1334,7 @@ impl Host for Monitor {
             Exception::Undefined(word) if counts::asked(word) => return Next::Resume,
             Exception::Eret => {
                 counts::about(What::Eret);
+                self.codes.work_off(shared(), copy);
                 let to = el1::eret(vcpu, |vcpu, pc| self.fetchable(vcpu, pc));
                 self.try_again(vcpu, to);
                 return self.system.go_on(vcpu, to, Next::Goto(to));
@@ -1387,6 +1387,7 @@ impl Host for Monitor {
 
     fn synchronize(&mut self, vcpu: &mut Vcpu, _: u32) -> Next {
         counts::about(What::Dsb);
+        self.codes.work_off(shared(), copy);
         let others = self.codes.behind(shared(), start::boot().cpus as usize);
         self.shadow.finish(&self.here, others);
         let mut around = Waits {
@@ -1412,6 +1413,7 @@ impl Host for Monitor {
         match word >> 5 & 0x7f {
             WFI => {
                 counts::about(What::Wfi);
+                self.codes.work_off(shared(), copy);
                 let behind = vcpu.cpu.pc.wrapping_add(4);
                 self.sleep_until_interrupted(vcpu);
                 return self.system.go_on(vcpu, behind, Next::Resume);
@@ -1534,6 +1536,15 @@ fn word(at: u64) -> Option<u32> {
     // SAFETY: that memory is mapped for good. Others may be writing it, so it is read once, as an
     // atomic.
     Some(unsafe { AtomicU32::from_ptr(from.cast()) }.load(Relaxed))
+}
+
+/// Copies the words from a physical address on. False if there is no memory.
+fn copy(from: u64, to: &mut [u32]) -> bool {
+    (from..).step_by(4).zip(to).all(|(at, to)| {
+        let word = word(at);
+        *to = word.unwrap_or_default();
+        word.is_some()
+    })
 }
 
 fn refused(refused: Refused) -> Regime {

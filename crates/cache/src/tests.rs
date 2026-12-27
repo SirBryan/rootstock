@@ -15,6 +15,7 @@ use crate::area::load_16;
 
 #[cfg(target_os = "linux")]
 mod growth;
+mod lines;
 
 /// Memory for an area, written and read at the same address.
 pub(crate) fn area(len: usize) -> Area {

@@ -191,7 +191,28 @@ impl<'a> Source<'a> {
         if !self.ranges().all(|range| its(range).is_some()) {
             return false;
         }
-        let its = self.ranges().filter_map(its);
+        self.is_all(self.ranges().filter_map(its))
+    }
+
+    /// Whether the same words are there now. `read` copies those from one of the page on, or says that it can't, and `room` is for them.
+    pub(crate) fn is_still(
+        &self,
+        room: &mut Vec<u32>,
+        mut read: impl FnMut(u32, &mut [u32]) -> bool,
+    ) -> bool {
+        room.clear();
+        for (start, end) in self.ranges() {
+            let before = room.len();
+            room.resize(before + (end - start) as usize, 0);
+            if !read(start, &mut room[before..]) {
+                return false;
+            }
+        }
+        self.is_all([&room[..]].into_iter())
+    }
+
+    /// Whether these are its words, one range behind the other.
+    fn is_all<'b>(&self, its: impl Iterator<Item = &'b [u32]>) -> bool {
         match self.digest {
             Some(all) => digest(its) == *all,
             None => its

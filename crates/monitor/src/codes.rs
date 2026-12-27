@@ -11,7 +11,7 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
-use cache::{Asked, Cache, Key, Look, Mapping, Moment, Said, Sender};
+use cache::{Asked, Cache, Key, Lines, Look, Mapping, Moment, Said, Sender};
 use mmu::{Access, Fault, Half, LastTable, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
 use state::Ready;
@@ -87,7 +87,12 @@ pub(crate) struct Codes {
     is_own: bool,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
+    /// The first so many are the lines that EL0's `ic ivau`s have named since these were [worked off](Codes::work_off).
+    named: ([Lines; NAMED], usize),
 }
+
+/// In so many different 16 KiB of memory `ic ivau`s may name lines without one of them being worked off. A function has two at most.
+const NAMED: usize = 4;
 
 /// What the tables and the ASID of a regime are for.
 pub(crate) fn program(regime: &Regime) -> Program {
@@ -133,6 +138,7 @@ impl Codes {
             is_low: false,
             is_own: false,
             queued: None,
+            named: ([Lines::default(); NAMED], 0),
         }
     }
 
@@ -368,17 +374,61 @@ impl Codes {
         self.queue(dropped);
     }
 
+    /// EL0's `ic ivau` for the line of a physical address. ARM promises nothing of it before the `dsb`, so it is only noted. A
+    /// program names some lines in a row, and they are gone through together.
+    pub(crate) fn name(
+        &mut self,
+        shared: &Shared,
+        pa: u64,
+        read: impl FnMut(u64, &mut [u32]) -> bool,
+    ) {
+        let (named, count) = &mut self.named;
+        if named[..*count].iter_mut().any(|lines| lines.add(pa)) {
+            return;
+        }
+        if *count == NAMED {
+            self.work_off(shared, read);
+        }
+        let (named, count) = &mut self.named;
+        named[*count] = Lines::of(pa);
+        *count += 1;
+    }
+
+    /// Drops what was made from the lines that were [named](Codes::name), where they say something else now. `read` copies words of memory.
+    pub(crate) fn work_off(
+        &mut self,
+        shared: &Shared,
+        mut read: impl FnMut(u64, &mut [u32]) -> bool,
+    ) {
+        // Nearly always.
+        if !self.has_named() {
+            return;
+        }
+        let (named, count) = self.named;
+        for lines in &named[..count] {
+            self.queue(shared.cache.drop_lines(lines, &mut read));
+        }
+        self.named.1 = 0;
+    }
+
+    pub(crate) const fn has_named(&self) -> bool {
+        self.named.1 != 0
+    }
+
     /// The next `dsb` is to wait until nobody runs what was dropped at `moment`.
     pub(crate) fn queue(&mut self, moment: Moment) {
         self.queued = self.queued.max(Some(moment));
     }
 
     pub(crate) const fn unfinished(&self) -> bool {
-        self.queued.is_some()
+        self.queued.is_some() || self.has_named()
     }
 
     /// [`Codes::finish`] if there is nobody to wait for. Whether it is done.
     pub(crate) fn finish_alone(&mut self, shared: &Shared) -> bool {
+        if self.has_named() {
+            return false;
+        }
         if let Some(moment) = self.queued {
             if !shared.cache.let_go(moment) {
                 return false;
@@ -389,8 +439,9 @@ impl Codes {
     }
 
     /// The vCPUs, a bit for each, that a `dsb` has to interrupt, as they are in translated code and may run what this one
-    /// has dropped. Whoever goes in from now on finds out itself.
+    /// has dropped. Whoever goes in from now on finds out itself. All that was named is [worked off](Codes::work_off).
     pub(crate) fn behind(&self, shared: &Shared, cpus: usize) -> u64 {
+        assert!(!self.has_named(), "a dsb would return before an ic is done");
         let Some(moment) = self.queued.filter(|&moment| !shared.cache.let_go(moment)) else {
             return 0;
         };

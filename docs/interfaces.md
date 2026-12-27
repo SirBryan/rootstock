@@ -478,6 +478,9 @@ impl Cache {
     pub fn enter(&self, t: Table, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
     pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes may have changed: IC
     pub fn drop_frames(&self, frames: RangeInclusive<u64>) -> Moment;        // the same for all that begin in a range
+    /// The same of some lines of 64 bytes in 16 KiB of memory, by who has come to the `dsb` behind its `ic ivau`s: drops each unit made from words in one of them, if any word that it was made from is another now, and
+    /// nothing else. No page goes to sleep. `read` copies words from a physical address on, or says that it can't.
+    pub fn drop_lines(&self, lines: &Lines, read: impl FnMut(u64, &mut [u32]) -> bool) -> Moment;   // Lines::of(pa), Lines::add(pa) -> bool
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
     /// memory, a few at each taking of the lock.
     pub fn drop_changed(&self, read: impl FnMut(&Key, u32, &mut [u32]) -> bool) -> Moment;
@@ -558,7 +561,7 @@ where another page may be then. So a host names a frame by its address and its s
 The other is units that nobody has gone to yet: each unit that is placed in a page that is awake is written there by the gate in front of it, if the place is free. Otherwise the first call through a register to each one costs a way out, though the unit may be there since its page came from the file. Whoever gets to an address by the runtime writes both tables. A drop takes an entry out of both.
 Ring 3 can only read them. So a jump that finds its address in the second goes there and leaves the first as it is, but each 128th one leaves for the runtime (`Cpu::seconds`), which writes the first. What is jumped to often is there soon, and what isn't pushes nothing out. EL1 has no second one: it leaves for want of an entry 25 times less often on macOS, and has 16 contexts.
 
-**An `ic` drops no unit, it puts the frame's pages to sleep**: the links from and to other pages, the table entries and every `Found` of them are cut, and the vCPUs let go of them, as if they were dropped. A page that is asleep has no run and no gates. The first to come there compares the words that each unit was made from with a new copy of the page, for all
+**An `ic` of EL1 drops no unit, it puts the frame's pages to sleep** (EL0's: section 9, rule 8): the links from and to other pages, the table entries and every `Found` of them are cut, and the vCPUs let go of them, as if they were dropped. A page that is asleep has no run and no gates. The first to come there compares the words that each unit was made from with a new copy of the page, for all
 that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `unmark` and `forget` are for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.
 A new page is asleep too until its first `find`. A cache without marks can't tell who has found what, so there `unmark` and `forget` put the pages to sleep as well.
 **A page moves to where it is wanted next.** Programs are loaded at another address each time, and the next process with the same program would have all of it made anew. So when `find` has nothing for a frame at an address, it takes a page of the frame that is
@@ -872,12 +875,20 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
    the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Memory::read` and `Memory::write` do
    that inside, so `Stub::Mem` goes through them alone.
-8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` puts the units of the frame to sleep that the address is on, whatever address it was reached by, until they are compared (section 7). It is the common form: macOS's
-   kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
+8. **Code changes are seen by `ic`, not by watching writes.** EL1's `ic ivau` puts the units of the frame to sleep that the address is on, whatever address it was reached by, until they are compared (section 7). macOS's
+   kernel does it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
    differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.
-   **One `ic ivau` does for the others of its page** until the next `dsb`. ARM puts an `ic` in no order with stores and other `ic`s but by a `dsb` between them, so the later ones may as well have been done with
+   **One `ic ivau` of EL1 does for the others of its page** until the next `dsb`. ARM puts an `ic` in no order with stores and other `ic`s but by a `dsb` between them, so the later ones may as well have been done with
    the first; whoever makes units of the page from then on has a copy of it that is no older. A kernel does 64 to 256 in a row. The host notes the page, by its address, in `Private.recalled`, and takes that back at a
    `dsb` and when the page tables become others; units of EL1 leave only for another page.
+   **EL0's `ic ivau` only notes its line**, by its physical address, and the vCPU's next `dsb` works the lines off (`Cache::drop_lines`), before it waits for anybody. A program that writes code as it runs puts functions into pages
+   that are run all the time: so the page stays awake, and whoever is in its other units doesn't notice.
+   - Until that `dsb` has returned, every vCPU may run the old unit, the one that wrote included, as ARM lets it run what it had fetched. Who makes a unit meanwhile has the new words or the old ones: the first pass the comparison, and the
+     second are found by it, or refused as the unit comes.
+   - From that `dsb` on nobody enters the old unit, and it has waited for whoever was in it (rule 7). An `isb` has nothing to do, as the unit ended at the `dsb`; one without a `dsb` before it promises nothing in ARM either.
+   - The lines stay noted until this vCPU does a `dsb`, of either level; another vCPU's does not count for them. ARM wants one of a kernel that takes a program to another CPU between the two. So that no kernel's mistake in that can lose a line, they are also
+     worked off as the vCPU goes on by an `eret`, gets other page tables, or sleeps.
+   - Lines of four different 16 KiB are noted at most. The next one has all of them worked off first, as if it had come behind their `dsb`.
 9. **Order of memory.** Plain loads and stores are plain. LDAR and LDAPR are plain loads. STLR is `xchg`, or a store and a locked operation. DMB ISHLD and ISHST keep the compiler from
    moving accesses and emit nothing. DMB ISH and DSB are a locked operation. **The translator never moves, joins or drops a guest memory access**, except that all that one instruction
    accesses may be one access. Where such a store crosses into a page that faults, nothing is stored, and the instruction starts again. By-hand accesses to devices keep ARM's sizes.
