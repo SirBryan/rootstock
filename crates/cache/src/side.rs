@@ -1,10 +1,11 @@
-//! Side tables, packed: some 1.4 bytes for a row instead of 16. macOS runs some 22 million different
+//! Side tables, packed: some 1.8 bytes for a row instead of 16. macOS runs some 22 million different
 //! instructions from its start to a desktop with a few apps, and each has a row.
 //!
 //! Most rows say one of few things: how long their code is, how much of it is before `commit`, and that their word and
 //! map go on from the row before. [`forms`] has the most frequent ones, and a row is the number of one of them.
 //!
-//! Rows are read where the CPU left a unit in the middle, so they may take a moment to unpack.
+//! Every fault, trap and interrupt in translated code asks for the row it is in. So a search goes over few, and by a table:
+//! [`forms::step`].
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,7 +24,9 @@ pub(crate) struct Side<'a> {
     /// Where the first begins.
     first: u32,
     /// Where each run of [`BLOCK`] rows but the first starts, so that a search reads one run alone: [`Start`].
-    index: &'a [[u8; Start::LEN]],
+    index: &'a [u8],
+    /// Whether these have 12 bytes each and not 8: the code or the rows are too long.
+    is_wide: bool,
     /// The rows. The first byte of each is the number of its form in [`forms`], or one of these:
     /// - [`RARE`]: the form itself follows, in 4 bytes.
     /// - [`WIDE`]: all that is in a row, in 16 bytes.
@@ -39,7 +42,8 @@ const WIDE: u8 = 255;
 /// Stands for `u16::MAX` in a byte for `commit`: the instruction may always be started again.
 const NEVER: u8 = u8::MAX;
 
-const BLOCK: usize = 64;
+/// Every fault goes over half of so many, on average.
+const BLOCK: usize = 16;
 
 /// Where a row begins, and what the one before it leaves: the word behind its own, and its map.
 #[derive(Clone, Copy, Default)]
@@ -51,18 +55,32 @@ struct Start {
 }
 
 impl Start {
-    const LEN: usize = 12;
+    const LEN: usize = 8;
+    const WIDE: usize = 12;
 
-    fn code(self) -> [u8; Start::LEN] {
-        let mut bytes = [0; Start::LEN];
-        bytes[..4].copy_from_slice(&self.host.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.at.to_le_bytes());
-        bytes[8..10].copy_from_slice(&self.word.to_le_bytes());
-        bytes[10..].copy_from_slice(&self.map.to_le_bytes());
-        bytes
+    const fn len(is_wide: bool) -> usize {
+        if is_wide { Start::WIDE } else { Start::LEN }
     }
 
-    fn of(bytes: &[u8; Start::LEN]) -> Start {
+    /// Adds it to `to`: `host` and `at` in 4 bytes each if it is wide, and in 2 if not.
+    fn pack(self, to: &mut Vec<u8>, is_wide: bool) {
+        let len = Start::len(is_wide) / 2 - 2;
+        to.extend(&self.host.to_le_bytes()[..len]);
+        to.extend(&self.at.to_le_bytes()[..len]);
+        to.extend(self.word.to_le_bytes());
+        to.extend(self.map.to_le_bytes());
+    }
+
+    fn of(bytes: [u8; Start::LEN]) -> Start {
+        Start {
+            host: short(&bytes, 0).into(),
+            at: short(&bytes, 2).into(),
+            word: short(&bytes, 4),
+            map: short(&bytes, 6),
+        }
+    }
+
+    fn of_wide(bytes: &[u8; Start::WIDE]) -> Start {
         Start {
             host: number(bytes, 0),
             at: number(bytes, 4),
@@ -77,7 +95,7 @@ impl Start {
 pub(crate) struct Packer {
     first: u32,
     count: u32,
-    index: Vec<u8>,
+    index: Vec<Start>,
     /// The first `len` are the rows. Behind them are some to write to.
     bytes: Vec<u8>,
     len: usize,
@@ -95,7 +113,7 @@ impl Packer {
         Packer {
             first: 0,
             count: 0,
-            index: Vec::with_capacity(rows / BLOCK * Start::LEN),
+            index: Vec::with_capacity(rows / BLOCK),
             bytes: vec![0; rows * 2 + MOST],
             len: 0,
             now: Start::default(),
@@ -114,7 +132,7 @@ impl Packer {
     fn pack(&mut self, row: &Row, own: u32) {
         if self.count > 0 && (self.count as usize).is_multiple_of(BLOCK) {
             self.now.at = self.len as u32;
-            self.index.extend(self.now.code());
+            self.index.push(self.now);
         }
         self.count += 1;
 
@@ -176,10 +194,15 @@ impl Packer {
             };
             self.pack(&last, own);
         }
-        varint(to, self.count);
+        // The last one has the largest of both.
+        let last = self.index.last().map_or(0, |last| last.host.max(last.at));
+        let is_wide = last > u16::MAX.into();
+        varint(to, self.count << 1 | u32::from(is_wide));
         varint(to, self.first);
         varint(to, self.len as u32);
-        to.extend(self.index);
+        for start in self.index {
+            start.pack(to, is_wide);
+        }
         to.extend(&self.bytes[..self.len]);
     }
 }
@@ -202,11 +225,13 @@ fn wide(row: &Row, own: u32) -> u128 {
 impl<'a> Side<'a> {
     pub(crate) fn read(read: &mut Reader<'a>) -> Result<Side<'a>, Short> {
         let (count, first, len) = (read.varint()?, read.varint()?, read.varint()?);
+        let (count, is_wide) = (count >> 1, count & 1 != 0);
         let index = (count as usize).div_ceil(BLOCK).saturating_sub(1);
-        let index = read.bytes(index.checked_mul(Start::LEN).ok_or(Short)?)?;
+        let index = read.bytes(index.checked_mul(Start::len(is_wide)).ok_or(Short)?)?;
         Ok(Side {
             first,
-            index: index.as_chunks().0,
+            index,
+            is_wide,
             bytes: read.bytes(len as usize)?,
         })
     }
@@ -248,12 +273,19 @@ impl<'a> Side<'a> {
     }
 
     pub(crate) fn rows(self) -> impl Iterator<Item = Row> + use<'a> {
-        (0..=self.index.len()).flat_map(move |block| self.run(block))
+        let blocks = self.index.len() / Start::len(self.is_wide);
+        (0..=blocks).flat_map(move |block| self.run(block))
     }
 
     /// The last block that starts no later, or the first.
     fn block_of(self, host: u32) -> usize {
-        self.index.partition_point(|start| number(start, 0) <= host)
+        if self.is_wide {
+            let starts = self.index.as_chunks::<{ Start::WIDE }>().0;
+            starts.partition_point(|start| number(start, 0) <= host)
+        } else {
+            let starts = self.index.as_chunks::<{ Start::LEN }>().0;
+            starts.partition_point(|start| u32::from(short(start, 0)) <= host)
+        }
     }
 
     /// Where a block starts. `None`: there is none.
@@ -263,18 +295,22 @@ impl<'a> Side<'a> {
                 host: self.first,
                 ..Start::default()
             }),
-            Some(before) => self.index.get(before).map(Start::of),
+            Some(before) if self.is_wide => {
+                self.index.as_chunks().0.get(before).map(Start::of_wide)
+            }
+            Some(before) => self.index.as_chunks().0.get(before).copied().map(Start::of),
         }
     }
 
     /// The bytes of a block, and what is known before them; none if there is no such block.
     fn block(self, block: usize) -> (&'a [u8], Start) {
-        let start = self.start(block).unwrap_or_default();
+        let Some(start) = self.start(block) else {
+            return (&[], Start::default());
+        };
         let end = self.start(block + 1).map(|next| next.at as usize);
         let end = end.unwrap_or(self.bytes.len());
         let bytes = self.bytes.get(start.at as usize..end);
-        let is_there = block <= self.index.len();
-        (bytes.filter(|_| is_there).unwrap_or_default(), start)
+        (bytes.unwrap_or_default(), start)
     }
 
     /// The rows of a block.
@@ -455,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_row_takes_little_more_than_a_byte() {
+    fn an_ordinary_row_takes_a_byte_and_half_of_one_for_the_index() {
         let mut rows = rows(4096, 0);
         for (row, host) in rows.iter_mut().zip((0..).step_by(4)) {
             (row.host, row.commit, row.flags) = (host, 4, FlagsAt::Saved);
@@ -465,6 +501,6 @@ mod tests {
             row.word = word;
         }
         let size = packed(&rows).len();
-        assert!(size < 4096 * 5 / 4, "{size} bytes");
+        assert!(size < 4096 * 8 / 5, "{size} bytes");
     }
 }

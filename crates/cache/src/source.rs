@@ -194,8 +194,12 @@ impl<'a> Source<'a> {
                 return None;
             }
             let below = last & ((1 << (n % 8)) - 1);
-            let ones = |bits: &u8| bits.count_ones() as usize;
-            before.iter().map(ones).sum::<usize>() + ones(&below)
+            let (eights, rest) = before.as_chunks();
+            let ones = eights
+                .iter()
+                .map(|bits| u64::from_le_bytes(*bits).count_ones());
+            let rest = rest.iter().map(|bits| bits.count_ones());
+            (ones.sum::<u32>() + rest.sum::<u32>() + below.count_ones()) as usize
         } else {
             n
         };

@@ -41,10 +41,27 @@ pub(crate) fn homes_of(map: &RegisterMap) -> Homes {
 }
 
 fn map_of(homes: &Homes) -> RegisterMap {
-    RegisterMap {
-        x: core::array::from_fn(|at| home_of(homes[at])),
-        v: core::array::from_fn(|at| home_of(homes[32 + at])),
+    static HOMES: [Home; 256] = {
+        let mut homes = [Home::Slot; 256];
+        let mut code = 0;
+        while code < 256 {
+            homes[code] = home_of(code as u8);
+            code += 1;
+        }
+        homes
+    };
+    let mut map = RegisterMap {
+        x: [Home::Slot; 32],
+        v: [Home::Slot; 32],
+    };
+    let (x, v) = homes.split_at(32);
+    for (to, &code) in map.x.iter_mut().zip(x) {
+        *to = HOMES[usize::from(code)];
     }
+    for (to, &code) in map.v.iter_mut().zip(v) {
+        *to = HOMES[usize::from(code)];
+    }
+    map
 }
 
 /// Adds maps to `to`, as [`Maps::read`] reads them.
@@ -90,17 +107,25 @@ impl<'a> Maps<'a> {
         self.count as usize
     }
 
+    /// Every fault that isn't in the plan asks.
     pub(crate) fn get(self, index: usize) -> Option<RegisterMap> {
-        let homes = self.run(index / RUN).nth(index % RUN)?;
+        let mut bytes = self.run(index / RUN);
+        let mut homes = BEFORE;
+        for _ in 0..=index % RUN {
+            unpack(&mut bytes, &mut homes)?;
+        }
         Some(map_of(&homes))
     }
 
     pub(crate) fn all(self) -> impl Iterator<Item = Homes> + use<'a> {
-        (0..=self.runs.len()).flat_map(move |run| self.run(run))
+        (0..=self.runs.len()).flat_map(move |run| {
+            let (mut bytes, mut homes) = (self.run(run), BEFORE);
+            core::iter::from_fn(move || unpack(&mut bytes, &mut homes).map(|()| homes))
+        })
     }
 
-    /// Those of a run; none if there is no such run.
-    fn run(self, run: usize) -> impl Iterator<Item = Homes> + use<'a> {
+    /// The bytes of a run; none if there is no such run.
+    fn run(self, run: usize) -> &'a [u8] {
         let at = |run: usize| match run.checked_sub(1) {
             None => Some(0),
             Some(before) => self.runs.get(before).map(|at| number(at, 0) as usize),
@@ -109,20 +134,25 @@ impl<'a> Maps<'a> {
             let end = at(run + 1).unwrap_or(self.bytes.len());
             self.bytes.get(start..end)
         });
-        let mut bytes = Reader(bytes.unwrap_or_default());
-        let mut homes = BEFORE;
-        core::iter::from_fn(move || {
-            let [which] = bytes.array().ok()?;
-            let mut others = [0; 8];
-            for at in members(which.into()) {
-                [others[at]] = bytes.array().ok()?;
-            }
-            for at in members(u64::from_le_bytes(others)) {
-                [homes[at]] = bytes.array().ok()?;
-            }
-            Some(homes)
-        })
+        bytes.unwrap_or_default()
     }
+}
+
+/// Takes a map off `bytes`, and changes the one before it to that.
+fn unpack(bytes: &mut &[u8], homes: &mut Homes) -> Option<()> {
+    let (&which, mut rest) = bytes.split_first()?;
+    let mut others = 0_u64;
+    for at in members(which.into()) {
+        let (&byte, behind) = rest.split_first()?;
+        others |= u64::from(byte) << (8 * at);
+        rest = behind;
+    }
+    let (codes, rest) = rest.split_at_checked(others.count_ones() as usize)?;
+    for (at, &code) in members(others).zip(codes) {
+        homes[at] = code;
+    }
+    *bytes = rest;
+    Some(())
 }
 
 /// A bit for each byte that is not 0.
