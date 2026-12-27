@@ -28,6 +28,10 @@ mod asked {
         whom()
     }
 
+    pub(crate) fn is_asked() -> bool {
+        !ASKED.load(Ordering::Relaxed).is_null()
+    }
+
     pub(crate) fn step() {
         let whom = ASKED.load(Ordering::Relaxed);
         if !whom.is_null() {
@@ -41,11 +45,18 @@ mod asked {
 #[cfg(feature = "orders")]
 pub use asked::ask;
 #[cfg(feature = "orders")]
-pub(crate) use asked::{few, step};
+pub(crate) use asked::{few, is_asked, step};
 
 #[cfg(not(feature = "orders"))]
 #[inline(always)]
 pub(crate) const fn step() {}
+
+/// Whether somebody is.
+#[cfg(not(feature = "orders"))]
+#[inline(always)]
+pub(crate) const fn is_asked() -> bool {
+    false
+}
 
 /// So many are few.
 #[cfg(not(feature = "orders"))]

@@ -20,7 +20,7 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::moments::{Moment, Moments};
-use crate::orders::step;
+use crate::orders::{self, step};
 use crate::placed::Chunked;
 use crate::{Asked, Look, PAGE, Walks};
 
@@ -50,6 +50,12 @@ struct Counts {
     pages: Chunked<AtomicU32>,
     /// What `pages` takes.
     bytes: AtomicUsize,
+}
+
+/// Whether a mapping is for more than a part, so that each vCPU [notes it](Wider) for itself. The order model's largest ones are for one
+/// part, and count as such.
+pub(crate) fn is_wide(bits: u32) -> bool {
+    bits > PART - u32::from(orders::is_asked())
 }
 
 /// For each vCPU, whether it may go to code that it has found by a mapping of more than a part: [`NEVER`], [`STILL`], or until
@@ -185,13 +191,13 @@ impl Parts {
             for (pages, was_noted) in pages.chunk_by(each).zip(known) {
                 let found = pages.iter().filter_map(|page| page.found);
                 let largest = found.map(|mapping| mapping.bits).max().unwrap_or(0);
-                if largest > PART
+                if is_wide(largest)
                     && let Some(its) = wider
                 {
                     step();
                     its.store(STILL, Ordering::SeqCst);
                     is_new = true;
-                } else if largest > PAGE.ilog2() && largest <= PART && !was_noted {
+                } else if largest > PAGE.ilog2() && !is_wide(largest) && !was_noted {
                     step();
                     self.around(pages).fetch_or(LARGER, Ordering::SeqCst);
                     is_new = true;

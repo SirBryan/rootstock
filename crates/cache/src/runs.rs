@@ -40,7 +40,7 @@ use crate::lock::{Guard, Lock, Waits};
 use crate::marks::{MARKS, Marks, Numbers};
 use crate::moments::{Dropped, Moments};
 use crate::orders::{self, step};
-use crate::parts::{PART, Wider};
+use crate::parts::{PART, Wider, is_wide};
 use crate::placed::Chunked;
 use crate::x86::displacement;
 use crate::{
@@ -1103,7 +1103,7 @@ impl Runs {
                 let looked: BTreeSet<Key> = pages.iter().flatten().map(|page| page.key).collect();
                 run.pages.iter().any(|(key, _)| !looked.contains(&key))
             };
-            let is_wide = found.any(|by| by.bits > TABLE)
+            let is_wide = found.any(|by| is_wide(by.bits))
                 || vcpu.seen(space, its).is_some_and(|seen| seen.is_wide) && is_left();
             if run.end() == end {
                 let looked = pages.iter().flatten();
@@ -1735,7 +1735,7 @@ impl Cache {
             let seen = vcpu.seen(space, (whose.1, number));
             let has = seen.is_some_and(|seen| seen.has);
             if vcpu.times == times && (has || is_first) {
-                let is_wide = by.bits > TABLE || has && seen.is_some_and(|seen| seen.is_wide);
+                let is_wide = is_wide(by.bits) || has && seen.is_some_and(|seen| seen.is_wide);
                 runs.mark(number, &mut run, (cpu, vcpu), space, (None, is_wide));
             }
         }
@@ -1910,8 +1910,8 @@ impl Cache {
                 let keys: Vec<Key> = its.into_iter().map(|(key, _)| key).collect();
                 let is_noted = runs.noted.load(Ordering::SeqCst) != noted;
                 // One that goes by a wide mapping now walks again, which notes that.
-                let is_wide = |page: &Asked| page.found.is_some_and(|by| by.bits > TABLE);
-                let stays = |page: &Asked| run.has_as(page) && !is_wide(page);
+                let by_wide = |page: &Asked| page.found.is_some_and(|by| is_wide(by.bits));
+                let stays = |page: &Asked| run.has_as(page) && !by_wide(page);
                 let stand = found.map(|found| !is_noted && found.iter().all(stays));
                 if let Some(stand) = stand {
                     runs.looked[usize::from(stand)].fetch_add(1, Ordering::Relaxed);

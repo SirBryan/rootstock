@@ -4336,6 +4336,263 @@ fn a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it() {
     }
 }
 
+/// Some have the pages by a [`block`], and then by a table that says the same. A `TLBI` that comes later names addresses without code
+/// alone, as data beside code, and goes by who may still have the block.
+#[test]
+fn a_tlbi_for_data_counts_for_code_beside_it_for_as_long_as_somebody_has_the_block() {
+    let runs = [Run(0), Run(PAGE), Run(0)];
+    let at = |n: u64, asid| {
+        let drop = Drop::Page {
+            va: n * PAGE,
+            asid: Some(asid),
+            last: false,
+        };
+        [Dsb, Tlbi(drop, EVERYWHERE), Dsb]
+    };
+    for global in [false, GLOBAL] {
+        let mut words = tables(&[&[Some(0)], &[Some(1)], &[None, Some(2)]], global);
+        for n in 0..PAGES {
+            words.insert(last(0) + n * 8, page(LARGE + n * PAGE, global));
+        }
+        words.insert(root(0), block(LARGE, global));
+        // The same again, for other pages, or the same block back in its place.
+        for next in [to(Some(1)), block(LARGE, global)] {
+            for named in [0, 3] {
+                let change = [
+                    &[Write(root(0), to(Some(0)))][..],
+                    &at(named, 1),
+                    &at(3, 1),
+                    &[Write(root(0), 0)],
+                    &at(3, 1),
+                    &[Write(root(0), next)],
+                    &at(3, 1),
+                    &[Write(root(0), 0)],
+                    &at(3, 1),
+                ]
+                .concat();
+                let goes = [
+                    &runs[..],
+                    &runs,
+                    &[Do::Program(C)],
+                    &[Do::Program(A)],
+                    &runs,
+                ];
+                hold_some(&History {
+                    words: words.clone(),
+                    cpus: vec![(A, goes.concat()), (C, change), (A, runs.to_vec())],
+                    units: 48,
+                });
+            }
+        }
+    }
+}
+
+/// Who does a `TLBI` keeps its marks if its tables still lead there. They may do so by a larger mapping than before, which others had long
+/// before it: then it is as one that has found the pages by that.
+#[test]
+fn who_keeps_its_marks_by_a_larger_mapping_goes_with_a_tlbi_for_any_page_of_it() {
+    let drop = |va, asid| {
+        let asid = Some(asid);
+        [
+            Dsb,
+            Tlbi(
+                Drop::Page {
+                    va,
+                    asid,
+                    last: false,
+                },
+                EVERYWHERE,
+            ),
+            Dsb,
+        ]
+    };
+    for global in [false, GLOBAL] {
+        let mut words = tables(&[&[Some(0)], &[Some(1)], &[None, Some(2)]], global);
+        for n in 0..PAGES {
+            words.insert(last(0) + n * 8, page(LARGE + n * PAGE, global));
+        }
+        words.insert(root(1), block(LARGE, global));
+        for larger in [block(LARGE, global), block(LARGE, false)] {
+            let keeps = [
+                &[Run(0), Await(1), Run(0), Write(root(0), larger)][..],
+                &drop(0, 1),
+                &[Run(0), Tell, Run(0), Run(0), Await(3), Run(0)],
+            ];
+            let changes = [
+                // It has the block first, and the pages alone then.
+                &[Run(0), Write(root(1), to(Some(0))), Dsb][..],
+                &[Tlbi(Drop::All, All::Here), Dsb, Run(0), Tell, Await(2)],
+                // By these all know that nobody has it.
+                &drop(PART + 3 * PAGE, 3),
+                &drop(PART + 3 * PAGE, 3),
+                &[Write(root(0), 0)],
+                &drop(3 * PAGE, 1),
+                &[Write(root(0), to(Some(1))), Dsb, Tell],
+            ];
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![(A, keeps.concat()), (B, changes.concat())],
+                units: 48,
+            });
+        }
+    }
+}
+
+/// A vCPU has two pages by a [`block`], and another program has the second one alone, so that they come to be of two runs. Then the code of
+/// one goes. The vCPU still goes by the block, as a later `TLBI` for data in that has to know.
+#[test]
+fn a_page_that_left_the_run_that_was_found_by_a_block_is_still_found_by_it() {
+    let at = |va, asid| {
+        let drop = Drop::Page {
+            va,
+            asid: Some(asid),
+            last: false,
+        };
+        [Dsb, Tlbi(drop, EVERYWHERE), Dsb]
+    };
+    for goes in [0, 1] {
+        for global in [false, GLOBAL] {
+            let mut words = tables(&[&[Some(0)], &[Some(1)], &[None, Some(2)]], global);
+            words.insert(last(1) + 8, page(LARGE + PAGE, global));
+            words.insert(root(0), block(LARGE, global));
+            let ic = Tlbi(Drop::Code(LARGE + goes * PAGE), EVERYWHERE);
+            let stays = (1 - goes) * PAGE;
+            let elsewhere = at(PART + 3 * PAGE, 3);
+            let runs = [Run(0), Run(PAGE), Run(0)];
+            // Not in between, as it would walk again then.
+            let has = [&runs[..], &[Tell, Await(2), Run(stays)]];
+            let changes = [
+                // By a page, and its first one is another.
+                &[Await(1), Run(PAGE)][..],
+                &[Code(LARGE + goes * PAGE), Dsb, ic, Dsb],
+                &elsewhere,
+                &elsewhere,
+                &[Write(root(0), 0)],
+                &at(3 * PAGE, 1),
+                &[Write(root(0), to(Some(0))), Dsb, Tell],
+            ];
+            hold(&History {
+                words,
+                cpus: vec![(A, has.concat()), (B, changes.concat())],
+                units: 48,
+            });
+        }
+    }
+}
+
+/// The first vCPU is on the way to its pages by a [`block`] that nobody else has any more, though others had it long before. Another one's
+/// `TLBI`s for data come in between: one says nothing of the block, and one is for it. Later ones have to know that somebody has it now.
+#[test]
+fn a_tlbi_for_data_knows_of_who_is_just_finding_the_block_beside_it() {
+    let at = |va, asid| {
+        let drop = Drop::Page {
+            va,
+            asid: Some(asid),
+            last: false,
+        };
+        [Dsb, Tlbi(drop, EVERYWHERE), Dsb]
+    };
+    let elsewhere = at(PART + 3 * PAGE, 3);
+    for global in [false, GLOBAL] {
+        let mut words = tables(&[&[Some(0)], &[Some(1)], &[None, Some(2)]], global);
+        for n in 0..PAGES {
+            words.insert(last(0) + n * 8, page(LARGE + n * PAGE, global));
+        }
+        for program in [0, 1] {
+            words.insert(root(program), block(LARGE, global));
+        }
+        let before = [
+            &[Run(0), Write(root(1), to(Some(0))), Dsb][..],
+            &[Tlbi(Drop::All, All::Here), Dsb, Run(0)],
+            &elsewhere,
+            &elsewhere,
+            &[Tell],
+        ]
+        .concat();
+        let gone = [
+            &[Write(root(0), 0)][..],
+            &at(3 * PAGE, 1),
+            &[Write(root(0), to(Some(1))), Dsb, Tell],
+        ]
+        .concat();
+        for (finds, changes) in [
+            (
+                [Await(1), Run(0), Run(0), Await(2), Run(0)],
+                [&before[..], &gone].concat(),
+            ),
+            (
+                [Await(1), Run(0), Tell, Await(3), Run(0)],
+                [&before[..], &elsewhere, &[Await(2)], &elsewhere, &gone].concat(),
+            ),
+        ] {
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![(A, finds.to_vec()), (B, changes)],
+                units: 48,
+            });
+        }
+        // It has had the block itself, and as it finds it again, the other one is about to note that it has none.
+        let begin = [
+            Run(0),
+            Tlbi(Drop::All, All::Here),
+            Dsb,
+            Do::Program(A),
+            Tell,
+        ];
+        let finds = [Await(2), Run(0), Tell, Await(4), Run(0)];
+        let changes = [
+            &[Await(1)][..],
+            &elsewhere,
+            &[Tell],
+            &elsewhere,
+            &[Await(3)],
+            &elsewhere,
+            &gone,
+        ];
+        hold(&History {
+            words,
+            cpus: vec![(B, [begin, finds].concat()), (C, changes.concat())],
+            units: 48,
+        });
+    }
+}
+
+/// One vCPU takes what a program has found, and has not waited yet for who is in it. The `dsb` of another one's `TLBI`, for data beside
+/// it by the same [`block`], waits too.
+#[test]
+fn a_tlbi_for_data_waits_for_who_is_still_in_code_that_it_found_by_a_block() {
+    let at = |va, asid| {
+        let drop = Drop::Page {
+            va,
+            asid: Some(asid),
+            last: false,
+        };
+        [Dsb, Tlbi(drop, EVERYWHERE), Dsb]
+    };
+    let elsewhere = at(PART + 3 * PAGE, 3);
+    let mut words = tables(&[&[Some(0)], &[None], &[None, Some(2)]], false);
+    words.insert(root(0), block(LARGE, false));
+    for drop in [Drop::Asid(1), Drop::All] {
+        let takes = vec![
+            Await(1),
+            Write(root(0), 0),
+            Dsb,
+            Tlbi(drop, EVERYWHERE),
+            Tell,
+        ];
+        let others = [&[Await(2)][..], &elsewhere, &elsewhere, &at(3 * PAGE, 1)];
+        hold(&History {
+            words: words.clone(),
+            cpus: vec![
+                (A, vec![Run(0), Tell, Run(0), Run(0), Loop(0)]),
+                (B, takes),
+                (C, others.concat()),
+            ],
+            units: 32,
+        });
+    }
+}
+
 /// Pages in a row are found by one mapping for all, and who gives its marks back comes in again as its table says what it said. That
 /// is no walk, so nobody notes then that a `TLBI` for another page of the row is for these too: the walk before has to have done it.
 /// The first who finds the pages has them one by one.
