@@ -235,7 +235,14 @@ pub(super) fn reused_asid(t: &Test, b: &mut Bench) {
     }
 }
 
+/// What a mapping says of whom it is for, and an ASID that a `TLBI` for it may name: the program's own, or if it is for all
+/// any, as one that nobody has.
+fn whose(t: &Test, b: &Bench) -> [(u64, u64); 2] {
+    [(NOT_GLOBAL, t.asid(b, 0)), (0, t.asid(b, 1))]
+}
+
 /// A run of pages that say that they are one mapping, then pages by themselves in its place, some the same as before, and back.
+/// Of a run any address will do for a `TLBI`.
 pub(super) fn runs(t: &Test, b: &mut Bench) {
     let (form, asid) = (t.form, t.asid(b, 0));
     let looks = t.program(b, 1, &LOOK);
@@ -247,8 +254,9 @@ pub(super) fn runs(t: &Test, b: &mut Bench) {
     let mut low = Tables::new(form, own_tables(b.number));
     let entry = low.entry(LOW, form.page);
     t.space(b, asid, low.root);
-    let rights = USER | READ_ONLY | NOT_GLOBAL;
-    for round in 0..4 {
+    let turns = whose(t, b).into_iter().flat_map(|whose| [whose; 4]);
+    for ((global, named), round) in turns.zip((0..4).cycle()) {
+        let rights = USER | READ_ONLY | global;
         let run = round % 2 == 0;
         let page = |n: u64| {
             if run || n % 4 == round / 2 {
@@ -272,7 +280,11 @@ pub(super) fn runs(t: &Test, b: &mut Bench) {
         for n in 0..count {
             at(entry + n * 8).store(0, SeqCst);
         }
-        forget_pages(t, b, asid, LOW, count);
+        if run {
+            forget_pages(t, b, named, LOW + 7 * form.size(), 1);
+        } else {
+            forget_pages(t, b, named, LOW, count);
+        }
     }
 }
 
@@ -283,48 +295,51 @@ pub(super) fn split_blocks(t: &Test, b: &mut Bench) {
     let size = 1 << form.block();
     let start = LOW & !(size - 1);
     let (other, last) = (5 * form.size(), size - form.size());
-    let rights = USER | READ_ONLY | NOT_GLOBAL;
     let mut low = Tables::new(form, own_tables(b.number));
     let link = low.entry(start, form.block());
     let pages = low.table();
-    for n in 0..size / form.size() {
-        let offset = n * form.size();
-        let pa = if offset == other {
-            form.page(50)
-        } else {
-            block(0) + offset
-        };
-        at(pages + n * 8).store(form.value(pa, form.page, rights), SeqCst);
-    }
     t.space(b, asid, low.root);
-    let as_block = form.value(block(1), form.block(), rights);
-    let everything = (TLBI_VMALLE1IS, 0);
-    for (named, at_once) in [
-        (0, false),
-        (other, false),
-        (last, false),
-        (0, true),
-        (last, true),
-    ] {
-        let one = (TLBI_VAE1IS, by_address(asid, start + named));
-        for (value, here) in [(as_block, [1, 1, 1]), (pages | TABLE, [0, 50, 0])] {
-            if at_once {
-                set(t, b, link, value, everything);
+    for (global, named_asid) in whose(t, b) {
+        let rights = USER | READ_ONLY | global;
+        for n in 0..size / form.size() {
+            let offset = n * form.size();
+            let pa = if offset == other {
+                form.page(50)
             } else {
-                // From a table, each of its pages must go; of a block, any address will do.
-                set(
-                    t,
-                    b,
-                    link,
-                    0,
-                    if value == as_block { everything } else { one },
-                );
-                at(link).store(value, SeqCst);
-            }
-            for (offset, page) in [last, other, 0].into_iter().zip(here) {
-                look(b, looks, start + offset, page);
+                block(0) + offset
+            };
+            at(pages + n * 8).store(form.value(pa, form.page, rights), SeqCst);
+        }
+        let as_block = form.value(block(1), form.block(), rights);
+        let everything = (TLBI_VMALLE1IS, 0);
+        for (named, at_once) in [
+            (0, false),
+            (other, false),
+            (last, false),
+            (0, true),
+            (last, true),
+        ] {
+            let one = (TLBI_VAE1IS, by_address(named_asid, start + named));
+            for (value, here) in [(as_block, [1, 1, 1]), (pages | TABLE, [0, 50, 0])] {
+                if at_once {
+                    set(t, b, link, value, everything);
+                } else {
+                    // From a table, each of its pages must go; of a block, any address will do.
+                    set(
+                        t,
+                        b,
+                        link,
+                        0,
+                        if value == as_block { everything } else { one },
+                    );
+                    at(link).store(value, SeqCst);
+                }
+                for (offset, page) in [last, other, 0].into_iter().zip(here) {
+                    look(b, looks, start + offset, page);
+                }
             }
         }
+        set(t, b, link, 0, everything);
     }
 }
 
