@@ -2,6 +2,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use a64_tests::random::Random;
+
 use super::*;
 use crate::vop::*;
 
@@ -824,4 +826,199 @@ fn a_constant_is_read_from_behind_the_code() {
     assert_eq!(at % 16, 0);
     assert_eq!(code[at..at + 16], 2u128.to_le_bytes());
     assert_eq!(code.len(), at + 16);
+}
+
+fn shortening(buffers: &mut Buffers) -> Asm {
+    let mut asm = Asm::new(SCRATCH, Vec::new(), buffers);
+    asm.shorten_jumps();
+    asm
+}
+
+/// One jump over so many bytes of NOPs, or back over them, and its code.
+fn jump_over(bytes: usize, on: Option<Cc>, back: bool) -> Vec<u8> {
+    let mut asm = shortening(&mut Buffers::default());
+    let jump = |asm: &mut Asm| match on {
+        Some(on) => asm.jump_if(on),
+        None => asm.jump(),
+    };
+    if back {
+        asm.pad(bytes);
+        let from = jump(&mut asm);
+        asm.aim(from, 0);
+    } else {
+        let from = jump(&mut asm);
+        asm.pad(bytes);
+        let to = asm.position();
+        asm.aim(from, to);
+    }
+    asm.finish(&mut Buffers::default())
+}
+
+#[test]
+fn a_jump_is_short_as_far_as_one_byte_reaches() {
+    for (on, short, long) in [(None, 0xeb, 5), (Some(Cc::E), 0x74, 6)] {
+        for bytes in [1, 127] {
+            let code = jump_over(bytes, on, false);
+            assert_eq!(
+                (&code[..2], code.len()),
+                (&[short, bytes as u8][..], 2 + bytes)
+            );
+        }
+        assert_eq!(jump_over(128, on, false).len(), long + 128);
+        let code = jump_over(126, on, true);
+        assert_eq!((&code[126..], code.len()), (&[short, 0x80][..], 128));
+        assert_eq!(jump_over(127, on, true).len(), long + 127);
+    }
+}
+
+#[test]
+fn a_jump_that_a_relocation_aims_keeps_its_four_bytes() {
+    assert_eq!(jump_over(0, None, false), [0xe9, 0, 0, 0, 0]);
+}
+
+#[test]
+fn a_unit_whose_short_jumps_may_reach_no_further_stays_as_it_is() {
+    let mut asm = shortening(&mut Buffers::default());
+    let first = asm.jump();
+    asm.pad(4);
+    let target = asm.position();
+    asm.aim(first, target);
+    let over = asm.skip();
+    let start = asm.position();
+    // They have no prefixes now, and may need some once the first jump is short.
+    for _ in 0..15 {
+        let _: Near = asm.exit();
+        asm.pad(3);
+    }
+    let end = asm.position();
+    assert!(end - start > 127 - 15 * 3);
+    asm.land(over);
+    let mut buffers = Buffers::default();
+    let code = asm.finish(&mut buffers);
+    assert!(!buffers.moves.any());
+    assert_eq!(code.len(), end as usize);
+}
+
+#[test]
+fn a_unit_of_too_many_jumps_is_right_as_it_is() {
+    let mut asm = shortening(&mut Buffers::default());
+    for _ in 0..MOST + 1 {
+        let jump = asm.jump();
+        asm.aim(jump, 0);
+    }
+    let code = asm.finish(&mut Buffers::default());
+    assert_eq!(code.len(), 5 * (MOST + 1));
+    let last = i32::from_le_bytes(*code.last_chunk().unwrap());
+    assert_eq!(last, -(code.len() as i32));
+}
+
+/// Something in the code whose place matters.
+enum Placed {
+    /// The start of a jump or call to a label.
+    To { at: u32, label: usize },
+    /// The displacement of an exit.
+    Exit { at: u32 },
+}
+
+/// Programs of jumps of all kinds, exits and labels: behind the pass everything goes where it went before, and exits are
+/// aligned. A label is a NOP of four bytes with the label's number in it.
+#[test]
+fn what_moves_together_still_leads_to_the_same_places() {
+    let mut random = Random(1);
+    let mut buffers = Buffers::default();
+    let (mut shorts, mut moved) = (0, 0);
+    for _ in 0..3000 {
+        let mut asm = shortening(&mut buffers);
+        let labels = 1 + random.below(12) as usize;
+        let mut places = Vec::new();
+        let (mut placed, mut aims, mut skip) = (Vec::new(), Vec::new(), None::<(Short, u32)>);
+        let constant = asm.constant(7);
+        let mut constants = Vec::new();
+        while places.len() < labels {
+            for _ in 0..random.below(12) {
+                let at = asm.position();
+                let label = random.below(labels as u64) as usize;
+                match random.below(9) {
+                    0 | 1 => aims.push((asm.jump_if(Cc::L), label, at)),
+                    2 => aims.push((asm.jump(), label, at)),
+                    3 => aims.push((asm.call(), label, at)),
+                    4 => {
+                        let near = if random.below(2) == 0 {
+                            asm.exit()
+                        } else {
+                            asm.exit_if(Cc::G)
+                        };
+                        let at = Asm::displacement(near);
+                        placed.push(Placed::Exit { at });
+                    }
+                    5 => {
+                        asm.vector(LOAD, Xmm(1), Xmm(0), constant);
+                        constants.push(asm.position());
+                    }
+                    6 if skip.is_none() => skip = Some((asm.skip_if(Cc::O), at)),
+                    _ => asm.pad(random.below(30) as usize),
+                }
+            }
+            if let Some((from, at)) = skip.take() {
+                // It ends at the label.
+                if asm.position() - at < 120 {
+                    asm.land(from);
+                    placed.push(Placed::To {
+                        at,
+                        label: places.len(),
+                    });
+                }
+            }
+            let number = places.len() as u8;
+            places.push(asm.position());
+            asm.bytes(&[0x0f, 0x1f, 0x40, number]);
+        }
+        for (from, label, at) in aims {
+            asm.aim(from, places[label]);
+            placed.push(Placed::To { at, label });
+        }
+        let before = asm.position() as usize;
+        let code = asm.finish(&mut buffers);
+        let moves = &mut buffers.moves;
+        moved += usize::from(moves.any());
+        let here = |place: u32| code[place as usize..].iter().copied();
+        for (number, &place) in places.iter().enumerate() {
+            let meant = [0x0f, 0x1f, 0x40, number as u8];
+            assert!(here(moves.to(place)).take(4).eq(meant), "label {number}");
+        }
+        for one in placed {
+            match one {
+                Placed::To { at, label } => {
+                    let at = moves.to(at) as usize;
+                    let near = |from: usize| {
+                        let bytes = code[from..from + 4].try_into().unwrap();
+                        (from + 4) as i64 + i64::from(i32::from_le_bytes(bytes))
+                    };
+                    let target = match code[at] {
+                        0x70..=0x7f | 0xeb => {
+                            shorts += 1;
+                            (at + 2) as i64 + i64::from(code[at + 1] as i8)
+                        }
+                        0x0f => near(at + 2),
+                        0xe8 | 0xe9 => near(at + 1),
+                        other => panic!("{other:#x} is no jump"),
+                    };
+                    assert_eq!(target, i64::from(moves.to(places[label])));
+                }
+                Placed::Exit { at } => {
+                    let at = moves.to(at);
+                    assert_eq!(at % 4, 0);
+                    assert!(matches!(code[at as usize - 1], 0xe9 | 0x8f));
+                }
+            }
+        }
+        for end in constants {
+            let end = moves.to(end) as usize;
+            let distance = u32::from_le_bytes(code[end - 4..end].try_into().unwrap());
+            let at = end + distance as usize;
+            assert_eq!((at % 16, &code[at..at + 16]), (0, &7u128.to_le_bytes()[..]));
+        }
+        assert!(code.len() <= before.next_multiple_of(16) + 16);
+    }
+    assert!(shorts > 10_000 && moved > 2000, "{shorts} {moved}");
 }

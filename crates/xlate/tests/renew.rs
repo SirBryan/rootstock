@@ -126,16 +126,14 @@ fn a_page_made_again_has_its_entries_and_what_never_ran_behind_the_rest() {
 fn a_loop_made_again_is_left_where_a_region_is_entered() {
     // sub x0, x0, #1; cbz x1, to the ret; cbnz x0, to 0; ret
     let words = page(&[0xd100_0400, 0xb400_0041, 0xb5ff_ffc0, RET]);
-    // Without a region the way that is known changes nothing.
-    for (splits, is_left, renewed) in [
-        (&[][..], false, Renewed::Same),
-        (&[0], true, Renewed::Units(1)),
-    ] {
+    // Without a region it only gets short jumps, which it has from then on.
+    for (splits, is_left) in [(&[][..], false), (&[0], true)] {
         let file = InMemory::new(1 << 24);
         let kept = open(&file);
         keep(&kept, &words, 0, &[], &mut NoPeek).unwrap();
-        let came = again_split(&kept, &words, [&[1], &[]], splits);
-        assert_eq!(came, renewed);
+        let make = || again_split(&kept, &words, [&[1], &[]], splits);
+        assert_eq!(make(), Renewed::Units(1));
+        assert_eq!(make(), Renewed::Same);
         // The next start has it.
         assert!(kept.save() && kept.save());
         let next = open(&file);

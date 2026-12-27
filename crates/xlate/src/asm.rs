@@ -14,6 +14,11 @@ use state::{BIAS, Cpu, host};
 
 use crate::emptied;
 
+mod shorten;
+
+pub(crate) use shorten::Moves;
+use shorten::{Kind, Loose, MOST, prefixes};
+
 /// A general register, by its number in the encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Gpr(pub(crate) u8);
@@ -274,6 +279,9 @@ pub(crate) struct Asm {
     /// Displacements to constants: where they are, which constant, and the bytes between the
     /// displacement and the instruction's end.
     to_constants: Vec<(u32, u16, u8)>,
+    /// What [`Asm::finish`] looks at to make jumps short, in the order of the code. Empty if it isn't to.
+    loose: Vec<Loose>,
+    shortens: bool,
     /// The registers that hold no ARM register.
     scratch: u32,
     vector_scratch: u32,
@@ -301,6 +309,9 @@ pub(crate) struct Asm {
 pub(crate) struct Buffers {
     constants: Vec<u128>,
     to_constants: Vec<(u32, u16, u8)>,
+    loose: Vec<Loose>,
+    /// Where the last [`Asm::finish`] has moved the places in the code to.
+    pub(crate) moves: Moves,
 }
 
 /// A place to go back to.
@@ -308,6 +319,7 @@ pub(crate) struct Buffers {
 pub(crate) struct Mark {
     code: usize,
     to_constants: usize,
+    loose: usize,
 }
 
 /// `vmovdqa`, `vmovdqu` and back, `vmovq` to a vector register and from one, `vpextrq` and `vpinsrq`.
@@ -373,6 +385,8 @@ const MASK: u8 = 1;
 // Opcode bytes of the legacy instructions, in the form for 16 to 64 bits. The form for 8 is one less.
 const ESCAPE: u8 = 0x0f;
 const LOCK: u8 = 0xf0;
+/// In front of an instruction that reads no memory it does nothing.
+const CS: u8 = 0x2e;
 
 /// The general registers that never hold an ARM one.
 const SCRATCH: u32 = {
@@ -434,6 +448,8 @@ impl Asm {
             pairs: Vec::new(),
             tables: Vec::new(),
             to_constants: take(&mut buffers.to_constants),
+            loose: take(&mut buffers.loose),
+            shortens: false,
             scratch: SCRATCH,
             vector_scratch: vector_scratch.iter().fold(0, |set, v| set | 1 << v),
             kept: [Xmm(vector_scratch[1]), Xmm(vector_scratch[2])],
@@ -466,6 +482,7 @@ impl Asm {
         Mark {
             code: self.code.len(),
             to_constants: self.to_constants.len(),
+            loose: self.loose.len(),
         }
     }
 
@@ -473,6 +490,7 @@ impl Asm {
     pub(crate) fn rewind(&mut self, mark: Mark) {
         self.code.truncate(mark.code);
         self.to_constants.truncate(mark.to_constants);
+        self.loose.truncate(mark.loose);
         self.flags_lost = None;
         self.changed = None;
         (self.halves, self.unkept) = (0, None);
@@ -1192,17 +1210,30 @@ impl Asm {
     /// A jump over a few instructions, closed by [`Asm::land`].
     pub(crate) fn skip_if(&mut self, on: Cc) -> Short {
         self.bytes(&[0x70 | on as u8, 0]);
+        self.loosen(Kind::Skip);
         Short(self.code.len())
     }
 
     pub(crate) fn skip(&mut self) -> Short {
         self.bytes(&[0xeb, 0]);
+        self.loosen(Kind::Skip);
         Short(self.code.len())
+    }
+
+    /// Notes what ends here, up to [`MOST`].
+    fn loosen(&mut self, kind: Kind) {
+        if self.shortens && self.loose.len() < MOST {
+            self.loose.push(Loose {
+                end: self.position(),
+                kind,
+            });
+        }
     }
 
     /// Jumps if `rcx` is 0, and leaves EFLAGS alone.
     pub(crate) fn skip_if_rcx_zero(&mut self) -> Short {
         self.bytes(&[0xe3, 0]);
+        self.loosen(Kind::Skip);
         Short(self.code.len())
     }
 
@@ -1213,46 +1244,58 @@ impl Asm {
         self.code[from - 1] = distance as u8;
     }
 
-    pub(crate) fn jump_if(&mut self, on: Cc) -> Near {
-        self.bytes(&[ESCAPE, 0x80 | on as u8, 0, 0, 0, 0]);
-        Near(self.code.len())
+    /// Has [`Asm::finish`] make jumps short that don't go far. Nothing has been emitted yet.
+    ///
+    /// Whoever noted places in the code moves them by [`Buffers::moves`] then.
+    pub(crate) fn shorten_jumps(&mut self) {
+        self.shortens = true;
     }
 
-    /// A conditional jump that has just been made goes where it didn't, and the other way round.
+    /// A jump to a place in the unit, which [`Asm::aim`] says, or by a relocation.
+    pub(crate) fn jump_if(&mut self, on: Cc) -> Near {
+        self.near(&[ESCAPE, 0x80 | on as u8, 0, 0, 0, 0], Kind::Jump)
+    }
+
+    /// Turns the condition of a jump round.
     pub(crate) fn turn(&mut self, jump: Near) {
         self.code[jump.0 - 5] ^= 1;
     }
 
     pub(crate) fn jump(&mut self) -> Near {
-        self.bytes(&[0xe9, 0, 0, 0, 0]);
-        Near(self.code.len())
+        self.near(&[0xe9, 0, 0, 0, 0], Kind::Jump)
     }
 
     pub(crate) fn call(&mut self) -> Near {
-        self.bytes(&[0xe8, 0, 0, 0, 0]);
+        self.near(&[0xe8, 0, 0, 0, 0], Kind::Long)
+    }
+
+    fn near(&mut self, bytes: &[u8], kind: Kind) -> Near {
+        self.bytes(bytes);
+        self.loosen(kind);
         Near(self.code.len())
     }
 
     /// Has what comes `behind` bytes from here 4-aligned, as the displacement of an exit must be. An instruction
     /// begins here, which has no operand in memory: in front of it these prefixes do nothing. NOPs would be operations of
     /// their own, and one between a comparison and its jump would make two of them.
-    fn align_displacement(&mut self, behind: usize) {
-        const CS: u8 = 0x2e;
-        for _ in 0..(self.code.len() + behind).wrapping_neg() % 4 {
+    fn align_displacement(&mut self, behind: u8) {
+        let count = prefixes(self.position(), behind);
+        for _ in 0..count {
             self.byte(CS);
         }
+        self.loosen(Kind::Prefixes { count, behind });
     }
 
     /// A jump whose displacement the cache writes.
     pub(crate) fn exit(&mut self) -> Near {
         self.align_displacement(1);
-        self.jump()
+        self.near(&[0xe9, 0, 0, 0, 0], Kind::Long)
     }
 
     /// The same with a condition.
     pub(crate) fn exit_if(&mut self, on: Cc) -> Near {
         self.align_displacement(2);
-        self.jump_if(on)
+        self.near(&[ESCAPE, 0x80 | on as u8, 0, 0, 0, 0], Kind::Long)
     }
 
     /// A call whose displacement the cache writes.
@@ -1639,6 +1682,8 @@ impl Asm {
     /// The finished code, with its constants behind it, at a multiple of 16. Units are placed at
     /// multiples of 64, so that holds in memory too.
     pub(crate) fn finish(&mut self, buffers: &mut Buffers) -> Vec<u8> {
+        let moves = &mut buffers.moves;
+        self.shorten(moves);
         if !self.to_constants.is_empty() {
             self.code.resize(self.code.len().next_multiple_of(16), 0xcc);
             let start = self.code.len();
@@ -1646,7 +1691,7 @@ impl Asm {
                 self.code.extend_from_slice(&constant.to_le_bytes());
             }
             for &(at, index, immediate) in &self.to_constants {
-                let at = at as usize;
+                let at = moves.to(at) as usize;
                 let end = at + 4 + usize::from(immediate);
                 let distance = (start + usize::from(index) * 16 - end) as u32;
                 self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
@@ -1655,14 +1700,15 @@ impl Asm {
         for (from, places) in take(&mut self.tables) {
             self.code.resize(self.code.len().next_multiple_of(4), 0xcc);
             let start = self.position();
-            self.aim(from, start);
+            self.aim(Near(moves.to(from.end()) as usize), start);
             for place in places {
-                let distance = place.wrapping_sub(start);
+                let distance = moves.to(place).wrapping_sub(start);
                 self.code.extend_from_slice(&distance.to_le_bytes());
             }
         }
         buffers.constants = emptied(take(&mut self.constants));
         buffers.to_constants = emptied(take(&mut self.to_constants));
+        buffers.loose = emptied(take(&mut self.loose));
         take(&mut self.code)
     }
 }

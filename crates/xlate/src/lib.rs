@@ -137,6 +137,10 @@ fn translate_with(
     }
     let mut emitter = Emitter::new(request.plan, request.ctx, &region, out, &mut buffers.emit);
     emitter.know_tagged(request.tagged);
+    // Made once more while a vCPU had nothing to do, to stay.
+    if request.ways.is_some() {
+        emitter.shorten_jumps();
+    }
     emitter.run(emit);
     for exit in &mut out.exits {
         let word = u32::try_from(exit.target / 4);
@@ -341,19 +345,19 @@ mod tests {
         // The words in the order in which their code begins.
         let order = |ways| {
             let mut order: Vec<u32> = Vec::new();
-            for row in &made(Some(ways)).side {
+            for row in &made(ways).side {
                 if !order.contains(&row.word) {
                     order.push(row.word);
                 }
             }
             order
         };
-        assert_eq!(order([&[4], &[1]]), [0, 1, 4, 5, 6, 2, 3, 7]);
-        assert_eq!(order([&[1], &[4]]), [0, 1, 2, 3, 4, 7, 5, 6]);
-        assert_eq!(order([&[1, 4], &[4]]), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(order(Some([&[4], &[1]])), [0, 1, 4, 5, 6, 2, 3, 7]);
+        assert_eq!(order(Some([&[1], &[4]])), [0, 1, 2, 3, 4, 7, 5, 6]);
+        assert_eq!(order(Some([&[1, 4], &[4]])), [0, 1, 2, 3, 4, 5, 6, 7]);
         // Nothing is aside where a branch was never seen, or both ways.
-        let as_it_is = made(None);
-        assert_eq!(made(Some([&[], &[]])), as_it_is);
-        assert_eq!(made(Some([&[1, 4], &[1, 4]])), as_it_is);
+        let as_it_is = order(None);
+        assert_eq!(order(Some([&[], &[]])), as_it_is);
+        assert_eq!(order(Some([&[1, 4], &[1, 4]])), as_it_is);
     }
 }

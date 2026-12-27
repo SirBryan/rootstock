@@ -22,7 +22,7 @@ use a64::{Cond, Inst, Reg, Shift, V};
 use state::{Cpu, Plan, Vcpu, Work};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
 
-use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, Rm, Width, Xmm};
+use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Moves, Near, RAX, RCX, RDX, Rm, Width, Xmm};
 use crate::emptied;
 use crate::maker::base;
 use crate::maps::{self, Held, Maps, Set, choose, is_border, is_system, members};
@@ -357,6 +357,34 @@ impl Alone<'_> {
     }
 }
 
+/// Has all that `out` notes of its code say where that is now.
+fn move_notes(out: &mut Unit, moves: &mut Moves) {
+    if !moves.any() {
+        return;
+    }
+    for row in &mut out.side {
+        let start = moves.to(row.host);
+        if row.commit != NEVER {
+            row.commit = (moves.to(row.host + u32::from(row.commit)) - start) as u16;
+        }
+        row.host = start;
+    }
+    for exit in &mut out.exits {
+        // It names the last byte of an opcode, and that has a displacement behind it.
+        exit.host = moves.to(exit.host + 1) - 1;
+    }
+    for reloc in &mut out.relocs {
+        let (Reloc::GuestPc { at, .. }
+        | Reloc::Stub { at, .. }
+        | Reloc::Known { at, .. }
+        | Reloc::Site { at }) = reloc;
+        *at = moves.to(*at);
+    }
+    for entry in &mut out.entries {
+        entry.host = moves.to(entry.host);
+    }
+}
+
 /// The saved form of NZCV.
 pub(crate) fn saved(nzcv: u8) -> u32 {
     state::Flags::from_arm(u32::from(nzcv) << 28).0
@@ -426,6 +454,12 @@ impl<'a> Emitter<'a> {
     }
 
     // ------------------------------------------------------------------ tags
+
+    /// Has the unit's jumps take two bytes where they can. That takes a pass over it, some 100 instructions for each word, so
+    /// it is for units that are made once and run often.
+    pub(crate) fn shorten_jumps(&mut self) {
+        self.asm.shorten_jumps();
+    }
 
     /// The words that have met what they are not made for. In a context with TBI the accesses at them take the tag out of
     /// their address, and so do all that have the same base register as one of them: what one field of a structure is read
@@ -1224,6 +1258,7 @@ impl<'a> Emitter<'a> {
         }
         let buffers = &mut *self.buffers;
         self.out.code = self.asm.finish(&mut buffers.asm);
+        move_notes(self.out, &mut buffers.asm.moves);
         self.maps.finish(&mut self.out.maps, &mut buffers.maps);
         buffers.places = emptied(take(&mut self.places));
         buffers.doors = emptied(take(&mut self.doors));

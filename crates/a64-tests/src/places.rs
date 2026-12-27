@@ -371,7 +371,8 @@ impl Check<'_> {
             Goes::Either(_) if is_exit(self.unit) => self.go_out(&row, at, places),
             Goes::Either(distance) => self.come(Some(row), target(distance), places),
             Goes::To(distance) => {
-                match self.calls.get(&(next - 4)) {
+                // Only where it has a distance of four bytes can this be one of theirs.
+                match self.calls.get(&next.wrapping_sub(4)) {
                     Some(Some(stub)) if stub.behind().is_some() => {
                         places.clear = false;
                         return self.come(Some(row), next, places);
