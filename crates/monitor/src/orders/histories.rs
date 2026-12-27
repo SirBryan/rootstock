@@ -1337,6 +1337,57 @@ fn code_that_changed_while_it_was_asleep_is_not_run_by_the_next_program() {
     });
 }
 
+/// Two programs have the same page, and different ones behind it. The page goes on to what the first has there, until all of its
+/// frame is cut off: with an `ic` though nothing has changed, or as nobody has it when it comes to another address. Then it
+/// wakes for the second.
+#[test]
+fn a_page_that_woke_for_another_program_goes_on_to_the_next_one_of_that() {
+    let runs = [Run(0), Run(PAGE), Run(0), Run(PAGE)];
+    for global in [false, GLOBAL] {
+        let mut words = tables(&[&[Some(0)], &[Some(1)]], global);
+        words.insert(last(1), page(frame(0), global));
+        words.insert(last(1) + 16, page(frame(0), global));
+        let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+        let drop = Tlbi(Drop::All, EVERYWHERE);
+        for (cut, next) in [(ic, vec![]), (drop, vec![Run(2 * PAGE)])] {
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (
+                        A,
+                        [&runs[..], &[Tell, Run(3 * PAGE), Loop(3 * PAGE)]].concat(),
+                    ),
+                    (B, [&[Await(1), cut, Dsb], &next[..], &runs].concat()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// The same page, and the first program is in it when the second one comes, which finds something else behind it: so it goes on
+/// alone, or an `ic` has cut it off. Who is still in it goes on to its own next one.
+#[test]
+fn who_is_in_a_page_that_wakes_for_another_program_does_not_go_on_as_that_does() {
+    let runs = [Run(0), Run(PAGE), Run(0), Run(PAGE)];
+    for global in [false, GLOBAL] {
+        let mut words = tables(&[&[Some(0)], &[Some(1)]], global);
+        words.insert(last(1), page(frame(0), global));
+        let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+        for changes in [vec![], vec![Await(1), ic, Dsb]] {
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&runs[..], &[Tell], &runs].concat()),
+                    (B, [&[Await(1)], &runs[..], &runs].concat()),
+                    (B, changes),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
 /// The caller's code is another when the function returns, or its page is, or its program ended: by another vCPU, or by
 /// its own system call.
 #[test]
