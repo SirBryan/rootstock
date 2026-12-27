@@ -2,6 +2,7 @@
 //! mapped.
 use core::arch::asm;
 
+use crate::counts::{self, Them, What};
 use crate::x86::{MSR_APIC_BASE, MSR_TSC_DEADLINE, rdmsr, wrmsr};
 
 /// Another vCPU wants something.
@@ -47,16 +48,34 @@ pub(crate) fn end() {
 /// Interrupts vCPU `cpu` with `vector`. What was written before is seen by its handler.
 pub(crate) fn send(cpu: u32, vector: u8) {
     order();
+    let command = u64::from(cpu) << 32 | 1 << 14 | u64::from(vector);
     // SAFETY: a fixed interrupt on a vector of ours; a vCPU that isn't there gets none.
-    unsafe { wrmsr(COMMAND, u64::from(cpu) << 32 | 1 << 14 | u64::from(vector)) };
+    counts::sends(
+        kind(vector),
+        |other| other == cpu,
+        || unsafe { wrmsr(COMMAND, command) },
+    );
 }
 
 /// The same for every other vCPU.
 pub(crate) fn send_others(vector: u8) {
     const ALL_BUT_SELF: u64 = 3 << 18;
     order();
+    let command = ALL_BUT_SELF | 1 << 14 | u64::from(vector);
     // SAFETY: as in `send`.
-    unsafe { wrmsr(COMMAND, ALL_BUT_SELF | 1 << 14 | u64::from(vector)) };
+    counts::sends(
+        kind(vector),
+        |_| true,
+        || unsafe { wrmsr(COMMAND, command) },
+    );
+}
+
+const fn kind(vector: u8) -> fn(Them) -> What {
+    if vector == LOOK {
+        What::Call
+    } else {
+        What::Ask
+    }
 }
 
 /// A write to an x2APIC register serializes nothing, and MFENCE alone lets it overtake.

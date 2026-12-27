@@ -63,9 +63,25 @@ pub(crate) enum What {
     Stored,
     Unmap,
     Uncache,
+    /// Sending an interrupt to another vCPU because the ARM system has something for it, and to one or all for an
+    /// answer.
+    Call(Them),
+    Ask(Them),
     /// Waiting, in any of the above: for a lock, and for other vCPUs to answer. See [`waits`].
     Locked,
-    Others,
+    Others(Them),
+}
+
+/// What another vCPU was at when it was sent an interrupt, or of several the last of these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(feature = "counts"), expect(dead_code, reason = "only counted"))]
+pub(crate) enum Them {
+    #[default]
+    Runs,
+    /// The host has given its CPU to somebody else.
+    PutOff,
+    /// It has nothing to do, so the host has to start it.
+    Asleep,
 }
 
 /// Where an access that is done by hand goes: the GiB it is in, and above that the kind of memory that ARM's tables
@@ -83,7 +99,7 @@ impl Target {
 
 #[cfg(not(feature = "counts"))]
 mod off {
-    use super::What;
+    use super::{Them, What};
     use runtime::Left;
 
     pub(crate) fn enter() {}
@@ -93,8 +109,14 @@ mod off {
     pub(crate) fn part<T>(_: What, run: impl FnOnce() -> T) -> T {
         run()
     }
-    pub(crate) fn waits(_: What, turn: impl FnOnce()) {
+    pub(crate) fn waits(turn: impl FnOnce()) {
         turn();
+    }
+    pub(crate) fn waits_for(_: impl Fn(u32) -> bool, turn: impl FnOnce()) {
+        turn();
+    }
+    pub(crate) fn sends(_: fn(Them) -> What, _: impl Fn(u32) -> bool, send: impl FnOnce()) {
+        send();
     }
     pub(crate) fn asked(_: u32) -> bool {
         false
@@ -114,9 +136,9 @@ mod on {
     use state::{Cpu, Vcpu};
     use unit::{Ctx, Stub, Unit};
 
-    use super::What;
+    use super::{Them, What};
     use crate::lock::Lock;
-    use crate::{heap, host, log, percpu, start, x86};
+    use crate::{heap, host, log, patience, percpu, start, x86};
 
     /// Places for different things, more than there are.
     const SLOTS: usize = 512;
@@ -142,11 +164,13 @@ mod on {
         whole: [Slot; SLOTS],
         words: [Slot; WORDS],
         now: Cell<Now>,
-        /// When the last turn of a wait was over.
-        waited: Cell<u64>,
+        /// When the last turn of a wait was over, and what it was for.
+        waited: Cell<(u64, What)>,
+        /// What each vCPU was at when this one last sent it an interrupt, for the same reason that is on now.
+        sent: [Cell<Them>; abi::MAX_CPUS as usize],
     }
 
-    // SAFETY: `now` and `waited` are its own vCPU's alone.
+    // SAFETY: `now`, `waited` and `sent` are its own vCPU's alone.
     unsafe impl Sync for Table {}
 
     #[derive(Clone, Copy)]
@@ -171,7 +195,8 @@ mod on {
                 since: 0,
                 parts: 0,
             }),
-            waited: Cell::new(0),
+            waited: Cell::new((0, What::Locked)),
+            sent: [const { Cell::new(Them::Runs) }; abi::MAX_CPUS as usize],
         };
     }
 
@@ -223,7 +248,9 @@ mod on {
             What::Uncache => (28, 0),
             What::Switch => (30, 0),
             What::Locked => (25, 0),
-            What::Others => (31, 0),
+            What::Others(them) => (31, them as u16),
+            What::Call(them) => (32, them as u16),
+            What::Ask(them) => (33, them as u16),
         };
         kind << 16 | u64::from(detail)
     }
@@ -240,6 +267,17 @@ mod on {
             (0, 3, 6) => Some("DAIFSet"),
             (0, 3, 7) => Some("DAIFClr"),
             _ => None,
+        }
+    }
+
+    /// What a [`Them`] says.
+    fn at(them: u16) -> &'static str {
+        const PUT_OFF: u16 = Them::PutOff as u16;
+        const ASLEEP: u16 = Them::Asleep as u16;
+        match them {
+            PUT_OFF => ", one without a CPU",
+            ASLEEP => ", one asleep",
+            _ => "",
         }
     }
 
@@ -291,7 +329,9 @@ mod on {
             27 => "- a TLBI's work on the mappings".into(),
             28 => "- a TLBI's work on the units".into(),
             29 => "- comparing the code programs share".into(),
-            31 => "- waiting for other vCPUs".into(),
+            31 => format!("- waiting for other vCPUs{}", at(detail)),
+            32 => format!("- an ARM interrupt to another vCPU{}", at(detail)),
+            33 => format!("- asking other vCPUs{}", at(detail)),
             _ => "- changing the page tables behind a unit".into(),
         }
     }
@@ -326,6 +366,7 @@ mod on {
                     add(&self.whole, number(before.what), whole, 1);
                 }
             }
+            self.sent.iter().for_each(|them| them.set(Them::Runs));
             now
         }
 
@@ -392,17 +433,49 @@ mod on {
         mine().part(what, run)
     }
 
+    /// Sends an interrupt to those of the vCPUs that are `wanted`.
+    pub(crate) fn sends(what: fn(Them) -> What, wanted: impl Fn(u32) -> bool, send: impl FnOnce()) {
+        let sent = &mine().sent;
+        let them = patience::others()
+            .filter(|&(cpu, _)| wanted(cpu))
+            .map(|(cpu, seen)| {
+                let them = seen.them();
+                sent[cpu as usize].set(them);
+                them
+            });
+        let last = them.max().unwrap_or_default();
+        part(what(last), send);
+    }
+
+    /// One turn of a wait for a lock.
+    pub(crate) fn waits(turn: impl FnOnce()) {
+        waits_as(|| What::Locked, turn);
+    }
+
+    /// One turn of a wait for those of the other vCPUs that are `wanted`.
+    pub(crate) fn waits_for(wanted: impl Fn(u32) -> bool, turn: impl FnOnce()) {
+        let them = || {
+            let sent = (0..).zip(&mine().sent);
+            let them = sent
+                .filter(|&(cpu, _)| wanted(cpu))
+                .map(|(_, them)| them.get());
+            What::Others(them.max().unwrap_or_default())
+        };
+        waits_as(them, turn);
+    }
+
     /// Runs one turn of a wait. What lies between two turns is waiting too, if it is short enough to be no more than
     /// the look at what is waited for, and both are one wait.
-    pub(crate) fn waits(what: What, turn: impl FnOnce()) {
+    fn waits_as(what: impl FnOnce() -> What, turn: impl FnOnce()) {
         const SHORT: u64 = 500;
         let mine = mine();
-        let (from, last) = (x86::rdtsc(), mine.waited.get());
+        let (from, (last, before)) = (x86::rdtsc(), mine.waited.get());
         let goes_on = from - last < SHORT;
+        let what = if goes_on { before } else { what() };
         turn();
         let to = x86::rdtsc();
         let cycles = to - if goes_on { last } else { from };
-        mine.waited.set(to);
+        mine.waited.set((to, what));
         add(&mine.slots, number(what), cycles, (!goes_on).into());
         let now = mine.now.get();
         mine.now.set(Now {

@@ -13,7 +13,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use crate::apic;
-use crate::counts::{self, What};
+use crate::counts;
 use crate::percpu::{me, taken_all};
 use crate::start::{boot, image};
 use crate::x86::{self, MSR_TSC_DEADLINE, cpuid, rdmsr, rdtsc, wrmsr};
@@ -34,12 +34,25 @@ struct StealTime {
 unsafe impl Sync for StealTime {}
 
 #[repr(C)]
-struct Seen {
+pub(crate) struct Seen {
     kvm: StealTime,
     /// It does not run because it has nothing to do.
     asleep: AtomicBool,
     /// It waits for others to do something.
     waiting: AtomicBool,
+}
+
+impl Seen {
+    #[cfg(feature = "counts")]
+    pub(crate) fn them(&self) -> counts::Them {
+        if self.asleep.load(Relaxed) {
+            counts::Them::Asleep
+        } else if self.kvm.preempted.load(Relaxed) != 0 {
+            counts::Them::PutOff
+        } else {
+            counts::Them::Runs
+        }
+    }
 }
 
 static ALL: [Seen; abi::MAX_CPUS as usize] = [const {
@@ -95,7 +108,7 @@ pub(crate) fn all_there() {
 /// One turn of a loop that waits until those of the other vCPUs that are `wanted` have answered a request. The next
 /// [`done`] ends the wait.
 pub(crate) fn pause_for(wanted: impl Fn(u32) -> bool) {
-    counts::waits(What::Others, || {
+    counts::waits_for(&wanted, || {
         if turn() {
             own().waiting.store(true, Relaxed);
             nap_for(|cpu, _| wanted(cpu));
@@ -112,7 +125,7 @@ pub(crate) fn done() {
 
 /// One turn of a loop that waits for a lock, whose holder has that [`name`].
 pub(crate) fn pause_for_holder(holder: u32) {
-    counts::waits(What::Locked, || {
+    counts::waits(|| {
         if turn() {
             nap_for(|cpu, _| cpu + 1 == holder);
         }
@@ -121,7 +134,7 @@ pub(crate) fn pause_for_holder(holder: u32) {
 
 /// The same where nobody knows who holds it.
 pub(crate) fn pause_for_lock() {
-    counts::waits(What::Locked, pause_for_unknown);
+    counts::waits(pause_for_unknown);
 }
 
 /// One turn of a loop that waits for some vCPU, which does not wait itself.
@@ -146,7 +159,7 @@ fn turn() -> bool {
 }
 
 /// Every vCPU but this one, by number.
-fn others() -> impl Iterator<Item = (u32, &'static Seen)> {
+pub(crate) fn others() -> impl Iterator<Item = (u32, &'static Seen)> {
     let own = me().number;
     let all = (0..).zip(&ALL).take(boot().cpus as usize);
     all.filter(move |&(cpu, _)| cpu != own)

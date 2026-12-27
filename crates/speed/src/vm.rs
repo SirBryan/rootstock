@@ -499,11 +499,13 @@ impl Ran {
             self.process - before.process,
             self.kernel - before.kernel,
         ];
-        let share = |part: f64| part * 100.0 / (guest + process + kernel).max(1.0);
+        // In hundredths of a second, each of them rounded.
+        let share = |part: f64| part.max(0.0) * 100.0 / (guest + process + kernel).max(1.0);
         format!(
-            "KVM: of the time on a CPU {:.1} % in the host's kernel and {:.1} % in the process that has the machine",
+            "KVM: of the time on a CPU {:.1} % in the host's kernel and {:.1} % in the process that has the machine, each to {:.1} %",
             share(kernel),
-            share(process)
+            share(process),
+            share(1.0)
         )
     }
 }
