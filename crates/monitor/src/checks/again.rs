@@ -7,6 +7,8 @@
 //! what it read of memory: such a part is made with what it may have known. If it is another one then, that is no fault yet, but such parts are
 //! counted and told of, as nobody has looked at them: [`Came::Unknown`].
 //!
+//! Where the heap has little left nothing is made a second time, and the list goes.
+//!
 //! Of a unit whose parts all came the same, the words it was made from and its entries have to be those of its parts, or more.
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -21,6 +23,7 @@ use super::LINES;
 use crate::host;
 use crate::lock::Lock;
 use crate::log::log;
+use crate::store;
 
 /// What comes of a part that is made again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,7 +73,7 @@ fn words(list: &[u16]) -> Words {
 /// By the page's words, the context and the word that a unit was asked for: each way that it was made.
 type Made = BTreeMap<(PageDigest, Ctx, u32), Vec<Known>>;
 
-/// The units that this start has made. When there are [`MOST`] all go.
+/// The units that this start has made. When there are [`MOST`], or the heap has little left, all go.
 static MADE: Lock<Made> = Lock::new(BTreeMap::new());
 const MOST: usize = 1 << 14;
 
@@ -305,6 +308,11 @@ impl<T: Translate> Translate for Twice<'_, T> {
         peek: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
+        // A page with a unit at each word has long lists.
+        if !store::has_room_for_checks() {
+            MADE.lock().clear();
+            return self.0.translate(words, entry, ctx, hints, peek, out);
+        }
         let mut notes = Notes {
             peek,
             all: Vec::new(),

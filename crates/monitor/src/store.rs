@@ -158,3 +158,10 @@ impl Sink for Disk {
         heap::left() * PAGE > WORK.load(Relaxed)
     }
 }
+
+/// Whether the heap has twice as much as is for what is made for a moment. The checks make every unit once more, on each vCPU, and stand back
+/// where the units need the memory.
+#[cfg(feature = "checks")]
+pub(crate) fn has_room_for_checks() -> bool {
+    heap::left() * PAGE > 2 * WORK.load(Relaxed)
+}

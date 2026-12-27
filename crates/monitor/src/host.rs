@@ -919,6 +919,9 @@ impl Monitor {
             }
         }
 
+        if !store::has_room_for_checks() {
+            return;
+        }
         let Some((key, image)) = self.checks.next(shared(), rip) else {
             return;
         };
