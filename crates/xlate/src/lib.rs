@@ -132,9 +132,7 @@ fn translate_with(
         region.put_aside(ways, &mut buffers.region);
     }
     let mut emitter = Emitter::new(request.plan, request.ctx, &region, out, &mut buffers.emit);
-    if request.ctx.has(Ctx::TBI) {
-        emitter.take_tags_out(request.tagged);
-    }
+    emitter.know_tagged(request.tagged);
     emitter.run(emit);
     buffers.region.take_back(region);
 }

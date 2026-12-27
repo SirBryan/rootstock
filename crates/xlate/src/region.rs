@@ -179,9 +179,10 @@ impl Step {
 pub(crate) struct Pointer {
     /// The word of the load.
     pub(crate) load: u32,
-    /// The value of the load's base register, and where the pointer led when it was peeked at: bytes from the first word.
+    /// The value of the load's base register: bytes from the first word.
     pub(crate) base: i64,
-    pub(crate) target: i64,
+    /// Where the pointer led when it was peeked at, in the same way. `None`: it couldn't be read.
+    pub(crate) target: Option<i64>,
 }
 
 /// What an instruction does to the flow of control: [`Flow`] without where to.

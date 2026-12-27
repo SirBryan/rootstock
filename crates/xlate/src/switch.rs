@@ -94,11 +94,11 @@ pub(crate) fn pointer(
     if rt != to || !words[first..load].iter().all(straight) {
         return None;
     }
-    let target = peek.pointer(base + i64::from(off))?;
+    let target = peek.pointer(base + i64::from(off));
     // As far as a branch out of a unit goes.
     let near = |by: i64| i32::try_from(by).is_ok();
-    let good = target % 4 == 0 && near(target - base) && near(target / 4);
-    good.then_some((
+    let good = |target: i64| target % 4 == 0 && near(target - base) && near(target / 4);
+    target.is_none_or(good).then_some((
         first as u32,
         Pointer {
             load: load as u32,

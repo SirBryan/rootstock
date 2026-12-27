@@ -36,14 +36,22 @@ const fn br(register: u32) -> u32 {
     0xd61f_0000 | register << 5
 }
 
-/// The stubs, at the word `at`: as programs have them, as libraries of arm64e do (`braa x16, x17`), and with registers that
-/// may have a host register, the base's own too.
-fn stubs(at: usize) -> [Vec<u32>; 4] {
+/// The stubs, at the word `at`: as programs have them, as libraries of arm64e do (`braa x16, x17`), the same with a selector
+/// loaded first, as for a message of Objective-C, and with registers that may have a host register, the base's own too.
+fn stubs(at: usize) -> [Vec<u32>; 5] {
     let offset = POINTER as u32;
     [
         vec![adrp(16, at), ldr(16, 16, offset), br(16)],
         vec![
             adrp(17, at),
+            add(17, 17, offset),
+            ldr(16, 17, 0),
+            0xd71f_0a11,
+        ],
+        vec![
+            adrp(1, at),
+            ldr(1, 1, offset + 8),
+            adrp(17, at + 2),
             add(17, 17, offset),
             ldr(16, 17, 0),
             0xd71f_0a11,
@@ -106,7 +114,7 @@ fn tester() -> Result<Tester<Translator>, run_user::Error> {
 #[test]
 fn a_stub_goes_where_its_pointer_leads_now() {
     let mut tester = tester().unwrap();
-    for stub in 0..4 {
+    for stub in 0..5 {
         let mut case = program(stub);
         let mut window = Window {
             at: WINDOW_AT,
@@ -121,14 +129,25 @@ fn a_stub_goes_where_its_pointer_leads_now() {
 #[test]
 fn a_stub_can_be_left_and_entered_again_at_any_instruction() {
     let mut tester = tester().unwrap();
-    for stub in 0..4 {
+    for stub in 0..5 {
         assert_eq!(compare_program(&mut tester, &program(stub)), None);
+    }
+}
+
+/// Memory of which nothing is there yet.
+struct Blind;
+
+impl Peek for Blind {
+    fn read(&mut self, _: i64, _: &mut [u8]) -> bool {
+        false
     }
 }
 
 /// Translates as [`Translator`], and notes of each unit of a stub whether it asks for another one with another pointer.
 struct Noting {
     translator: Translator,
+    /// The first unit of a stub is made before the pointer's page is there.
+    blind: bool,
     asks: Rc<RefCell<Vec<bool>>>,
 }
 
@@ -142,6 +161,13 @@ impl Translate for Noting {
         peek: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
+        let adrp = |word: u32| word & 0x9f00_0000 == 0x9000_0000;
+        let is_stub = adrp(words[entry as usize]);
+        let peek = if is_stub && self.blind && self.asks.borrow().is_empty() {
+            &mut Blind
+        } else {
+            peek
+        };
         let done = self
             .translator
             .translate(words, entry, ctx, hints, peek, out);
@@ -154,8 +180,7 @@ impl Translate for Noting {
                 }
             )
         };
-        let adrp = |word: u32| word & 0x9f00_0000 == 0x9000_0000;
-        if adrp(words[entry as usize]) {
+        if is_stub {
             self.asks.borrow_mut().push(out.relocs.iter().any(moved));
         }
         done
@@ -180,26 +205,39 @@ impl Translate for Noting {
     }
 }
 
+/// Runs a program with 40 calls of a stub, and gives which units of the stub asked for another one.
+fn asks(stub: usize, blind: bool) -> Result<Vec<bool>, run_user::Error> {
+    let plan = Plan::new(Features::default());
+    let asks = Rc::<RefCell<Vec<bool>>>::default();
+    let translator = Noting {
+        translator: Translator::new(plan.clone()),
+        blind,
+        asks: asks.clone(),
+    };
+    let mut tester = Tester::new(translator, plan)?;
+    let mut case = program(stub);
+    case.words[0] = 0xd280_0514; // mov x20, #40
+    let mut window = Window {
+        at: WINDOW_AT,
+        bytes: &mut case.memory,
+    };
+    let outcome = tester.run(&case.words, &mut case.state, &mut window);
+    assert_eq!(outcome, Outcome::Done, "stub {stub}");
+    assert_eq!(case.state.x[0], 20 + 20 * 16, "stub {stub}");
+    Ok(asks.take())
+}
+
 #[test]
 fn a_stub_whose_pointer_changes_again_and_again_is_made_again_once() {
     // The last loads the pointer over the base, in a register of the host: nothing to compare it with is left.
-    for stub in 0..3 {
-        let plan = Plan::new(Features::default());
-        let asks = Rc::<RefCell<Vec<bool>>>::default();
-        let translator = Noting {
-            translator: Translator::new(plan.clone()),
-            asks: asks.clone(),
-        };
-        let mut tester = Tester::new(translator, plan).unwrap();
-        let mut case = program(stub);
-        case.words[0] = 0xd280_0514; // mov x20, #40
-        let mut window = Window {
-            at: WINDOW_AT,
-            bytes: &mut case.memory,
-        };
-        let outcome = tester.run(&case.words, &mut case.state, &mut window);
-        assert_eq!(outcome, Outcome::Done, "stub {stub}");
-        assert_eq!(case.state.x[0], 20 + 20 * 16, "stub {stub}");
-        assert_eq!(*asks.borrow(), [true, false], "stub {stub}");
+    for stub in 0..4 {
+        assert_eq!(asks(stub, false).unwrap(), [true, false], "stub {stub}");
+    }
+}
+
+#[test]
+fn a_stub_whose_pointer_was_not_there_when_it_was_made_is_made_again_once() {
+    for stub in 0..4 {
+        assert_eq!(asks(stub, true).unwrap(), [true, false], "stub {stub}");
     }
 }

@@ -248,6 +248,8 @@ pub(crate) struct Emitter<'a> {
     /// made with.
     tagged: &'a [u16],
     tagged_bases: u32,
+    /// The branch that the instruction before it has done, unless that was done by hand.
+    passed_by: Option<u32>,
     /// What is known of addresses in this stretch, while the pages of programs are open.
     pub(crate) tested: Tested,
     /// What the instruction overwrote of the flags before it set its own.
@@ -332,6 +334,7 @@ impl<'a> Emitter<'a> {
             zeros: Zeros::default(),
             tagged: &[],
             tagged_bases: 0,
+            passed_by: None,
             tested: Tested::default(),
             lost: None,
             made_flags: false,
@@ -358,10 +361,14 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------------ tags
 
-    /// Has the accesses at these words take the tag out of their address, and all that have the same base
-    /// register as one of them: what one field of a structure is read through, the others mostly are too.
-    pub(crate) fn take_tags_out(&mut self, words: &'a [u16]) {
+    /// The words that have met what they are not made for. In a context with TBI the accesses at them take the tag out of
+    /// their address, and so do all that have the same base register as one of them: what one field of a structure is read
+    /// through, the others mostly are too. In any context, the branches there ask for no other unit with another pointer.
+    pub(crate) fn know_tagged(&mut self, words: &'a [u16]) {
         self.tagged = words;
+        if !self.ctx.has(Ctx::TBI) {
+            return;
+        }
         for step in self.steps {
             if self.is_tagged(step.word)
                 && let Some(base) = base(&step.inst)
@@ -377,7 +384,8 @@ impl<'a> Emitter<'a> {
 
     /// Whether this instruction, which has its address from `base`, is to take a tag out of it.
     pub(crate) fn takes_tag_out(&self, base: Reg) -> bool {
-        self.tagged_bases >> base.0 & 1 != 0 || self.is_tagged(self.word())
+        self.ctx.has(Ctx::TBI)
+            && (self.tagged_bases >> base.0 & 1 != 0 || self.is_tagged(self.word()))
     }
 
     // ------------------------------------------------------------------ the unit
@@ -653,24 +661,12 @@ impl<'a> Emitter<'a> {
         if to == self.now {
             return;
         }
-        let way = self.maps.way(&self.now, &to);
+        let from = self.now;
+        let way = self.maps.way(&from, &to);
         let flags = self.flags.at();
         if way.stores != 0 {
             let start = self.asm.position();
-            for at in members(way.stores) {
-                if let Some(host) = self.maps.host(&self.now, at) {
-                    match at.checked_sub(32) {
-                        None => {
-                            let slot = Self::slot(Reg(at as u8));
-                            self.asm.store(Width::B64, slot, Gpr(host));
-                        }
-                        Some(at) => {
-                            let slot = Self::vector_slot(V(at as u8));
-                            self.asm.vector_store_all(slot, Xmm(host));
-                        }
-                    }
-                }
-            }
+            self.store_stale(&from, way.stores);
             self.push_row(start, word, flags, commit);
         }
         if way.loads != 0 {
@@ -693,6 +689,24 @@ impl<'a> Emitter<'a> {
             self.push_row(start, word, flags, commit);
         }
         self.now = to;
+    }
+
+    /// Stores what the vCPU doesn't have yet of these registers, which are in the host's as `held` says.
+    fn store_stale(&mut self, held: &Held, stores: Set) {
+        for at in members(stores) {
+            if let Some(host) = self.maps.host(held, at) {
+                match at.checked_sub(32) {
+                    None => {
+                        let slot = Self::slot(Reg(at as u8));
+                        self.asm.store(Width::B64, slot, Gpr(host));
+                    }
+                    Some(at) => {
+                        let slot = Self::vector_slot(V(at as u8));
+                        self.asm.vector_store_all(slot, Xmm(host));
+                    }
+                }
+            }
+        }
     }
 
     /// Starts the row of an instruction with all of its code to come, on the main way.
@@ -866,7 +880,8 @@ impl<'a> Emitter<'a> {
     /// the load was done by hand the next instruction does it.
     ///
     /// With another pointer the runtime has the unit made again, once: many a pointer leads to a function that replaces it
-    /// at the first call, which is when the unit is made. From then on, the next instruction does it.
+    /// at the first call, which is when the unit is made. So it does where the pointer couldn't be read then: its page is
+    /// often brought in by this very load. From then on, the next instruction does it.
     pub(crate) fn go_where_it_leads(&mut self, rt: Reg, base: Gpr) {
         // With the feature, each instruction is to be seen by itself.
         let known = self.region.pointer(self.word());
@@ -874,15 +889,25 @@ impl<'a> Emitter<'a> {
             return;
         };
         let loaded = self.home(rt).unwrap_or(RAX);
-        if loaded == base || !self.is_ready_to_leave() {
+        let here = self.there();
+        let way = self.maps.way(&here, &self.maps.plan());
+        if loaded == base || way.loads != 0 || !self.flags.are_saved() || self.open {
             return;
         }
-        // It moves with the place it was loaded from.
-        let by = (pointer.target - pointer.base) as i32;
-        self.asm.lea(Width::B64, RCX, Mem::at(base, by));
-        self.asm.alu(Width::B64, Alu::Cmp, RCX, loaded);
         let branch = pointer.load + 1;
         let again = !self.is_tagged(branch);
+        self.passed_by = again.then_some(branch);
+        let Some(target) = pointer.target else {
+            if again {
+                let other = self.asm.jump();
+                self.lead_out(other, Away::Moved(branch, loaded), false);
+            }
+            return;
+        };
+        // It moves with the place it was loaded from.
+        let by = (target - pointer.base) as i32;
+        self.asm.lea(Width::B64, RCX, Mem::at(base, by));
+        self.asm.alu(Width::B64, Alu::Cmp, RCX, loaded);
         let other = if again {
             let other = self.asm.jump_if(Cc::Ne);
             self.lead_out(other, Away::Moved(branch, loaded), false);
@@ -890,8 +915,13 @@ impl<'a> Emitter<'a> {
         } else {
             Some(self.asm.skip_if(Cc::Ne))
         };
+        // The other way still has them where they are.
+        self.store_stale(&here, way.stores);
         let exit = self.asm.exit();
-        self.exit_to(exit, pointer.target);
+        self.out.exits.push(Exit {
+            host: Asm::displacement(exit) - 1,
+            target,
+        });
         if let Some(other) = other {
             self.asm.land(other);
         }
@@ -1752,6 +1782,10 @@ impl<'a> Emitter<'a> {
             Some((number, word(first), word(last)))
         });
         let Some((number, first, last)) = words else {
+            if self.passed_by == Some(self.word()) {
+                let to = self.read(register, RAX);
+                return self.look_up(to);
+            }
             if !self.has_sites() {
                 let to = self.read(register, RAX);
                 return self.look_up_here(to);

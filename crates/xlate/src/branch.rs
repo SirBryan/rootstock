@@ -451,8 +451,8 @@ mod tests {
         assert!(unit.code.len() < 48, "{:x?}", unit.code);
     }
 
-    /// Memory in which each pointer leads 1 MiB ahead.
-    struct Ahead;
+    /// Memory in which each pointer leads 1 MiB ahead, or is not there yet.
+    struct Ahead(bool);
 
     impl unit::Peek for Ahead {
         fn read(&mut self, _: i64, _: &mut [u8]) -> bool {
@@ -460,7 +460,7 @@ mod tests {
         }
 
         fn pointer(&mut self, _: i64) -> Option<i64> {
-            Some(1 << 20)
+            self.0.then_some(1 << 20)
         }
     }
 
@@ -470,11 +470,21 @@ mod tests {
         const LDR: u32 = 0xf940_0610; // ldr x16, [x16, #8]
         const BR: u32 = 0xd61f_0200; // br x16
         const NOP: u32 = 0xd503_201f;
+        // As a message of Objective-C is sent: adrp x1; ldr x1, [x1, #8]; adrp x17; add x17, x17, #16; ldr x16, [x17]; braa x16, x17
+        let message = [
+            0xb000_0001,
+            0xf940_0421,
+            0xb000_0011,
+            0x9100_4231,
+            0xf940_0230,
+            0xd71f_0a11,
+        ];
         // cbz x0, to the load
         let around = [0xb400_0040, ADRP, LDR, BR];
         for (words, exits) in [
             (&[ADRP, LDR, BR][..], 1),
             (&[ADRP, NOP, LDR, BR], 1),
+            (&message, 1),
             // Somebody else may come to the load, the place may be behind a call, or the pointer changed.
             (&around, 0),
             (&[ADRP, 0x9400_0040, LDR, BR], 0),
@@ -482,31 +492,42 @@ mod tests {
             (&[ADRP, LDR, 0xd61f_0220], 0), // br x17
             (&[NOP, LDR, BR], 0),
         ] {
-            let mut unit = Unit::default();
-            let request = Request {
-                words,
-                entry: 0,
-                ctx: Ctx::default(),
-                tagged: &[],
-                ends: &unit::Words::NONE,
-                ways: None,
-                plan: &Plan::new(Features::default()),
-                limit: words.len() as u32,
-            };
-            translate(&request, &mut Ahead, &mut unit);
-            assert_eq!(unit.check(), Ok(()));
-            let known = unit.exits.iter().filter(|exit| exit.target == 1 << 20);
-            assert_eq!(known.count(), exits, "{words:x?}");
-            let asks = |reloc: &Reloc| {
-                matches!(
-                    reloc,
-                    Reloc::Stub {
-                        id: Stub::Lookup,
-                        ..
-                    }
-                )
-            };
-            assert!(unit.relocs.iter().any(asks), "the way for another pointer");
+            let branch = [words.len() as u16 - 1];
+            for (is_there, tagged) in [
+                (true, &[][..]),
+                (true, &branch),
+                (false, &[]),
+                (false, &branch),
+            ] {
+                let mut unit = Unit::default();
+                let request = Request {
+                    words,
+                    entry: 0,
+                    ctx: Ctx::default(),
+                    tagged,
+                    ends: &unit::Words::NONE,
+                    ways: None,
+                    plan: &Plan::new(Features::default()),
+                    limit: words.len() as u32,
+                };
+                translate(&request, &mut Ahead(is_there), &mut unit);
+                assert_eq!(unit.check(), Ok(()));
+                let known = unit.exits.iter().filter(|exit| exit.target == 1 << 20);
+                let expected = if is_there { exits } else { 0 };
+                assert_eq!(known.count(), expected, "{words:x?}, {is_there}");
+                let has = |stub: Stub| {
+                    let is_it =
+                        |reloc: &Reloc| matches!(reloc, Reloc::Stub { id, .. } if *id == stub);
+                    unit.relocs.iter().any(is_it)
+                };
+                assert!(has(Stub::Lookup), "the way for another pointer");
+                // It asks for a unit that knows the pointer of then, but once only.
+                assert_eq!(
+                    has(Stub::Moved),
+                    exits == 1 && tagged.is_empty(),
+                    "{words:x?}, {is_there}"
+                );
+            }
         }
     }
 
