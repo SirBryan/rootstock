@@ -4332,3 +4332,135 @@ fn no_vcpu_runs_what_it_may_not_in_random_histories() {
         panic!("history {at}, {fault}");
     }
 }
+
+/// A program ends, and the kernel names all addresses of a table of the last level at once, or of one and a page more, where all
+/// programs have pages in common that have changed. Others run them meanwhile, or are about to for the first time, and a page comes
+/// beside them, or gets a run of its own as another program has another one there.
+#[test]
+fn a_tlbi_for_a_whole_table_is_for_what_programs_have_in_common() {
+    let mut words = tables(
+        &[
+            &[Some(0), Some(1)],
+            &[Some(2), Some(1)],
+            &[Some(0), Some(1)],
+        ],
+        GLOBAL,
+    );
+    words.insert(last(2), page(frame(0), GLOBAL));
+    let both = [Run(0), Run(PART)];
+    for count in [PART / PAGE, PART / PAGE + 1, 2 * PART / PAGE] {
+        let ends = Tlbi(
+            Drop::Pages {
+                va: 0,
+                count,
+                asid: Some(3),
+            },
+            EVERYWHERE,
+        );
+        let mut change = vec![Await(1), Start, Write(last(0), page(frame(9), GLOBAL))];
+        if count > PART / PAGE {
+            change.push(Write(last(1), page(frame(10), GLOBAL)));
+        }
+        change.extend([Dsb, ends, Dsb]);
+        let knows = [&both[..], &[Run(PAGE), Tell, Await(2)], &both, &both, &both].concat();
+        let is_new = [&[Tell, Await(2)][..], &both, &both, &both].concat();
+        let beside = [Await(2), Run(0), Run(PAGE), Run(2 * PAGE), Run(PART)];
+        for (first, other) in [(&knows, A), (&knows, B), (&is_new, A), (&is_new, B)] {
+            let history = History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, first.clone()),
+                    (C, change.clone()),
+                    (other, beside.to_vec()),
+                ],
+                units: 48,
+            };
+            hold_some(&history);
+            hold_stops(&history, &[(0, 7, 90), (1, 3, 90)], &[2, 0, 1]);
+            hold_stops(&history, &[(1, 3, 90), (2, 7, 90)], &[1, 0, 2]);
+        }
+    }
+}
+
+/// A `TLBI` for all of a table takes the marks of what programs have in common there without a word in any log. A vCPU that looks at
+/// such a page for the first time, as another one has found it, gets no mark by what it saw before. And one that comes back into
+/// the code while the `TLBI` goes through the vCPUs is waited for.
+#[test]
+fn a_tlbi_for_a_whole_table_counts_for_who_is_about_to_go_there() {
+    let ends = Drop::Pages {
+        va: 0,
+        count: PART / PAGE,
+        asid: Some(3),
+    };
+    let change = [
+        Await(2),
+        Start,
+        Write(last(0), page(frame(9), GLOBAL)),
+        Dsb,
+        Tlbi(ends, EVERYWHERE),
+        Dsb,
+    ];
+    let is_new = vec![Await(1), Tell, Await(3), Run(0), Run(PAGE), Run(0), Run(0)];
+    // At its `dsb` it is quiet. Then it comes here by itself, by the mark, and goes along inside the page, for which it takes none.
+    let along = [Dsb, Run(0), Run(4), Run(8), Run(12)];
+    let knows = [
+        &[Await(1)],
+        &along[..],
+        &along,
+        &[Tell, Await(3)],
+        &along,
+        &along,
+    ]
+    .concat();
+    for (first, stops) in [
+        (is_new, &[(0, 1, 120)][..]),
+        (knows, &[(1, 1, 400), (0, 3, 240)]),
+    ] {
+        let history = History {
+            words: tables(&[&[Some(0), Some(1)], &[None], &[Some(0), Some(1)]], GLOBAL),
+            cpus: vec![
+                (A, first),
+                (C, change.to_vec()),
+                (A, vec![Run(0), Run(PAGE), Tell]),
+            ],
+            units: 32,
+        };
+        hold_some(&history);
+        hold_stops(&history, stops, &[1, 0, 2]);
+    }
+}
+
+/// One vCPU's `TLBI` by address has just taken a mark, and who had it is still in that code. Another's for all addresses around finds
+/// no mark to take, and its `dsb` waits for that vCPU all the same.
+#[test]
+fn a_tlbi_for_a_whole_table_waits_for_who_lost_its_mark_to_another() {
+    let ends = Drop::Pages {
+        va: 0,
+        count: PART / PAGE,
+        asid: Some(3),
+    };
+    for beside in [&[][..], &[Run(PART)]] {
+        let goes = [&[Run(0), Tell, Await(2)][..], beside, &[Run(0); 4]].concat();
+        let history = History {
+            words: tables(&[&[Some(0), Some(1)], &[None], &[Some(0), Some(1)]], GLOBAL),
+            cpus: vec![
+                (A, goes),
+                (
+                    A,
+                    vec![
+                        Await(1),
+                        Start,
+                        Write(last(0), page(frame(9), GLOBAL)),
+                        Dsb,
+                        all_at(0, EVERYWHERE),
+                        Dsb,
+                    ],
+                ),
+                (C, vec![Await(2), Tlbi(ends, EVERYWHERE), Dsb]),
+            ],
+            units: 32,
+        };
+        hold_some(&history);
+        hold_stops(&history, &[(0, 1, 40), (1, 1, 60)], &[2, 0, 1]);
+    }
+}
