@@ -111,6 +111,8 @@ pub struct Machine<'a> {
     pub count: Vec<u64>,
     /// The CPU says that it has no instructions for SHA.
     pub without_sha: bool,
+    /// KVM doesn't tell the monitor which vCPUs are off their CPUs. Whoever waits for one has only what the monitor itself knows of it.
+    pub without_steal_time: bool,
     /// The host has small pages for the ARM memory, as one whose free memory is in pieces.
     pub small_pages: bool,
     /// The CPU may wait for a word to change without leaving the machine, if this KVM can have it so.
@@ -772,6 +774,7 @@ impl<'a> Machine<'a> {
             store_len: 1 << 30,
             count: Vec::new(),
             without_sha: false,
+            without_steal_time: false,
             small_pages: false,
             waits_inside: true,
             limit: Duration::from_secs(10),
@@ -915,6 +918,9 @@ impl<'a> Machine<'a> {
                 own_cpuid(entry, n, self.cpus);
                 if self.without_sha && (entry.function, entry.index) == (7, 0) {
                     entry.ebx &= !(1 << 29);
+                }
+                if self.without_steal_time && entry.function == 0x4000_0001 {
+                    entry.eax &= !(1 << 5);
                 }
             }
             vcpu.set_cpuid(&mut own)?;

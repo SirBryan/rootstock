@@ -465,6 +465,34 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
+    /// A `dsb` waits for every vCPU that may still be in dropped code. One that stopped as if it were would never answer, and the one at the
+    /// `dsb` never come to its own stop. Mostly KVM's mark for a vCPU without a CPU ends such a wait: not here.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_vcpu_that_waits_for_one_that_has_stopped_gets_on_and_stops_too() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let mut state = seed();
+        for (number, program) in (0..).zip(PROGRAMS) {
+            if !["remap", "regions"].contains(&program.name) {
+                continue;
+            }
+            let machine = || {
+                let mut machine = of_program(&monitor, &programs, number, program);
+                machine.without_steal_time = true;
+                machine
+            };
+            let whole = machine().run().unwrap();
+            assert_eq!(judge(program, &whole), None);
+            let (outcome, hops) = hop(machine, whole.ran, &mut state, |_| ());
+            println!(
+                "{} ran {:?}; suspended {hops} times",
+                program.name, whole.ran
+            );
+            assert_eq!(judge(program, &outcome), None);
+        }
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn a_suspended_machine_goes_on_from_its_state_twice_and_no_other_machine_does() {
