@@ -340,11 +340,7 @@ pub(crate) fn region(
     while let Some(start) = open.pop() {
         let mut word = start;
         stretches.push(steps.len());
-        while (word as usize) < words.len()
-            && !seen.has(word)
-            && (word == entry || !ends.has(word))
-            && (steps.len() as u32) < limit
-        {
+        while (word as usize) < words.len() && !seen.has(word) && (steps.len() as u32) < limit {
             seen.add(word);
             let inst = decode(words[word as usize]);
             let flow = inst.flow();
@@ -397,7 +393,13 @@ pub(crate) fn region(
         }
     }
     let mut steps = in_order(steps, &stretches);
-    let places = Places::new(seen);
+    let mut places = Places::new(seen);
+    if steps
+        .iter()
+        .any(|step| step.word != entry && ends.has(step.word))
+    {
+        (places, leaders) = cut(&mut steps, &places, &switches, entry, ends);
+    }
     for step in &mut steps {
         if let Jump::To(word) = step.jump {
             let place = places.of(word.into());
@@ -428,6 +430,70 @@ pub(crate) fn region(
         switches,
         places,
     }
+}
+
+/// Leaves out what is reached only through a word in `ends`, and gives the places and leaders of the rest. A word
+/// in the middle of a loop ends nothing, or the loop would be in two units, unless the entry is in the middle of it
+/// too: then this is only the way back to it.
+fn cut(
+    steps: &mut Vec<Step>,
+    places: &Places,
+    switches: &[Vec<u32>],
+    entry: u32,
+    ends: &Words,
+) -> (Places, Words) {
+    let from = places.of(entry.into()).unwrap_or_default();
+    // How many more loops each step is in the middle of than the one before it.
+    let mut loops = alloc::vec![0i32; steps.len() + 1];
+    for (at, step) in steps.iter().enumerate() {
+        if let Jump::To(word) = step.jump
+            && let Some(to) = places.of(word.into())
+            && to < at
+            && !(to < from && from <= at)
+        {
+            loops[to + 1] += 1;
+            loops[at + 1] -= 1;
+        }
+    }
+    let mut depth = 0;
+    let mut is_end = Words::NONE;
+    for (step, change) in steps.iter().zip(loops) {
+        depth += change;
+        if depth == 0 && step.word != entry && ends.has(step.word) {
+            is_end.add(step.word);
+        }
+    }
+    let (mut seen, mut leaders) = (Words::NONE, Words::NONE);
+    leaders.add(entry);
+    let mut open = Vec::from([entry]);
+    while let Some(mut word) = open.pop() {
+        while !seen.has(word)
+            && !is_end.has(word)
+            && let Some(at) = places.of(word.into())
+        {
+            seen.add(word);
+            let step = &steps[at];
+            let targets = step.switch.and_then(|at| switches.get(usize::from(at)));
+            let targets = targets.map_or(&[][..], Vec::as_slice);
+            let jump = match step.jump {
+                Jump::To(word) => Some(word),
+                Jump::Never | Jump::Out => None,
+            };
+            for &to in targets.iter().chain(&jump) {
+                leaders.add(to);
+                open.push(to);
+            }
+            if !step.next {
+                break;
+            }
+            word += 1;
+            if step.kind == Kind::Call {
+                leaders.add(word);
+            }
+        }
+    }
+    steps.retain(|step| seen.has(step.word));
+    (Places::new(seen), leaders)
 }
 
 /// The steps by their words. Each stretch, of which `stretches` has the first places, is so already.
@@ -549,6 +615,27 @@ mod tests {
             (vec![0, 1, 2, 3], vec![never, out, never, Jump::To(1)])
         );
         assert_eq!(reach(2, 1), (vec![2, 3], vec![never, out]));
+    }
+
+    #[test]
+    fn a_loop_stays_whole() {
+        //          0    1    2    3         4
+        let code = [NOP, CMP, NOP, b_eq(-2), RET];
+        let reach = |entry, ends: &[u32]| {
+            let mut words = Words::NONE;
+            ends.iter().for_each(|&end| words.add(end));
+            let steps = region(&code, entry, 100, Ctx::EL1, &words, &mut |_, _| false).steps;
+            let words: Vec<u32> = steps.iter().map(|step| step.word).collect();
+            (words, leaders(&steps))
+        };
+        // Others go to the middle of it.
+        assert_eq!(reach(0, &[2]), (vec![0, 1, 2, 3, 4], vec![0, 1]));
+        assert_eq!(reach(1, &[2, 3, 4]), (vec![1, 2, 3], vec![1]));
+        // It is theirs.
+        assert_eq!(reach(0, &[1]), (vec![0], vec![0]));
+        // The way back to it, from its middle.
+        assert_eq!(reach(2, &[1]), (vec![2, 3, 4], vec![2]));
+        assert_eq!(reach(2, &[1, 3, 4]), (vec![2], vec![2]));
     }
 
     #[test]

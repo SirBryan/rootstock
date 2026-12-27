@@ -202,7 +202,9 @@ struct Translator {
     hands: bool,
     plan: Plan,
     made: u32,
-    /// It says where an instruction is in the middle of a unit.
+    /// The instructions of all it made.
+    words: u32,
+    /// It says where an instruction is in the middle of a unit, and ends units where others begin.
     middles: bool,
 }
 
@@ -257,7 +259,8 @@ impl Translate for Translator {
         });
         let mut at = entry;
         let mut open = true;
-        while open && ((at - entry) as usize) < self.limit && (at == entry || !hints.ends.has(at)) {
+        let ends = |at| at != entry && self.middles && hints.ends.has(at);
+        while open && ((at - entry) as usize) < self.limit && !ends(at) {
             let word = words[at as usize];
             let (op, operand, register) = (word >> 24, word >> 5 & 0xffff, word & 31);
             let row = |code: &[u8], commit| Row {
@@ -371,6 +374,7 @@ impl Translate for Translator {
             exit(out, at);
         }
         out.used = core::iter::once(entry..at).collect();
+        self.words += at - entry;
         true
     }
 
@@ -990,6 +994,7 @@ fn ready<T>(
         plan: plan.clone(),
         made: 0,
         middles: false,
+        words: 0,
     };
     let mut runtime = Runtime::new(&cache, &addresses, &plan, 0);
     if let Some(kept) = kept {
@@ -1526,6 +1531,31 @@ fn a_vcpu_that_comes_back_to_a_word_again_finds_the_unit_it_had_there() {
             assert!(made[0] > 2 && made[0] <= states.len() as u32, "{made:?}");
             assert_eq!(made[1..], [0, 0]);
         });
+    }
+}
+
+#[test]
+fn a_unit_ends_where_another_begins() {
+    for is_kept in [false, true] {
+        let words = |middles| {
+            let disk = Disk::default();
+            let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+            let kept = is_kept.then_some(&kept);
+            ready(DEVICE, kept, |machine, vcpu, runtime, translator| {
+                translator.middles = middles;
+                let mut states = machine.expected.iter().copied();
+                let later = states.find(|(pc, _)| *pc == PAGE + 4 * 4).unwrap();
+                for (pc, x) in [later, machine.expected[0]] {
+                    *vcpu = Vcpu::RESET;
+                    (vcpu.cpu.pc, machine.written) = (pc, None);
+                    vcpu.cpu.x[..20].copy_from_slice(&x);
+                    assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                    assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                }
+                translator.words
+            })
+        };
+        assert!(words(true) < words(false));
     }
 }
 

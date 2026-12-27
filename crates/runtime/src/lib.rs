@@ -362,8 +362,8 @@ impl<'a> Runtime<'a> {
     /// Finds the code of `vcpu.cpu.pc` and the space it is of, or has it made. `exit` is forgotten if that took a `quiet`.
     ///
     /// The vCPU `returns` if no code went there. Then it was mostly stopped there by an interrupt or a fault, which can be
-    /// at any instruction, and what follows is in some unit already. The one for the way back to that goes only as far as
-    /// the next word where others begin, and nobody keeps it, as the place is another one each time.
+    /// at any instruction, and what follows is in some unit already. Nobody keeps the one for the way back to that, as the
+    /// place is another one each time.
     fn code(
         &mut self,
         vcpu: &Vcpu,
@@ -451,13 +451,13 @@ impl<'a> Runtime<'a> {
                     self.cache.tagged(frame, &mut self.tagged);
                     let before = word.checked_sub(1).map(|before| words[before as usize]);
                     self.ends = Words::NONE;
-                    if returns && before.is_some_and(|before| translator.goes_on(before, key.ctx)) {
-                        match kept {
-                            Some((kept, digest)) => kept.known(digest, key.ctx, &mut self.ends),
-                            None => self.cache.known(&key, &mut self.ends),
-                        }
+                    match kept {
+                        Some((kept, digest)) => kept.known(digest, key.ctx, &mut self.ends),
+                        None => self.cache.known(&key, &mut self.ends),
                     }
-                    let is_copy = self.ends != Words::NONE;
+                    let is_copy = returns
+                        && self.ends != Words::NONE
+                        && before.is_some_and(|before| translator.goes_on(before, key.ctx));
                     let hints = Hints {
                         tagged: &self.tagged,
                         ends: &self.ends,

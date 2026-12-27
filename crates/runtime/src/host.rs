@@ -344,7 +344,8 @@ pub struct Hints<'a> {
     /// The words, in order, that have met addresses with a tag, which x86 has no pages for. In a context with
     /// [`Ctx::TBI`] the unit is to take the tag out itself there, or [`Translate::access`] does the instruction each time.
     pub tagged: &'a [u16],
-    /// Words of other units, which this one is to leave to them: it ends before each.
+    /// Where units of the page are entered already. This one is to leave what follows to them, but for a loop that it
+    /// has the way into: that is to be in one unit, whoever begins in the middle of it.
     pub ends: &'a Words,
 }
 
