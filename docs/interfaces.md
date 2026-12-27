@@ -291,7 +291,7 @@ pub enum Next { Resume, Goto(u64), Leave }   // Resume: after the instruction, o
 pub enum AfterFault { Next(Next), ByHand }   // ByHand: the runtime has the instruction done through `read` and `write`, and goes on behind it
 /// The CPU's registers, raw, as a host's assembly saves and loads them. What they mean is the runtime's to say.
 #[repr(C, align(64))] pub struct Frame { pub v: [[u64; 2]; 32], pub gpr: [u64; 16], pub rip: u64, pub eflags: u64, pub mxcsr: u64 }
-pub enum Left { Stub(Stub), Fault(Option<Access>), Float, Interrupted }                // why translated code stopped; None: the CPU told no address
+pub enum Left { Stub(Stub), Back, Fault(Option<Access>), Float, Interrupted }                // why translated code stopped; None: the CPU told no address
 pub struct Access { pub va: u64, pub write: bool }                                      // the first address that failed
 /// All that an instruction done by hand needs: `xlate::access` takes it, on an arm64 host too.
 pub trait Memory {
@@ -340,7 +340,7 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
 - **`enter` may do `Svc` and `Eret` by itself** and stay in translated code, as `exception` and the runtime would: at both stubs every register is where the plan has it, and NZCV is saved. Code of the
   other level may be entered if `Private::ready` has its `Ctx` as it is now, with the fields for floating point, and `returns` is not 0: then the level's lookup table is current and nothing in it or on that return
   stack was dropped before the vCPU was last let go. The host keeps the `rsp` of the level it leaves in that one's `returns`. Where there is no code yet, `enter` ends at the new level with
-  `Left::Stub(Lookup)`, the ARM address in `rax`, and that level's `rsp`, or 0 if it is not ready. An interrupt that comes meanwhile must still end `enter` before a unit runs on.
+  `Left::Stub(Lookup)`, or after an `Eret` with `Left::Back`, which the runtime takes for a way back to the middle of a unit (section 5); the ARM address in `rax`, and that level's `rsp`, or 0 if it is not ready. An interrupt that comes meanwhile must still end `enter` before a unit runs on.
 - **The same holds for an access that faults.** `runtime::take` brings the ARM CPU's registers home from the row where the CPU stopped, `data_fault` answers as it does the runtime, and then the vCPU goes on: in the unit, where the
   runtime would, for `Next::Resume`; or at the address of `Next::Goto`, with the registers of `runtime::give`. The vector registers stay in the CPU, so a row that has them elsewhere than the plan is the runtime's. So is every other answer:
   then `enter` ends with the `Left::Fault` that it is, and the runtime begins anew, as nothing has been done.
