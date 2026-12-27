@@ -591,6 +591,8 @@ struct Slot {
     /// Its last block of gates, or [`NONE`].
     gates: u32,
     front: Front,
+    /// The word of the entry that the gate is for. There may be others with the same code.
+    first: u16,
 }
 
 /// The gate in front of a unit.
@@ -1004,7 +1006,7 @@ impl Cache {
         let link = addresses.stub(Stub::Link, key.ctx)?;
         // Every displacement in the unit lies between these two.
         let ends = [room.run(0), room.run(ready.len).wrapping_sub(4)];
-        let mut gates = None;
+        let (mut gates, mut front) = (None, None);
         for at in ends {
             displacement(at, link)?;
         }
@@ -1014,6 +1016,21 @@ impl Cache {
                 displacement(at, its.walk)?;
             }
             gates = Some(its);
+            // Nearly all units are entered from elsewhere, and here the memory is at hand. If the page comes to another run
+            // meanwhile the first who comes writes it again.
+            let page = self.records.at_place(key);
+            let run = page.and_then(|(number, _)| Some(self.records.code(number)?.run()));
+            if let Some(number) = run.filter(|&run| run < Code::OPEN)
+                && let Some(entry) = view.entries().find(|entry| entry.host == 0)
+            {
+                let shut = ready.len - SHUT_LEN;
+                let (flag, pc) = (its.marks + number, key.pc(entry.word));
+                let ways = (room.run(FRONT), room.run(shut));
+                let (gate, end) = front_gate(ways.0, flag, pc, ways.1, its.walk);
+                room.copy(FRONT - FRONT_GATE_LEN, &gate);
+                room.copy(shut, &end);
+                front = Some((number, entry.word as u16));
+            }
             room = room.behind(FRONT);
         }
         room.copy(0, view.code);
@@ -1021,7 +1038,7 @@ impl Cache {
         for (displacement, stub, _) in ready.exits() {
             write_exit(&mut room, displacement, stub, link);
         }
-        Some(Written { room, gates })
+        Some(Written { room, gates, front })
     }
 
     /// Whether there are no units of a page yet: neither awake nor asleep.
@@ -1946,7 +1963,7 @@ impl Inner {
         &mut self,
         key: Key,
         ready: Ready<'_>,
-        Written { room, gates }: Written<'_>,
+        Written { room, gates, front }: Written<'_>,
         starts: &mut Vec<Start>,
     ) -> Option<(UnitId, u32)> {
         let all_exits = ready.exits();
@@ -1973,6 +1990,8 @@ impl Inner {
         };
         let at = room.keep();
         self.gates[level] = gates;
+        let first = front.filter(|&(run, _)| number == Some(run));
+        let first = first.map(|(_, word)| word);
         let mut exits = NONE;
         for (displacement, stub, word) in all_exits {
             let (displacement, stub) = (at + displacement, at + stub);
@@ -2003,7 +2022,8 @@ impl Inner {
             next: NONE,
             notes: kept as u32,
             gates: NONE,
-            front: Front::None,
+            front: first.map_or(Front::None, |_| Front::Way),
+            first: first.unwrap_or(0),
         };
         if slot as usize == self.slots.len() {
             self.slots.push(state);
@@ -2041,10 +2061,13 @@ impl Inner {
             }
             self.pages.insert(key, page);
         }
-        starts.extend(
-            view.entries()
-                .map(|entry| Start::new(entry.word, slot, at + entry.host)),
-        );
+        starts.extend(view.entries().map(|entry| {
+            let start = Start::new(entry.word, slot, at + entry.host);
+            if first.map(u32::from) == Some(entry.word) {
+                start.set_way(Err(Gate(at - FRONT_GATE_LEN)));
+            }
+            start
+        }));
         Some((id, at))
     }
 
@@ -2379,11 +2402,11 @@ impl Inner {
         };
         let (level, at) = (level(key.ctx), unit.at);
         // Nearly always. The page's entries are not to be searched for it.
-        let area = &self.code[level].area;
-        if self.slots[to.unit.slot].front == Front::Way && to.host == area.run(at) {
-            return Some(area.run(at - FRONT_GATE_LEN));
-        }
         let word = (to.pc.wrapping_sub(key.va_page) / 4) as u32;
+        let slot = &self.slots[to.unit.slot];
+        if slot.front == Front::Way && u32::from(slot.first) == word {
+            return Some(self.code[level].area.run(at - FRONT_GATE_LEN));
+        }
         let starts = &self.pages.get(key)?.starts;
         let mut of_word = starts.entries().of(word);
         let start = of_word.find(|start| start.slot == to.unit.slot)?;
@@ -2400,7 +2423,7 @@ impl Inner {
             // Others may be in the unit, but nobody has come here yet.
             area.copy(shut, &end);
             area.copy(at - FRONT_GATE_LEN, &front);
-            unit.front = Front::Way;
+            (unit.front, unit.first) = (Front::Way, word as u16);
             start.set_way(Err(Gate(at - FRONT_GATE_LEN)));
             return Some(area.run(at - FRONT_GATE_LEN));
         }
@@ -2714,6 +2737,8 @@ struct Written<'a> {
     room: Room<'a>,
     /// Where vCPUs have marks.
     gates: Option<Gates>,
+    /// There is a gate in front of it for this run, and the entry at this word.
+    front: Option<(u32, u16)>,
 }
 
 impl<'a> Ready<'a> {

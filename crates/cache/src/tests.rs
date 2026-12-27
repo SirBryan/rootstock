@@ -1248,6 +1248,62 @@ fn a_page_that_wakes_leads_to_its_run_straight_once_nobody_is_in_it_from_before(
     assert_eq!(jump(from.host + 3), to.host);
 }
 
+/// A unit has the gate of its first entry from the start, if its page has a run: nobody knows of the unit until the gate is right.
+#[test]
+fn a_unit_whose_page_comes_to_another_run_as_it_is_written_gets_a_gate_of_that_one() {
+    const PLACE: Key = key(2, B);
+    fn find(b: &Bench, word: u32, is_common: bool) -> Option<Found> {
+        b.cache.find(0, &PLACE, word, b.cache.now(), |pages| {
+            for page in pages {
+                page.found = Some(Mapping {
+                    global: is_common,
+                    ..Mapping::PAGE
+                });
+            }
+        })
+    }
+    struct Moves<'a>(&'a Bench, bool);
+    impl Addresses for Moves<'_> {
+        fn gates(&self, ctx: Ctx) -> Option<Gates> {
+            self.0.at.gates(ctx)
+        }
+        fn stub(&self, stub: Stub, ctx: Ctx) -> Option<u64> {
+            self.0.at.stub(stub, ctx)
+        }
+        /// This is asked when the gate is written already.
+        fn known(&self, id: u32, ctx: Ctx) -> Option<u64> {
+            if self.1 {
+                // What is one program's own leaves the run that all have in common.
+                let cache = &self.0.cache;
+                cache.forget(Some(0), SpaceId(0)..=SpaceId::GLOBAL, B..=B);
+                assert!(find(self.0, 0, false).is_some());
+            }
+            self.0.at.known(id, ctx)
+        }
+    }
+    for moves in [false, true] {
+        let (b, _) = marking();
+        let place = |unit: &Unit, at: &dyn Addresses| {
+            let now = b.cache.now();
+            b.cache.place(PLACE, now, None, &image(unit), at).unwrap().0
+        };
+        let number = |unit: UnitId| b.cache.inner.lock().placed.of(unit.slot).run();
+        let first = place(&piece(0, 0), &b.at);
+        assert!(find(&b, 0, true).is_some());
+        let before = number(first);
+        let mut unit = piece(1, 0);
+        unit.code.extend([0; 8]);
+        unit.relocs = vec![Reloc::Known { at: 8, id: 0 }];
+        let second = place(&unit, &Moves(&b, moves));
+        assert_eq!(number(second) != before, moves);
+        let found = find(&b, 1, !moves).unwrap();
+        assert!(found.unit == second && b.cache.enter(b.table(), found));
+        let its_gate = b.cache.look_up(b.table(), found.pc).unwrap();
+        assert_eq!(gate(its_gate), (found.host, B + 4, number(second)));
+        assert_eq!(its_gate, found.host - u64::from(FRONT_GATE_LEN));
+    }
+}
+
 #[test]
 fn a_page_that_moves_gets_gates_anew_and_a_run_gives_its_number_back_last() {
     let (b, marks) = marking();
