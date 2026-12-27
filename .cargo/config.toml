@@ -25,6 +25,12 @@ rustflags = ["-Zthreads=0"]
 [target.aarch64-unknown-none-softfloat]
 rustflags = ["-Crelocation-model=pie"]
 
+# The monitor runs in ring 0 of a guest. Where Linux has automatic IBRS on, a jump to an address in memory or in a register waits for it
+# there, some 25 cycles, however often it went to the same. So a `match` is no table of jumps, and the linker may turn a call of
+# `memcpy` through the global offset table into a direct one.
+[target.x86_64-unknown-none]
+rustflags = ["-Zrelax-elf-relocations=yes", "-Cjump-tables=no"]
+
 # Static programs for an arm64 host. Rust brings the C library and the linker, so any host builds them.
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
