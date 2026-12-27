@@ -11,15 +11,17 @@ use std::string::String;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-use super::guest::{All, Do, EVENTS, Event, History, KERNEL_FRAME, KERNEL_TABLE, Went, run};
+use super::guest::{
+    All, Do, EVENTS, Event, History, KERNEL_FRAME, KERNEL_TABLE, KERNEL_UNITS, Went, run,
+};
 use super::tlb::{
     Drop, KERNEL, KERNEL_ROOT, OFF, PAGE, PAGES, PART, PARTS, Program, ROW, block, page,
     page_of_row, table, unused,
 };
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
 use Do::{
-    Await, Back, Bl, Branch, Call, Code, Dsb, Loop, Met, Ret, Run, Sleep, Start, Stops, Tell, Tlbi,
-    Unkept, Write,
+    Await, Back, Bl, Branch, Call, Code, Dsb, KernelBl, KernelRet, Loop, Met, Ret, Run, Sleep,
+    Start, Stops, Tell, Tlbi, Unkept, Write,
 };
 
 const GLOBAL: bool = true;
@@ -196,7 +198,8 @@ fn recall(random: &mut Random, frame: u64) -> Drop {
     of(frame)
 }
 
-/// The history, and where code is written the same with each `ic ivau` as EL0's.
+/// The history; where code is written, the same with each `ic ivau` as EL0's; and where a vCPU goes to other programs, the same with units
+/// that do that by themselves.
 fn both_ways(history: &History) -> impl Iterator<Item = History> {
     let mut by_lines = history.clone();
     let mut any = false;
@@ -208,7 +211,20 @@ fn both_ways(history: &History) -> impl Iterator<Item = History> {
             (*drop, any) = (Drop::Line(frame), true);
         }
     }
-    [history.clone()].into_iter().chain(any.then_some(by_lines))
+    let mut by_units = history.clone();
+    let mut goes = false;
+    for does in by_units.cpus.iter_mut().flat_map(|cpu| &mut cpu.1) {
+        if let Do::Program(to) = *does
+            && to != OFF
+        {
+            (*does, goes) = (Do::Switch(to), true);
+        }
+    }
+    let others = [(any, by_lines), (goes, by_units)];
+    let others = others
+        .into_iter()
+        .filter_map(|(any, one)| any.then_some(one));
+    [history.clone()].into_iter().chain(others)
 }
 
 /// All orders with one switch or none, with [one page as many](super::turns::few) and without, and random ones: some thousands, or for as
@@ -5809,6 +5825,16 @@ impl Random {
 const TABLES: u64 = 3;
 const PROGRAMS: [Program; 4] = [(1, root(0)), (2, root(1)), (1, root(2)), (3, root(1))];
 
+/// A vCPU goes to one of these, by a unit or by the monitor.
+fn goes_to<const N: usize>(random: &mut Random, programs: [Program; N]) -> Do {
+    let to = programs[random.below(N as u64) as usize];
+    if random.one_in(2) {
+        Do::Switch(to)
+    } else {
+        Do::Program(to)
+    }
+}
+
 /// A change of a table or of code, or a `TLBI`, on a vCPU with this program. `global`: the first tables' pages are.
 fn kernel_step(random: &mut Random, global: bool, list: &mut Vec<Do>) {
     let all = if random.one_in(3) {
@@ -5897,7 +5923,7 @@ fn random(number: u64) -> History {
         let mut list = Vec::new();
         for _ in 0..3 + random.below(6) {
             let va = random.below(PARTS) * PART + random.below(2) * PAGE;
-            match random.below(19) {
+            match random.below(21) {
                 0..5 => list.push(Run(va)),
                 5 => {
                     let by = [PAGE, PART][random.below(2) as usize];
@@ -5907,12 +5933,14 @@ fn random(number: u64) -> History {
                 7 => list.push(Call(va)),
                 8 => list.extend([Run(va), Bl(va ^ PAGE)]),
                 9 => list.push(Ret(va)),
-                10 | 11 => list.push(Do::Program(PROGRAMS[random.below(4) as usize])),
+                10 | 11 => list.push(goes_to(random, PROGRAMS)),
                 // It only has the cache believe so.
                 12 => list.push(Sleep(0)),
                 13 => list.push(Back(va)),
                 14 | 15 => list.extend([Run(va), Back(va)]),
                 16 => list.push(Stops),
+                17 => list.extend([Call(va), KernelBl(va ^ PAGE)]),
+                18 => list.push(KernelRet(va)),
                 _ => kernel_step(random, global, &mut list),
             }
         }
@@ -6248,13 +6276,13 @@ fn random_of_shapes(number: u64) -> History {
         }
         // To another program, where it finds the code by other entries.
         if random.one_in(if before == Before::ByOneTable { 8 } else { 2 }) {
-            list.push(Do::Program(programs[random.below(3) as usize]));
+            list.push(goes_to(random, [programs[0], programs[1], programs[2]]));
             list.push(Run(va(random)));
         }
         for _ in 0..1 + random.below(4) {
             match random.below(if changes { 14 } else { 9 }) {
                 0..4 => go(random, &mut list),
-                4 => list.push(Do::Program(programs[random.below(4) as usize])),
+                4 => list.push(goes_to(random, programs)),
                 5 => list.push(Dsb),
                 6 | 7 => {
                     // As at a change of program: what this vCPU had found there is for nobody.
@@ -7456,5 +7484,361 @@ fn who_has_the_kernels_page_of_one_asid_by_anothers_word_loses_it_with_the_asid(
                 units: 32,
             },
         );
+    }
+}
+
+/// What a vCPU does that calls a function at `to` from `from`, and what it does to return there.
+fn calls(el1: bool, from: u64, to: u64) -> ([Do; 2], Do) {
+    if el1 {
+        ([Call(from), KernelBl(to)], KernelRet(from))
+    } else {
+        ([Run(from), Bl(to)], Ret(from))
+    }
+}
+
+/// Others need the room that the caller's unit has, while this vCPU is in the function, or sleeps there: at EL1, which keeps
+/// where EL0's return stack is. Their page has been there first, or not: a page that comes has others sleep, and what sleeps is not
+/// returned to either. After two or three of their units the caller's page alone is gone, whose two units make enough room, and
+/// nobody has lost a mark, as the function's is of the same run.
+#[test]
+fn a_return_goes_to_no_code_that_made_room() {
+    let ([from, call], back) = calls(false, 0, PAGE);
+    for waits in [Await(3), Sleep(3)] {
+        for (first, units) in [Dsb, Run(PART)]
+            .into_iter()
+            .flat_map(|first| (2..=3).map(move |units| (first, units)))
+        {
+            let needs = (1..=units).map(|n| Run(PART + n * 4));
+            let needs = [first, Tell, Await(2)].into_iter().chain(needs);
+            hold_without(
+                &[Event::Other],
+                &History {
+                    words: tables(&[&[Some(0), Some(1)]], false),
+                    cpus: vec![
+                        (
+                            A,
+                            vec![
+                                Await(1),
+                                Run(4),
+                                from,
+                                call,
+                                Dsb,
+                                Tell,
+                                waits,
+                                Run(PAGE),
+                                back,
+                                Run(PAGE),
+                                from,
+                            ],
+                        ),
+                        (A, needs.chain([Tell]).collect()),
+                    ],
+                    units: 6,
+                },
+            );
+        }
+    }
+}
+
+/// A `TLBI` or another change is for a page that this vCPU has nothing of, so it keeps its return stacks. The next one is for the
+/// caller's page, by its address, its ASID, with many others or by its code, or after the page got a run of its own.
+#[test]
+fn a_return_stack_that_is_kept_at_one_change_goes_at_the_next() {
+    let at_once = |change: &[Do]| (change.to_vec(), None);
+    let write = [Write(last(0), page(frame(10), false)), Dsb];
+    let writes = |drop| at_once(&[&write[..], &[Tlbi(drop, EVERYWHERE), Dsb]].concat());
+    let many = Drop::Pages {
+        va: 0,
+        count: PAGES,
+        asid: Some(1),
+    };
+    let its = Drop::Page {
+        va: 0,
+        asid: Some(1),
+        last: true,
+    };
+    let changes = [
+        writes(its),
+        writes(Drop::Asid(1)),
+        writes(many),
+        at_once(&[
+            Code(frame(0)),
+            Dsb,
+            Tlbi(Drop::Code(frame(0)), EVERYWHERE),
+            Dsb,
+        ]),
+        (write.to_vec(), Some([Tlbi(its, EVERYWHERE), Dsb])),
+    ];
+    let other = [
+        Write(last(1), page(frame(9), false)),
+        Dsb,
+        all_at(PART, EVERYWHERE),
+        Dsb,
+    ];
+    for (el1, (change, then)) in changes
+        .iter()
+        .flat_map(|change| [(false, change), (true, change)])
+    {
+        let ([from, call], back) = calls(el1, 0, PAGE);
+        let mut changes = [&[Await(2)], &other[..], change, &[Tell]].concat();
+        let mut last_one = 3;
+        if let Some(then) = then {
+            changes.extend([Await(4)].iter().chain(then).chain(&[Tell]));
+            last_one = 5;
+        }
+        let finds = [Run(PART), Tell, Await(3), Run(0), Run(PAGE), Tell];
+        // It waits in the function, is asleep, or goes on there.
+        let stays = if el1 {
+            [Call(PAGE), Call(PAGE + 4), Call(PAGE)]
+        } else {
+            [Run(PAGE), Run(PAGE + 4), Run(PAGE)]
+        };
+        for waits in [&[Await(last_one)][..], &[Sleep(last_one)], &stays] {
+            hold(&History {
+                words: tables(&[&[Some(0), Some(1)], &[None], &[None]], false),
+                cpus: vec![
+                    (A, [&[from, call, Tell], waits, &[back, from]].concat()),
+                    (A, finds.to_vec()),
+                    (C, changes.clone()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// EL1 has a function of the low half open as it goes to another program, whose code its caller's page then is. Or it comes back to the
+/// first program, where that page has changed meanwhile.
+#[test]
+fn el1_returns_to_the_code_of_the_program_that_is_there() {
+    let ([from, call], back) = calls(true, 0, PAGE);
+    let change = [
+        Write(last(0), page(frame(9), false)),
+        Dsb,
+        Tlbi(Drop::Asid(1), EVERYWHERE),
+        Dsb,
+    ];
+    let to = [Do::Program(B)];
+    let there = [Do::Program(B), Tell, Await(2), Do::Program(A)];
+    let runs = [Do::Program(B), Run(PAGE), Tell, Await(2), Do::Program(A)];
+    let calls = [Do::Program(B), Call(PAGE), Tell, Await(2), Do::Program(A)];
+    for way in [&to[..], &there, &runs, &calls] {
+        let begins = if way.contains(&Tell) { 1 } else { 0 };
+        hold_without(
+            &[Event::Overtaken],
+            &History {
+                words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+                cpus: vec![
+                    (A, [&[from, call], way, &[back, from]].concat()),
+                    (C, [&[Await(begins)], &change[..], &[Tell]].concat()),
+                ],
+                units: 32,
+            },
+        );
+    }
+}
+
+/// The same for a page of the kernel's half that each ASID has for itself. The entry says something else by the time that the next ASID
+/// comes, and nobody has to say so to that one.
+#[test]
+fn el1_returns_to_no_code_of_its_half_that_another_asid_had() {
+    const AT: u64 = KERNEL + PAGE;
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    words.insert(KERNEL_TABLE + 8, page(frame(8), false));
+    let to = Write(KERNEL_TABLE + 8, page(frame(9), false));
+    for call in [Call(PAGE), KernelBl(PAGE)] {
+        for way in [&[Do::Program(B)][..], &[Do::Program(B), Run(PAGE)]] {
+            let calls = [Call(AT), KernelBl(AT + 4), call, to, Dsb];
+            let mut returns = vec![KernelRet(AT + 4), KernelRet(AT), Call(AT)];
+            if call == Call(PAGE) {
+                returns.remove(0);
+            }
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&calls[..], way, &returns].concat()),
+                    (A, vec![Call(AT), Call(AT + 4), Do::Program(B), Call(AT)]),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// A kernel's units go through other programs' tables on the way from one to the next, and an interrupt or another vCPU's `TLBI` stops them
+/// at any of them. EL0 goes on by the short way, where the monitor has the return stack and the lookup table of the program before.
+#[test]
+fn el0_goes_on_as_the_program_that_a_unit_has_switched_to() {
+    use Do::Switch;
+    let change = [
+        Write(last(0), page(frame(9), false)),
+        Dsb,
+        Tlbi(Drop::Asid(1), EVERYWHERE),
+        Dsb,
+    ];
+    let begins = [Run(0), Run(PAGE), Run(0), Bl(PAGE)];
+    // The same ASID with other tables is another program as well.
+    const AGAIN: Program = (1, root(1));
+    for (there, back) in [
+        (&[Switch(C), Switch(B)][..], &[Switch(C), Switch(A)][..]),
+        (&[Switch(C), Tell, Switch(A)], &[]),
+        (&[Switch(C), Switch(AGAIN)], &[Switch(A)]),
+        (
+            &[Switch(C), Await(1), Switch(B)],
+            &[Switch(C), Tell, Switch(A)],
+        ),
+    ] {
+        let runs = [Ret(0), Run(0), Run(PAGE)];
+        hold(&History {
+            words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+            cpus: vec![
+                (A, [&begins[..], there, &runs, back, &runs].concat()),
+                (B, [&begins[..], &[Tell], &runs].concat()),
+                (C, change.to_vec()),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// A page of a program is dropped with the entry it has, while a vCPU that was there runs another program. Then it gets another
+/// entry, of which nobody tells: the vCPU can't have walked to the old one again.
+#[test]
+fn a_page_that_was_dropped_as_it_is_is_looked_up_by_who_comes_back() {
+    for global in [false, GLOBAL] {
+        let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], global);
+        words.insert(last(1), page(frame(0), global));
+        let drop = Drop::Page {
+            va: PAGE,
+            asid: if global { None } else { Some(2) },
+            last: true,
+        };
+        let there = Write(last(1) + 8, page(frame(10), global));
+        hold(&History {
+            words,
+            cpus: vec![
+                (
+                    B,
+                    vec![Run(PAGE), Do::Program(A), Do::Program(B), Run(PAGE)],
+                ),
+                (C, vec![Tlbi(drop, EVERYWHERE), Dsb, there, Dsb]),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// EL1 looks for its own pages. Whoever has found them all passes no gate, and one of them comes, changes or goes meanwhile.
+#[test]
+fn el1_passes_no_gate_only_to_pages_that_it_has_found() {
+    const ONE: u64 = KERNEL + PAGE;
+    const TWO: u64 = KERNEL + 2 * PAGE;
+    let to = |va: u64, n| Write(KERNEL_TABLE + va % PART / PAGE * 8, page(frame(n), GLOBAL));
+    let calls = [Call(ONE), Call(TWO), Call(ONE), Call(TWO)];
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    for (va, n) in [(ONE, 8), (TWO, 9)] {
+        words.insert(KERNEL_TABLE + va % PART / PAGE * 8, page(frame(n), GLOBAL));
+    }
+    let here = Tlbi(Drop::All, All::Here);
+    let one = [to(ONE, 10), Dsb, all_at(ONE, EVERYWHERE), Dsb];
+    let both = [
+        to(TWO, 11),
+        Dsb,
+        Tlbi(Drop::All, EVERYWHERE),
+        Dsb,
+        to(ONE, 8),
+        Dsb,
+        all_at(ONE, EVERYWHERE),
+        Dsb,
+    ];
+    for (changes, others) in [
+        (&one[..], &calls[..]),
+        (&both, &calls),
+        (&one, &[Call(TWO), here, Dsb, Call(TWO), Call(ONE)]),
+        (
+            &[
+                Code(frame(8)),
+                Dsb,
+                Tlbi(Drop::Code(frame(8)), EVERYWHERE),
+                Dsb,
+            ],
+            &calls,
+        ),
+    ] {
+        for first in [&[Call(TWO)][..], &calls] {
+            hold_some(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [others, others].concat()),
+                    (B, [first, changes, &calls].concat()),
+                ],
+                units: 48,
+            });
+            hold_some(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [others, others].concat()),
+                    (B, [first, changes, first].concat()),
+                    (A, [&[Call(ONE)], others].concat()),
+                ],
+                units: 48,
+            });
+        }
+    }
+}
+
+/// EL1 is about to find the first page of the kernel's that is one ASID's, and has walked to it by the old entry. A `TLBI` for
+/// the ASID comes, which has to be for the kernel's code too from then on.
+#[test]
+fn the_first_page_that_is_the_kernels_and_one_asids_goes_with_a_tlbi_for_that() {
+    const AT: u64 = KERNEL + PAGE;
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    words.insert(KERNEL_TABLE + 8, page(frame(8), false));
+    let history = History {
+        words,
+        cpus: vec![
+            (A, vec![Await(1), Start, Call(AT), Await(3), Call(AT + 4)]),
+            (
+                C,
+                vec![
+                    Tell,
+                    Await(2),
+                    Write(KERNEL_TABLE + 8, page(frame(9), false)),
+                    Dsb,
+                    Tlbi(Drop::Asid(1), EVERYWHERE),
+                    Dsb,
+                    Tell,
+                ],
+            ),
+        ],
+        units: 16,
+    };
+    hold(&history);
+    // The last of these goes as far as it gets, or stops at once.
+    hold_stops(&history, &[(0, 1, 60), (1, 1, 50), (0, 400, 401)], &[1, 0]);
+}
+
+/// A vCPU makes room itself, by dropping the page that called the function it is in, and returns there with no way out in between. Nobody
+/// else is there, so there is one order for each number of units that it needs: of those that fit, and some more.
+#[test]
+fn a_return_goes_to_no_code_that_its_vcpu_made_room_out_of() {
+    for (el1, fit) in [(false, 6), (true, KERNEL_UNITS as u64)] {
+        let ([from, call], back) = calls(el1, 0, PAGE);
+        let need = |n| {
+            if el1 {
+                Call(PART + n * 4)
+            } else {
+                Run(PART + n * 4)
+            }
+        };
+        for needs in fit / 2..2 * fit {
+            let does = [from, call].into_iter().chain((0..needs).map(need));
+            let history = History {
+                words: tables(&[&[Some(0), Some(1)]], false),
+                cpus: vec![(A, does.chain([back, from]).collect())],
+                units: 6,
+            };
+            try_orders(&history, 0, 8);
+        }
     }
 }

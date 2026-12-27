@@ -187,7 +187,7 @@ impl Codes {
     }
 
     /// Whether EL1 may be running code that is another one in another space.
-    #[cfg(target_os = "none")]
+    #[cfg(any(test, target_os = "none"))]
     pub(crate) const fn has_spaces_own(&self) -> bool {
         self.is_low || self.is_own
     }

@@ -34,7 +34,7 @@ use super::turns::{self, Choice, Ran, step, wait, wait_for};
 use crate::codes::{Around, Codes, Shared};
 
 /// What a vCPU is to do next.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Do {
     /// EL0 runs an instruction there.
     Run(u64),
@@ -50,10 +50,16 @@ pub(crate) enum Do {
     Back(u64),
     /// EL1 does, for once.
     Call(u64),
+    /// EL1 calls a function there, wherever it is, and does what is next on the list in that.
+    KernelBl(u64),
+    /// EL1 returns to there, as [`Do::Ret`] by its own return stack.
+    KernelRet(u64),
     /// On the next way to EL1 nobody keeps where EL0's return stack is: the way back is with its place of before.
     Unkept,
     /// Goes to another program, or turns the MMU off. EL1 has no code of its own then but what it is at.
     Program(Program),
+    /// The same as a unit does it by itself, if it may: the vCPU goes on there, and the monitor sees to it at the next way out.
+    Switch(Program),
     /// Writes an entry of a table: where, and what.
     Write(u64, u64),
     /// Writes other code to a frame.
@@ -105,6 +111,9 @@ pub(crate) struct Went {
 /// EL1's page, its table, and that one's.
 pub(crate) const KERNEL_FRAME: u64 = 0x7000_0000;
 pub(crate) const KERNEL_TABLE: u64 = 0x7100_0000;
+
+/// For so many units of EL1's there is room.
+pub(crate) const KERNEL_UNITS: usize = 64;
 
 const SVC: u32 = 0xd400_0001;
 /// `dsb ish`: any word that the runtime asks the host about.
@@ -241,12 +250,15 @@ struct Own<'a> {
     list: VecDeque<Do>,
     /// Where an ERET goes.
     to: u64,
-    /// EL0's return stack from its end down: ARM addresses, each with the host's.
-    returns: Vec<(u64, u64)>,
+    /// The return stacks of EL0 and EL1 from their ends down: ARM addresses, each with the host's.
+    returns: [Vec<(u64, u64)>; 2],
     /// The last drop that it has come out for by itself.
     told: Moment,
     /// [`Do::Unkept`] was the last thing.
     unkept: bool,
+    /// Units may do [`Do::Switch`], and one has: to this program.
+    may_switch: bool,
+    switched: Option<Program>,
     /// Where interrupts stopped it, by the ARM address, with the context there: the monitor remembers some of these.
     stops: BTreeMap<u64, (Ctx, cache::Middle)>,
     /// Where EL0 is to be, once it has been sent anywhere.
@@ -475,8 +487,23 @@ impl<'a> Own<'a> {
             .all(|(_, other)| other.idle.load(SeqCst))
     }
 
+    /// The tables are others: what [`Host::enter`] does first when it is back, and `way` before it goes anywhere.
+    fn catch_up(&mut self, vcpu: &mut Vcpu) {
+        if let Some(to) = self.switched.take() {
+            self.follow(vcpu, to);
+        }
+    }
+
+    fn follow(&mut self, vcpu: &mut Vcpu, to: Program) {
+        let before = core::mem::replace(&mut self.regime, regime(to));
+        let ready = &mut vcpu.private.ready[0];
+        self.codes
+            .follow(self.shared, (&before, &self.regime), ready);
+    }
+
     /// Goes to the other level by itself, as `way` does, if its lookup table is current.
     fn goes_by_itself(&mut self, vcpu: &mut Vcpu, frame: &mut Frame, to: Ctx) -> bool {
+        self.catch_up(vcpu);
         let to = to.with(vcpu.cpu.float_ctx());
         let from = usize::from(vcpu.private.ctx.has(Ctx::EL1));
         let ready = vcpu.private.ready[usize::from(to.has(Ctx::EL1))];
@@ -518,19 +545,20 @@ impl<'a> Own<'a> {
     }
 
     /// A call puts the way back to the unit at `frame.rip` on the return stack.
-    fn push(&mut self, frame: &mut Frame, pc: u64) {
+    fn push(&mut self, frame: &mut Frame, el1: bool, pc: u64) {
         let returns = &mut frame.gpr[usize::from(RETURNS)];
-        self.returns.truncate(((EMPTY - *returns) / PAIR) as usize);
-        self.returns.push((pc, frame.rip));
+        let pairs = &mut self.returns[usize::from(el1)];
+        pairs.truncate(((EMPTY - *returns) / PAIR) as usize);
+        pairs.push((pc, frame.rip));
         *returns -= PAIR;
     }
 
     /// A return to `to` goes where the last pair says, if that is of this address. It passes no gate.
-    fn pop(&self, frame: &mut Frame, to: u64) -> bool {
+    fn pop(&self, frame: &mut Frame, el1: bool, to: u64) -> bool {
         let returns = &mut frame.gpr[usize::from(RETURNS)];
         let last = ((EMPTY - *returns) / PAIR).checked_sub(1);
         let Some(&(_, host)) = last
-            .and_then(|last| self.returns.get(last as usize))
+            .and_then(|last| self.returns[usize::from(el1)].get(last as usize))
             .filter(|pair| pair.0 == to)
         else {
             return false;
@@ -662,13 +690,21 @@ impl<'a> Own<'a> {
                 Some(Do::Bl(to)) if !el1 => {
                     // Nobody comes back to the middle of a region.
                     if region.is_none() {
-                        self.push(frame, pc);
+                        self.push(frame, el1, pc);
                     }
                     to
                 }
-                Some(Do::Ret(to)) if !el1 => {
-                    if self.pop(frame, to) {
-                        self.is_at = Some(to);
+                Some(Do::KernelBl(to)) if el1 => {
+                    self.push(frame, el1, pc);
+                    to
+                }
+                Some(Do::Ret(to) | Do::KernelRet(to))
+                    if el1 == matches!(next, Some(Do::KernelRet(_))) =>
+                {
+                    if self.pop(frame, el1, to) {
+                        if !el1 {
+                            self.is_at = Some(to);
+                        }
                         self.list.pop_front();
                         continue;
                     }
@@ -735,7 +771,14 @@ impl<'a> Own<'a> {
                 }
                 Some(Do::Bl(to) | Do::Ret(to) | Do::Call(to)) => to,
                 Some(Do::Back(to)) => to + 4,
-                Some(Do::Program(_)) => return asks(frame, Stub::SysWrite),
+                Some(Do::KernelBl(_) | Do::KernelRet(_)) => unreachable!("both are done above"),
+                Some(Do::Switch(to)) if self.may_switch => {
+                    self.list.pop_front();
+                    self.guest.cpus().program(self.number, to);
+                    self.switched = Some(to);
+                    continue;
+                }
+                Some(Do::Program(_) | Do::Switch(_)) => return asks(frame, Stub::SysWrite),
                 Some(Do::Tlbi(..)) => return asks(frame, Stub::Tlbi),
                 Some(Do::Dsb) => return asks(frame, Stub::DsbIsh),
                 Some(Do::Sleep(_) | Do::Region(_) | Do::Wide(_) | Do::Stops) => {
@@ -745,7 +788,7 @@ impl<'a> Own<'a> {
             if !matches!(next, Some(Do::Loop(_))) {
                 self.list.pop_front();
             }
-            let calls = matches!(next, Some(Do::Call(_)));
+            let calls = matches!(next, Some(Do::Call(_) | Do::KernelBl(_) | Do::KernelRet(_)));
             if !el1 || !calls {
                 self.is_at = Some(to);
             }
@@ -861,6 +904,7 @@ impl<'a> Own<'a> {
 
 impl Host for Own<'_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        self.may_switch = !self.codes.has_spaces_own();
         self.go_in();
         if self.others() != self.since {
             self.guest.has(Event::Overtaken);
@@ -870,6 +914,7 @@ impl Host for Own<'_> {
         // The host may put it off its CPU anywhere in the monitor.
         self.guest.each[self.number].held.store(true, SeqCst);
         self.shared.cache.come_out(self.number);
+        self.catch_up(vcpu);
         left
     }
 
@@ -945,15 +990,12 @@ impl Host for Own<'_> {
     }
 
     fn sys_write(&mut self, vcpu: &mut Vcpu, _: SysReg, _: u64) -> Option<Next> {
-        let Some(Do::Program(to)) = self.list.pop_front() else {
+        let Some(Do::Program(to) | Do::Switch(to)) = self.list.pop_front() else {
             return None;
         };
         step();
         self.guest.cpus().program(self.number, to);
-        let before = core::mem::replace(&mut self.regime, regime(to));
-        let ready = &mut vcpu.private.ready[0];
-        self.codes
-            .follow(self.shared, (&before, &self.regime), ready);
+        self.follow(vcpu, to);
         // As the monitor does after such a write.
         Some(Next::Goto(vcpu.cpu.pc.wrapping_add(4)))
     }
@@ -1257,7 +1299,7 @@ fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared
     };
     let link = user.code.start();
     let kernel = Level {
-        code: area(kernel, 64 * UNIT),
+        code: area(kernel, KERNEL_UNITS * UNIT),
         tables: area(kernel_lookup, table),
     };
     let sets = marks.iter().map(|marks| marks.0).collect();
@@ -1305,7 +1347,7 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went 
                 codes: Codes::new(number),
                 list: cpu.1.iter().copied().collect(),
                 to: 0,
-                returns: Vec::new(),
+                returns: [const { Vec::new() }; 2],
                 told: Moment::default(),
                 unkept: false,
                 stops: BTreeMap::new(),
@@ -1313,6 +1355,8 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went 
                 stubs: link,
                 own: 0,
                 since: 0,
+                may_switch: false,
+                switched: None,
             };
             vcpu.private.ctx = Ctx::EL1;
             vcpu.cpu.pc = KERNEL;

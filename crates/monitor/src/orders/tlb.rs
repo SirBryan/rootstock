@@ -97,7 +97,7 @@ impl Mapping {
 }
 
 /// What a `TLBI` is for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Drop {
     All,
     Asid(u16),
