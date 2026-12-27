@@ -12,6 +12,7 @@ mod click;
 pub(crate) mod common;
 mod exits;
 mod far;
+mod fill;
 mod kernel_calls;
 mod kicks;
 mod lookup;
@@ -43,6 +44,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "switch" => switch::run(),
         "page" => page::run(),
         "range" => range::run(),
+        "fill" => fill::run(),
         _ => say!("{name} is listed and not there"),
     }
 }
@@ -54,6 +56,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "kicks" => kicks::other(),
         "own-page" => own_page::other(),
         "page" => page::other(),
+        "fill" => fill::other(number),
         _ => {
             say!("{name} has nothing to do for vCPU {number}");
             crate::psci::off()
@@ -108,7 +111,12 @@ impl Samples {
     }
 
     /// The part ends here.
-    pub(crate) fn tell(mut self) {
+    pub(crate) fn tell(self) {
+        self.tell_middle();
+    }
+
+    /// The same. Gives the middle one, in picoseconds.
+    pub(crate) fn tell_middle(mut self) -> u64 {
         // Before what follows is translated.
         say!("end {}", self.times);
         let name = self.name;
@@ -128,5 +136,6 @@ impl Samples {
                 all.len()
             );
         }
+        all.get(all.len() / 2).copied().unwrap_or(0)
     }
 }

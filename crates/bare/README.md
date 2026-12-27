@@ -80,6 +80,7 @@ counters.
 | `switch` | A vCPU goes round 16 programs that share six libraries, each in a run of code of its own |
 | `range` | A `TLBI` of a range for every ASID on the own vCPU alone, and then 400 runs of 10 pages that have not changed |
 | `page` | A `TLBI` for one page of a run, which has not changed, and then the whole run on three other vCPUs |
+| `fill` | Up to 150 programs take turns, each with 243 pages at like addresses, which it had before: what one costs that a machine with tables of its own has to find again, because other programs came between, or `TLBI`s, or because the program was on another vCPU |
 
 A new case is a file in `src/cases/`, two lines in `src/cases.rs`, a line in `CASES` and one here. It does what it
 measures some times before, as it is translated then, writes `begin NAME` where a measured part begins, and `end` and

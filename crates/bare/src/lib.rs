@@ -115,6 +115,7 @@ pub const CASES: &[Case] = cases! {
     "switch" 1
     "range" 1
     "page" 4
+    "fill" 4
 };
 
 /// The first line in which two answers differ.
