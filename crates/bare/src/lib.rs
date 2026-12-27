@@ -96,6 +96,9 @@ pub struct Case {
     pub x86: &'static [u64],
 }
 
+/// The case that needs a machine with a disk: `cargo xtask disk`.
+pub const DISK: &str = "disk";
+
 macro_rules! cases {
     ($($name:literal $cpus:literal $(x86 $x86:literal)?)*) => {
         &[$(Case { name: $name, cpus: $cpus, x86: &[$($x86)?] }),*]
@@ -111,6 +114,7 @@ pub const CASES: &[Case] = cases! {
     "branches" 1
     "calls" 1
     "device" 1
+    "disk" 1
     "exits" 1
     "timer" 1 x86 11
     "wake" 2 x86 12

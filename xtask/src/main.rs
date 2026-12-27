@@ -4,6 +4,7 @@ mod arm64;
 mod budget;
 mod case;
 mod check;
+mod disk;
 mod frames;
 mod manifests;
 mod programs;
@@ -25,6 +26,8 @@ commands:
            --before MONITOR to take turns with another monitor's file, --x86 for an x86-64 kernel beside it,
            --counts for what the time went to
   check    format, lints, docs and every test, side by side: what a commit must pass
+  disk     what one read of a virtual machine's disk takes, beside an x86-64 machine: ROOTSTOCK_QEMU names a QEMU with the
+           accelerator, ROOTSTOCK_QEMU_PC one for x86-64; [WAY...] says how QEMU reads: crates/disk/README.md
   frames   what the functions of the monitor take of a stack, as users get it, and whether one takes too much
   programs real programs through run-user: `make DIR` on an ARM host, then `run DIR` or `speed DIR`
   referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say
@@ -48,6 +51,7 @@ fn main() -> ExitCode {
         ["budget", args @ ..] => budget::run(args),
         ["case", args @ ..] => case::run(root, args),
         ["check"] => check::run(root),
+        ["disk", ways @ ..] => disk::run(root, ways),
         ["frames"] => frames::run(root),
         ["programs", args @ ..] => programs::run(root, args),
         ["referee", args @ ..] => referee::run(root, args),

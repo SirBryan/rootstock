@@ -51,6 +51,8 @@ CPU doesn't act on its guess there, and in a process both cost the same.
 `cargo run --release -p run-vm --example exits` says what an access to a device costs in ring 0 of such a machine: the
 part of `cargo xtask case device` that isn't the monitor's.
 
+`examples/disk.rs` starts QEMU with a disk and the reads of [`disk`](../disk): `cargo xtask disk`.
+
 The same tests in QEMU, on its `virt` board, with a `qemu-system-aarch64` that has the Rootstock accelerator:
 
 ```sh

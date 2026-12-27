@@ -180,6 +180,20 @@ const STEPS: &[Step] = &[
         target_dir: "target/check-linux",
         env: &[],
     },
+    // The disk's program for a PC without a system.
+    Step {
+        name: "disk",
+        args: &[
+            "clippy",
+            "--locked",
+            "--target=x86_64-unknown-none",
+            "--package=disk",
+        ],
+        packages: Packages::Named,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-bare",
+        env: &[],
+    },
     // The ARM programs, for the bare ARM CPU.
     Step {
         name: "guests",

@@ -24,6 +24,7 @@ version = "0.1.0"
 name = "bare"
 version = "0.1.0"
 dependencies = [
+ "disk",
  "litmus",
 ]
 
@@ -78,6 +79,10 @@ dependencies = [
  "block-buffer",
  "crypto-common",
 ]
+
+[[package]]
+name = "disk"
+version = "0.1.0"
 
 [[package]]
 name = "el1"

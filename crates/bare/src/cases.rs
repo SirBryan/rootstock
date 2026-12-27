@@ -12,6 +12,7 @@ mod calls;
 mod click;
 pub(crate) mod common;
 mod device;
+mod disk;
 mod events;
 mod exits;
 mod far;
@@ -41,6 +42,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "branches" => branches::run(),
         "calls" => calls::run(),
         "device" => device::run(),
+        "disk" => disk::run(),
         "exits" => exits::run(),
         "events" => events::run(),
         "timer" => timer::run(),

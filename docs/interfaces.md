@@ -35,6 +35,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `a64-tests` | Instruction cases, the recorder that runs them on a real ARM chip, the comparer | no |
 | `litmus` | Litmus tests of the order of memory as data: what each vCPU runs, and which outcomes ARM forbids | yes |
 | `bare` | Small ARM programs without an operating system, for `run-vm` and QEMU, and what a real ARM chip made of them | the library, yes |
+| `disk` | One read of a virtual machine's disk, taken apart by time: a driver for `bare`, and a program for x86-64 beside it | the library, yes |
 | `run-hv` | Runs `bare` on an ARM Mac's own CPU, under Apple's hypervisor | no |
 
 `mmu`, `gic`, `cache` and `a64` have no unsafe entry to hardware, so their tests run in an ordinary process on any host.
