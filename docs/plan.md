@@ -190,27 +190,28 @@ Behind them are single instructions: shifted operands and bit fields in `gzip` a
 Nothing is to be had there: each two of the 64 rounds wait 4 cycles for the two before, as in a native build. A block takes 24.7 ns on a Core Ultra 9, which is little more than that, and without the shuffle that brings half
 of the state into ARM's order it takes 23.8.
 
-**macOS's own programs** are another mixture. The same count for what macOS 27.3 runs at EL0 from its start to the login and 60 s on, beside two programs of the table, all with the translator of 0b49bf3a (2026-12-26):
+**macOS's own programs** are another mixture. The same count for what macOS 27.3 runs at EL0 from its start to the login and 60 s on, beside two programs of the table, macOS's with the translator of ec584973 and the others with that of 0b49bf3a (2026-12-26):
 
 | | macOS | python | tcc |
 |---|--:|--:|--:|
-| The ARM instructions themselves | 55 % | 55 % | 59 % |
-| Registers loaded from the vCPU | 8.5 % | 7.0 % | 6.1 % |
-| Registers stored to it | 12 % | 9.5 % | 8.9 % |
-| Of these two, at the borders of units and loops | 7.2 % | 6.6 % | 5.8 % |
-| Moves, as x86 overwrites an operand | 1.7 % | 1.7 % | 1.9 % |
-| Flags | 4.7 % | 6.7 % | 8.7 % |
+| The ARM instructions themselves | 56 % | 55 % | 59 % |
+| Registers loaded from the vCPU | 8.2 % | 7.0 % | 6.1 % |
+| Registers stored to it | 9.5 % | 9.5 % | 8.9 % |
+| Of these two, at the borders of units and loops | 4.7 % | 6.6 % | 5.8 % |
+| Moves, as x86 overwrites an operand | 1.8 % | 1.7 % | 1.9 % |
+| Flags | 4.2 % | 6.7 % | 8.7 % |
 | Addresses that need an instruction | 1.9 % | 1.7 % | 1.9 % |
-| Constants | 1.3 % | 0.4 % | 0.1 % |
-| Calls and returns | 3.0 % | 6.2 % | 4.6 % |
-| Other branches to a register | 4.7 % | 6.2 % | 1.4 % |
-| Jumps between units and in them | 1.0 % | 2.1 % | 2.6 % |
-| The rest | 5.7 % | 3.7 % | 4.5 % |
-| x86 for each ARM instruction | 1.90 | 1.94 | 1.88 |
+| Constants | 1.2 % | 0.4 % | 0.1 % |
+| Calls and returns | 5.4 % | 6.2 % | 4.6 % |
+| Other branches to a register | 5.7 % | 6.2 % | 1.4 % |
+| Jumps between units and in them | 1.1 % | 2.1 % | 2.6 % |
+| The rest | 5.4 % | 3.7 % | 4.5 % |
+| x86 for each ARM instruction | 1.88 | 1.94 | 1.88 |
 
 macOS's column is an estimate. 59,784 samples of the program counter on Zen 4 say how long each stretch of code between two branches took, its pages were translated again, and the time of a stretch is spread evenly over
-its instructions: so one that waits for memory weighs more than it was run. The two others are exact. What stands out: registers in memory weigh most there, flags and calls little, and ADRP is 8 % of all
-ARM instructions, nearly all of them in the stubs through which one library calls another.
+its instructions: so one that waits for memory weighs more than it was run. The two others are exact. Each branch behind an ADRP and a load is counted
+as one whose pointer still leads where it did. What stands out: registers in memory weigh most there, flags little, and ADRP is 8 % of all ARM instructions, nearly all of them in the stubs through which one library calls
+another.
 
 **Little of it is in loops.** Of the time in macOS's translated code from its start to the login, 10 % in programs and 17 % in the kernel, 7 of it waiting, is in innermost loops of 40 instructions or fewer. The rest is long straight code
 with calls that comes round a few times, so what a unit does where it is entered and left weighs more than what a loop body has. By kind of loop, in per cent of all that time (the same samples, 2026-12-26):
@@ -296,6 +297,29 @@ User cycles against the same code without it (2026-12-26, `dist`, second and lat
 The first run is made of more and smaller units, with registers stored and loaded where they meet, and python's file had 39 MiB instead of 28. On a machine with other work python seemed to gain 6 %, so only a quiet core counts.
 For python the second line is not from denser code: in profiles, translated code took as long in all three. The runtime took less, as it read, checked and placed 18 MiB of units and not 28: about 12 % of the run instead of 16. So the
 thing to make cheaper is a unit that comes from the file.
+
+### Where macOS's programs wait, for M7
+
+What the CPU's slots go to in translated code of EL0, six for each cycle: macOS 26 on 4 vCPUs from its first instruction over the login and some tools, middle of four starts, and two programs under
+`run-user` beside their x86-64 builds. Counted by a Ryzen 7 8745H (Zen 4) with nothing else to do, 2026-12-26, translator of 6407b12a with X8 and X9 in registers for macOS.
+
+| | macOS | tcc | tcc, x86-64 build | python | python, x86-64 build |
+|---|--:|--:|--:|--:|--:|
+| Instructions for each cycle | 2.05 | 2.81 | 2.40 | 3.28 | 3.25 |
+| Slots with work that counts | 33 % | 46 % | 39 % | 53 % | 54 % |
+| The front end has nothing | 31 % | 19 % | 21 % | 11 % | 14 % |
+| The front end has too little | 9 % | 15 % | 18 % | 8 % | 13 % |
+| The back end is full, mostly for loads | 22 % | 15 % | 13 % | 22 % | 12 % |
+| Lines of code from L2, in 1,000 instructions | 16 | 20 | 7.1 | 8.4 | 3.4 |
+| Lines of code from beyond L2 | 6.7 | 0.39 | 0.05 | 0.37 | 0.20 |
+| Page walks for code, for data | 0.06, 0.15 | 0.01, 0.04 | 0, 0.06 | 0.02, 0.03 | 0, 0.04 |
+| Branches guessed wrong, those through a register | 2.1, 0.23 | 1.8, 0.19 | 3.1, 0.57 | 0.9, 0.04 | 1.1, 0.07 |
+
+**macOS's code is too large for the caches, and that is most of what sets it apart.** Half of the lines from beyond L2 are the same 1,430, and three quarters 5,360: code that is used all the time and falls out each time
+others have run. They cost some 15 % of the cycles, by a fit over half seconds, which can't tell what the lines from L2 cost. For the same 59,784 samples as above our code takes 1.4 to 1.7 times
+as many lines as ARM's, 26,700 against 18,000 in all and 200 against 140 in a quarter of a second, so at most 40 % of these misses are ours and the rest are macOS's own.
+An ARM instruction takes 8.7 bytes, by how often each runs. To pack what runs without gaps, if one knew it, would save 40 % of the lines of a whole start, 17 % of the hottest half and none within a second. Smaller code
+helps everywhere, so it comes first. Units at multiples of 16 and not 64 change the lines by 3 % at most.
 
 ### What programs pay in the kernel, for M7
 
@@ -499,4 +523,6 @@ FPCR's bits that trap exceptions read as zero, as the architecture allows, thoug
   NaN compares equal to everything. To be done: find out how arithmetic sets it, then keep it and set it.
 - **Pairs of NEON operations are not joined into operations of 256 bits.** A loop that does nothing but vector arithmetic stays near half of a native build that uses 256 bits: 49 % for the bench's `simd`, 27 % for its `matrix`, on Zen 4. Joining needs ARM registers that live in upper halves, and frames and maps that know of them. The estimate, not measured, is 85 % and 60 %. The real programs measured spend at most 0.1 % of their time in vector arithmetic, and copies already go by 32 bytes. What would change it: a profile of macOS with much time in such loops.
 - **Whether any or all lanes of a comparison hold** (UMAXV and the like, FMOV, and a branch) stays as it is. VPMOVMSKB tells it, but as the registers have to have the result too, that takes no fewer instructions: 0.50 ns became 0.73 on Zen 4 for lanes of 16 bits, 0.62 became 0.66 for 32, and on Raptor Lake 0.74 became 0.92 and 0.85 became 0.86. Only where the next comparison waits for the result is it 10 to 15 % quicker.
-- **No 2 MiB pages, neither in the shadow tables nor for translated code, to make programs faster.** Page walks take 0.2 to 3.7 % of a program's cycles on the monitor (awk 0.2, python 0.8, sort 3.7, SQLite 0.5, a C compiler 0.9), against 0.2 to 4.6 % for the same programs natively (0.2, 1.1, 4.6, 0.5, 0.7) and 0.3 to 5.6 % in an x86-64 guest. Those for code alone are at most 0.2 %. Counted by a 13th-generation Core on 2026-12-26 with `cargo xtask speed --whole --memory`: loads, stores and code together, of the program's own code. What would change it: the same count above 5 % for a program under macOS, whose working sets are larger.
+- **No 2 MiB pages in the shadow tables to make programs faster.** Page walks take 0.2 to 3.7 % of a program's cycles on the monitor (awk 0.2, python 0.8, sort 3.7, SQLite 0.5, a C compiler 0.9), against 0.2 to 4.6 % for the same programs natively (0.2, 1.1, 4.6, 0.5, 0.7) and 0.3 to 5.6 % in an x86-64 guest. Counted by a 13th-generation Core on 2026-12-26 with `cargo xtask speed --whole --memory`: loads, stores and code together, of the program's own code. macOS's programs, on a Zen 4, have 0.15 walks for data in 1,000 instructions, which take 490 cycles: 5 % would be 160 cycles for each walk. What would change it: that share for a program under macOS.
+- **The guest's RAM isn't put into 2 MiB pages before the start** (QEMU's `prealloc=on`, 4 threads). On a Zen 4 whose memory was in pieces that took 8 to 16 s, and with a limit of one second for each thread still 4.6 to 9.9 s. In eight pairs of starts of macOS 26 with 4 GiB on that machine, busy, SSH answered 4 s later in the middle, and between 24 s sooner and 29 s later (2026-12-26). What would change it: a program under macOS with a good part of its time in page walks for data.
+- **Translated code has 2 MiB pages where the host has them**, and nothing more is done for it. The monitor maps it so, and QEMU asks the host for them ([how a host gives them](../crates/monitor/README.md#large-pages-of-the-host)). On a machine with nothing else to do all of it was in such pages, with 0.06 walks for code in 1,000 instructions. On one with 13 to 30 runnable threads a third of it was, with 1.2 walks, which cost less than 2 % of the cycles of macOS's programs (a fit over half seconds, Zen 4, 2026-12-26).

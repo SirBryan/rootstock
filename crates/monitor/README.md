@@ -36,6 +36,22 @@ the time awake, and says what of it is counting. Two turns of the same differ by
 share, and by up to 5 on 4 vCPUs, on a machine with other work: a smaller difference between two monitors takes
 several turns of both, side by side.
 
+## Large pages of the host
+
+Translated code and the page tables lie in the monitor's own memory, which QEMU takes from the host. The monitor maps it by 2 MiB, and that helps only where the host has given 2 MiB in one piece too. Then the CPU hardly ever
+walks page tables for code. If not, macOS's programs take up to 2 % more cycles; nothing else changes.
+
+The host gives them if `/sys/kernel/mm/transparent_hugepage/enabled` says `always` or `madvise`, and if it has free memory in pieces of that size. A host that has been
+busy for days has few: `/proc/buddyinfo` counts the free pieces of each size, from 4 KiB on, doubling, so the tenth column is those of 2 MiB. More of them are there after a restart, or after `echo 1 > /proc/sys/vm/compact_memory` as root.
+
+Whether a running VM got them:
+
+```sh
+awk '/^Size:/ { size = $2 } size == 4161536 && /^(Rss|AnonHugePages):/' /proc/PID/smaps    # PID: QEMU's
+```
+
+The mapping of that size is the monitor's memory. `Rss` is how much of it is used, and `AnonHugePages` how much of that is in large pages: about the same if all is well.
+
 ## Where things are
 
 The [crate's documentation](src/main.rs) lists the modules. Start with `start.rs` (from the first instruction to every
