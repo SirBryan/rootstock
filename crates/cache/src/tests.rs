@@ -798,6 +798,86 @@ fn a_tlbi_for_an_asid_is_for_all_its_spaces_and_for_what_is_global() {
 }
 
 #[test]
+fn a_tlbi_is_for_the_same_programs_where_many_others_have_code_at_these_addresses() {
+    let own = |asid| SpaceId::own(asid, 0);
+    let spaces = [own(5), SpaceId::own(5, 1), own(4), own(6)];
+    let crowd = 1_u64 << 25;
+    // Global for all; one that is global for the last program alone; one that is each program's; and the kernel's.
+    let global = key(2, FAR);
+    let (mixed, single) = (key(3, 3 << 25), key(1, A));
+    let kernels = Key {
+        ctx: Ctx::EL1,
+        ..key(4, B)
+    };
+    let four = [single, mixed, global, kernels];
+    let (none, all_four) = ([false; 4], [true; 4]);
+    type Left = [[bool; 4]; 4];
+    let named = SpaceId::all_of;
+    let cases: [(Option<u16>, RangeInclusive<u64>, Left); 6] = [
+        (
+            Some(5),
+            0..=A,
+            [[false, false, true, true], all_four, all_four, all_four],
+        ),
+        (
+            Some(5),
+            0..=B + crowd * 2,
+            [[false, false, true, true], all_four, all_four, none],
+        ),
+        (
+            Some(77),
+            crowd..=mixed.va_page,
+            [all_four, none, all_four, all_four],
+        ),
+        (Some(77), crowd..=FAR, [all_four, none, none, all_four]),
+        (None, 0..=crowd * 2, [none, all_four, all_four, none]),
+        (None, EVERYWHERE, [none; 4]),
+    ];
+    for (case, (asid, va, left)) in cases.into_iter().enumerate() {
+        let (b, marks) = marking_in(bench_of(1 << 16));
+        for n in 0..80 {
+            b.cache.go_to(0, own(9));
+            let others = key(100 + n, crowd + n * PAGE);
+            b.place(others, &piece(0, 0)).unwrap();
+        }
+        for key in four {
+            b.place(key, &piece(0, 0)).unwrap();
+        }
+        for space in spaces {
+            b.cache.go_to(0, space);
+            for key in four {
+                let look = |pages: &mut [Asked]| {
+                    for page in pages {
+                        let is_global = page.key == global
+                            || page.key == kernels
+                            || page.key == mixed && space == own(6);
+                        page.found = Some(Mapping {
+                            global: is_global,
+                            ..Mapping::PAGE
+                        });
+                    }
+                };
+                assert!(b.cache.find(0, &key, 0, b.cache.now(), look).is_some());
+            }
+        }
+        let runs = four.map(|key| b.cache.inner.lock().number(&key).unwrap() as usize);
+        assert_eq!(BTreeSet::from(runs).len(), 4, "a run for each");
+        (0..3).for_each(|cpu| b.cache.quiet(cpu));
+        // The vCPU is in the last program.
+        let waits = left.iter().any(|left| !left[3]);
+        let moment = b.cache.unmark(asid.map(named).as_ref(), va);
+        assert_eq!(b.cache.passed(moment), !waits, "case {case}");
+        for (key, (run, left)) in four.iter().zip(runs.into_iter().zip(left)) {
+            let has = spaces.map(|space| {
+                b.cache.go_to(0, space);
+                marks[0][run].load(Ordering::SeqCst) != 0
+            });
+            assert_eq!(has, left, "case {case}: {key:?}");
+        }
+    }
+}
+
+#[test]
 fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
     let (b, marks) = marking();
     let own = |asid| SpaceId::own(asid, 0);
@@ -844,7 +924,9 @@ fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
     b.cache.forget(Some(0), SpaceId(0)..=SpaceId::GLOBAL, B..=B);
     assert_eq!(walks(0, 1, 1, &[other]), [other, other]);
     assert_eq!(walks(0, 1, 1, &[other]), []);
-    assert_eq!(walks(0, 2, 1, &[]), [other]);
+    // That it is global here is new, and noted before it counts.
+    assert_eq!(walks(0, 2, 1, &[]), [other; 3]);
+    assert_eq!(walks(1, 2, 1, &[]), [other]);
     assert_eq!(walks(1, 2, 0, &[]), []);
     let has = |cpu: usize| {
         marks[cpu]
@@ -852,7 +934,7 @@ fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
             .filter(|mark| mark.load(Ordering::SeqCst) != 0)
     };
     // vCPU 0 has not been back in the first page's run.
-    assert_eq!([has(0).count(), has(1).count()], [1, 1]);
+    assert_eq!([has(0).count(), has(1).count()], [1, 2]);
 }
 
 #[test]

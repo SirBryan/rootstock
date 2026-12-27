@@ -444,6 +444,7 @@ impl Cache {
     /// memory, a few at each taking of the lock.
     pub fn drop_changed(&self, read: impl FnMut(&Key, u32, &mut [u32]) -> bool) -> Moment;
     /// Addresses mean something else now, for all vCPUs, in every space or in these and wherever the mapping is global: a TLBI by address. Who wants to go there walks first. Nothing is dropped.
+    /// With more than 64 pages of code there, whosever they are, all runs of these spaces with an address in the same tables of the last level are forgotten.
     pub fn unmark(&self, spaces: Option<&RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;
     /// All that was found in these spaces at these addresses is forgotten, by every vCPU or by one: a TLBI of an ASID or of everything, one of a vCPU for itself alone, or other tables for the space.
     pub fn forget(&self, cpu: Option<usize>, spaces: RangeInclusive<SpaceId>, va: RangeInclusive<u64>) -> Moment;

@@ -54,6 +54,10 @@ const LOOKED_AT: usize = 8;
 /// No mapping has more address bits.
 const WIDEST: u8 = 48;
 
+/// Up to so many pages of code a `TLBI` for a range looks at. If there are more at these addresses, whosever they are, it goes by
+/// the runs that its programs have found.
+const FEW_PAGES: usize = 64;
+
 /// How often a vCPU walks to a run's pages without a lock, before it keeps others from changing it meanwhile.
 const TRIES: usize = 3;
 
@@ -88,6 +92,9 @@ pub(crate) struct Names {
     pub(crate) runs: Arc<Runs>,
     numbers: Numbers,
     at: BTreeMap<Whose, Vec<u32>>,
+    /// Those that a `TLBI` may be for whatever ASID it names, by their addresses: EL1's, those that EL0 has found by global mappings,
+    /// and a program's own with such a page among them.
+    for_all: BTreeSet<(u64, u32)>,
     bytes: usize,
     /// How often a `TLBI` for a page took marks.
     pub(crate) unmarked: u64,
@@ -154,7 +161,8 @@ pub(crate) enum Asking {
     Own,
     /// Its tables don't lead to these others of the run.
     Apart(Vec<Key>),
-    /// They lead to some by a larger mapping than all before, which is to be [noted](Inner::ask) first.
+    /// They lead to some by a larger mapping than all before, or by the first that is global, which is to be [noted](Inner::ask)
+    /// first.
     Wider(Vec<(Key, Mapping)>),
     /// The page is not of this run any more.
     Gone,
@@ -482,12 +490,10 @@ impl Runs {
                 };
                 // Before anybody gets the mark for it: a `TLBI` that names another address or ASID may be for it too.
                 if by != Mapping::PAGE
-                    && let Some(its) = run.pages.get_mut(&key)
+                    && let Some(its) = run.pages.get(&key)
+                    && (by.bits > its.bits || by.global && !its.global)
                 {
-                    its.global |= by.global;
-                    if by.bits > its.bits {
-                        wider.push((key, by));
-                    }
+                    wider.push((key, by));
                 }
             }
             if let (Some(key), Some(first)) = (key, wrong.first())
@@ -604,6 +610,7 @@ impl Names {
             runs: Arc::new(Runs::new(marks, waits)),
             numbers: Numbers::new(MARKS),
             at: BTreeMap::new(),
+            for_all: BTreeSet::new(),
             bytes: 0,
             unmarked: 0,
             split: 0,
@@ -638,6 +645,10 @@ impl Names {
             ..Run::new()
         };
         self.at.entry(whose).or_default().push(number);
+        let (ctx, part, is_common) = whose;
+        if is_common || ctx.has(Ctx::EL1) {
+            self.for_all.insert((part, number));
+        }
         Some(number)
     }
 
@@ -653,6 +664,7 @@ impl Names {
             return false;
         }
         self.runs.take(number, &mut run, |_| true);
+        self.for_all.remove(&(run.whose.1, number));
         if let Some(numbers) = self.at.get_mut(&run.whose) {
             numbers.retain(|&other| other != number);
             if numbers.is_empty() {
@@ -822,6 +834,11 @@ impl Cache {
                 to.pages.put(*key, by);
             }
         }
+        if to.pages.0.iter().any(|(_, by)| by.global)
+            && let Some(names) = &mut inner.runs
+        {
+            names.for_all.insert((whose.1, new));
+        }
         to.left = run.left;
         for &(cpu, space) in &run.held {
             let vcpu = &mut *runs.vcpu(cpu);
@@ -878,8 +895,12 @@ impl Cache {
             }
             pages.clear();
         };
+        let named = || inner.places.at(&va).chain(inner.places.within_wide(&va));
+        if named().nth(FEW_PAGES).is_some() {
+            return last.max(self.unmark_runs(inner, spaces, &va));
+        }
         let mut pages = Vec::new();
-        for key in inner.places.at(&va).chain(inner.places.within_wide(&va)) {
+        for key in named() {
             if let Some(number) = inner.number(&key) {
                 pages.push((number, key));
             }
@@ -891,6 +912,54 @@ impl Cache {
         unmark(&mut pages);
         if let Some(names) = &mut inner.runs {
             names.unmarked += unmarked;
+        }
+        last
+    }
+
+    /// The same for addresses with many pages of code, most of them other programs' than the `TLBI` is for. A kernel names all of a
+    /// program's addresses at once when that ends, and all programs are at much the same ones. So what each vCPU has found in
+    /// these spaces is forgotten, for all pages of a run if one of them may be named, and pages are only looked at where any ASID's
+    /// `TLBI` counts.
+    fn unmark_runs(
+        &self,
+        inner: &mut Inner,
+        spaces: Option<&RangeInclusive<SpaceId>>,
+        va: &RangeInclusive<u64>,
+    ) -> Moment {
+        let wide = inner.places.widened(va.clone());
+        let Some(names) = &mut inner.runs else {
+            return Moment::PAST;
+        };
+        let runs = names.runs.clone();
+        let programs = SpaceId::own(0, 0)..=SpaceId::own(u16::MAX, u8::MAX);
+        let own = runs.forget(None, spaces.unwrap_or(&programs), &wide, &self.moments);
+        let mut last = own.unwrap_or(Moment::PAST);
+        let parts = (part(*wide.start()), 0)..=(part(*wide.end()), u32::MAX);
+        for &(_, number) in names.for_all.range(parts) {
+            let Some(mut run) = runs.run(number) else {
+                continue;
+            };
+            let is_named = |(key, by): &&(Key, Mapping)| {
+                let its = around(
+                    &(key.va_page..=key.va_page),
+                    by.bits.max(PAGE.ilog2()) as u8,
+                );
+                its.start() <= va.end() && va.start() <= its.end()
+            };
+            let named = run.pages.0.iter().filter(is_named);
+            let is_global = named.clone().any(|(_, by)| by.global);
+            let pages: Vec<Key> = named.map(|&(key, _)| key).collect();
+            if pages.is_empty() {
+                continue;
+            }
+            // Those of these spaces have forgotten it already.
+            let is_for = |(_, space): Set| is_global || space.is_always();
+            if runs.take(number, &mut run, is_for) {
+                names.unmarked += 1;
+                run.left = self.moments.next();
+            }
+            run.note_all(pages.iter());
+            last = last.max(run.left);
         }
         last
     }
@@ -989,9 +1058,18 @@ impl Inner {
             };
             for (key, by) in pages {
                 self.found_by(&key, by);
-                let mut run = runs.run(number);
-                if let Some(its) = run.as_mut().and_then(|run| run.pages.get_mut(&key)) {
+                let Some(mut run) = runs.run(number) else {
+                    continue;
+                };
+                let part = run.whose.1;
+                if let Some(its) = run.pages.get_mut(&key) {
                     its.bits = its.bits.max(by.bits);
+                    its.global |= by.global;
+                    if by.global
+                        && let Some(names) = &mut self.runs
+                    {
+                        names.for_all.insert((part, number));
+                    }
                 }
             }
         }
