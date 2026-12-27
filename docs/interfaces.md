@@ -206,6 +206,7 @@ pub struct Request<'a> {
     pub entry: u32,           // index to start from
     pub ctx: Ctx,
     pub tagged: &'a [u16],    // words that have met addresses with a tag
+    pub ends: &'a Words,      // words of the page, a bit each, that the unit ends before
     pub plan: &'a Plan,
     pub limit: u32,           // ARM instructions at most
 }
@@ -236,6 +237,9 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   In a context with `tbi`, a unit takes the tag out before the accesses at these words, and before any other from the same base register. As most pointers have no tag, the others pay nothing.
   Such a unit is right for an address without a tag as well, so `tagged` is part of no key, and nobody has to know which of the two a unit is. An address of the high half stays as it is, and what is
   written back or noted as an exclusive's address has the tag.
+- **Where a vCPU comes back to the middle of a unit, it gets a small one.** An interrupt or a fault can stop it at any instruction, and the way back is a jump there that no code has. A unit of all that
+  follows would be a copy of what others have already. So if the word before goes on to this one (`Translate::goes_on`) and no code asked for it, `ends` has all words at which units of the page are entered, and the unit
+  ends before the first of these on each way. It is in the cache like any other, but not in the translation file or at hand: the next interrupt is at another place. `ends` is empty for all others, and part of no key.
 - **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
 - **Signing a pointer gives the pointer, and checking one gives it back, always.** Speed is worth more here than the protection. The guest still sees pointer authentication in its identity
   registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands: the same for the same ones, and otherwise different, as those who compare its results expect. The key is left out, as ring 3 has no address for it.
@@ -406,6 +410,7 @@ impl Cache {
     pub unsafe fn behind(&self, o: &Origin) -> Option<Origin>;
     pub fn met_tag(&self, o: &Origin) -> bool;                               // an access was done by hand for its tag; true: its unit is dropped, and others are to take the tag out
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
+    pub fn known(&self, k: &Key, to: &mut Words);                            // adds the words that the page's units can be entered at: for `translate`
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
     pub fn enter(&self, t: Table, pc: u64, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
     pub fn enter_shared(&self, t: [Table; 2], pc: u64) -> bool;              // writes what the second of `tables` has for the address into the first too
