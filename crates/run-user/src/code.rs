@@ -68,6 +68,11 @@ const WAYS: usize = 0xffff * STUB;
 /// Where [`look_up`] is, which has no stub's number either.
 const LOOK_UP: usize = 0xfff0 * STUB;
 const LOOK_UP_LEN: usize = 64;
+/// How far in the code starts, and where its jump is from there. Zen 4 guesses the jumps of an interpreter's loop worse, 12.5 of 1,000
+/// instructions for 7.6, where the last byte of this one is 4 to 7 bytes into 16. Of nine other programs none is better off there.
+const LOOK_UP_FROM: usize = 4;
+const LOOK_UP_JUMP: usize = 51;
+const _: () = assert!((LOOK_UP + LOOK_UP_FROM + LOOK_UP_JUMP + 1) & 12 != 4);
 /// The bytes for all stubs. The system gives memory only for the pages that are written.
 const STUBS: usize = (MEM as usize + (1 << 16)) * STUB;
 
@@ -142,7 +147,7 @@ impl Code {
     /// Whether translated code runs there, and is on no way out: a unit, or [`look_up`].
     pub(crate) fn is_inside(&self, at: u64) -> bool {
         (self.units.0..self.units.1).contains(&at)
-            || at.wrapping_sub(self.look_up()) < LOOK_UP_LEN as u64
+            || at.wrapping_sub(self.run + LOOK_UP as u64) < LOOK_UP_LEN as u64
     }
 
     /// The stub's address. Its code is written when it is first asked for.
@@ -177,7 +182,7 @@ impl Code {
 
     /// Where code goes on with an ARM address in `rax`: [`look_up`].
     pub(crate) fn look_up(&self) -> u64 {
-        self.run + LOOK_UP as u64
+        self.run + (LOOK_UP + LOOK_UP_FROM) as u64
     }
 
     /// 8 bytes of the stubs' memory.
@@ -212,7 +217,7 @@ impl Addresses for Code {
 fn look_up() -> [u8; LOOK_UP_LEN] {
     let field = |at: usize| ((offset_of!(Vcpu, shown) + at - BIAS) as u32).to_le_bytes();
     let mut code = [0xcc; LOOK_UP_LEN];
-    let mut len = 0;
+    let mut len = LOOK_UP_FROM;
     let mut put = |bytes: &[u8]| {
         code[len..len + bytes.len()].copy_from_slice(bytes);
         len += bytes.len();
@@ -231,9 +236,11 @@ fn look_up() -> [u8; LOOK_UP_LEN] {
     put(&[0x48, 0x39, 0xd1]); // cmp rcx, rdx
     put(&[0x75, 2]); // jne behind the jump
     put(&[0xff, 0xe2]); // jmp rdx
-    let end = LOOK_UP as i32 + 53 + 5;
+    let end = (LOOK_UP + LOOK_UP_FROM + LOOK_UP_JUMP + 2 + 5) as i32;
     put(&[0xe9]); // jmp to the first stub
     put(&(-end).to_le_bytes());
+    let jump = LOOK_UP_FROM + LOOK_UP_JUMP;
+    assert_eq!(code[jump..jump + 2], [0xff, 0xe2], "the jump is elsewhere");
     code
 }
 
