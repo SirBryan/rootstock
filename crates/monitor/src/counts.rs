@@ -682,7 +682,26 @@ mod on {
             }
         }
         regret::clear();
+        fills(&host::cache_tally());
         true
+    }
+
+    /// When the notes about units were looked at last, and how many bytes they were.
+    static FILLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// How many bytes the notes have grown by in a second since this was asked last, and in how many seconds they are to 7/8 of what
+    /// they may be, from where on pages have to go: `None` if they don't grow. Nothing if it was never asked before.
+    fn fills(cache: &cache::Tally) -> Option<(u64, Option<u64>)> {
+        let now = x86::rdtsc();
+        let [at, before] = [(&FILLED[0], now), (&FILLED[1], cache.notes)]
+            .map(|(place, now)| place.swap(now, Relaxed));
+        let took = now.saturating_sub(at) / (start::boot().tsc_hz / 1000).max(1);
+        if at == 0 || took == 0 {
+            return None;
+        }
+        let each = cache.notes.saturating_sub(before) * 1000 / took;
+        let left = (cache.most_notes / 8 * 7).saturating_sub(cache.notes);
+        Some((each, left.checked_div(each)))
     }
 
     /// Over all vCPUs, what took the most time first.
@@ -784,6 +803,20 @@ mod on {
             cache.taken_over,
             cache.slept
         );
+        for (name, bytes) in host::cache().notes_by_part() {
+            log::log!(
+                "counts: notes: {bytes:>11} bytes, {:>5} for each unit, {name}",
+                bytes / cache.units.max(1)
+            );
+        }
+        match fills(&cache) {
+            Some((each, Some(left))) => log::log!(
+                "counts: notes: {} KiB more a second, 7/8 of all in {left} s at this rate",
+                each >> 10
+            ),
+            Some((_, None)) => log::log!("counts: notes: no more than when this was asked last"),
+            None => {}
+        }
         let [locked, nothing] = cache.named;
         log::log!(
             "counts: TLBIs for few pages that took the cache's lock: {locked}, with code beside these alone {nothing}"

@@ -2988,6 +2988,44 @@ fn what_was_given_back_is_free_once_all_were_quiet() {
 }
 
 #[test]
+fn what_is_noted_is_what_there_is() {
+    let b = bench();
+    b.cache.quiet(0);
+    let is_right = || {
+        let inner = b.cache.inner.lock();
+        let pages = inner
+            .pages
+            .values()
+            .map(|page| page.starts.bytes() + PAGE_NOTES);
+        let units = (0..inner.slots.len() as u32).map(|slot| &inner.slots[slot]);
+        let units = units
+            .filter(|unit| unit.live)
+            .map(|unit| unit.notes as usize);
+        assert_eq!(inner.notes, pages.sum::<usize>() + units.sum::<usize>());
+        inner.free_notes()
+    };
+    let none = is_right();
+    // One place is left free between any two of the units that stay.
+    for word in 0..8 {
+        for frame in 0..4 {
+            b.place(key(frame, A + frame * PAGE), &piece(2 * word, 0))
+                .unwrap();
+        }
+        is_right();
+    }
+    let drop = |frame| {
+        b.cache.drop_frame(frame);
+        b.cache.compare(frame, b.cache.now(), &[0; WORDS.len()]);
+        b.cache.quiet(0);
+        b.cache.free();
+    };
+    (1..3).for_each(drop);
+    assert!(is_right() > 4 * none);
+    [0, 3].into_iter().for_each(drop);
+    assert_eq!((is_right(), b.cache.inner.lock().notes), (none, 0));
+}
+
+#[test]
 fn a_page_that_sleeps_ahead_of_need_is_waited_for_by_whatever_changes_it_later() {
     type Change = fn(&Cache) -> Moment;
     let here = key(1, A);

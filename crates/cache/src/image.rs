@@ -378,6 +378,19 @@ pub(crate) struct Notes<'a> {
     pcs: &'a [u8],
 }
 
+/// What a unit's notes are made of.
+pub(crate) const PARTS: [&str; 9] = [
+    "digests",
+    "words",
+    "which words",
+    "rows",
+    "starts of rows",
+    "maps",
+    "ARM addresses",
+    "lengths",
+    "rounding",
+];
+
 impl<'a> Notes<'a> {
     fn read(bytes: &'a [u8]) -> Result<Notes<'a>, Short> {
         let mut read = Reader(bytes);
@@ -387,6 +400,18 @@ impl<'a> Notes<'a> {
             maps: Maps::read(&mut read)?,
             pcs: read.0,
         })
+    }
+
+    /// How many bytes each part takes, by [`PARTS`]: the last is what the allocator adds.
+    pub(crate) fn parts(bytes: &[u8]) -> [usize; PARTS.len()] {
+        let notes = Notes::of(bytes);
+        let [digest, words, bits] = notes.source.parts();
+        let [rows, index] = notes.side.parts();
+        let (maps, pcs) = (notes.maps.bytes(), notes.pcs.len());
+        let known = digest + words + bits + rows + index + maps + pcs;
+        let lengths = bytes.len() - known;
+        let added = block(bytes) - bytes.len();
+        [digest, words, bits, rows, index, maps, pcs, lengths, added]
     }
 
     /// Where the code has an ARM address.
@@ -411,7 +436,12 @@ impl<'a> Notes<'a> {
 /// What an allocation takes by the monitor's allocator: up to 8192 bytes it has eight sizes between one power of two and the
 /// next, and above that powers of two.
 pub(crate) fn block<T: ?Sized>(of: &T) -> usize {
-    match size_of_val(of) {
+    rounded(size_of_val(of))
+}
+
+/// The same by its size.
+pub(crate) const fn rounded(bytes: usize) -> usize {
+    match bytes {
         0 => 0,
         bytes @ 1..=128 => bytes.next_multiple_of(16),
         bytes @ ..=8192 => bytes.next_multiple_of(1 << ((bytes - 1).ilog2() - 3)),

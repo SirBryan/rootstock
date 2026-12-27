@@ -130,6 +130,9 @@ mod tests {
             let at = At(at);
             let before = BYTES.load(Relaxed);
             let cache = Cache::new(user, kernel, 1, 1024).taking(most);
+            // Not all that it has from the beginning is noted.
+            let first = BYTES.load(Relaxed) - before - cache.tally().notes as usize;
+            assert!(first < 200 << 10, "{first} bytes before the first unit");
             let mut rooms = 0;
             for n in 0..UNITS {
                 let page = n / u64::from(units_in_page);
@@ -157,7 +160,7 @@ mod tests {
                     }
                 }
             }
-            let took = MOST.swap(before, Relaxed) - before;
+            let took = MOST.swap(before, Relaxed) - before - first;
             println!("{units_in_page} units in a page: {took} of {most} bytes, {rooms} times room");
             assert!(rooms > 1, "{units_in_page}: the bound was not reached");
             assert!(took <= most, "{units_in_page}: {took} bytes of {most}");

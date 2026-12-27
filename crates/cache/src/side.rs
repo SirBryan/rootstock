@@ -288,6 +288,11 @@ impl<'a> Side<'a> {
         })
     }
 
+    /// The bytes of the rows, and of where some of them start.
+    pub(crate) fn parts(self) -> [usize; 2] {
+        [self.bytes.len(), self.index.len()]
+    }
+
     /// The row that holds the host offset `host`: what [`unit::locate`] finds in the rows. Every fault asks, so it goes over
     /// the rows before it without unpacking them.
     pub(crate) fn locate(self, host: u32) -> Option<Row> {

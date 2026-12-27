@@ -13,6 +13,7 @@ use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::image::rounded;
 use crate::orders::step;
 
 /// Where a live unit can be entered.
@@ -254,7 +255,7 @@ impl Starts {
         // SAFETY: the head is there as long as the list, and this is written only in `new`.
         match unsafe { (*self.0.as_ptr()).most } {
             0 => 0,
-            most => Starts::layout(most).size(),
+            most => rounded(Starts::layout(most).size()),
         }
     }
 }

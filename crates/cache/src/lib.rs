@@ -422,6 +422,8 @@ struct Inner {
     /// these are of units in `retired`.
     notes: usize,
     unfreed_notes: usize,
+    /// Of the units', what each part takes, if that is counted: [`image::PARTS`].
+    parts: [usize; image::PARTS.len()],
     /// What [`Inner::noted`] is to stay below.
     most_notes: usize,
     recent: Recent,
@@ -744,11 +746,7 @@ enum Old {
     Page(Number),
 }
 
-/// The bytes that a unit takes besides its own allocations: in the trees of free ranges.
-const UNIT_NOTES: usize = 64;
-
-/// The bytes that a page takes besides its units': in four trees, whose nodes may be half empty, and the
-/// first of its entries.
+/// The bytes that a page takes besides its units' and its entries': in four trees, whose nodes may be half empty.
 const PAGE_NOTES: usize = 512;
 
 /// The share of the code area, or of the bytes for notes, that is made free at once: one of two to this power. Whoever needs
@@ -846,6 +844,7 @@ impl Cache {
                 units: 0,
                 notes: 0,
                 unfreed_notes: 0,
+                parts: [0; image::PARTS.len()],
                 most_notes: usize::MAX,
                 recent: Recent::new(),
             }),
@@ -864,7 +863,7 @@ impl Cache {
     }
 
     /// The same cache, but what it keeps about units takes no more than about `bytes` from the allocator: past
-    /// that, pages make room.
+    /// that, pages make room. Some 170 KiB that it has before the first unit, whatever its size, come on top.
     #[must_use]
     pub fn taking(self, bytes: usize) -> Cache {
         self.inner.lock().most_notes = bytes;
@@ -1989,6 +1988,34 @@ impl Cache {
         }
     }
 
+    /// What takes how many of the bytes that [`Tally::notes`] says, by name. What units' own notes are made of only if that is counted.
+    pub fn notes_by_part(&self) -> impl Iterator<Item = (&'static str, u64)> + use<> {
+        let inner = self.inner.lock();
+        let units = image::PARTS.into_iter().zip(inner.parts);
+        let runs = inner.runs.as_ref().map_or(0, Names::bytes);
+        let (all, own) = (inner.noted(), inner.parts.iter().sum::<usize>());
+        let others = [
+            ("trees of free code", inner.free_notes()),
+            ("pages", inner.pages.len() * PAGE_NOTES),
+            ("slots", inner.slots.bytes()),
+            ("places of units", inner.placed.bytes()),
+            ("links", inner.links.bytes()),
+            ("pages' records", inner.records.bytes()),
+            ("runs", runs),
+            (
+                "waiting",
+                inner.retired.bytes() + inner.old.bytes() + inner.old_bytes,
+            ),
+        ];
+        let known = own + others.iter().map(|(_, bytes)| bytes).sum::<usize>();
+        let entries = ("entries", all.saturating_sub(known));
+        let parts = units.chain(others).chain([entries]);
+        parts
+            .map(|(name, bytes)| (name, bytes as u64))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
     /// This vCPU is in no translated code, and its return stacks are empty.
     pub fn quiet(&self, cpu: usize) {
         self.moments.quiet(cpu);
@@ -2305,6 +2332,13 @@ impl Inner {
         };
         self.units += 1;
         self.notes += kept;
+        if regret::ON {
+            let parts = image::Notes::parts(&notes);
+            self.parts
+                .iter_mut()
+                .zip(parts)
+                .for_each(|(all, its)| *all += its);
+        }
         let state = Slot {
             live: true,
             page: record,
@@ -2375,6 +2409,9 @@ impl Inner {
             return;
         };
         let before = page.starts.add(starts);
+        if let Some(before) = &before {
+            self.notes = self.notes + page.starts.bytes() - before.bytes();
+        }
         if let Some(code) = self.records.code(page.code) {
             if before.is_some() {
                 code.publish(&page.starts);
@@ -2604,7 +2641,12 @@ impl Inner {
         let runs = self.runs.as_ref().map_or(0, Names::bytes);
         let records = self.slots.bytes() + self.links.bytes() + self.placed.bytes() + runs;
         let old = self.old.bytes() + self.old_bytes + self.records.bytes();
-        self.notes + self.retired.bytes() + old + records
+        self.notes + self.retired.bytes() + old + records + self.free_notes()
+    }
+
+    /// Those of them that say which code is free.
+    fn free_notes(&self) -> usize {
+        self.code.iter().map(|code| code.space.notes()).sum()
     }
 
     /// Those of them that come free once every vCPU has been quiet.
@@ -2839,6 +2881,7 @@ impl Inner {
             let left = Starts::new(left);
             code.publish(&left);
             let before = core::mem::replace(&mut page.starts, left);
+            self.notes = self.notes + page.starts.bytes() - before.bytes();
             self.old_bytes += before.bytes();
             self.replaced.push(Old::Starts(before));
         }
@@ -3013,6 +3056,13 @@ impl Inner {
             self.units -= 1;
             self.notes -= notes as usize;
             self.unfreed_notes -= notes as usize;
+            if regret::ON {
+                let parts = image::Notes::parts(&unit.notes);
+                self.parts
+                    .iter_mut()
+                    .zip(parts)
+                    .for_each(|(all, its)| *all -= its);
+            }
             // A generation that has gone round could name an old unit: leave the slot out.
             if self.placed.renew(slot) {
                 self.slots[slot].next = core::mem::replace(&mut self.free_slots, slot);
@@ -3062,11 +3112,7 @@ impl<'a> Ready<'a> {
             len: gate
                 .checked_add(code)?
                 .checked_add(stubs.checked_mul(EXIT_LEN)?)?,
-            // The block that a page's vector is in may be twice as large as what it needs.
-            kept: UNIT_NOTES
-                + block(&*notes)
-                + 2 * view.entries().len() * size_of::<Start>()
-                + image.kept_to_compare(),
+            kept: block(&*notes) + image.kept_to_compare(),
             view,
             notes,
             #[cfg(feature = "checks")]

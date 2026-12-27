@@ -35,6 +35,11 @@ impl Extents {
         extents
     }
 
+    /// How many ranges it is in.
+    pub(crate) fn ranges(&self) -> usize {
+        self.by_offset.len()
+    }
+
     /// All that is free.
     pub(crate) fn free(&self) -> u64 {
         self.free

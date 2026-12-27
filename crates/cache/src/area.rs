@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::extents::Extents;
 use crate::lock::{Lock, Waits};
@@ -88,7 +88,10 @@ impl Area {
         Space {
             write: self.write,
             run: self.run,
-            free: Arc::new(free),
+            free: Arc::new(Free {
+                extents: free,
+                ranges: AtomicUsize::new(1),
+            }),
         }
     }
 
@@ -196,7 +199,13 @@ impl Area {
 pub(crate) struct Space {
     write: NonNull<u8>,
     run: u64,
-    free: Arc<Lock<Extents>>,
+    free: Arc<Free>,
+}
+
+struct Free {
+    extents: Lock<Extents>,
+    /// How many ranges it has, for whoever only wants to know that.
+    ranges: AtomicUsize,
 }
 
 // SAFETY: it has no tie to a thread, and only gives out what nobody else has.
@@ -206,7 +215,7 @@ unsafe impl Sync for Space {}
 
 impl Space {
     pub(crate) fn take(&self, len: u32) -> Option<Room<'_>> {
-        let at = self.free.lock().take(len)?;
+        let at = self.change(|free| free.take(len))?;
         Some(Room {
             space: self,
             at,
@@ -217,12 +226,27 @@ impl Space {
 
     /// Gives back what was [kept](Room::keep), once no CPU can be there any more.
     pub(crate) fn give(&self, at: u32, len: u32) {
-        self.free.lock().give(at, len);
+        self.change(|free| free.give(at, len));
+    }
+
+    fn change<T>(&self, how: impl FnOnce(&mut Extents) -> T) -> T {
+        let mut extents = self.free.extents.lock();
+        let result = how(&mut extents);
+        let ranges = extents.ranges();
+        self.free.ranges.store(ranges, Ordering::Relaxed);
+        result
+    }
+
+    /// The bytes that it takes to know what is free. A moment ago, if somebody takes or gives just now.
+    pub(crate) fn notes(&self) -> usize {
+        /// A range is in two trees, whose nodes have room for 11 in 112 bytes and may be half empty, and in the nodes above them.
+        const RANGE: usize = 64;
+        self.free.ranges.load(Ordering::Relaxed) * RANGE
     }
 
     /// The bytes that are free.
     pub(crate) fn free(&self) -> u64 {
-        self.free.lock().free()
+        self.free.extents.lock().free()
     }
 }
 

@@ -167,6 +167,13 @@ impl<'a> Source<'a> {
         count > 0 && self.count == count
     }
 
+    /// The bytes of its digest, of the words themselves, and of what says which words they are.
+    pub(crate) fn parts(&self) -> [usize; 3] {
+        let digest = if self.digest.is_some() { DIGEST } else { 0 };
+        let which = size_of_val(self.ranges) + self.bits.len();
+        [digest, size_of_val(self.kept), which]
+    }
+
     /// The start and end of each range of words.
     pub(crate) fn ranges(&self) -> impl Iterator<Item = (u32, u32)> + use<'a> {
         let ranges = self.ranges.iter();

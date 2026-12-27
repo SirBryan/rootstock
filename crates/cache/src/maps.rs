@@ -103,6 +103,10 @@ impl<'a> Maps<'a> {
         Ok(Maps { count, runs, bytes })
     }
 
+    pub(crate) fn bytes(self) -> usize {
+        self.bytes.len() + size_of_val(self.runs)
+    }
+
     pub(crate) fn count(self) -> usize {
         self.count as usize
     }
