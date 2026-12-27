@@ -4,16 +4,20 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use unit::{EntryPoint, Exit, MapId, RegisterMap, Reloc, Row, Unit};
+use unit::MapId;
 
 use crate::PAGE;
 use crate::extents::GRAIN;
-use crate::image::{Image, View, write};
+use crate::image::{Image, Parts, View, way};
+use crate::maps::Homes;
+use crate::reader::pair;
+use crate::side::Packer;
+use crate::source::Words;
 
 /// The words of a page.
 const WORDS: usize = PAGE as usize / 4;
 
-/// So many bytes of code go into one, or the unit of a page that has more alone. It takes some eight times as much memory
+/// So many bytes of code go into one, or the unit of a page that has more alone. It takes some three times as much memory
 /// for a moment.
 const MOST: usize = 64 << 10;
 
@@ -50,10 +54,11 @@ fn can_join(view: &View<'_>) -> bool {
 /// Units made from the same page, the newest first.
 struct Group<'a> {
     parts: Vec<(&'a Image, View<'a>)>,
-    /// For each word of the page, what it was if one of them was made from it.
-    words: Vec<Option<u32>>,
-    /// And whether one of them has an entry there.
-    entries: Vec<bool>,
+    /// The page's words that one of them was made from, at their places.
+    words: Vec<u32>,
+    used: Words,
+    /// Those that one of them has an entry at.
+    entries: Words,
     code: usize,
 }
 
@@ -61,8 +66,9 @@ impl<'a> Group<'a> {
     fn new(image: &'a Image, view: View<'a>) -> Group<'a> {
         let mut group = Group {
             parts: Vec::new(),
-            words: vec![None; WORDS],
-            entries: vec![false; WORDS],
+            words: vec![0; WORDS],
+            used: Words::new(),
+            entries: Words::new(),
             code: if can_join(&view) { 0 } else { MOST },
         };
         group.add(image, view);
@@ -71,10 +77,11 @@ impl<'a> Group<'a> {
 
     fn add(&mut self, image: &'a Image, view: View<'a>) {
         for (at, word) in view.words() {
-            self.words[at as usize] = Some(word);
+            self.words[at as usize] = word;
+            self.used.add(at);
         }
         for entry in view.entries() {
-            self.entries[entry.word as usize] = true;
+            self.entries.add(entry.word);
         }
         self.code += view.code.len().next_multiple_of(GRAIN as usize);
         self.parts.push((image, view));
@@ -83,102 +90,87 @@ impl<'a> Group<'a> {
     /// Whether they are made from the same words as a unit, as far as they share some.
     fn is_of(&self, view: &View<'_>) -> bool {
         let mut words = view.words();
-        words.all(|(at, word)| self.words[at as usize].is_none_or(|its| its == word))
+        words.all(|(at, word)| self.words[at as usize] == word || !self.used.has(at))
     }
 
     fn has_all(&self, view: &View<'_>) -> bool {
-        view.entries()
-            .all(|entry| self.entries[entry.word as usize])
+        view.entries().all(|entry| self.entries.has(entry.word))
     }
 
     fn write(&self, bytes: &mut Vec<u8>) {
-        let start = bytes.len();
-        let (joined, words) = self.joined();
-        let one_by_one = |bytes: &mut Vec<u8>| {
+        if self.parts.iter().all(|(_, view)| view.has_words()) {
+            self.write_joined(bytes);
+        } else {
             for (image, _) in self.parts.iter().rev() {
                 bytes.extend(image.bytes());
             }
-        };
-        let whole = self.parts.iter().all(|(_, view)| view.has_words());
-        if !whole || write(bytes, &joined, &words, false).is_err() {
-            debug_assert!(!whole, "units don't make one");
-            bytes.truncate(start);
-            one_by_one(bytes);
         }
     }
 
-    /// The one unit, and the words it is made from at their places in the page.
-    fn joined(&self) -> (Unit, Vec<u32>) {
+    /// Adds the one unit.
+    fn write_joined(&self, bytes: &mut Vec<u8>) {
         const NOWHERE: u32 = u32::MAX;
         // As they were made, so that what ran together lies together.
         let parts = || self.parts.iter().rev().map(|(_, view)| view);
         let mut hosts = vec![NOWHERE; WORDS];
-        let mut base = 0;
+        let (mut base, mut count) = (0, 0);
         for view in parts() {
             for entry in view.entries() {
                 // Of two for a word, the one that comes later is newer.
                 hosts[entry.word as usize] = base + entry.host;
             }
             base += (view.code.len() as u32).next_multiple_of(GRAIN);
+            count += view.notes().side.count();
         }
 
-        let mut unit = Unit {
-            code: Vec::with_capacity(base as usize),
-            ..Unit::default()
-        };
+        let mut code = Vec::with_capacity(base as usize);
+        let mut rows = Packer::new(count);
+        let (mut maps, mut ids) = (Vec::new(), Vec::new());
+        let (mut exits, mut relocs) = (Vec::new(), Vec::new());
+        let mut kept = Words::new();
         for view in parts() {
-            let grains = unit.code.len().next_multiple_of(GRAIN as usize);
+            let grains = code.len().next_multiple_of(GRAIN as usize);
             // `int3`: nothing goes there.
-            unit.code.resize(grains, 0xcc);
+            code.resize(grains, 0xcc);
             let base = grains as u32;
-            unit.code.extend(view.code);
+            code.extend(view.code);
             let notes = view.notes();
-            let maps = (0..notes.maps.count()).filter_map(|index| notes.maps.get(index));
-            let maps: Vec<MapId> = maps.map(|map| id_of(&mut unit.maps, map)).collect();
-            unit.side.extend(notes.side.rows().map(|row| Row {
-                host: base + row.host,
-                map: row.map.index().map_or(MapId::PLAN, |index| maps[index]),
-                ..row
-            }));
-            for way in view.exits() {
-                let host = base + way.host;
-                let to = usize::try_from(way.word).ok();
+            ids.clear();
+            ids.extend(notes.maps.all().map(|map| id_of(&mut maps, map)));
+            rows.append(notes.side, base, &ids);
+            notes.source.kept().for_each(|word| kept.add(word));
+            for way_out in view.exits() {
+                let host = base + way_out.host;
+                let to = usize::try_from(way_out.word).ok();
                 match to.and_then(|to| hosts.get(to)) {
-                    None | Some(&NOWHERE) => unit.exits.push(Exit {
-                        host,
-                        target: i64::from(way.word) * 4,
-                    }),
+                    None | Some(&NOWHERE) => exits.push(way(host, way_out.word)),
                     Some(to) => {
                         let distance = to.wrapping_sub(host + 5);
-                        unit.code[host as usize + 1..][..4]
-                            .copy_from_slice(&distance.to_le_bytes());
+                        code[host as usize + 1..][..4].copy_from_slice(&distance.to_le_bytes());
                     }
                 }
             }
-            let moved = view.relocs().flatten().map(|mut reloc| {
-                let (Reloc::GuestPc { at, .. } | Reloc::Stub { at, .. } | Reloc::Known { at, .. }) =
-                    &mut reloc;
-                *at += base;
-                reloc
-            });
-            unit.relocs.extend(moved);
+            relocs.extend(view.relocs_moved(base));
         }
         let there = (0..).zip(&hosts).filter(|(_, host)| **host != NOWHERE);
-        let entries = there.map(|(word, &host)| EntryPoint { word, host });
-        unit.entries = entries.collect();
-        for (at, _) in (0..).zip(&self.words).filter(|(_, word)| word.is_some()) {
-            match unit.used.last_mut() {
-                Some(range) if range.end == at => range.end += 1,
-                _ => unit.used.push(at..at + 1),
-            }
-        }
-        let words = self.words.iter().map(|word| word.unwrap_or(0));
-        (unit, words.collect())
+        let entries: Vec<_> = there.map(|(word, &host)| pair(word, host)).collect();
+        let unit = Parts {
+            used: &self.used.ranges(),
+            kept: &kept,
+            words: &self.words,
+            rows,
+            maps: &maps,
+            entries: &entries,
+            exits: &exits,
+            relocs: &relocs,
+            code: &code,
+        };
+        unit.write(bytes, false);
     }
 }
 
 /// The number of a register map. Units made one after the other often have the same.
-fn id_of(maps: &mut Vec<RegisterMap>, map: RegisterMap) -> MapId {
+fn id_of(maps: &mut Vec<Homes>, map: Homes) -> MapId {
     /// So many are looked at.
     const LAST: usize = 32;
     let first = maps.len().saturating_sub(LAST);
@@ -196,7 +188,7 @@ mod tests {
     use alloc::collections::BTreeMap;
     use alloc::sync::Arc;
 
-    use unit::{CALL, FlagsAt, Home, JMP, Stub};
+    use unit::{CALL, EntryPoint, Exit, FlagsAt, Home, JMP, RegisterMap, Reloc, Row, Stub, Unit};
 
     use super::*;
 

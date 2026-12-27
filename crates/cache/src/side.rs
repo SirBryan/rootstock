@@ -21,6 +21,7 @@ use forms::{Form, MapIs, WordIs};
 /// Rows in the order of their host offsets.
 #[derive(Clone, Copy)]
 pub(crate) struct Side<'a> {
+    count: u32,
     /// Where the first begins.
     first: u32,
     /// Where each run of [`BLOCK`] rows but the first starts, so that a search reads one run alone: [`Start`].
@@ -128,13 +129,57 @@ impl Packer {
         }
     }
 
-    /// Adds a row whose code is `own` bytes.
-    fn pack(&mut self, row: &Row, own: u32) {
+    /// Adds the rows of a table whose code begins `further` behind. `maps` has the numbers that its maps have here. Most rows
+    /// say nothing that depends on it, and are the same byte here.
+    pub(crate) fn append(&mut self, side: Side<'_>, further: u32, maps: &[MapId]) {
+        let moved = |row: Row| Row {
+            host: row.host + further,
+            map: row.map.index().map_or(MapId::PLAN, |index| maps[index]),
+            ..row
+        };
+        let mut bytes = side.bytes;
+        let mut now = side.start(0).unwrap_or_default();
+        let Some(first) = unpack(&mut bytes, &mut now) else {
+            return;
+        };
+        self.add(moved(first));
+        while let Some((&number, rest)) = bytes.split_first() {
+            // What follows says all that its place and the row before leave open.
+            if let Some(last) = self.last.take() {
+                self.pack(&last, now.host + further - last.host);
+            }
+            let step = forms::step(number);
+            // The last row takes what lies behind it, so it is one that `add` gets.
+            if step.is_plain && !rest.is_empty() {
+                bytes = rest;
+                now.host += u32::from(step.own);
+                now.word = now.word.wrapping_add(step.word.into());
+                now.map &= step.map;
+                self.index_next();
+                self.put(number.into(), 1);
+                self.now.host = now.host + further;
+                self.now.word = now.word;
+                self.now.map &= step.map;
+            } else if let Some(row) = unpack(&mut bytes, &mut now) {
+                self.last = Some(moved(row));
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Before each row: where it begins, if it is the first of a block.
+    fn index_next(&mut self) {
         if self.count > 0 && (self.count as usize).is_multiple_of(BLOCK) {
             self.now.at = self.len as u32;
             self.index.push(self.now);
         }
         self.count += 1;
+    }
+
+    /// Adds a row whose code is `own` bytes.
+    fn pack(&mut self, row: &Row, own: u32) {
+        self.index_next();
 
         let map = u32::from(row.map.0);
         let state = forms::state(row.flags);
@@ -229,6 +274,7 @@ impl<'a> Side<'a> {
         let index = (count as usize).div_ceil(BLOCK).saturating_sub(1);
         let index = read.bytes(index.checked_mul(Start::len(is_wide)).ok_or(Short)?)?;
         Ok(Side {
+            count,
             first,
             index,
             is_wide,
@@ -270,6 +316,10 @@ impl<'a> Side<'a> {
         let block = self.block_of(host);
         let mut rows = self.run(block).chain(self.run(block + 1));
         rows.find(|row| row.host > host)
+    }
+
+    pub(crate) fn count(self) -> usize {
+        self.count as usize
     }
 
     pub(crate) fn rows(self) -> impl Iterator<Item = Row> + use<'a> {
@@ -466,6 +516,34 @@ mod tests {
                     locate(&rows, host).copied(),
                     "{host} of {count}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn tables_put_together_are_as_if_their_rows_had_been_packed_as_one() {
+        for odd in [0, 20, 256] {
+            for lens in [&[1, 1, 2, 0, 1][..], &[17, 3, 200, 64], &[1000, 1000]] {
+                // What was map 1 is map 2, and so on.
+                let maps: Vec<MapId> = (2..400).map(MapId).collect();
+                let (mut all, mut joined) = (Vec::new(), Packer::new(9));
+                let mut further = 0;
+                for &len in lens {
+                    let mut part = rows(len, odd);
+                    let bytes = packed(&part);
+                    let side = Side::read(&mut Reader(&bytes)).unwrap();
+                    joined.append(side, further, &maps);
+                    let end = part.last().map_or(0, |row| row.host + 90);
+                    for row in &mut part {
+                        row.host += further;
+                        row.map = row.map.index().map_or(MapId::PLAN, |index| maps[index]);
+                    }
+                    all.extend(part);
+                    further += end;
+                }
+                let mut bytes = Vec::new();
+                joined.finish(&mut bytes);
+                assert!(bytes == packed(&all), "{odd} odd ones of {lens:?}");
             }
         }
     }

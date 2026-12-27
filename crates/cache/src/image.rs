@@ -63,7 +63,7 @@ impl Image {
     /// The unit is none that can be placed.
     pub fn new(unit: &Unit, words: &[u32]) -> Result<Image, Malformed> {
         let mut bytes = Vec::new();
-        write(&mut bytes, unit, words, true)?;
+        write(&mut bytes, unit, words)?;
         // What it had to spare would stay.
         bytes.shrink_to_fit();
         Ok(Image {
@@ -145,13 +145,8 @@ impl Image {
     }
 }
 
-/// Adds a unit to `bytes`, with its words if `whole`.
-pub(crate) fn write(
-    bytes: &mut Vec<u8>,
-    unit: &Unit,
-    words: &[u32],
-    whole: bool,
-) -> Result<(), Malformed> {
+/// Adds a unit to `bytes`. `words` are its page's, and those that it is made from stay with it.
+fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malformed> {
     unit.check()?;
     let most = words.len().min(PAGE as usize / 4);
     let ends = |range: &Range<u32>| range.end as usize <= most;
@@ -183,7 +178,7 @@ pub(crate) fn write(
         relocs: &relocs,
         code: &unit.code,
     };
-    parts.write(bytes, whole);
+    parts.write(bytes, true);
     debug_assert!(
         is_exact(unit, words, &bytes[start + 4..]),
         "a unit's bytes say something else"
@@ -328,6 +323,15 @@ impl<'a> View<'a> {
 
     pub(crate) fn exits(&self) -> impl ExactSizeIterator<Item = Way> + Clone + use<'a> {
         self.exits.iter().map(|&way| way_of(way))
+    }
+
+    /// As their bytes, with the code `further` behind.
+    pub(crate) fn relocs_moved(&self, further: u32) -> impl Iterator<Item = [u8; RELOC]> + use<'a> {
+        self.relocs.iter().map(move |reloc| {
+            let mut moved = *reloc;
+            moved[1..5].copy_from_slice(&(number(reloc, 1) + further).to_le_bytes());
+            moved
+        })
     }
 
     /// `None` for one that means nothing.

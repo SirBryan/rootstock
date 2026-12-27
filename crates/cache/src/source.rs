@@ -51,6 +51,24 @@ impl Words {
         let bits = self.0.get(word as usize / 64);
         bits.is_some_and(|bits| bits >> (word % 64) & 1 != 0)
     }
+
+    /// As few ranges as have them all.
+    pub(crate) fn ranges(&self) -> Vec<Range<u32>> {
+        let mut ranges: Vec<Range<u32>> = Vec::new();
+        for (first, &bits) in (0..).step_by(64).zip(&self.0) {
+            let mut left = bits;
+            while left != 0 {
+                let start = left.trailing_zeros();
+                let len = (left >> start).trailing_ones();
+                match ranges.last_mut() {
+                    Some(range) if range.end == first + start => range.end += len,
+                    _ => ranges.push(first + start..first + start + len),
+                }
+                left &= u64::MAX.checked_shl(start + len).unwrap_or(0);
+            }
+        }
+        ranges
+    }
 }
 
 /// Which words of a unit are kept.
@@ -204,6 +222,16 @@ impl<'a> Source<'a> {
             n
         };
         self.kept.get(index).map(|word| u32::from_le_bytes(*word))
+    }
+
+    /// The words that [`Source::word`] has.
+    pub(crate) fn kept(&self) -> impl Iterator<Item = u32> + use<'a> {
+        let (few, bits) = (self.digest.is_none(), self.bits);
+        let words = self.ranges().flat_map(|(start, end)| start..end);
+        let is_kept = move |n: usize| few || bits.get(n / 8).is_some_and(|b| b >> (n % 8) & 1 != 0);
+        words
+            .enumerate()
+            .filter_map(move |(n, word)| is_kept(n).then_some(word))
     }
 }
 

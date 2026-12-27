@@ -347,7 +347,14 @@ impl Unit {
             Malformed::Side,
         )?;
         let map = |row: &Row| row.map.index().is_none_or(|index| index < self.maps.len());
-        let good = |row: &Row| inside(row.host, 1) && self.uses(row.word) && map(row);
+        // Nearly every row's word is in the range of the one before.
+        let mut range = 0..0;
+        let good = |row: &Row| {
+            if !range.contains(&row.word) {
+                range = self.range_of(row.word).unwrap_or(0..0);
+            }
+            inside(row.host, 1) && range.contains(&row.word) && map(row)
+        };
         require(self.side.iter().all(good), Malformed::Side)?;
 
         let good = |exit: &Exit| {
@@ -374,10 +381,14 @@ impl Unit {
     /// Whether the unit was made from `word`.
     #[must_use]
     pub fn uses(&self, word: u32) -> bool {
+        self.range_of(word).is_some()
+    }
+
+    /// The range of `used` that has `word`.
+    fn range_of(&self, word: u32) -> Option<Range<u32>> {
         let next = self.used.partition_point(|range| range.end <= word);
-        self.used
-            .get(next)
-            .is_some_and(|range| range.contains(&word))
+        let range = self.used.get(next)?;
+        range.contains(&word).then(|| range.clone())
     }
 }
 
