@@ -26,7 +26,7 @@ use crate::maps::{Homes, Maps};
 use crate::reader::{Reader, Short, list, number, pair, varint};
 use crate::side::Side;
 use crate::source::{Source, Words};
-use crate::{PAGE, maps, side, source};
+use crate::{PAGE, REGION_PAGES, maps, side, source};
 
 /// A unit as bytes, checked. Copies share them, and so do the units of one record of the file.
 #[derive(Clone, Debug)]
@@ -56,7 +56,7 @@ pub(crate) struct Way {
 }
 
 impl Image {
-    /// Packs a unit. `words` are its page's, and stay with it.
+    /// Packs a unit. `words` are its page's, and stay with it. Those of a region's pages follow one another.
     ///
     /// # Errors
     ///
@@ -85,6 +85,13 @@ impl Image {
             }))
         })
         .flatten()
+    }
+
+    /// How many pages it has words of. One that has any of others than its own is for [`place_region`](crate::Cache::place_region).
+    #[must_use]
+    pub fn pages(&self) -> usize {
+        let last = Notes::of(self.view().notes).source.ranges().last();
+        last.map_or(0, |(_, end)| (end as usize).div_ceil(PAGE as usize / 4))
     }
 
     pub(crate) fn view(&self) -> View<'_> {
@@ -155,10 +162,11 @@ impl Image {
     }
 }
 
-/// Adds a unit to `bytes`. `words` are its page's, and those that it is made from stay with it.
+/// Adds a unit to `bytes`. `words` are its page's, or one after the other those of all the pages of a region, and those that it is made
+/// from stay with it.
 fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malformed> {
     unit.check()?;
-    let most = words.len().min(PAGE as usize / 4);
+    let most = words.len().min(REGION_PAGES * PAGE as usize / 4);
     let ends = |range: &Range<u32>| range.end as usize <= most;
     if !unit.used.iter().all(ends) {
         return Err(Malformed::Used);
@@ -286,7 +294,12 @@ impl<'a> View<'a> {
         let inside = |at: u32, size: u32| at.checked_add(size).is_some_and(|end| end <= len);
         let notes = Notes::read(self.notes).map_err(|Short| Malformed::Side)?;
         let need = |holds: bool, or: Malformed| if holds { Ok(()) } else { Err(or) };
-        need(notes.source.is_sound(PAGE as u32 / 4), Malformed::Used)?;
+        need(
+            notes
+                .source
+                .is_sound((REGION_PAGES as u64 * PAGE / 4) as u32),
+            Malformed::Used,
+        )?;
 
         let mut relocs = self.relocs();
         let own = relocs.clone().flatten().filter_map(|reloc| match reloc {

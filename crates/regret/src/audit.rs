@@ -78,6 +78,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/placed.rs EACH",
             "cache/queue.rs BLOCK",
             "cache/queue.rs EACH",
+            "cache/regions.rs WORDS",
             "cache/sha256.rs BLOCK",
             "cache/sha256.rs UNKNOWN",
             "cache/side.rs LEN",
@@ -102,6 +103,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/x86.rs FRONT_GATE_LEN",
             "cache/x86.rs GATE_LEN",
             "cache/x86.rs LEN",
+            "cache/x86.rs REGION_FRONT",
             "cache/x86.rs SHUT_LEN",
             "mmu/shadow.rs PAGES",
             "mmu/shadow.rs WORDS",
@@ -188,6 +190,10 @@ const OTHERS: &[(&str, &[&str])] = &[
     (
         "The machine does not start with more",
         &["monitor/layout.rs STORE_MAX"],
+    ),
+    (
+        "Whoever makes a region ends it there, and goes on from it by a jump",
+        &["cache/regions.rs REGION_PAGES"],
     ),
     (
         "After so many TLBIs a table counts as settled",

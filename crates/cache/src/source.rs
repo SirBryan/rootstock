@@ -31,16 +31,17 @@ const DIGEST: usize = 32;
 /// So many words take no more than their digest. Half of all units have no more.
 const FEW: usize = DIGEST / 4;
 
-/// Some words of a page.
+/// Some words of a page, or of those of a [region](crate::regions).
 #[derive(Clone)]
-pub(crate) struct Words([u64; PAGE as usize / 4 / 64]);
+pub(crate) struct Words(Vec<u64>);
 
 impl Words {
-    pub(crate) const fn new() -> Words {
-        Words([0; PAGE as usize / 4 / 64])
+    /// None, of so many pages.
+    pub(crate) fn of_pages(pages: usize) -> Words {
+        Words(vec![0; pages * PAGE as usize / 4 / 64])
     }
 
-    /// Nothing, if the page has no such word.
+    /// Nothing, if the pages have no such word.
     pub(crate) fn add(&mut self, word: u32) {
         if let Some(bits) = self.0.get_mut(word as usize / 64) {
             *bits |= 1 << (word % 64);
@@ -73,7 +74,7 @@ impl Words {
 
 /// Which words of a unit are kept.
 pub(crate) fn kept_of(unit: &Unit, words: &[u32]) -> Words {
-    let mut kept = Words::new();
+    let mut kept = Words::of_pages(words.len().div_ceil(PAGE as usize / 4));
     for row in &unit.side {
         // Whether one is kept is as good as random, so this is no branch.
         let word = words.get(row.word as usize).copied().unwrap_or_default();
@@ -92,7 +93,7 @@ pub(crate) fn kept_of(unit: &Unit, words: &[u32]) -> Words {
     kept
 }
 
-/// Adds the source of a unit to `bytes`, that is made from these ranges of `words`, its page's.
+/// Adds the source of a unit to `bytes`, that is made from these ranges of `words`, its pages'.
 pub(crate) fn pack(bytes: &mut Vec<u8>, used: &[Range<u32>], kept: &Words, words: &[u32]) {
     let its = used
         .iter()

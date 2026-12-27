@@ -67,8 +67,8 @@ impl<'a> Group<'a> {
         let mut group = Group {
             parts: Vec::new(),
             words: vec![0; WORDS],
-            used: Words::new(),
-            entries: Words::new(),
+            used: Words::of_pages(1),
+            entries: Words::of_pages(1),
             code: if can_join(&view) { 0 } else { MOST },
         };
         group.add(image, view);
@@ -127,7 +127,7 @@ impl<'a> Group<'a> {
         let mut rows = Packer::new(count);
         let (mut maps, mut ids) = (Vec::new(), Vec::new());
         let (mut exits, mut relocs) = (Vec::new(), Vec::new());
-        let mut kept = Words::new();
+        let mut kept = Words::of_pages(1);
         for view in parts() {
             let grains = code.len().next_multiple_of(GRAIN as usize);
             // `int3`: nothing goes there.

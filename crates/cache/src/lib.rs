@@ -46,6 +46,7 @@ mod parts;
 mod placed;
 mod queue;
 mod reader;
+mod regions;
 mod runs;
 pub mod sha256;
 mod side;
@@ -89,14 +90,17 @@ use pages::{Code, Gate, Number, Pages, Start, Starts};
 use parts::{Counted, Parts};
 use placed::{Left, Placed, Units};
 use queue::Queue;
+pub use regions::REGION_PAGES;
+use regions::{Cut, Region};
 pub use runs::{Asked, Look, Mapping, Said, Says, Sender, Walks};
 use runs::{Asking, Looks, Names, Runs, Turn};
 use store::PageDigest;
 use trial::Trial;
 pub use x86::GATE_SHUT;
 use x86::{
-    EXIT_CALL, EXIT_LEN, EXIT_WORD, FRONT, FRONT_GATE_LEN, GATE_LEN, GATE_OPCODE, SHUT_JMP,
-    SHUT_LEN, SHUT_OPCODE, behind_gate, displacement, front_gate, gate_to, relocate, write_exit,
+    EXIT_CALL, EXIT_LEN, EXIT_WORD, FRONT, FRONT_GATE_LEN, GATE_LEN, GATE_OPCODE, REGION_FRONT,
+    REGION_OPCODE, SHUT_JMP, SHUT_LEN, SHUT_OPCODE, behind_gate, beside_region, displacement,
+    front_gate, gate_to, region_gates, relocate, write_exit,
 };
 
 /// Whether this build does more than what users get: it compares each unit that it makes with what it was made of, and asks at each
@@ -199,7 +203,9 @@ pub struct Middle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin {
     pub unit: UnitId,
+    /// The page that the row's instruction is in.
     pub key: Key,
+    /// Its word is counted as the unit counts them: through all of its pages, if it has some.
     pub row: Row,
     /// The host address of the row's first byte.
     pub start: u64,
@@ -276,6 +282,9 @@ pub enum PlaceError {
     Full,
     /// A stub or function is unknown, or further than 2 GiB from the code.
     OutOfReach,
+    /// It has words of other pages than those that it is placed for. Or, of a [region](Cache::place_region): one of its pages is asleep,
+    /// there is no unit for the word where it is entered, or nobody has marks.
+    Alone,
 }
 
 /// Where units find the runtime. EL0's and EL1's code each have addresses of their own.
@@ -408,6 +417,8 @@ struct Inner {
     old: Queue<(Moment, Old)>,
     /// The bytes of the entries in both.
     old_bytes: usize,
+    /// Regions that are cut, until [`Cache::retire_regions`].
+    cut_regions: Vec<Cut>,
     places: Places,
     /// Units that have gone, by [`Why`].
     gone: [u64; 5],
@@ -674,6 +685,8 @@ struct Page {
     number: Option<u32>,
     /// The address bits of the largest mapping that anybody has found it by since it slept, if they are more than a page's.
     wide: Option<u8>,
+    /// The slots of the regions that have words of it. None if it is asleep.
+    regions: Vec<u32>,
 }
 
 impl Page {
@@ -704,6 +717,8 @@ struct Slot {
     /// Its last block of gates, or [`NONE`].
     gates: u32,
     front: Front,
+    /// There may be a region that is entered where it is.
+    has_region: bool,
     /// The word of the entry that the gate is for. There may be others with the same code.
     first: u16,
 }
@@ -761,6 +776,20 @@ pub fn in_gate(host: u64, byte: impl Fn(u64) -> u8) -> Option<u32> {
         return Some(GATE_SHUT + SHUT_JMP);
     }
     let grain = host & !(u64::from(GRAIN) - 1);
+    if host < grain + u64::from(REGION_FRONT)
+        && region_gates().any(|at| {
+            let gate = grain + u64::from(at);
+            let begins: &[u8] = if at == REGION_FRONT - FRONT_GATE_LEN {
+                &GATE_OPCODE
+            } else {
+                &REGION_OPCODE
+            };
+            gate <= host && has(gate, begins)
+        })
+    {
+        // A region's has no part of its own that is shut.
+        return Some(0);
+    }
     let in_blocks = (0..Block::GATES).map(|n| Block::gate(0, n));
     let mut gates = in_blocks
         .chain([FRONT - FRONT_GATE_LEN])
@@ -878,6 +907,7 @@ impl Cache {
                 replaced: Vec::new(),
                 old: Queue::new(),
                 old_bytes: 0,
+                cut_regions: Vec::new(),
                 gone: [0; 5],
                 slept: 0,
                 taken_over: 0,
@@ -1200,6 +1230,9 @@ impl Cache {
         image: &Image,
         addresses: &dyn Addresses,
     ) -> Result<(UnitId, u64), PlaceError> {
+        if image.pages() > 1 {
+            return Err(PlaceError::Alone);
+        }
         let has_gates = self.runs.is_some();
         let ready = Ready::new(image, has_gates).ok_or(PlaceError::Full)?;
         let level = level(key.ctx);
@@ -1266,14 +1299,10 @@ impl Cache {
         addresses: &dyn Addresses,
     ) -> Option<Written<'a>> {
         let view = &ready.view;
-        let link = addresses.stub(Stub::Link, key.ctx)?;
-        // Every displacement in the unit lies between these two.
-        let ends = [room.run(0), room.run(ready.len).wrapping_sub(4)];
         let (mut gates, mut front) = (None, None);
-        for at in ends {
-            displacement(at, link)?;
-        }
         if self.runs.is_some() {
+            // Every displacement in the unit lies between these two.
+            let ends = [room.run(0), room.run(ready.len).wrapping_sub(4)];
             let its = addresses.gates(key.ctx)?;
             for at in ends {
                 displacement(at, its.walk)?;
@@ -1296,6 +1325,26 @@ impl Cache {
             }
             room = room.behind(FRONT);
         }
+        let room = self.fill(key, ready, room, addresses)?;
+        Some(Written { room, gates, front })
+    }
+
+    /// Writes a unit's code and the stubs of its exits to the start of a room that has as much.
+    fn fill<'a>(
+        &self,
+        key: &Key,
+        ready: &Ready<'_>,
+        mut room: Room<'a>,
+        addresses: &dyn Addresses,
+    ) -> Option<Room<'a>> {
+        let view = &ready.view;
+        let link = addresses.stub(Stub::Link, key.ctx)?;
+        let stubs = (view.exits().len() + view.sites().count()) as u32;
+        let last = view.code.len() as u32 + stubs * EXIT_LEN;
+        let ends = [room.run(0), room.run(last).wrapping_sub(4)];
+        for at in ends {
+            displacement(at, link)?;
+        }
         room.copy(0, view.code);
         relocate(&mut room, view.relocs().flatten(), key, addresses)?;
         for (displacement, stub, word) in ready.exits() {
@@ -1311,7 +1360,7 @@ impl Cache {
                 write_exit(&mut room, at, stub, lookup, site);
             }
         }
-        Some(Written { room, gates, front })
+        Some(room)
     }
 
     /// Whether there are no units of a page yet: neither awake nor asleep.
@@ -1718,7 +1767,8 @@ impl Cache {
         None
     }
 
-    /// Where the way leads that a lookup table has: to a unit, or through the gate in front of it.
+    /// Where the way leads that a lookup table has: to a unit, or through the gate in front of it. For that of a region it is the page's
+    /// own unit.
     fn past_gate(&self, ctx: Ctx, way: u64) -> u64 {
         if self.runs.is_none() {
             return way;
@@ -1726,7 +1776,9 @@ impl Cache {
         let area = &self.codes[level(ctx)];
         let gate = way.wrapping_sub(area.run(0)) as u32;
         // SAFETY: the area lives as long as the cache, and the gate until every vCPU has been quiet since it left the table.
-        area.run(behind_gate(gate, |at| unsafe { area.word(at) }))
+        let load = |at| unsafe { area.word(at) };
+        let gate = beside_region(gate, load).unwrap_or(gate);
+        area.run(behind_gate(gate, load))
     }
 
     /// The lock, to note where something leads that a vCPU was asked for, or `None` if somebody has it. The vCPU can go on without
@@ -1974,7 +2026,9 @@ impl Cache {
     /// Cuts off a page that is awake, for whoever does not find it again by a walk.
     fn put_to_sleep(&self, inner: &mut Inner, key: Key) {
         let (number, wide) = (inner.number(&key), inner.wide(&key));
-        if inner.sleep(&key) {
+        let sleeps = inner.sleep(&key);
+        self.retire_regions(inner);
+        if sleeps {
             inner.places.parts.add(key.va_page);
             // When all is written, as for a cut. There is nothing to free then.
             let moment = self.moments.next();
@@ -2000,6 +2054,7 @@ impl Cache {
         // Before the page itself goes: it may still be run.
         inner.places.parts.add(key.va_page);
         let (first, units, number) = inner.cut(&key, only);
+        self.retire_regions(inner);
         self.keep(inner);
         inner.gone[why as usize] += units as u64;
         // When every cut is written.
@@ -2187,17 +2242,17 @@ impl Cache {
         unsafe { self.left.origin(host) }
     }
 
-    /// The page now of a unit that [`Cache::origin`] once named for a host address: it may have gone to another address with
-    /// all its units. The rest of that answer is as it was, so this is a quicker way to have it again. `None`: the host address
-    /// may be another unit's by now.
+    /// The page now of a row's word of a unit that [`Cache::origin`] once named for a host address, and the ARM address: it may have
+    /// gone to another one with all its units. The rest of that answer is as it was, so this is a quicker way to have it again.
+    /// `None`: the host address may be another unit's by now.
     ///
     /// # Safety
     ///
     /// What is asked for in [`Cache::origin`] holds now, for the same address.
     #[must_use]
-    pub unsafe fn still(&self, unit: UnitId) -> Option<Key> {
+    pub unsafe fn still(&self, unit: UnitId, word: u32) -> Option<(Key, u64)> {
         // SAFETY: as in `origin`.
-        unsafe { self.left.still(unit) }
+        unsafe { self.left.still(unit, word) }
     }
 
     /// The first byte of the unit's code that has this one.
@@ -2446,6 +2501,7 @@ impl Inner {
             notes: kept as u32,
             gates: NONE,
             front: first.map_or(Front::None, |_| Front::Way),
+            has_region: false,
             first: first.unwrap_or(0),
         };
         if slot as usize == self.slots.len() {
@@ -2459,6 +2515,7 @@ impl Inner {
             code_len,
             notes,
             number: AtomicU32::new(number.unwrap_or(NONE)),
+            region: None,
             #[cfg(feature = "checks")]
             image: image.clone(),
         };
@@ -2485,6 +2542,7 @@ impl Inner {
                 slept: Moment::PAST,
                 number: None,
                 wide: None,
+                regions: Vec::new(),
             };
             self.ages += 1;
             self.by_age[usize::from(asleep)][level].insert(page.age, key);
@@ -2568,6 +2626,14 @@ impl Inner {
         if sleeps && target_run.is_some() {
             self.linking[ASLEEP] += 1;
             return false;
+        }
+        // Nobody goes past its gate, wherever he comes from.
+        if self.slots[to.unit.slot].has_region
+            && let Some(region) = self.region_at(&target, pc)
+        {
+            let is_linked = self.link_to_region(level, exit, region);
+            self.linking[if is_linked { LINKED } else { FULL }] += 1;
+            return is_linked;
         }
         let to_host = if straight {
             Some(to.host)
@@ -2897,7 +2963,17 @@ impl Inner {
         }
     }
 
-    /// Where the code is for who comes from elsewhere: that itself, or where vCPUs have marks the gate in front of it, which
+    /// Where the code is for who comes from elsewhere: the gate of a region that is entered there, or as [`Inner::way_to`] says.
+    fn best_way_to(&mut self, key: &Key, to: Found) -> Option<u64> {
+        let has_region = self.slots[to.unit.slot].has_region;
+        let region = has_region.then(|| self.region_at(key, to.pc)).flatten();
+        if let Some(region) = region {
+            return Some(self.way_to_region(region));
+        }
+        self.way_to(key, to)
+    }
+
+    /// Where the code of a unit is for who comes from elsewhere: that itself, or where vCPUs have marks the gate in front of it, which
     /// the first to come has made: of a unit's first entry right there, of the others in a [`Block`]. `None`: there is no room.
     fn way_to(&mut self, key: &Key, to: Found) -> Option<u64> {
         let unit = self.placed.of(to.unit.slot);
@@ -2985,7 +3061,7 @@ impl Inner {
             return false;
         }
         self.placed.know(&key, to, since);
-        let Some(host) = self.way_to(&key, to) else {
+        let Some(host) = self.best_way_to(&key, to) else {
             return false;
         };
         let entry = Entry { pc: to.pc, host };
@@ -3011,6 +3087,7 @@ impl Inner {
     /// table entries, then themselves. Their memory stays as it is. Returns the slot of the first, or
     /// [`NONE`], and how many there are.
     fn cut(&mut self, key: &Key, only: Option<u32>) -> (u32, usize, Option<u32>) {
+        self.cut_regions(key);
         let level = level(key.ctx);
         let Some(page) = self.pages.get_mut(key) else {
             return (NONE, 0, None);
@@ -3070,6 +3147,7 @@ impl Inner {
     /// Makes the units of a page impossible to reach, but for whoever finds them again by a walk. False,
     /// and nothing changes, if that can't be.
     fn sleep(&mut self, key: &Key) -> bool {
+        self.cut_regions(key);
         let Some(page) = self.pages.get_mut(key) else {
             return false;
         };
@@ -3264,11 +3342,25 @@ impl<'a> Ready<'a> {
 
     /// `None` if it is too long.
     fn new(image: &'a Image, has_gates: bool) -> Option<Ready<'a>> {
+        Ready::beside(image, if has_gates { FRONT + SHUT_LEN } else { 0 })
+    }
+
+    /// The same for a region.
+    fn region(image: &'a Image) -> Option<Ready<'a>> {
+        let ready = Ready::beside(image, REGION_FRONT)?;
+        let kept = size_of::<Region>() + REGION_PAGES * (size_of::<Key>() + size_of::<u32>());
+        Some(Ready {
+            kept: ready.kept + kept,
+            ..ready
+        })
+    }
+
+    /// With so many bytes for a gate.
+    fn beside(image: &'a Image, gate: u32) -> Option<Ready<'a>> {
         let view = image.view();
         let stubs = u32::try_from(view.exits().len() + view.sites().count()).ok()?;
         let code = u32::try_from(view.code.len()).ok()?;
         let notes: Box<[u8]> = view.notes.into();
-        let gate = if has_gates { FRONT + SHUT_LEN } else { 0 };
         Some(Ready {
             len: gate
                 .checked_add(code)?

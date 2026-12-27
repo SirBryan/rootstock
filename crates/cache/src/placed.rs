@@ -23,6 +23,7 @@ use crate::chunks::CHUNK;
 use crate::extents::GRAIN;
 use crate::image::Notes;
 use crate::orders::step;
+use crate::regions::Region;
 use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses};
 use crate::{Area, Found, Key, NONE, Origin, UnitId, level};
 
@@ -36,6 +37,8 @@ pub(crate) struct Placed {
     pub(crate) notes: Box<[u8]>,
     /// That of its page's run, which says whether a vCPU may enter it, or [`NONE`].
     pub(crate) number: AtomicU32,
+    /// If it is a region, all of its pages. `key` is the first one.
+    pub(crate) region: Option<Box<Region>>,
     /// What it was placed from, to compare with.
     #[cfg(feature = "checks")]
     pub(crate) image: crate::Image,
@@ -50,6 +53,15 @@ impl Placed {
     pub(crate) fn address(&self, word: i32) -> u64 {
         let page = self.key.va_page;
         page.wrapping_add_signed(i64::from(word) * 4)
+    }
+
+    /// The page that a word of it is in, and the word's address.
+    fn place_of(&self, word: u32) -> (Key, u64) {
+        let its = self
+            .region
+            .as_ref()
+            .and_then(|region| region.place_of(word));
+        its.unwrap_or((self.key, self.key.pc(word)))
     }
 
     /// The number of its page's run.
@@ -279,16 +291,17 @@ impl Shared {
             Some(index) => Some(notes.maps.get(index)?),
             None => None,
         };
+        let (key, pc) = unit.place_of(row.word);
         Some(Origin {
             unit: UnitId {
                 slot,
                 generation: self.slot(slot)?.generation.load(Ordering::Relaxed),
             },
-            key: unit.key,
+            key,
             row,
             start: self.areas[level(unit.key.ctx)].run + u64::from(unit.at + row.host),
             map,
-            pc: unit.key.pc(row.word),
+            pc,
             instruction: notes.source.word(row.word),
         })
     }
@@ -496,19 +509,20 @@ impl Left {
             .origin(slot, unit, &notes, notes.side.locate(inside)?)
     }
 
-    /// The page now of a unit that [`Left::origin`] once named. `None`: the unit is another by now, or may be.
+    /// The page now of a word of a unit that [`Left::origin`] once named, and its address. `None`: the unit is another by now, or
+    /// may be.
     ///
     /// # Safety
     ///
     /// As for [`Left::origin`] and that address.
-    pub(crate) unsafe fn still(&self, unit: UnitId) -> Option<Key> {
+    pub(crate) unsafe fn still(&self, unit: UnitId, word: u32) -> Option<(Key, u64)> {
         let slot = self.0.slot(unit.slot)?;
         if slot.generation.load(Ordering::Relaxed) != unit.generation {
             return None;
         }
         // SAFETY: by its generation it is the unit that has the address, and so the caller's.
         let placed = unsafe { &*slot.unit.get() }.as_ref()?;
-        Some(placed.key)
+        Some(placed.place_of(word))
     }
 
     /// The first byte of the unit's code.

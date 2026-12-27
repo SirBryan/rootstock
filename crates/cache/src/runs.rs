@@ -1752,6 +1752,7 @@ impl Cache {
         for key in &pages {
             inner.renumber(key, number, new);
         }
+        self.retire_regions(inner);
         let (Some(mut run), Some(mut to)) = (runs.run(number), runs.run(new)) else {
             return;
         };
@@ -2136,6 +2137,7 @@ impl Inner {
     /// A page of a run, `from`, is another's now, `to`. Links between the two runs ask, and so does all that leads there from
     /// elsewhere.
     fn renumber(&mut self, key: &Key, from: u32, to: u32) {
+        self.cut_regions(key);
         let level = level(key.ctx);
         let Some(page) = self.pages.get_mut(key) else {
             return;

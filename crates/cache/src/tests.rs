@@ -16,6 +16,7 @@ use crate::area::load_16;
 #[cfg(target_os = "linux")]
 mod growth;
 mod lines;
+mod regions;
 
 /// Memory for an area, written and read at the same address.
 pub(crate) fn area(len: usize) -> Area {
@@ -266,8 +267,8 @@ impl Bench {
     /// Where an answer of [`Bench::origin`] is right now, if it still is.
     fn still(&self, known: &Origin) -> Option<u64> {
         // SAFETY: as there.
-        let key = unsafe { self.cache.still(known.unit) }?;
-        Some(key.pc(known.row.word))
+        let (_, pc) = unsafe { self.cache.still(known.unit, known.row.word) }?;
+        Some(pc)
     }
 
     /// The exit whose stub the unit's jump goes to.

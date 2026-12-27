@@ -248,7 +248,7 @@ pub(crate) struct Known {
     rip: u64,
     /// Where it goes on once the fault is mended.
     pub(crate) mended: u64,
-    /// The unit, and the instruction's word in its page.
+    /// The unit, and the instruction's word as the unit counts them.
     unit: UnitId,
     word: u32,
     pub(crate) homes: Homes,
@@ -488,11 +488,11 @@ impl Monitor {
             set[0] = None;
         }
         // SAFETY: the caller's word.
-        let still = |known: &Known| unsafe { cache().still(known.unit) };
+        let still = |known: &Known| unsafe { cache().still(known.unit, known.word) };
         let pc = if let Some(known) = &set[0]
-            && let Some(key) = still(known)
+            && let Some((_, pc)) = still(known)
         {
-            key.pc(known.word)
+            pc
         } else {
             // SAFETY: as above.
             let origin = unsafe { cache().origin(rip) }?;
@@ -517,7 +517,7 @@ impl Monitor {
     pub(crate) unsafe fn site(&mut self, rip: u64) -> Option<&Site> {
         let at = (rip ^ rip >> 6 ^ rip >> 12) as usize % REACHED;
         // SAFETY: the caller's word.
-        let still = |it: &Reached| it.rip == rip && unsafe { cache().still(it.unit) }.is_some();
+        let still = |it: &Reached| it.rip == rip && unsafe { cache().still(it.unit, 0) }.is_some();
         if !self.reached[at].as_ref().is_some_and(still) {
             // SAFETY: the same.
             self.reached[at] = Some(unsafe { Reached::find(rip) }?);

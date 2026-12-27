@@ -64,8 +64,8 @@ impl<'a> Exits<'a> {
         {
             let origin = &mut exit.origin;
             // SAFETY: the caller's word.
-            if let Some(key) = unsafe { cache.still(origin.unit) } {
-                (origin.key, origin.pc) = (key, key.pc(origin.row.word));
+            if let Some(now) = unsafe { cache.still(origin.unit, origin.row.word) } {
+                (origin.key, origin.pc) = now;
                 if cfg!(debug_assertions) {
                     // SAFETY: as above.
                     let now = unsafe { cache.origin(host) };

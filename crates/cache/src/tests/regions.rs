@@ -1,0 +1,349 @@
+//! Units with words of several pages.
+
+use super::*;
+use crate::Lines;
+
+/// The first word of the second page.
+const SECOND_WORD: u32 = 4096;
+
+/// Of two words, the second of which may be another page's, and it goes on at `target`, in bytes from the first page.
+pub(super) fn region(first: u32, word: u32, target: i64) -> Image {
+    let mut unit = piece(first, target);
+    unit.side[1].word = word;
+    unit.used = [first..first + 1, word..word + 1].into_iter().collect();
+    Image::new(&unit, &vec![7; 8192]).unwrap()
+}
+
+/// For a vCPU whose tables lead to these frames alone.
+fn frames<const N: usize>(its: [u64; N]) -> impl Fn(&mut [Asked]) {
+    move |pages| {
+        for page in pages {
+            page.found = its.contains(&page.key.frame).then_some(Mapping::PAGE);
+        }
+    }
+}
+
+/// What the gate of a region asks for, the numbers of runs, and where it leads: open and shut.
+fn gate_of(host: u64) -> (Vec<u32>, u64, u64) {
+    let mut at = host;
+    let mut numbers = Vec::new();
+    loop {
+        let len = match read::<3>(at) {
+            [0x0f, 0xb6, 0x85] if at == host => 3,
+            [0x22, 0x85, _] if at != host => 2,
+            [0x80, 0xbd, _] if at == host => 2,
+            [0x0f, 0x84, _] => {
+                let to = i32::from_le_bytes(read(at + 2));
+                return (numbers, at + 6, (at + 6).wrapping_add_signed(to.into()));
+            }
+            other => panic!("{other:x?}"),
+        };
+        numbers.push(u32::from_le_bytes(read(at + len)) - MARKED);
+        at += len + 4 + u64::from(read::<1>(host) == [0x80]);
+    }
+}
+
+struct Two {
+    b: Bench,
+    marks: [&'static MarkSet; 3],
+    /// The unit of the first page, one elsewhere that goes there, and one of the first page that does.
+    quick: Found,
+    from: Found,
+    beside: Found,
+}
+
+const FIRST: Key = key(1, A);
+const SECOND: Key = key(2, B);
+
+/// Two pages that vCPU 0 has found, in one run, and what goes to the first one.
+fn two() -> Two {
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    let to_first = A.wrapping_sub(FAR).cast_signed();
+    let from = b.place(key(9, FAR), &piece(0, to_first)).unwrap();
+    let quick = b.place(FIRST, &piece(0, 32)).unwrap();
+    let beside = b.place(FIRST, &piece(8, 0)).unwrap();
+    b.place(SECOND, &piece(0, 0)).unwrap();
+    let table = b.table();
+    assert!(b.cache.link(b.asked(from), quick) && b.cache.enter(table, quick));
+    Two {
+        b,
+        marks,
+        quick,
+        from,
+        beside,
+    }
+}
+
+impl Two {
+    fn place_region(&self, since: Moment) -> Result<UnitId, PlaceError> {
+        let image = region(0, SECOND_WORD, 64);
+        let pages = [FIRST, SECOND];
+        self.b.cache.place_region(&pages, since, &image, &self.b.at)
+    }
+
+    /// Where the region is entered, by the lookup table.
+    fn way(&self) -> u64 {
+        lookup(self.b.table(), A).host
+    }
+
+    /// Whether a vCPU would get into the region.
+    fn is_open(&self, cpu: usize, way: u64) -> bool {
+        let (numbers, ..) = gate_of(way);
+        let has = |&number: &u32| self.marks[cpu][number as usize].load(Ordering::SeqCst) != 0;
+        numbers.iter().all(has)
+    }
+
+    /// Nothing leads to a region any more.
+    fn assert_gone(&self) {
+        assert_ne!(jump(self.from.host + 3), self.way());
+        assert_eq!(self.way(), 0);
+        self.b.asked(self.from);
+        let inner = self.b.cache.inner.lock();
+        let has_none = |page: &Page| page.regions.is_empty();
+        assert!(inner.pages.values().all(has_none) && inner.cut_regions.is_empty());
+    }
+}
+
+#[test]
+fn all_that_leads_to_a_word_leads_to_the_region_that_begins_there() {
+    let two = two();
+    let (b, quick) = (&two.b, two.quick);
+    let quick_gate = two.way();
+    assert_eq!(gate(quick_gate).0, quick.host);
+    two.place_region(b.cache.now()).unwrap();
+    let way = two.way();
+    assert_ne!(way, quick_gate);
+    assert_eq!(jump(two.from.host + 3), way);
+    // Both pages are of one run.
+    let (numbers, open, shut) = gate_of(way);
+    let (.., number) = gate(quick_gate);
+    assert_eq!((numbers, shut), (vec![number.unwrap()], quick_gate));
+    assert_eq!(read::<4>(open), [0x90, 0x90, 0x90, JMP]);
+    // And what comes to it later, from its own page as well.
+    let exit = b.asked(two.beside);
+    assert!(b.cache.link(exit, quick));
+    assert_eq!(jump(two.beside.host + 3), way);
+    // Whoever asks gets the unit of the page.
+    assert_eq!(b.find(&FIRST, 0), Some(quick));
+    assert_eq!(b.follow_in(b.table(), A), Some(quick));
+    assert_eq!(b.follow(exit), Some((A, Some(quick))));
+    assert_eq!(two.way(), way);
+    let has = |word| b.cache.has_region(&FIRST, word);
+    assert_eq!([0, 8].map(has), [true, false]);
+}
+
+#[cfg(feature = "checks")]
+#[test]
+fn a_flaw_of_a_regions_gate_is_seen() {
+    let two = two();
+    let b = &two.b;
+    two.place_region(b.cache.now()).unwrap();
+    let way = two.way();
+    let ctx = b.table().ctx();
+    let entries = || (0..4).find_map(|turn| b.cache.look_over_table(ctx, turn));
+    let flaw = || b.cache.look_over_all(&b.at);
+    assert_eq!((flaw(), entries()), (None, None));
+    // It asks for another mark.
+    let mut inner = b.cache.inner.lock();
+    let area = &mut inner.code[0].area;
+    let at = (way - b.at.0) as u32 + 2;
+    area.copy(at, &[area.bytes(at, 1)[0].wrapping_add(1)]);
+    drop(inner);
+    assert!(matches!(flaw(), Some((_, Flaw::Gate { host, .. })) if host == way));
+}
+
+#[test]
+fn a_region_is_open_to_whoever_has_all_of_its_pages() {
+    let two = two();
+    let b = &two.b;
+    // The same first page, and another one at the address of the second.
+    let other = key(3, B);
+    b.cache.quiet(1);
+    b.cache.go_to(1, SpaceId(6));
+    let now = b.cache.now();
+    let unit = image(&piece(0, 0));
+    b.cache.place(other, now, None, &unit, &b.at).unwrap();
+    let find = |key: Key| b.cache.find(1, &key, 0, b.cache.now(), frames([1, 3]));
+    assert!(find(FIRST).is_some() && find(other).is_some());
+    // The first vCPU has both of its own again.
+    let find = |key: Key| b.cache.find(0, &key, 0, b.cache.now(), frames([1, 2, 9]));
+    assert!([FIRST, SECOND].map(find).iter().all(Option::is_some));
+    b.cache.enter(b.table(), two.quick);
+    two.place_region(b.cache.now()).unwrap();
+    let way = two.way();
+    let (numbers, _, shut) = gate_of(way);
+    assert_eq!(numbers.len(), 2);
+    assert_eq!(
+        [0, 1, 2].map(|cpu| two.is_open(cpu, way)),
+        [true, false, false]
+    );
+    assert_eq!(gate(shut).0, two.quick.host);
+    // A TLBI for the second page alone shuts it, and leaves the first.
+    b.cache.unmark(None, B..=B);
+    assert!(!two.is_open(0, way));
+    let (.., number) = gate(shut);
+    assert!(two.marks[0][number.unwrap() as usize].load(Ordering::SeqCst) != 0);
+    assert!(find(SECOND).is_some() && two.is_open(0, way));
+}
+
+#[test]
+fn a_region_goes_before_any_of_its_pages_changes() {
+    type Act = fn(&Two);
+    let acts: [Act; 6] = [
+        |two| {
+            two.b.cache.drop_frame(2);
+        },
+        |two| {
+            two.b.cache.drop_frame(1);
+        },
+        |two| {
+            let mut inner = two.b.cache.inner.lock();
+            two.b.cache.put_to_sleep(&mut inner, SECOND);
+        },
+        |two| {
+            let mut inner = two.b.cache.inner.lock();
+            two.b.cache.cut(&mut inner, SECOND, None, Why::Notes);
+        },
+        // The unit of its first word goes alone.
+        |two| {
+            let (cache, slot) = (&two.b.cache, two.quick.unit.slot);
+            cache.cut(&mut cache.inner.lock(), FIRST, Some(slot), Why::Tagged);
+        },
+        // Somebody has the first page beside another one, so the second comes to a run of its own.
+        |two| {
+            let cache = &two.b.cache;
+            assert!(cache.find(1, &FIRST, 0, cache.now(), frames([1])).is_some());
+            assert_eq!(cache.tally().split[0], 1);
+        },
+    ];
+    for act in acts {
+        let two = two();
+        two.place_region(two.b.cache.now()).unwrap();
+        let taken = two.b.cache.tally().code[0];
+        (0..3).for_each(|cpu| two.b.cache.quiet(cpu));
+        act(&two);
+        two.assert_gone();
+        assert_eq!(two.b.cache.tally().code[0], taken, "somebody may be in it");
+        (0..3).for_each(|cpu| two.b.cache.quiet(cpu));
+        {
+            let mut inner = two.b.cache.inner.lock();
+            while two.b.cache.reclaim(&mut inner) {}
+        }
+        assert!(two.b.cache.tally().code[0] < taken);
+        // The other pages can have one again when all of them are there.
+        two.b.change(1);
+        two.b.change(2);
+        let placed = two.place_region(two.b.cache.now());
+        assert_eq!(placed, Err(PlaceError::Alone));
+    }
+}
+
+/// The second page is gone, with all that there was in its part. Somebody who finds that it is no longer mapped waits for who may
+/// still be in the region.
+#[test]
+fn a_tlbi_for_a_page_of_a_region_that_went_waits_for_who_is_in_it() {
+    const LONE: Key = key(2, A + (1 << 25));
+    let (b, _) = marking_in(bench_of(1 << 16));
+    b.place(FIRST, &piece(0, 32)).unwrap();
+    b.place(LONE, &piece(0, 0)).unwrap();
+    let image = region(0, SECOND_WORD, 64);
+    let placed = b
+        .cache
+        .place_region(&[FIRST, LONE], b.cache.now(), &image, &b.at);
+    placed.unwrap();
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    b.cache
+        .cut(&mut b.cache.inner.lock(), LONE, None, Why::Notes);
+    let moment = b.cache.unmark(None, LONE.va_page..=LONE.va_page);
+    for cpu in 0..3 {
+        assert!(!b.cache.passed(moment));
+        b.cache.quiet(cpu);
+    }
+    assert!(b.cache.passed(moment));
+}
+
+#[test]
+fn a_region_is_refused_if_one_of_its_pages_changed_since_or_is_not_there() {
+    let two = two();
+    let b = &two.b;
+    let since = b.cache.now();
+    b.cache.drop_frame(2);
+    assert_eq!(two.place_region(since), Err(PlaceError::Overtaken));
+    // Compared since, but nobody has walked there.
+    b.cache.compare(2, b.cache.now(), &WORDS);
+    assert_eq!(two.place_region(since), Err(PlaceError::Overtaken));
+    assert_eq!(two.place_region(b.cache.now()), Err(PlaceError::Alone));
+    let taken = b.cache.tally().code[0];
+    assert!(b.find(&SECOND, 0).is_some());
+    two.place_region(b.cache.now()).unwrap();
+    assert!(
+        b.cache.tally().code[0] > taken,
+        "a refused one gave its memory back"
+    );
+    // One begins at a word that no other unit does.
+    let image = region(3, SECOND_WORD, 0);
+    let placed = b
+        .cache
+        .place_region(&[FIRST, SECOND], b.cache.now(), &image, &b.at);
+    assert_eq!(placed, Err(PlaceError::Alone));
+}
+
+#[test]
+fn a_better_region_takes_the_place_of_one_at_the_same_word() {
+    let two = two();
+    let b = &two.b;
+    two.place_region(b.cache.now()).unwrap();
+    let before = two.way();
+    two.place_region(b.cache.now()).unwrap();
+    let way = two.way();
+    assert_ne!(way, before);
+    assert_eq!(jump(two.from.host + 3), way);
+    assert_eq!(b.cache.inner.lock().pages[&SECOND].regions.len(), 1);
+}
+
+#[test]
+fn a_row_of_a_region_is_of_the_page_that_its_word_is_in() {
+    let two = two();
+    two.place_region(two.b.cache.now()).unwrap();
+    let (_, open, _) = gate_of(two.way());
+    let rows = [open, open + 3].map(|host| two.b.origin(host).unwrap());
+    assert_eq!(
+        rows.each_ref().map(|row| (row.key, row.pc)),
+        [(FIRST, A), (SECOND, B)]
+    );
+    assert_eq!(
+        rows.each_ref().map(|row| two.b.still(row)),
+        [Some(A), Some(B)]
+    );
+}
+
+/// The word that changes is in the second page, and no other unit has it.
+#[test]
+fn a_region_goes_alone_as_one_of_its_words_changes() {
+    let (first, second) = (key(3 * PAGE, A), key(5 * PAGE, B));
+    let (b, _) = marking_in(bench_of(1 << 16));
+    b.place(first, &piece(0, 32)).unwrap();
+    b.place(second, &piece(0, 0)).unwrap();
+    let image = region(0, SECOND_WORD + 100, 64);
+    let placed = b
+        .cache
+        .place_region(&[first, second], b.cache.now(), &image, &b.at);
+    placed.unwrap();
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    let write = |line: u64, changed: u64| {
+        let lines = Lines::of(second.frame + line * 4);
+        b.cache.drop_lines(&lines, |from, to| {
+            let words = (from / 4..).zip(to);
+            words.for_each(|(at, to)| *to = 7 + u32::from(at == changed + second.frame / 4));
+            true
+        })
+    };
+    for (line, changed) in [(100, 101), (0, 100), (116, 100)] {
+        assert_eq!(write(line, changed), Moment::PAST);
+        assert!(b.cache.has_region(&first, 0));
+    }
+    let moment = write(100, 100);
+    assert!(!b.cache.has_region(&first, 0));
+    assert!(!b.cache.passed(moment), "somebody may be in it");
+    assert!(b.find(&first, 0).is_some() && b.find(&second, 0).is_some());
+}
