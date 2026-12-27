@@ -11,7 +11,7 @@
 //! waiters spin.
 use core::cell::UnsafeCell;
 use core::sync::atomic::{
-    AtomicBool, AtomicU8,
+    AtomicBool, AtomicU8, AtomicU64,
     Ordering::{Relaxed, SeqCst},
     fence,
 };
@@ -28,10 +28,18 @@ const TURNS: u32 = 16;
 /// What KVM keeps about a vCPU, at the place and in the form it documents.
 #[repr(C, align(64))]
 struct StealTime {
-    _time: UnsafeCell<[u32; 4]>,
+    /// The ns for which the vCPU could have run but had no CPU.
+    stolen: AtomicU64,
+    _version: UnsafeCell<[u32; 2]>,
     /// Not 0 while the vCPU does not run, be it put off or asleep.
     preempted: AtomicU8,
     _rest: UnsafeCell<[u8; 47]>,
+}
+
+/// For how many ns the host had no CPU for this vCPU so far.
+#[cfg(feature = "counts")]
+pub(crate) fn stolen() -> u64 {
+    own().kvm.stolen.load(Relaxed)
 }
 
 // SAFETY: what is no atomic is KVM's alone, and nobody here reads it.
@@ -62,7 +70,8 @@ impl Seen {
 static ALL: [Seen; abi::MAX_CPUS as usize] = [const {
     Seen {
         kvm: StealTime {
-            _time: UnsafeCell::new([0; 4]),
+            stolen: AtomicU64::new(0),
+            _version: UnsafeCell::new([0; 2]),
             preempted: AtomicU8::new(0),
             _rest: UnsafeCell::new([0; 47]),
         },

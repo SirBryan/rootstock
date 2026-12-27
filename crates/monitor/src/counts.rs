@@ -142,7 +142,7 @@ mod on {
 
     use super::{Them, What};
     use crate::lock::Lock;
-    use crate::{heap, host, log, patience, percpu, start, x86};
+    use crate::{heap, host, late, log, patience, percpu, start, x86};
 
     /// Places for different things, more than there are.
     const SLOTS: usize = 512;
@@ -587,6 +587,7 @@ mod on {
                 name(number)
             );
         }
+        late::tell();
         log::log!("counts: units {:?}", host::kept().tally());
         log::log!("counts: cache {:?}", host::cache_tally());
         // These are parts of the above, and of what is their own time: walks and pages found on the way too.

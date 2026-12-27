@@ -347,6 +347,13 @@ impl<'a> Gic<'a> {
         Some(signal)
     }
 
+    /// Whether [`Gic::signal`] would have an answer now. It changes nothing, so whoever sends an interrupt still tells the
+    /// vCPU. For what watches over that alone: a vCPU that asks this and sleeps may sleep too long.
+    #[must_use]
+    pub fn waits(&self, cpu: usize) -> bool {
+        self.signalled(cpu).is_some()
+    }
+
     /// The line of a PPI, for example a timer's. Only one caller at a time for each PPI: its vCPU.
     pub fn set_ppi(&self, cpu: usize, intid: u32, high: bool) -> Kicks {
         assert!(

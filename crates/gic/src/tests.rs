@@ -641,6 +641,7 @@ fn compare(seed: u64, cpus: usize, spis: usize, steps: usize) -> (u64, u64) {
                 knows.look = true;
                 knows.kicked_since = true;
             }
+            assert_eq!(gic.waits(cpu), signal.is_some(), "after {op:?}");
             // The vCPU knows, or will have asked before it goes on.
             assert!(
                 signal.is_none() || knows.kicked_since || knows.answer == signal,

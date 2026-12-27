@@ -415,10 +415,11 @@ impl Monitor {
                 );
             }
             if !percpu::me().way.take_noted() {
-                if !self.is_alone() {
-                    self.system.settle();
+                if self.is_alone() {
+                    counts::part(What::Asleep, patience::sleep);
+                } else {
+                    self.system.halt(vcpu);
                 }
-                counts::part(What::Asleep, patience::sleep);
             }
         };
         cache().quiet(self.here.number);

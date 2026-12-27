@@ -17,7 +17,8 @@
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `patience`: how a vCPU waits for another, which the host may not be running.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
-//! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes.
+//! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes. `late`:
+//!   what a halted vCPU saw late.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
 //! `frames`, `slabs`, `sizes`, `blocks`, `copies`, `spaces` and `regions` are tested there.
@@ -60,6 +61,8 @@ mod guest;
 mod heap;
 #[cfg(target_os = "none")]
 mod host;
+#[cfg(all(target_os = "none", feature = "counts"))]
+mod late;
 #[cfg(target_os = "none")]
 mod layout;
 #[cfg(target_os = "none")]

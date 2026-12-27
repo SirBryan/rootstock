@@ -19,8 +19,11 @@ use gic::{Frame, Gic, Kicks, MAX_CPUS, MAX_SPIS, REDISTRIBUTOR_SIZE, Spi};
 use runtime::Next;
 use state::Vcpu;
 
+use crate::counts::{self, What};
+#[cfg(feature = "counts")]
+use crate::late;
 use crate::lock::{Lock, Once};
-use crate::{apic, log, percpu, start, x86};
+use crate::{apic, log, patience, percpu, start, x86};
 
 /// What all vCPUs share.
 struct Shared {
@@ -83,7 +86,14 @@ pub(crate) fn parks() -> bool {
 
 /// Has vCPU `cpu` look at what waits for it: at its orders, or at the interrupt controller.
 pub(crate) fn wake(cpu: usize) {
-    apic::send(cpu as u32, apic::LOOK);
+    call(1 << cpu);
+}
+
+/// The same for a set of them, a bit each by number.
+fn call(cpus: u64) {
+    #[cfg(feature = "counts")]
+    late::calls(cpus);
+    apic::send_set(cpus, apic::LOOK);
 }
 
 /// One vCPU's.
@@ -92,6 +102,14 @@ pub(crate) struct System {
     /// The time-stamp counter's value at which there is something to do for the ARM timers; 0 if there is nothing.
     /// [`apic::TIMER`] may come earlier.
     deadline: u64,
+}
+
+/// The time-stamp counter's value when the counter gets to `at`; 0 for never.
+fn tsc(vcpu: &Vcpu, at: Option<u64>) -> u64 {
+    at.map_or(0, |at| match timer::tsc(&vcpu.shown, at) {
+        u64::MAX => 0,
+        at => at,
+    })
 }
 
 impl System {
@@ -142,6 +160,8 @@ impl System {
             self.arm(vcpu, next);
         }
         if marked(apic::LOOK) {
+            #[cfg(feature = "counts")]
+            late::heard();
             vcpu.private.pending |= el1::LOOK;
         }
     }
@@ -204,21 +224,39 @@ impl System {
 
     /// Asks for the timer's interrupt when the counter gets to `at`.
     fn arm(&mut self, vcpu: &Vcpu, at: Option<u64>) {
-        let at = at.map_or(0, |at| match timer::tsc(&vcpu.shown, at) {
-            u64::MAX => 0,
-            at => at,
-        });
-        self.deadline = at;
-        if at != 0 {
-            apic::deadline_by(at);
+        self.deadline = tsc(vcpu, at);
+        if self.deadline != 0 {
+            apic::deadline_by(self.deadline);
         }
     }
 
-    /// Before the vCPU sleeps: an interrupt that comes too early would wake a CPU for nothing.
-    pub(crate) fn settle(&self) {
+    /// Sleeps until an interrupt has been handled.
+    pub(crate) fn halt(&self, vcpu: &mut Vcpu) {
+        // One that comes too early would wake a CPU for nothing.
         if percpu::me().timer.get() != self.deadline {
             apic::deadline(self.deadline);
         }
+        let sleep = || counts::part(What::Asleep, patience::sleep);
+        #[cfg(feature = "counts")]
+        {
+            let waits = power()[self.number].is_on() && self.check(vcpu);
+            late::halted(waits, self.deadline, sleep);
+        }
+        #[cfg(not(feature = "counts"))]
+        {
+            let _ = vcpu;
+            sleep();
+        }
+    }
+
+    /// Has [`late`] check the timers, and says whether an interrupt waits. The vCPU sleeps all the same: whoever sent that
+    /// one is about to call, or it is one that is lost.
+    #[cfg(feature = "counts")]
+    fn check(&self, vcpu: &mut Vcpu) -> bool {
+        let waits = SHARED.get().gic.waits(self.number);
+        let next = timer::update(vcpu, &self.machine(vcpu));
+        late::check(tsc(vcpu, next), self.deadline);
+        waits
     }
 
     fn kick(&self, vcpu: &mut Vcpu, kicks: Kicks) {
@@ -229,7 +267,7 @@ impl System {
     }
 
     fn kick_others(&self, kicks: Kicks) {
-        apic::send_set(kicks.0 & !(1 << self.number), apic::LOOK);
+        call(kicks.0 & !(1 << self.number));
     }
 }
 
