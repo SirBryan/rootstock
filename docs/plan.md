@@ -344,6 +344,23 @@ what macOS's kernel takes, and guesses (interfaces.md, section 7) can win 5 to 8
 - *A second lookup table for EL1 without gates*, for a vCPU that has found all of the kernel's run. A gate at a lookup is two instructions. It saved 1 to 3 cycles of 50 where 16 functions take turns, and nothing where 256 do, by the CPU's counters.
 - *A new page of the kernel's code that takes no marks*, as it can be in the way of nobody. New pages were 9,313 of the asks in a start, 0.1 % of the time.
 
+**What Zen 4 knows of the way to a jump.** Raw jumps on two Ryzen 7 8745H, 2026-12-27, the same numbers on both: at random one of two ways leads over the same further branches to a jump that must go where the way says. The two ways
+differ in one bit of the address of one branch, or of where it leads. How often the jump was guessed right because of that:
+
+| | Zen 4 | 13th-generation Core |
+|---|--:|--:|
+| Bit 2 or 3 of the address of the branch's last byte | 100 % | 97 to 100 % |
+| Any other bit of it, from 4 on | 0 % (6 and 7 of a direct branch right in front: 100 %) | 100 %, bits 0 to 12 were tried |
+| Any bit of where it leads, the jump's own target too | 0 % | not apart from the address |
+| Behind so many further taken branches | 8, and nothing from 12 on | 33, the most tried |
+
+A branch that is not taken takes no place. So on Zen 4 the CPU guesses by the last ten or so taken branches and two bits of each, for conditional branches by the same bits, though those also learn a long order by heart. That is why `interp` differs by its placement: it takes two
+branches for each operation, and in a raw copy of its order 8 to 37 % of the jumps go wrong with nothing changed but places. For translated code it means: the common way falls through; a taken branch costs one of ten places beside its cycle; and one that ends
+at the same place in 16 bytes in every unit tells the CPU nothing.
+
+Ten free places are not cycles yet. An atomic that is not aligned to 16 bytes, most are not, jumps over a second test. With that test in cold code, so that the common way falls through, programs take 4 to 9 % fewer branches, and no fewer cycles: on two
+Zen 4 `wide` +0.1 and +0.1 %, `objc` -0.6 and -0.1 %, a desktop's window code -0.3 and -1.0 %, its straight form -2.7 and +2.2 %; on a Core Ultra 9 -0.1, -0.1, +2.0 and +2.5 % (31 to 44 pairs each, quarters up to 10 % apart in the window's; 2026-12-27, `dist`). It is not in.
+
 **Short jumps inside a unit** were chosen by a guess at how far their target is, as it isn't made yet when they are written; a unit whose guess was wrong was made a second time, with long ones. It is not in. (To shorten
 them at the unit's end cost about 100 instructions for each ARM word, about 5 % of what the translator takes.) User cycles on a Core Ultra 9 against the same code without it, in pairs as above: `tcc` +0.4 %, `lua` -0.1 %, `sqlite` +0.5 %, `awk` +0.2 %,
 `gzip` 0.0 %, 21 to 62 pairs each, and `sqlite` asked the second cache for 8 % more code, though there was less of it (2026-12-26, `dist`).
