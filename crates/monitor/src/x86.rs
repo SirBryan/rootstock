@@ -198,6 +198,18 @@ pub(crate) fn cpuid(leaf: u32, sub: u32) -> core::arch::x86_64::CpuidResult {
     core::arch::x86_64::__cpuid_count(leaf, sub)
 }
 
+/// What KVM has for its guests, by the bits of its documentation; 0 under any other hypervisor.
+pub(crate) fn kvm_features() -> u32 {
+    const KVM: u32 = 0x4000_0000;
+    let leaf = cpuid(KVM, 0);
+    let name = [*b"KVMK", *b"VMKV", *b"M\0\0\0"].map(u32::from_le_bytes);
+    if [leaf.ebx, leaf.ecx, leaf.edx] == name {
+        cpuid(KVM + 1, 0).eax
+    } else {
+        0
+    }
+}
+
 pub(crate) fn rdtsc() -> u64 {
     // SAFETY: every x86-64 CPU has it, and it reads no memory.
     unsafe { core::arch::x86_64::_rdtsc() }

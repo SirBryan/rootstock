@@ -1,9 +1,16 @@
 //! The vCPU's local interrupt controller, in x2APIC mode: registers are MSRs, and no page of it is
 //! mapped.
+//!
+//! Where the CPU doesn't do the controller itself for a virtual machine, as most AMD CPUs in PCs, KVM does, and each
+//! access leaves the machine for some 0.8 us. So the end of an interrupt is told in memory where KVM looks for it there
+//! ([its documentation](https://docs.kernel.org/virt/kvm/x86/msr.html), under `MSR_KVM_EOI_EN`), and the timer is set
+//! no more often than it must be: [`deadline_by`].
 use core::arch::asm;
+use core::sync::atomic::AtomicU32;
 
 use crate::counts::{self, Them, What};
-use crate::x86::{MSR_APIC_BASE, MSR_TSC_DEADLINE, rdmsr, wrmsr};
+use crate::percpu::me;
+use crate::x86::{self, MSR_APIC_BASE, MSR_TSC_DEADLINE, rdmsr, wrmsr};
 
 /// Another vCPU wants something.
 pub(crate) const REQUEST: u8 = 0xe1;
@@ -15,8 +22,6 @@ pub(crate) const SPURIOUS: u8 = 0xff;
 const TASK_PRIORITY: u32 = 0x808;
 const END: u32 = 0x80b;
 const SPURIOUS_VECTOR: u32 = 0x80f;
-/// The interrupts from 0xe0 on that came and are not taken yet.
-const REQUESTED: u32 = 0x827;
 const COMMAND: u32 = 0x830;
 const TIMER_ENTRY: u32 = 0x832;
 const DEADLINE_MODE: u64 = 2 << 17;
@@ -39,8 +44,38 @@ pub(crate) fn init() {
     }
 }
 
+/// A word of each vCPU's in which KVM says, by bit 0, that taking the bit out ends the interrupt being handled.
+#[repr(align(64))]
+struct Ending(AtomicU32);
+
+static ENDING: [Ending; abi::MAX_CPUS as usize] =
+    [const { Ending(AtomicU32::new(0)) }; abi::MAX_CPUS as usize];
+
+/// Has KVM look for the end of an interrupt in memory, if it does.
+pub(crate) fn end_in_memory() {
+    const IN_MEMORY: u32 = 1 << 6;
+    const MSR_END: u32 = 0x4b56_4d04;
+    const ON: u64 = 1;
+    if x86::kvm_features() & IN_MEMORY != 0 {
+        let at = crate::start::physical(&raw const ENDING[me().number as usize]);
+        // SAFETY: the feature is there. The memory is a static of the image, aligned to 4 bytes as KVM wants it, and
+        // nothing else ever is there.
+        unsafe { wrmsr(MSR_END, at | ON) };
+    }
+}
+
 /// The interrupt being handled is done.
 pub(crate) fn end() {
+    let word = ENDING[me().number as usize].0.as_ptr();
+    let told: u8;
+    // SAFETY: the word is this vCPU's. KVM changes it only while the vCPU doesn't run, so one instruction is one step
+    // to it, as its documentation says.
+    unsafe {
+        asm!("btr dword ptr [{}], 0", "setc {}", in(reg) word, out(reg_byte) told, options(nostack));
+    }
+    if told != 0 {
+        return;
+    }
     // SAFETY: the register takes 0 at any time.
     unsafe { wrmsr(END, 0) };
 }
@@ -84,6 +119,15 @@ fn order() {
     unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
 }
 
+/// Asks for [`TIMER`] when the time-stamp counter reaches `at` or earlier: as kernels mostly put their next deadline
+/// off, what is asked for already often does. Whoever is told looks at the clock, and asks again.
+pub(crate) fn deadline_by(at: u64) {
+    let set = me().timer.get();
+    if set == 0 || at < set {
+        deadline(at);
+    }
+}
+
 /// Has [`TIMER`] come again and again, some milliseconds apart, or no more. A single one may come before the
 /// vCPU sleeps that it is to wake.
 #[cfg(feature = "selftest")]
@@ -108,15 +152,9 @@ pub(crate) fn ticks(on: bool) {
     order();
 }
 
-/// Whether [`TIMER`] came and is not taken yet, as interrupts are off.
-pub(crate) fn timer_waits() -> bool {
-    // SAFETY: a register of the controller, which reading does not change.
-    let waiting = unsafe { rdmsr(REQUESTED) };
-    waiting >> (TIMER - 0xe0) & 1 != 0
-}
-
-/// Asks for [`TIMER`] when the time-stamp counter reaches `at`; 0 takes the wish back.
+/// Asks for [`TIMER`] when the time-stamp counter reaches `at`; 0 takes the wish back. It leaves the machine.
 pub(crate) fn deadline(at: u64) {
+    me().timer.set(at);
     // SAFETY: the register takes any value.
     unsafe { wrmsr(MSR_TSC_DEADLINE, at) };
 }

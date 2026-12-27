@@ -77,6 +77,9 @@ pub(crate) struct PerCpu {
     /// The interrupts that came since [`System::attend`](crate::system::System::attend) last looked, a
     /// bit each from vector 0xe0 on.
     pub(crate) marks: Cell<u32>,
+    /// When the timer's interrupt was last asked for, in the time-stamp counter's value, or 0 if it has come since or
+    /// isn't to come.
+    pub(crate) timer: Cell<u64>,
     /// The turns of its waiting loops so far.
     pub(crate) turns: Cell<u32>,
     /// The interrupts this vCPU has taken, by vector from 0xe0 on.

@@ -89,7 +89,8 @@ pub(crate) fn wake(cpu: usize) {
 /// One vCPU's.
 pub(crate) struct System {
     number: usize,
-    /// The time-stamp counter's value at which [`apic::TIMER`] comes; 0 if it doesn't.
+    /// The time-stamp counter's value at which there is something to do for the ARM timers; 0 if there is nothing.
+    /// [`apic::TIMER`] may come earlier.
     deadline: u64,
 }
 
@@ -136,7 +137,7 @@ impl System {
             self.kick(vcpu, kicks);
         }
         if marked(apic::TIMER) {
-            self.deadline = 0;
+            // It may have come early: this goes by the clock, and tells the ARM system of nothing before its time.
             let next = timer::update(vcpu, &self.machine(vcpu));
             self.arm(vcpu, next);
         }
@@ -207,10 +208,16 @@ impl System {
             u64::MAX => 0,
             at => at,
         });
-        // It leaves the virtual machine.
-        if at != self.deadline {
-            self.deadline = at;
-            apic::deadline(at);
+        self.deadline = at;
+        if at != 0 {
+            apic::deadline_by(at);
+        }
+    }
+
+    /// Before the vCPU sleeps: an interrupt that comes too early would wake a CPU for nothing.
+    pub(crate) fn settle(&self) {
+        if percpu::me().timer.get() != self.deadline {
+            apic::deadline(self.deadline);
         }
     }
 

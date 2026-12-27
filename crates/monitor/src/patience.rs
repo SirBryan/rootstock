@@ -15,8 +15,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use crate::apic;
 use crate::counts;
 use crate::percpu::{me, taken_all};
-use crate::start::{boot, image};
-use crate::x86::{self, MSR_TSC_DEADLINE, cpuid, rdmsr, rdtsc, wrmsr};
+use crate::start::{boot, physical};
+use crate::x86::{self, rdtsc, wrmsr};
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
 const TURNS: u32 = 16;
@@ -69,17 +69,13 @@ static ALL: [Seen; abi::MAX_CPUS as usize] = [const {
 
 /// Has KVM mark this vCPU whenever it does not run.
 pub(crate) fn init() {
-    const KVM: u32 = 0x4000_0000;
     const STEAL_TIME: u32 = 1 << 5;
     const MSR_STEAL_TIME: u32 = 0x4b56_4d03;
     const ON: u64 = 1;
-    let kvm = cpuid(KVM, 0);
-    let name = [*b"KVMK", *b"VMKV", *b"M\0\0\0"].map(u32::from_le_bytes);
-    if [kvm.ebx, kvm.ecx, kvm.edx] != name || cpuid(KVM + 1, 0).eax & STEAL_TIME == 0 {
+    if x86::kvm_features() & STEAL_TIME == 0 {
         return;
     }
-    let own = &raw const own().kvm;
-    let at = own as u64 - image() + boot().image.at;
+    let at = physical(&raw const own().kvm);
     // SAFETY: the feature is there. The memory is a static of the image, laid out as KVM wants it, and nothing else ever
     // is there, as the monitor stays for as long as the vCPU does.
     unsafe { wrmsr(MSR_STEAL_TIME, at | ON) };
@@ -201,22 +197,13 @@ pub(crate) fn nap_length() -> u64 {
 
 /// Leaves the CPU to others for a moment, or until an interrupt comes. The timer still comes when it was to.
 pub(crate) fn nap() {
+    let me = me();
     let until = rdtsc() + nap_length();
-    // SAFETY: the register of the timer that `apic` has set up. It holds 0 when no interrupt is to come.
-    let before = unsafe { rdmsr(MSR_TSC_DEADLINE) };
+    let before = me.timer.get();
     if before != 0 && before <= until {
         sleep();
         return;
     }
-    if before != 0 {
-        apic::deadline(0);
-    }
-    // From here on none but the nap's own deadline can pass. One that has passed ends the sleep at once, and is told.
-    if apic::timer_waits() {
-        sleep();
-        return;
-    }
-    let me = me();
     let taken = || {
         let timer = me.taken[usize::from(apic::TIMER - 0xe0)].load(Relaxed);
         (taken_all(), timer)
@@ -224,7 +211,14 @@ pub(crate) fn nap() {
     let (marks, noted, (all, timer)) = (me.marks.get(), me.way.take_noted(), taken());
     apic::deadline(until);
     sleep();
-    apic::deadline(before);
+    // If the host kept the vCPU from running until the other deadline had passed as well, the nap's interrupt is as good
+    // as that one's: it has been told, or waits to be taken.
+    if before != 0 && rdtsc() >= before {
+        return;
+    }
+    if me.timer.get() != before {
+        apic::deadline(before);
+    }
     // The timer's interrupt was the nap's own, so nobody is to be told of it.
     if taken() == (all + 1, timer + 1) {
         me.marks.set(marks);

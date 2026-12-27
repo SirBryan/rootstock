@@ -170,6 +170,9 @@ extern "C" fn trap(f: &mut Frame) {
         vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER | apic::LOOK) => {
             me.mark(vector);
             me.taken[usize::from(vector - 0xe0)].fetch_add(1, Relaxed);
+            if vector == apic::TIMER {
+                me.timer.set(0);
+            }
             apic::end();
             way::interrupted(f);
         }

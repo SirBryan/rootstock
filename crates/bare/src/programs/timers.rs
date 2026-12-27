@@ -108,6 +108,7 @@ pub(crate) fn run() {
     gic::join();
     pending();
     waits();
+    put_off();
     interrupted();
     set!("cntv_ctl_el0", 0);
     hook(None);
@@ -230,6 +231,54 @@ fn waits() {
     }
     set!("cntkctl_el1", before);
     say!("wfe with an event stream ends");
+}
+
+/// A deadline that is moved to later before it comes, or whose timer is switched off then: no interrupt comes at the
+/// first one, neither to code that runs nor to a `wfi`.
+fn put_off() {
+    const FIRST: u64 = 2400;
+    hook(Some(tick));
+    AGAIN.store(0, SeqCst);
+    for (name, on, sleeps) in [
+        ("put off", true, false),
+        ("put off, in wfi", true, true),
+        ("switched off", false, false),
+    ] {
+        let (mut early, mut came, mut rounds) = (0, 0, 0);
+        while rounds < 50 {
+            COUNT.store(0, SeqCst);
+            let first = virt::now() + FIRST;
+            virt::set_deadline(first);
+            virt::set_control(1);
+            let at = first + SOON;
+            if on {
+                virt::set_deadline(at);
+            } else {
+                virt::set_control(0);
+            }
+            // The machine may have been held up in between, and the first one have come.
+            if virt::now() >= first {
+                virt::set_control(0);
+                settle();
+                continue;
+            }
+            rounds += 1;
+            loop {
+                gic::open();
+                let (count, now) = (COUNT.load(SeqCst), virt::now());
+                if now >= at && (count != 0 || !on) {
+                    break;
+                }
+                early += u64::from(count != 0 && now < at);
+                if sleeps && count == 0 {
+                    // SAFETY: only waits: interrupts are masked, so one that has come since ends it at once.
+                    unsafe { asm!("wfi") };
+                }
+            }
+            came += COUNT.load(SeqCst);
+        }
+        say!("{name}: {early} early, {came} interrupts of {rounds}");
+    }
 }
 
 /// Loops that know nothing of the interrupts that stop them, at both levels.

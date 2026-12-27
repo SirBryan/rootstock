@@ -39,6 +39,9 @@ wfi, masked: count 0, too early false
   let in: count 1 interrupt 27 vector 280
 20 ticks, too early false
 wfe with an event stream ends
+put off: 0 early, 50 interrupts of 50
+put off, in wfi: 0 early, 50 interrupts of 50
+switched off: 0 early, 0 interrupts of 50
 an endless loop at el1: 50 interrupts
 a loop at el1: true true true
 a loop at el0: esr 56000fff, true true

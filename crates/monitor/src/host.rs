@@ -364,6 +364,9 @@ impl Monitor {
                 );
             }
             if !percpu::me().way.take_noted() {
+                if !self.is_alone() {
+                    self.system.settle();
+                }
                 counts::part(What::Asleep, patience::sleep);
             }
         };

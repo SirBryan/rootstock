@@ -11,7 +11,7 @@
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END, STORE_MAX};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{
-    code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus, x86,
+    apic, code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus, x86,
 };
 use abi::Boot;
 use core::arch::global_asm;
@@ -130,6 +130,11 @@ static ONLINE: AtomicU32 = AtomicU32::new(0);
 /// Where the image is now, by the address of its first byte.
 pub(crate) fn image() -> u64 {
     &raw const IMAGE as u64
+}
+
+/// Where a static of the image is in the machine's memory, for the VMM.
+pub(crate) fn physical<T>(of: *const T) -> u64 {
+    of as u64 - image() + boot().image.at
 }
 
 /// The image's code and constants, which nothing writes and in which no address is.
@@ -338,6 +343,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     // SAFETY: the area is this vCPU's by its number.
     unsafe { percpu::load(area) };
     patience::init();
+    apic::end_in_memory();
     // SAFETY: nobody uses any before `ONLINE` lets all on.
     unsafe { vcpus::reset(number as u32) };
     ONLINE.fetch_add(1, AcqRel);
