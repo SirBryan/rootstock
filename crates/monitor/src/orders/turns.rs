@@ -1,9 +1,16 @@
-//! Threads that take turns: one runs, and at each step whoever chooses says who goes on.
+//! Tasks that take turns on one thread: at each step whoever chooses says who goes on. Each has a stack of its own
+//! ([`stacks`]), as the code that they run is the monitor's, which knows of no turns.
+use core::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::rc::Rc;
+use std::sync::Once;
 use std::vec::Vec;
+
+mod stacks;
+
+use stacks::{Paused, Stack};
 
 /// More steps than any history takes, unless everyone waits for each other.
 const MOST: usize = 200_000;
@@ -49,19 +56,24 @@ struct State {
     naps: Vec<usize>,
     /// The steps of [`Choice::Plan`] count.
     started: bool,
-    failed: bool,
 }
 
-pub(crate) struct Turns {
-    state: Mutex<State>,
-    wakes: Vec<Condvar>,
+struct Turns {
+    state: RefCell<State>,
+    /// Where each task goes on, and behind them who has started them all.
+    paused: Vec<Paused>,
+    /// Why the first one failed. Then the others only end.
+    failed: Cell<Option<Panic>>,
+    has_failed: Cell<bool>,
 }
+
+type Panic = Box<dyn core::any::Any + Send>;
 
 thread_local! {
-    static OWN: RefCell<Option<(usize, Arc<Turns>)>> = const { RefCell::new(None) };
+    static NOW: RefCell<Option<Rc<Turns>>> = const { RefCell::new(None) };
 }
 
-/// The thread is about to do what others may see, or to see what they did.
+/// The task is about to do what others may see, or to see what they did.
 pub(crate) fn step() {
     ask(false);
 }
@@ -73,8 +85,8 @@ pub(crate) fn wait() {
 
 /// The plan begins.
 pub(crate) fn start() {
-    if let Some((_, turns)) = OWN.with_borrow(|own| own.clone()) {
-        turns.lock().started = true;
+    if let Some(turns) = NOW.with_borrow(Clone::clone) {
+        turns.state.borrow_mut().started = true;
     }
 }
 
@@ -83,9 +95,8 @@ fn ask(waits: bool) {
     if std::thread::panicking() {
         return;
     }
-    let own = OWN.with_borrow(|own| own.clone());
-    if let Some((me, turns)) = own {
-        turns.step(me, waits);
+    if let Some(turns) = NOW.with_borrow(Clone::clone) {
+        turns.step(waits);
     }
 }
 
@@ -95,7 +106,7 @@ fn say_nothing_of_these() {
     ONCE.call_once(|| {
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic| {
-            if OWN.with_borrow(Option::is_none) {
+            if NOW.with_borrow(Option::is_none) {
                 hook(panic);
             }
         }));
@@ -107,12 +118,12 @@ pub(crate) struct Ran {
     pub(crate) others: Vec<(usize, u8)>,
 }
 
-/// Runs the threads in the order that `choice` says, or panics as the first one that did.
-pub(crate) fn run(choice: Choice, threads: Vec<Box<dyn FnOnce() + Send + '_>>) -> Ran {
+/// Runs the tasks in the order that `choice` says, or panics as the first one that did.
+pub(crate) fn run(choice: Choice, tasks: Vec<Box<dyn FnOnce() + '_>>) -> Ran {
     say_nothing_of_these();
-    let count = threads.len();
-    let turns = Arc::new(Turns {
-        state: Mutex::new(State {
+    let count = tasks.len();
+    let turns = Rc::new(Turns {
+        state: RefCell::new(State {
             now: 0,
             is: vec![Is::Ready; count],
             choice,
@@ -120,111 +131,97 @@ pub(crate) fn run(choice: Choice, threads: Vec<Box<dyn FnOnce() + Send + '_>>) -
             others: Vec::new(),
             naps: vec![0; count],
             started: false,
-            failed: false,
         }),
-        wakes: (0..count).map(|_| Condvar::new()).collect(),
+        paused: (0..=count).map(|_| Paused::default()).collect(),
+        failed: Cell::new(None),
+        has_failed: Cell::new(false),
     });
-    let mut why = None;
-    std::thread::scope(|scope| {
-        let running: Vec<_> = (0..)
-            .zip(threads)
-            .map(|(me, thread)| {
-                let turns = Arc::clone(&turns);
-                scope.spawn(move || {
-                    turns.first(me);
-                    OWN.set(Some((me, Arc::clone(&turns))));
-                    let went = catch_unwind(AssertUnwindSafe(thread));
-                    OWN.set(None);
-                    turns.done(me, went.is_err());
-                    went
-                })
-            })
-            .collect();
-        for thread in running {
-            if let Ok(Err(panic)) = thread.join() {
-                // Those that were only stopped say nothing.
-                if panic.downcast_ref::<Stopped>().is_none() {
-                    why = Some(panic);
+    let mut bodies: Vec<_> = (0..)
+        .zip(tasks)
+        .map(|(me, task)| {
+            let turns = &turns;
+            // Returns who goes on when this one is done.
+            move || {
+                if !turns.has_failed.get()
+                    && let Err(panic) = catch_unwind(AssertUnwindSafe(task))
+                    && !turns.has_failed.replace(true)
+                {
+                    turns.failed.set(Some(panic));
                 }
+                &turns.paused[turns.done(me)]
             }
-        }
-    });
-    if let Some(why) = why {
+        })
+        .collect();
+    let before = NOW.replace(Some(Rc::clone(&turns)));
+    assert!(before.is_none(), "one history at a time");
+    let mut stacks: Vec<_> = bodies.iter().map(|_| Stack::take()).collect();
+    for ((stack, body), paused) in stacks.iter_mut().zip(bodies.drain(..)).zip(&turns.paused) {
+        stack.begin(body, paused);
+    }
+    // SAFETY: each one's stack stays until `count`, this one here, goes on, which is when all are done.
+    unsafe { stacks::switch(&turns.paused[count], &turns.paused[0]) };
+    NOW.set(None);
+    stacks.into_iter().for_each(Stack::give_back);
+    if let Some(why) = turns.failed.take() {
         resume_unwind(why);
     }
-    let mut state = turns.lock();
-    Ran {
-        others: core::mem::take(&mut state.others),
-    }
+    let others = core::mem::take(&mut turns.state.borrow_mut().others);
+    Ran { others }
 }
 
-/// Another thread has failed.
+/// Another task has failed.
 struct Stopped;
 
 impl Turns {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Waits for the thread's first turn.
-    fn first(&self, me: usize) {
-        drop(self.until(me, self.lock()));
-    }
-
-    fn until<'a>(&'a self, me: usize, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        let on = |state: &mut State| state.now != me && !state.failed;
-        self.wakes[me]
-            .wait_while(state, on)
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn step(&self, me: usize, waits: bool) {
-        let mut state = self.lock();
-        if !state.failed {
+    fn step(&self, waits: bool) {
+        let (me, to) = {
+            let state = &mut *self.state.borrow_mut();
+            let me = state.now;
             state.steps += 1;
             assert!(state.steps < MOST, "{EVERYBODY_WAITS}");
             let at = state.steps;
             state.is[me] = if waits { Is::Waiting } else { Is::Ready };
             if !waits {
-                // Whatever the others wait for may be there now.
-                for is in state.is.iter_mut().filter(|is| **is == Is::Waiting) {
-                    *is = Is::Ready;
-                }
+                state.nobody_waits();
             }
-            let to = state.next(at, me, waits);
-            if to == me {
-                return;
+            state.now = state.next(at, me, waits);
+            (me, state.now)
+        };
+        if to != me {
+            // SAFETY: `to` is not done, so it has a stack where it waits for its turn, or for its first one.
+            unsafe { stacks::switch(&self.paused[me], &self.paused[to]) };
+            if self.has_failed.get() {
+                resume_unwind(Box::new(Stopped));
             }
-            state.now = to;
-            self.wakes[to].notify_one();
-            state = self.until(me, state);
-        }
-        if state.failed {
-            drop(state);
-            resume_unwind(Box::new(Stopped));
         }
     }
 
-    fn done(&self, me: usize, failed: bool) {
-        let mut state = self.lock();
+    /// Who goes on behind a task that is done, by its place in [`Turns::paused`].
+    fn done(&self, me: usize) -> usize {
+        let state = &mut *self.state.borrow_mut();
         state.is[me] = Is::Done;
-        if failed {
-            state.failed = true;
-            self.wakes.iter().for_each(Condvar::notify_all);
-            return;
-        }
-        for is in state.is.iter_mut().filter(|is| **is == Is::Waiting) {
-            *is = Is::Ready;
-        }
+        state.nobody_waits();
         state.steps += 1;
-        let at = state.steps;
-        let to = state.next(at, me, true);
-        state.now = to;
-        self.wakes[to].notify_one();
+        let to = if self.has_failed.get() {
+            // The others end one after the other.
+            state.is.iter().position(|is| *is != Is::Done)
+        } else {
+            let to = state.next(state.steps, me, true);
+            (to != me).then_some(to)
+        };
+        state.now = to.unwrap_or(me);
+        to.unwrap_or(state.is.len())
     }
 }
 
 impl State {
+    /// Whatever the others wait for may be there now.
+    fn nobody_waits(&mut self) {
+        for is in self.is.iter_mut().filter(|is| **is == Is::Waiting) {
+            *is = Is::Ready;
+        }
+    }
+
     /// Who goes on at the step `at`, where `me` can or `must` not.
     fn next(&mut self, at: usize, me: usize, must: bool) -> usize {
         if self.started
@@ -317,26 +314,24 @@ pub(crate) fn every(most: usize, run: impl Fn(Vec<Pick>) -> Ran) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-
     use super::*;
 
-    /// Two threads add 1 each, by a load and a store with a step between them.
+    /// Two tasks add 1 each, by a load and a store with a step between them.
     fn adds(choice: Choice) -> (Ran, u32) {
-        let sum = AtomicU32::new(0);
+        let sum = Cell::new(0);
         let add = || {
             step();
-            let before = sum.load(Relaxed);
+            let before = sum.get();
             step();
-            sum.store(before + 1, Relaxed);
+            sum.set(before + 1);
         };
         let ran = run(choice, vec![Box::new(add), Box::new(add)]);
-        (ran, sum.into_inner())
+        (ran, sum.get())
     }
 
     #[test]
     fn every_order_is_tried_and_a_fault_of_order_found() {
-        let lost = std::cell::Cell::new(0);
+        let lost = Cell::new(0);
         for (most, expected) in [(0, false), (1, true)] {
             every(most, |picks| {
                 let (ran, sum) = adds(Choice::Given(picks));
@@ -355,5 +350,41 @@ mod tests {
             .1
         };
         assert!(seeds.map(by_seed).any(|sum| sum == 1));
+    }
+
+    /// The others unwind, so that what they hold is dropped, and one that has not begun doesn't.
+    #[test]
+    fn who_panics_ends_all_and_is_heard() {
+        struct Held<'a>(&'a Cell<u32>);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let (dropped, begun) = (Cell::new(0), Cell::new(0));
+        let waits = || {
+            let _held = Held(&dropped);
+            begun.set(begun.get() + 1);
+            loop {
+                wait();
+            }
+        };
+        let fails = || {
+            step();
+            panic!("this one");
+        };
+        // The first gives its turn to the second, and that has the last one never begin.
+        let tasks: Vec<Box<dyn FnOnce()>> = vec![Box::new(waits), Box::new(fails), Box::new(waits)];
+        let went = catch_unwind(AssertUnwindSafe(|| {
+            run(Choice::Given(Vec::new()), tasks);
+        }));
+        let why = went.expect_err("one has failed");
+        assert_eq!(why.downcast_ref(), Some(&"this one"));
+        assert_eq!((begun.get(), dropped.get()), (1, 1));
+        assert_eq!(
+            adds(Choice::Given(Vec::new())).1,
+            2,
+            "and the next history runs"
+        );
     }
 }

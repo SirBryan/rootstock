@@ -101,8 +101,7 @@ fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
 }
 
-/// All orders with one switch or none, and some hundred random ones, or as many as fit in the seconds that the
-/// environment gives: every step hands over to another thread, which takes a busy machine long.
+/// All orders with one switch or none, and random ones: some thousands, or for as many seconds as the environment says.
 fn hold(history: &History) {
     let orders = every(1, |picks| {
         let choice = Choice::Given(picks.clone());
@@ -112,19 +111,9 @@ fn hold(history: &History) {
     let end = Instant::now() + Duration::from_secs(number("ORDERS_SECONDS").unwrap_or(0));
     let mut orders = (0..)
         .step_by(100)
-        .take_while(|&first| first < 500 || Instant::now() < end);
+        .take_while(|&first| first < 3000 || Instant::now() < end);
     if let Some(fault) = orders.find_map(|first| search(history, first..first + 100)) {
         panic!("{}", shrink(history.clone(), fault));
-    }
-}
-
-/// For a test with many histories: all that [`hold`] tries, if the environment gives time for it, and else what
-/// [`hold_some`] does.
-fn hold_many(history: &History) {
-    if number("ORDERS_SECONDS").is_some() {
-        hold(history);
-    } else {
-        hold_some(history);
     }
 }
 
@@ -305,7 +294,7 @@ fn a_global_page_goes_with_a_tlbi_that_names_another_asid() {
             } else {
                 vec![Run(0), Run(PAGE)]
             };
-            hold_many(&History {
+            hold(&History {
                 words: tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL),
                 cpus: vec![
                     (A, [&[Run(0)][..], &change, &[Run(0)]].concat()),
@@ -379,7 +368,7 @@ fn a_page_goes_on_for_who_comes_until_a_tlbi_for_it() {
                 continue;
             }
             let next = if global { B } else { A };
-            hold_many(&History {
+            hold(&History {
                 words: tables(&[&[Some(0)], &[Some(0)], &[None]], global),
                 cpus: vec![
                     (
@@ -949,7 +938,7 @@ fn who_drops_all_of_its_own_sees_every_change_from_before() {
                     Dsb,
                     Do::Program(A),
                 ];
-                hold_many(&History {
+                hold(&History {
                     words: tables(&[&[Some(0)], &[Some(1)], &[Some(2)]], false),
                     cpus: vec![
                         (A, [&sees[..], &own, &sees].concat()),
@@ -1374,7 +1363,7 @@ fn a_return_goes_to_no_code_that_was_dropped_since_the_call() {
         let waits = vec![Run(0), Bl(PAGE), Tell, Run(PAGE), Loop(PAGE), Ret(0)];
         for (first, second) in [(waits, its), (own, vec![Run(0), Run(PAGE)])] {
             for units in [4, 32] {
-                hold_many(&History {
+                hold(&History {
                     words: tables(&[&[Some(0), Some(1)]], GLOBAL),
                     cpus: vec![(A, first.clone()), (A, second.clone())],
                     room: (units, 4),

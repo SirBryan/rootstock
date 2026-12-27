@@ -782,9 +782,6 @@ fn area(lines: &mut Vec<Line>, bytes: usize) -> Area {
 
 struct Vcpus(*mut Vcpu);
 
-// SAFETY: one thread takes each.
-unsafe impl Sync for Vcpus {}
-
 impl core::ops::Drop for Vcpus {
     fn drop(&mut self) {
         // SAFETY: made of a box, which nobody has any more.
@@ -826,12 +823,12 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
     let vcpus: Vec<_> = (0..count)
         .map(|_| Vcpus(Box::into_raw(Box::new(Vcpu::RESET))))
         .collect();
-    let threads = history.cpus.iter().enumerate().map(|(number, cpu)| {
+    let tasks = history.cpus.iter().enumerate().map(|(number, cpu)| {
         let (guest, shared, plan, vcpu) = (&guest, &shared, &plan, &vcpus[number]);
-        let thread = move || {
-            // SAFETY: there until all threads are done, and the regions that keep the flags go before it does.
+        let task = move || {
+            // SAFETY: there until all are done, and the regions that keep the flags go before it does.
             let parts = unsafe { &(*vcpu.0).shown.parts };
-            // SAFETY: as above, and this thread's alone but for the flags, which are atomic.
+            // SAFETY: as above, and this task's alone but for the flags, which are atomic.
             let vcpu = unsafe { &mut *vcpu.0 };
             let mut own = Own {
                 number,
@@ -852,7 +849,7 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
             assert_eq!(stopped, Stopped::Left);
             guest.each[number].idle.store(true, SeqCst);
         };
-        Box::new(thread) as Box<dyn FnOnce() + Send + '_>
+        Box::new(task) as Box<dyn FnOnce() + '_>
     });
-    turns::run(choice, threads.collect())
+    turns::run(choice, tasks.collect())
 }
