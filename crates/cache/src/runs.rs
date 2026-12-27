@@ -377,6 +377,25 @@ pub(crate) enum Asking {
     Gone,
 }
 
+/// What came of a turn of [`Cache::turn`].
+pub(crate) enum Turn {
+    /// To ask once more: the vCPU may be let in by now, or somebody else was at the page.
+    Again,
+    /// First to ask for these runs, one of which the page may come to.
+    Look(Vec<u32>),
+    /// The page is none of the vCPU's.
+    Never,
+}
+
+/// The run that a page comes to.
+enum Comes {
+    To(u32),
+    /// To one of these, if the vCPU finds all of its pages.
+    Look(Vec<u32>),
+    /// There is no number for a new one.
+    Nowhere,
+}
+
 impl Pages {
     const fn new(ctx: Ctx) -> Pages {
         Pages {
@@ -1339,6 +1358,12 @@ impl Names {
         self.numbers.give(number);
     }
 
+    /// How many runs there are.
+    #[cfg(test)]
+    pub(crate) fn how_many(&self) -> usize {
+        self.count
+    }
+
     /// Bytes from the allocator, about.
     pub(crate) fn bytes(&self) -> usize {
         const OF_RUN: usize = 1024;
@@ -1434,7 +1459,7 @@ impl Cache {
             inner.wake(key);
             return true;
         };
-        if page.asleep && !self.join(inner, runs, cpu, key, walks) {
+        if page.asleep && !matches!(self.join(inner, runs, cpu, key, None, walks), Turn::Again) {
             return false;
         }
         // Each time round there are fewer pages beside it.
@@ -1465,38 +1490,111 @@ impl Cache {
         false
     }
 
+    /// [`Cache::let_in`] with the cache's lock for one turn at a time, and none of the long walks in it: all others would wait for them.
+    /// `said`: what [`Runs::ask`] has said of the page, for the run that it was of then. `tried`: the runs that the page can't come
+    /// to, as the vCPU was asked for them.
+    ///
+    /// What was said without the lock may not be so any more. A run is parted all the same, by those pages that are still in it, as
+    /// that is right at any time. That the vCPU has a run's mark is looked at again here.
+    pub(crate) fn turn(
+        &self,
+        inner: &mut Inner,
+        runs: &Runs,
+        (cpu, key, since): (usize, &Key, Moment),
+        said: Option<(u32, Asking)>,
+        tried: &[u32],
+        walks: &mut dyn Walks,
+    ) -> Turn {
+        let Some(page) = inner.pages.get(key) else {
+            return Turn::Never;
+        };
+        if !page.asleep {
+            let Some((number, said)) = said.filter(|said| page.number == Some(said.0)) else {
+                return Turn::Again;
+            };
+            match said {
+                Asking::Apart(pages) => self.split(inner, number, pages),
+                Asking::Alone if !runs.is_forgotten(number) => {
+                    self.split(inner, number, Vec::from([*key]));
+                }
+                Asking::Wider(pages) => inner.found_wider(runs, number, pages),
+                // It comes to another run at once, and stays there, whoever finds it, until it sleeps again. With the lock let go in
+                // between, two vCPUs that find it by different mappings might take it from each other for ever.
+                Asking::Own | Asking::Alone => self.put_to_sleep(inner, *key),
+                Asking::In | Asking::Astray | Asking::Gone => {}
+            }
+        }
+        let is_asleep = inner.pages.get(key).map(|page| page.asleep);
+        match is_asleep {
+            None => Turn::Never,
+            Some(false) => Turn::Again,
+            Some(true) => {
+                if inner.changed.contains_key(&key.frame) || inner.recent.overtook(key, since) {
+                    return Turn::Never;
+                }
+                self.join(inner, runs, cpu, key, Some(tried), walks)
+            }
+        }
+    }
+
+    /// Has vCPU `cpu` ask for some runs until it has the mark of one. The others are `tried`.
+    pub(crate) fn ask_for_one(
+        &self,
+        runs: &Runs,
+        cpu: usize,
+        numbers: Vec<u32>,
+        tried: &mut Vec<u32>,
+        walks: &mut dyn Walks,
+    ) {
+        for number in numbers {
+            loop {
+                match runs.ask(cpu, number, None, walks) {
+                    Asking::In => return,
+                    Asking::Wider(pages) => {
+                        self.inner.lock().found_wider(runs, number, pages);
+                    }
+                    _ => break,
+                }
+            }
+            tried.push(number);
+        }
+    }
+
     /// A page wakes, if the vCPU's tables lead there, in a run that it has the mark of, or in a new one. Nobody else has found
-    /// it. False if they don't, or there is no number.
+    /// it. Never if they don't, or there is no number. With `tried` the vCPU isn't asked for runs here, but they are named.
     fn join(
         &self,
         inner: &mut Inner,
         runs: &Runs,
         cpu: usize,
         key: &Key,
+        tried: Option<&[u32]>,
         walks: &mut dyn Walks,
-    ) -> bool {
+    ) -> Turn {
         let times = runs.vcpu(cpu).times;
         // The walk that counts: a `TLBI` for it was before this, and then the walk sees what is there now, or takes the mark.
         let mut found = [Asked::new(*key)];
         walks.look(&mut found);
         let [Asked { found, .. }] = found;
         let Some(by) = found else {
-            return false;
+            return Turn::Never;
         };
         let is_common = by.global && !key.ctx.has(Ctx::EL1);
         let whose = (key.ctx, addresses(key), is_common);
-        let Some(number) = inner.run_for(runs, cpu, whose, walks) else {
-            return false;
+        let number = match inner.run_for(runs, cpu, whose, tried, walks) {
+            Comes::To(number) => number,
+            Comes::Look(numbers) => return Turn::Look(numbers),
+            Comes::Nowhere => return Turn::Never,
         };
         let level = level(key.ctx);
         let Some(page) = inner.pages.get(key) else {
-            return false;
+            return Turn::Never;
         };
         let (slots, idle) = (slots_of(&page.starts), self.moments.passed(page.slept));
         inner.found_by(key, by);
         inner.wake(key);
         let (Some(mut run), Some(page)) = (runs.run(number), inner.pages.get_mut(key)) else {
-            return false;
+            return Turn::Never;
         };
         page.number = Some(number);
         let is_first = run.pages.all.is_empty();
@@ -1538,7 +1636,7 @@ impl Cache {
         if let Some(code) = inner.code_at(key) {
             code.set_run(number);
         }
-        true
+        Turn::Again
     }
 
     /// Some pages of a run leave it together, for one of their own: those that somebody has not found beside the others, or the
@@ -1552,6 +1650,8 @@ impl Cache {
             let Some(run) = runs.run(number) else {
                 return;
             };
+            // Somebody else may have parted it since these were found not to be the vCPU's.
+            pages.retain(|key| run.pages.get(key).is_some());
             // The others leave if they are fewer.
             if 2 * pages.len() > run.pages.all.len() {
                 pages.sort_unstable();
@@ -1562,6 +1662,9 @@ impl Cache {
             }
             run.whose
         };
+        if pages.is_empty() {
+            return;
+        }
         let Some(new) = names.make(whose) else {
             // Then they are for whoever finds them anew.
             for key in pages {
@@ -1888,36 +1991,44 @@ impl Inner {
             let Asking::Wider(pages) = asking else {
                 return asking;
             };
-            for (key, by) in pages {
-                self.found_by(&key, by);
-                let Some(mut run) = runs.run(number) else {
-                    continue;
-                };
-                let whose = run.whose;
-                if let Some(its) = run.pages.get_mut(&key) {
-                    its.bits = its.bits.max(by.bits);
-                    its.global |= by.global;
-                    runs.noted.fetch_add(1, Ordering::SeqCst);
-                    if by.global
-                        && let Some(names) = &mut self.runs
-                    {
-                        names.note_for_all(whose, number);
-                    }
+            self.found_wider(runs, number, pages);
+        }
+    }
+
+    /// Notes the larger mappings by which a vCPU has found pages of a run.
+    fn found_wider(&mut self, runs: &Runs, number: u32, pages: Vec<(Key, Mapping)>) {
+        for (key, by) in pages {
+            self.found_by(&key, by);
+            let Some(mut run) = runs.run(number) else {
+                continue;
+            };
+            let whose = run.whose;
+            if let Some(its) = run.pages.get_mut(&key) {
+                its.bits = its.bits.max(by.bits);
+                its.global |= by.global;
+                runs.noted.fetch_add(1, Ordering::SeqCst);
+                if by.global
+                    && let Some(names) = &mut self.runs
+                {
+                    names.note_for_all(whose, number);
                 }
             }
         }
     }
 
     /// The run that a page comes to: one that the vCPU has the mark of, or gets it, as it finds every page there, or a new
-    /// one. `None`: there is no number.
+    /// one. With `tried` it isn't asked here, and those are left out.
     fn run_for(
         &mut self,
         runs: &Runs,
         cpu: usize,
         whose: Whose,
+        tried: Option<&[u32]>,
         walks: &mut dyn Walks,
-    ) -> Option<u32> {
-        let names = self.runs.as_ref()?;
+    ) -> Comes {
+        let Some(names) = &self.runs else {
+            return Comes::Nowhere;
+        };
         let numbers = names.at.get(&whose).map_or(&[][..], Vec::as_slice);
         let is_kernels = whose.0.has(Ctx::EL1);
         let most = if is_kernels {
@@ -1940,12 +2051,20 @@ impl Inner {
                 .collect()
         };
         if let Some(own) = marked.into_iter().find(has_room) {
-            return Some(own);
+            return Comes::To(own);
         }
         let newest = numbers.iter().rev().copied().filter(has_room);
-        let newest: Vec<u32> = newest.take(LOOKED_AT).collect();
+        let mut newest: Vec<u32> = newest.take(LOOKED_AT).collect();
+        if let Some(tried) = tried {
+            newest.retain(|number| !tried.contains(number));
+            if !newest.is_empty() {
+                return Comes::Look(newest);
+            }
+        }
         let may = |number: &u32| matches!(self.ask(runs, (cpu, *number), None, walks), Asking::In);
-        (newest.into_iter().find(may)).or_else(|| self.runs.as_mut()?.make(whose))
+        let own = newest.into_iter().find(may);
+        let own = own.or_else(|| self.runs.as_mut()?.make(whose));
+        own.map_or(Comes::Nowhere, Comes::To)
     }
 
     /// A page of a run, `from`, is another's now, `to`. Links between the two runs ask, and so does all that leads there from

@@ -1,6 +1,7 @@
 //! What the cache costs with as much code in it as a start of macOS translates: `cargo bench -p cache
 //! --profile dist`, some ten seconds. `-- full`: only with a store that stays full, `-- kept`: only the units on
-//! their way to the file, `-- ranges`: only a program's end.
+//! their way to the file, `-- ranges`: only a program's end,
+//! `-- libraries`: only a program's start beside others.
 //!
 //! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
 //! shared region, both global, and a third in 100 programs' spaces, which use the same addresses. Each vCPU has to find
@@ -443,6 +444,9 @@ fn main() {
     if std::env::args().any(|arg| arg == "back") {
         return back_one_by_one();
     }
+    if std::env::args().any(|arg| arg == "libraries") {
+        return libraries();
+    }
     let (link, [user, kernel, user_tables, kernel_tables]) = areas([128, 80, 16, 16]);
     let level = |code, tables| Level { code, tables };
     COUNT.store(true, Ordering::Relaxed);
@@ -479,6 +483,7 @@ fn main() {
     }
     ranges();
     back_one_by_one();
+    libraries();
     full_store();
     kept();
 }
@@ -1186,6 +1191,126 @@ fn back_one_by_one() {
             print_row(&format!("{pages} pages{what}"), times);
         }
     }
+}
+
+/// A program starts beside three others that go on, and finds code of the libraries that all have in common: one page at each of
+/// ARM's last tables is of a run of 56, of which it has other pages in three places, and one is asleep. The others do TLBIs of an address
+/// with code of theirs. The numbers are those of a start with Safari and a page loaded (2026-12-27): 377,614 times a vCPU came to a run
+/// that was new to it, of 56 pages in the middle.
+fn libraries() {
+    const ROUNDS: usize = 20;
+    const TABLES: usize = 60;
+    const PAGES_IN_RUN: usize = 56;
+    const IN_TABLE: usize = (32 << 20) / PAGE as usize;
+    const CPUS: usize = 4;
+    const LIBRARIES: u64 = 0x1_8000_0000;
+    let key = |table: usize, page: usize| {
+        let at = (table * IN_TABLE + page * 9) as u64;
+        Key {
+            frame: 0x8_0000_0000 + at * PAGE,
+            va_page: LIBRARIES + at * PAGE,
+            ctx: Ctx(0),
+        }
+    };
+    // ARM's tables are somewhere in memory, and a walk reads three, one after the other. In macOS such a page took some 0.4 us.
+    let memory: Vec<AtomicUsize> = (0..64 << 17).map(|n| AtomicUsize::new(mix(n))).collect();
+    let look = |is_new: bool| {
+        let memory = &memory;
+        move |pages: &mut [Asked]| {
+            for page in pages {
+                let at = (page.key.va_page - LIBRARIES) / PAGE;
+                let n = at as usize % IN_TABLE / 9;
+                let read = |at: usize, _| memory[at % memory.len()].load(Ordering::Relaxed);
+                core::hint::black_box((0..3).fold(mix(at as usize), read));
+                let has = !is_new || !matches!(n, 20 | 30 | 40);
+                page.found = has.then_some(Mapping {
+                    global: true,
+                    ..Mapping::PAGE
+                });
+            }
+        }
+    };
+    let (at, [user, kernel, user_tables, kernel_tables]) = areas([64, 1, 16, 1]);
+    let level = |code, tables| Level { code, tables };
+    let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
+    let b = Bench {
+        cache: Cache::new(user, kernel, CPUS, TABLE_ENTRIES).marking(marks(CPUS)),
+        at: At(at),
+    };
+    let mut template = template();
+    become_unit(&mut template, 0);
+    let Ok(image) = Image::new(&template, &COPY) else {
+        fail("the template is no unit");
+    };
+    let find = |cpu: usize, key: &Key, is_new| {
+        let found = b.cache.find(cpu, key, 0, b.cache.now(), look(is_new));
+        if found.is_none() {
+            fail("a page is not found");
+        }
+    };
+    for table in 0..ROUNDS * TABLES {
+        // The last one is asleep: nobody has found it yet.
+        for page in 0..=PAGES_IN_RUN {
+            let key = key(table, page);
+            if let Err(error) = b.cache.place(key, b.cache.now(), None, &image, &b.at) {
+                fail(&format!("table {table}: {error:?}"));
+            }
+            if page < PAGES_IN_RUN {
+                find(1, &key, false);
+            }
+        }
+    }
+    let (mut starts, mut waits) = (Vec::new(), Vec::new());
+    for round in 0..ROUNDS {
+        (0..CPUS).for_each(|cpu| b.cache.quiet(cpu));
+        let (ready, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let others = [1, 2, 3].map(|cpu| {
+                let (b, ready, done) = (&b, &ready, &done);
+                // Of a round that is over, each its own.
+                let va = key((round + ROUNDS - 1) % ROUNDS * TABLES + cpu, 0).va_page;
+                scope.spawn(move || {
+                    let mut took = Vec::with_capacity(1 << 20);
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    while !done.load(Ordering::Relaxed) {
+                        let begin = Instant::now();
+                        b.cache.unmark(None, va..=va);
+                        took.push(begin.elapsed().as_nanos() as f64);
+                        b.cache.quiet(cpu);
+                        (0..200).for_each(|_| core::hint::spin_loop());
+                    }
+                    took
+                })
+            });
+            while ready.load(Ordering::SeqCst) < 3 {
+                core::hint::spin_loop();
+            }
+            let begin = Instant::now();
+            for table in round * TABLES..(round + 1) * TABLES {
+                find(0, &key(table, 0), true);
+                find(0, &key(table, PAGES_IN_RUN), true);
+            }
+            starts.push(begin.elapsed().as_nanos() as f64 / TABLES as f64);
+            done.store(true, Ordering::Relaxed);
+            for other in others {
+                waits.extend(other.join().unwrap_or_default());
+            }
+        });
+    }
+    print_row("a new program's two pages at a table", &mut starts);
+    waits.sort_by(f64::total_cmp);
+    let of = |part: f64| waits[((waits.len() - 1) as f64 * part) as usize];
+    println!(
+        "{} TLBIs by others meanwhile: middle {:.0}, 90 % {:.0}, 99 % {:.0}, 99.9 % {:.0}, longest {:.0}, all {:.0} us; split {:?}",
+        waits.len(),
+        of(0.5),
+        of(0.9),
+        of(0.99),
+        of(0.999),
+        of(1.0),
+        waits.iter().sum::<f64>() / 1e3,
+        b.cache.tally().split,
+    );
 }
 
 fn print_row(name: &str, times: &mut [f64]) {

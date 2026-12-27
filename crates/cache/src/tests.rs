@@ -887,9 +887,9 @@ fn a_vcpu_that_a_tlbi_overtakes_on_its_walk_walks_again() {
             gone.for_each(|page| page.found = None);
         }
     });
-    // Once more with the lock, and then without the page that is not its own.
+    // Then without the page that is not its own.
     let news = [B, A, A + PAGE];
-    assert_eq!(asked, [&[B, A], &news[..], &news, &[B, A + PAGE]].concat());
+    assert_eq!(asked, [&[B, A], &news[..], &[B, A + PAGE]].concat());
     assert_eq!((found, b.cache.tally().split), (Some(to), [1, 1]));
 }
 
@@ -1312,10 +1312,10 @@ fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
     assert_eq!(walks(0, 1, 0, &[]), [one, other]);
     // Where a page is one ASID's it leaves, and each program finds it by itself from then on.
     b.cache.forget(Some(0), SpaceId(0)..=SpaceId::GLOBAL, B..=B);
-    assert_eq!(walks(0, 1, 1, &[other]), [other; 3]);
+    assert_eq!(walks(0, 1, 1, &[other]), [other; 2]);
     assert_eq!(walks(0, 1, 1, &[other]), []);
     // That it is global here is new, and noted before it counts.
-    assert_eq!(walks(0, 2, 1, &[]), [other; 3]);
+    assert_eq!(walks(0, 2, 1, &[]), [other; 2]);
     assert_eq!(walks(1, 2, 1, &[]), [other]);
     assert_eq!(walks(1, 2, 0, &[]), []);
     let has = |cpu: usize| {
@@ -2288,6 +2288,90 @@ fn what_a_vcpu_has_seen_of_runs_that_are_gone_does_not_pile_up() {
 std::thread_local! {
     /// How often a run, or what a vCPU has found, was looked at.
     pub(crate) static LOCKED: Cell<u64> = const { Cell::new(0) };
+}
+
+#[test]
+fn nobody_waits_for_a_vcpu_that_walks_to_a_run_and_what_changes_meanwhile_counts() {
+    /// Finds a page for a vCPU whose tables lead to all but some. `each`: what others do while it walks to a run's pages.
+    fn find(b: &Bench, cpu: usize, key: &Key, not: &[Key], each: &dyn Fn()) -> Option<Found> {
+        let look = |pages: &mut [Asked]| {
+            // The page that is asked for itself is walked to with the lock.
+            if pages.len() > 1 {
+                assert!(b.cache.inner.try_lock().is_some(), "others wait for it");
+                each();
+            }
+            for page in pages {
+                let has = !not.contains(&page.key);
+                page.found = has.then_some(Mapping {
+                    global: true,
+                    ..Mapping::PAGE
+                });
+            }
+        };
+        b.cache.find(cpu, key, 0, b.cache.now(), look)
+    }
+    /// The same page for vCPU 2, whose tables lead to all but others.
+    fn parts(b: &Bench, keys: &[Key], not: &[Key]) {
+        assert!(find(b, 2, &keys[0], not, &|| ()).is_some());
+    }
+    type Meanwhile = fn(&Bench, &[Key]);
+    // The first one has all pages but the last two, and wants the first one, or the one that is asleep.
+    let cases: [(Meanwhile, Option<[usize; 2]>); 5] = [
+        (|_, _| {}, Some([5, 2])),
+        // The same pages leave for somebody else, or one of them and another.
+        (|b, keys| parts(b, keys, &keys[5..7]), Some([5, 2])),
+        (|b, keys| parts(b, keys, &keys[4..6]), Some([4, 1])),
+        // The page itself goes.
+        (
+            |b, keys| {
+                b.cache.drop_frame(keys[0].frame);
+                b.cache.drop_frame(keys[7].frame);
+            },
+            None,
+        ),
+        // All are to be walked to again.
+        (
+            |b, keys| {
+                b.cache.unmark(None, keys[1].va_page..=keys[1].va_page);
+            },
+            Some([5, 2]),
+        ),
+    ];
+    for (case, (meanwhile, left)) in cases.into_iter().enumerate() {
+        for wants in [0, 7] {
+            let (b, _) = marking_in(bench_of(1 << 16));
+            b.cache.quiet(2);
+            b.cache.go_to(2, SpaceId(5));
+            let keys: Vec<Key> = (0..8).map(|n| key(1 + n, A + n * PAGE)).collect();
+            let unit = image(&piece(0, 0));
+            for (n, key) in keys.iter().enumerate() {
+                let placed = b.cache.place(*key, b.cache.now(), None, &unit, &b.at);
+                placed.unwrap();
+                // Nobody has found the last one, so it is asleep.
+                if n < 7 {
+                    assert!(find(&b, 1, key, &[], &|| ()).is_some());
+                }
+            }
+            let is_first = Cell::new(true);
+            let each = || {
+                if is_first.replace(false) {
+                    meanwhile(&b, &keys);
+                }
+            };
+            let found = find(&b, 0, &keys[wants], &keys[5..7], &each);
+            assert!(!is_first.get(), "case {case}: it has not walked to a run");
+            assert_eq!(found.is_some(), left.is_some(), "case {case}, {wants}");
+            let Some([beside, apart]) = left.filter(|_| wants == 0) else {
+                continue;
+            };
+            let inner = b.cache.inner.lock();
+            let numbers: Vec<Option<u32>> = keys.iter().map(|key| inner.number(key)).collect();
+            let of = |number| numbers.iter().filter(|&&other| other == number).count();
+            assert_eq!([of(numbers[0]), of(numbers[6])], [beside, apart], "{case}");
+            let runs = numbers.iter().flatten().collect::<BTreeSet<_>>();
+            assert_eq!(inner.runs.as_ref().unwrap().how_many(), runs.len());
+        }
+    }
 }
 
 #[test]

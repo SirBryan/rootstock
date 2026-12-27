@@ -84,7 +84,7 @@ use parts::{Counted, Parts};
 use placed::{Left, Placed, Units};
 use queue::Queue;
 pub use runs::{Asked, Look, Mapping, Said, Says, Sender, Walks};
-use runs::{Asking, Looks, Names, Runs};
+use runs::{Asking, Looks, Names, Runs, Turn};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
 use x86::{
@@ -1048,40 +1048,60 @@ impl Cache {
         walks: &mut dyn Walks,
         its: impl Fn((Number, u32), pages::Entries<'_>) -> Option<T>,
     ) -> Option<T> {
+        /// So many turns of its own a vCPU takes at most. Then it does it all with the lock, or two might go on for ever.
+        const TURNS: usize = 16;
         let mut walks = Counted(&self.parts, walks);
-        // Nearly always there is a page, and this is asked very often.
-        if let Some((number, life)) = self.records.at_place(key)
-            && let Some(code) = self.records.code(number)
-            && let Some((run, found)) =
-                self.entries((code, life), |entries| its((number, life), entries))
-        {
-            let found = found?;
-            if self.may(cpu)(run) {
-                return Some(found);
-            }
-            code.is_used();
-            // What goes meanwhile stands until this vCPU is quiet, as if it had gone right after this.
-            if let (Some(runs), Some(run)) = (&self.runs, run) {
-                match runs.ask(cpu, run, Some(key), &mut walks) {
-                    Asking::In => return Some(found),
-                    Asking::Astray => return None,
-                    _ => {}
+        let mut tried = Vec::new();
+        let mut turns = 0;
+        let mut inner = loop {
+            let mut said = None;
+            // Nearly always there is a page, and this is asked very often.
+            if let Some((number, life)) = self.records.at_place(key)
+                && let Some(code) = self.records.code(number)
+                && let Some((run, found)) =
+                    self.entries((code, life), |entries| its((number, life), entries))
+            {
+                let found = found?;
+                if self.may(cpu)(run) {
+                    return Some(found);
+                }
+                code.is_used();
+                // What goes meanwhile stands until this vCPU is quiet, as if it had gone right after this.
+                if let (Some(runs), Some(run)) = (&self.runs, run) {
+                    match runs.ask(cpu, run, Some(key), &mut walks) {
+                        Asking::In => return Some(found),
+                        Asking::Astray => return None,
+                        other => said = Some((run, other)),
+                    }
                 }
             }
-        }
-        // A page of the file mostly is the first of its frame, and then there is nothing to take over either.
-        if !self.records.has_frame(key.frame) {
-            return None;
-        }
-        let mut inner = self.inner.lock();
-        if !inner.pages.contains_key(key) {
-            inner.take_over(key, &self.moments);
-            // For the next that need it at other addresses, as nobody can take over one that is awake. So there are few more copies
-            // than programs that run.
-            for unused in inner.unused(key, &self.moments) {
-                self.put_to_sleep(&mut inner, unused);
+            // A page of the file mostly is the first of its frame, and then there is nothing to take over either.
+            if turns == 0 && !self.records.has_frame(key.frame) {
+                return None;
             }
-        }
+            let mut inner = self.inner.lock();
+            if turns == 0 && !inner.pages.contains_key(key) {
+                inner.take_over(key, &self.moments);
+                // For the next that need it at other addresses, as nobody can take over one that is awake. So there are few more
+                // copies than programs that run.
+                for unused in inner.unused(key, &self.moments) {
+                    self.put_to_sleep(&mut inner, unused);
+                }
+            }
+            let Some(runs) = self.runs.as_ref().filter(|_| turns < TURNS) else {
+                break inner;
+            };
+            turns += 1;
+            let who = (cpu, key, since);
+            match self.turn(&mut inner, runs, who, said, &tried, &mut walks) {
+                Turn::Again => {}
+                Turn::Never => return None,
+                Turn::Look(numbers) => {
+                    drop(inner);
+                    self.ask_for_one(runs, cpu, numbers, &mut tried, &mut walks);
+                }
+            }
+        };
         if !self.let_in(&mut inner, cpu, key, since, &mut walks) {
             return None;
         }
