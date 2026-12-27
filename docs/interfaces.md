@@ -206,7 +206,7 @@ pub struct Request<'a> {
     pub entry: u32,           // index to start from
     pub ctx: Ctx,
     pub tagged: &'a [u16],    // words that have met addresses with a tag
-    pub ends: &'a Words,      // words of the page, a bit each, that the unit ends before
+    pub ends: &'a Words,      // words of the page, a bit each, that its units are entered at already
     pub plan: &'a Plan,
     pub limit: u32,           // ARM instructions at most
 }
@@ -237,9 +237,11 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   In a context with `tbi`, a unit takes the tag out before the accesses at these words, and before any other from the same base register. As most pointers have no tag, the others pay nothing.
   Such a unit is right for an address without a tag as well, so `tagged` is part of no key, and nobody has to know which of the two a unit is. An address of the high half stays as it is, and what is
   written back or noted as an exclusive's address has the tag.
-- **Where a vCPU comes back to the middle of a unit, it gets a small one.** An interrupt or a fault can stop it at any instruction, and the way back is a jump there that no code has. A unit of all that
-  follows would be a copy of what others have already. So if the word before goes on to this one (`Translate::goes_on`) and no code asked for it, `ends` has all words at which units of the page are entered, and the unit
-  ends before the first of these on each way. It is in the cache like any other, but not in the translation file or at hand: the next interrupt is at another place. `ends` is empty for all others, and part of no key.
+- **A unit ends where another of its page begins.** `ends` has all words at which units of the page are entered already, those in the translation file among them, and the unit goes only as far as the first of them on each
+  way: code that several ways lead to is translated for one of them. A word in the middle of a loop doesn't end a unit that comes from outside of it, or the loop would pay for the border each time round. A unit made earlier
+  stays as it is when a later one begins in the middle of it, so both have the words from there to the next entry. `ends` is part of no key: the way on is an exit like any other, so a unit is right whatever `ends` said.
+- **Where a vCPU comes back to the middle of a unit, nobody keeps what it gets.** An interrupt or a fault can stop it at any instruction, and the way back is a jump there that no code has. So if the word before goes on to
+  this one (`Translate::goes_on`) and no code asked for it, the unit is in the cache like any other, but not in the translation file or at hand: the next interrupt is at another place.
 - **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
 - **Signing a pointer gives the pointer, and checking one gives it back, always.** Speed is worth more here than the protection. The guest still sees pointer authentication in its identity
   registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands: the same for the same ones, and otherwise different, as those who compare its results expect. The key is left out, as ring 3 has no address for it.
