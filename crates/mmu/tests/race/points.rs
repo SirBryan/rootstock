@@ -138,7 +138,18 @@ fn window_entry(machine: &Machine) -> u64 {
 /// Does `before`, then `during` again and again, with the page at `va` of `space` unmapped by another
 /// vCPU before another step each time. How often that had no need to wait, and how often it had.
 fn at_every_point(
+    of: (usize, u64),
+    frames: usize,
+    before: impl Fn(&mut Vcpu<'_>),
+    during: impl Fn(&mut Vcpu<'_>),
+) -> (usize, usize) {
+    changed_at_every_point(of, 0, frames, before, during)
+}
+
+/// The same, where ARM's entry of the page becomes `to`, which leads to another one or to none.
+fn changed_at_every_point(
     (space, va): (usize, u64),
+    to: u64,
     frames: usize,
     before: impl Fn(&mut Vcpu<'_>),
     during: impl Fn(&mut Vcpu<'_>),
@@ -183,7 +194,7 @@ fn at_every_point(
                 }
                 fired.set(true);
                 machine.world().drain(1, out);
-                machine.world().tables.insert(entry, 0);
+                machine.world().tables.insert(entry, to);
                 let mut other = other.borrow_mut();
                 let asid = (!is_kernels).then_some(machine.world().guest.spaces[space].key.asid);
                 let done = catch_unwind(AssertUnwindSafe(|| {
@@ -223,7 +234,8 @@ fn at_every_point(
                 free += 1;
                 let reached = v.reach(va);
                 let how = format!("step {point}, tags {tags}, forwards {forwards}, {out} out");
-                assert_eq!(reached, None, "an unmapped page is in reach: {how}");
+                assert_ne!(reached, Some(MEMORY), "an unmapped page is in reach: {how}");
+                assert!(to != 0 || reached.is_none(), "another page is there: {how}");
             } else {
                 waited += 1;
             }
@@ -289,6 +301,36 @@ fn while_it_is_filled() {
             },
         );
         assert!(counts.0 > 0 && counts.1 > 0, "{va:#x}: {counts:?}");
+    }
+}
+
+#[test]
+fn while_it_is_filled_with_the_page_beside_it() {
+    for va in [NEAR, KERNEL] {
+        let beside = va + PAGE;
+        let global = if va == KERNEL { 0 } else { NOT_GLOBAL };
+        let another = MEMORY + 7 * PAGE;
+        for to in [0, another | OPEN | global] {
+            let counts = changed_at_every_point(
+                (0, va),
+                to,
+                24,
+                |v| {
+                    v.enter(0);
+                    map(v.h.on.machine, 0, beside, (MEMORY + PAGE) | OPEN | global);
+                },
+                |v| {
+                    assert!(v.fill(0, beside));
+                    // Nobody asked for it, but it is there for as long as ARM's tables have it.
+                    let entry = v.h.on.machine.world().guest.entry_of(0, va);
+                    let now = v.h.on.machine.world().tables[&entry];
+                    let there = v.reach(va);
+                    assert!(now == to || there == Some(MEMORY));
+                    assert!(there != Some(another) || now == to);
+                },
+            );
+            assert!(counts.0 > 0 && counts.1 > 0, "{va:#x}: {counts:?}");
+        }
     }
 }
 

@@ -20,11 +20,17 @@ impl<T: Tables + ?Sized> Tables for &T {
 /// The most levels that tables have.
 const LEVELS: usize = 4;
 
+/// So many pages lie side by side in what a fault fills at once, its own among them: see [`Noted::beside`].
+pub(crate) const TOGETHER: usize = 4;
+
+/// Those beside a page, each with its address and its physical one.
+pub(crate) type Beside = [Option<(u64, u64)>; TOGETHER - 1];
+
 /// Tables that note what one [`walk`] reads of them. The same walk would read just that again, one word after the other, as
 /// long as each is the same: so if all are, it would end the same.
 pub(crate) struct Noted<'a, T> {
     tables: &'a T,
-    words: [Cell<(u64, Option<u64>)>; LEVELS],
+    words: [Cell<(u64, Option<u64>)>; LEVELS + TOGETHER - 1],
     count: Cell<usize>,
 }
 
@@ -32,7 +38,7 @@ impl<'a, T: Tables> Noted<'a, T> {
     pub(crate) fn new(tables: &'a T) -> Noted<'a, T> {
         Noted {
             tables,
-            words: [const { Cell::new((0, None)) }; LEVELS],
+            words: [const { Cell::new((0, None)) }; LEVELS + TOGETHER - 1],
             count: Cell::new(0),
         }
     }
@@ -48,6 +54,40 @@ impl<'a, T: Tables> Noted<'a, T> {
         let mut read = self.words.iter().take(self.count.get()).map(Cell::get);
         read.all(|(at, word)| self.tables.read(at) == word)
     }
+
+    fn note(&self, at: u64, word: Option<u64>) {
+        let count = self.count.get();
+        self.words[count].set((at, word));
+        self.count.set(count + 1);
+    }
+
+    /// Behind a walk that ended at `leaf`: the other pages of the [`TOGETHER`] around it, as far as their entries say of them just
+    /// what its own says of it, but for the address. So each is there, has been accessed, and has the same rights, attributes and
+    /// ASID, by its own word. They lie beside the one just read, and are noted too: [`Noted::is_same`] is then for all of them.
+    pub(crate) fn beside(&self, leaf: &Leaf, pa_bits: u32) -> Beside {
+        let mut beside = [None; TOGETHER - 1];
+        let (at, word) = match self.words[self.count.get().saturating_sub(1)].get() {
+            // Not one of a run: its address is that of the whole, and so is `leaf`.
+            (at, Some(word)) if leaf.level == 3 && word & RUN == 0 => (at, word),
+            _ => return beside,
+        };
+        let address = ones(leaf.bits, 48);
+        let mine = (at / 8) as usize % TOGETHER;
+        let others = (0..TOGETHER).filter(|&n| n != mine);
+        for (to, n) in beside.iter_mut().zip(others) {
+            let place = at - mine as u64 * 8 + n as u64 * 8;
+            let Some(other) = self.tables.read(place) else {
+                continue;
+            };
+            let pa = other & address;
+            if (other ^ word) & LastTable::SAYS & !address == 0 && pa & !ones(0, pa_bits) == 0 {
+                self.note(place, Some(other));
+                let first = leaf.va - ((mine as u64) << leaf.bits);
+                *to = Some((first + ((n as u64) << leaf.bits), pa));
+            }
+        }
+        beside
+    }
 }
 
 impl<T: Tables> Tables for Noted<'_, T> {
@@ -55,8 +95,7 @@ impl<T: Tables> Tables for Noted<'_, T> {
         let word = self.tables.read(at);
         let count = self.count.get();
         assert!(count < LEVELS, "a walk of more than {count} levels");
-        self.words[count].set((at, word));
-        self.count.set(count + 1);
+        self.note(at, word);
         word
     }
 }
@@ -233,6 +272,9 @@ impl Leaf {
         }
     }
 }
+
+/// An entry that is one of several with this bit, which are one mapping.
+const RUN: u64 = 1 << 52;
 
 const fn ones(from: u32, to: u32) -> u64 {
     ((1 << to) - 1) & !((1 << from) - 1)
@@ -576,7 +618,7 @@ fn leaf(
     };
     // A run of entries that says of itself that it is one mapping, where its addresses do too.
     let run = shift
-        + if entry >> 52 & 1 != 0 {
+        + if entry & RUN != 0 {
             run_bits(&table.half, table.level)
         } else {
             0
@@ -619,7 +661,7 @@ fn run_bits(h: &Half, level: u32) -> u32 {
 mod tests {
     extern crate std;
 
-    use super::{LEVELS, Noted, Path, Tables, Walker, walk};
+    use super::{LEVELS, Leaf, Noted, Path, Tables, Walker, walk};
     use crate::regime::{Regime, Registers};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
@@ -665,7 +707,7 @@ mod tests {
         };
         let memory = Memory::default();
         let mut path: Option<Path> = None;
-        let (mut along, mut table) = (0, AT);
+        let (mut along, mut beside, mut table) = (0, 0, AT);
         let (mut pa_bits, mut flat) = (48, false);
         for _ in 0..200_000 {
             match below(40) {
@@ -690,16 +732,25 @@ mod tests {
             let mut walker = Walker::along(&tables, &regime, path.as_ref(), va);
             let is_along = walker.is_along();
             assert_eq!(walker.walk(va, user), expected);
+            if let Ok(leaf) = expected {
+                for (va, pa) in tables.beside(&leaf, pa_bits).into_iter().flatten() {
+                    assert_eq!(
+                        walk(&memory, &regime, va, user),
+                        Ok(Leaf { va, pa, ..leaf })
+                    );
+                    beside += 1;
+                }
+            }
             memory.reads.set(0);
             assert!(tables.is_same());
             if is_along {
                 along += 1;
-                assert_eq!(memory.reads.get(), 3, "all that it stands on");
+                assert!(memory.reads.get() >= 3, "all that it stands on");
             } else if let Some(new) = walker.path(va) {
                 path = Some(new);
             }
         }
-        assert!(along > 20_000, "{along}");
+        assert!(along > 20_000 && beside > 1000, "{along}, {beside}");
         assert!(path.unwrap().entries.len() < LEVELS);
     }
 }

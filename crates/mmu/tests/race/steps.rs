@@ -634,6 +634,127 @@ fn a_table_that_was_given_up_and_used_for_something_else_is_not_walked() {
 }
 
 #[test]
+fn a_fault_brings_the_pages_of_four_that_are_alike_and_no_more() {
+    for asked in 0..4 {
+        let (machine, shape) = machine(true, 40);
+        let mut one = One::new(&machine, shape);
+        let page = |n: u64| (NEAR + (4 + n) * PAGE, MEMORY + (n * 5 + 1) * PAGE);
+        for n in 0..8 {
+            one.set(page(n).0, page(n).1 | OPEN);
+        }
+        one.touch(page(asked).0);
+        for n in 0..8 {
+            assert_eq!(one.reach(page(n).0), (n < 4).then_some(page(n).1), "{n}");
+        }
+    }
+}
+
+#[test]
+fn a_page_whose_entry_says_anything_else_waits_for_a_fault_of_its_own() {
+    let plain = (MEMORY + 9 * PAGE) | OPEN;
+    let others = [
+        ("not there", plain & !1),
+        ("never accessed", plain & !(1 << 10)),
+        ("read only", plain | 1 << 7),
+        ("the kernel's", plain & !(1 << 6)),
+        ("one space's", plain | NOT_GLOBAL),
+        ("other memory", plain | 1 << 2),
+        ("shared otherwise", plain | 1 << 8),
+        ("one of a run", plain | 1 << 52),
+        ("not to run at EL1", plain | 1 << 53),
+        ("not to run at EL0", plain | 1 << 54),
+        ("beyond physical addresses", plain | 1 << 46),
+    ];
+    for (what, other) in others {
+        // The odd one is the neighbour, or it is the one that is asked for.
+        let (machine, shape) = machine(true, 40);
+        let mut one = One::new(&machine, shape);
+        one.set(NEAR, MEMORY | OPEN);
+        one.set(NEAR + PAGE, other);
+        one.set(NEAR + 2 * PAGE, (MEMORY + 2 * PAGE) | OPEN);
+        one.touch(NEAR);
+        assert_eq!(one.reach(NEAR + PAGE), None, "{what}");
+        assert_eq!(one.reach(NEAR + 2 * PAGE), Some(MEMORY + 2 * PAGE));
+        one.invalidate_here(Op::All);
+        one.set(NEAR + 2 * PAGE, 0);
+        one.set(NEAR, 0);
+        one.invalidate_here(Op::All);
+        one.set(NEAR, MEMORY | OPEN);
+        if one.fill(NEAR + PAGE) == Ok(Filled::Mapped) {
+            assert_eq!(one.reach(NEAR), None, "{what}, asked for");
+        }
+    }
+}
+
+#[test]
+fn what_is_larger_than_a_page_comes_alone() {
+    let (machine, shape) = machine(true, 40);
+    let mut one = One::new(&machine, shape);
+    // Read-only, as others are never written at once.
+    let bits = OPEN & !2 | 1 << 7;
+    let above = machine.world().guest.table_above(0, NEAR);
+    let (blocks, runs) = (1 << 30, NEAR + (8 << 20));
+    for n in 0..4 {
+        let block = (MEMORY >> 25 << 25) + (n << 25);
+        let mut w = machine.world();
+        w.tables.insert(above + (32 + n) * 8, block | bits);
+    }
+    let run = MEMORY >> 21 << 21;
+    for n in 0..512 {
+        one.set(runs + n * PAGE, (run + n * PAGE) | bits | 2 | 1 << 52);
+    }
+    for (from, len) in [(blocks, 1 << 25), (runs, 1 << 21)] {
+        one.touch(from + len);
+        let there = [0, 1, 2, 3].map(|n| one.reach(from + n * len).is_some());
+        assert_eq!(there, [false, true, false, false], "{len:#x}");
+    }
+}
+
+#[test]
+fn a_wrong_run_reaches_nothing_outside_of_itself() {
+    let (machine, shape) = machine(true, 40);
+    let mut one = One::new(&machine, shape);
+    let from = NEAR + (8 << 20);
+    let run = MEMORY >> 21 << 21;
+    // The next entries say that they are of a run too, and each has the address of another.
+    for n in 0..4 {
+        one.set(from + n * PAGE, (run + (n << 21)) | OPEN | 1 << 7 | 1 << 52);
+    }
+    one.touch(from);
+    for n in 1..4 {
+        assert_eq!(one.reach(from + (n << 21)), None);
+    }
+}
+
+#[test]
+fn a_page_beside_that_is_a_table_is_not_written_unseen() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    one.settle();
+    let table = machine.world().guest.entry_of(0, KERNEL) & !(PAGE - 1);
+    one.set(NEAR, MEMORY | OPEN);
+    one.set(NEAR + PAGE, table | OPEN);
+    one.touch(NEAR);
+    let mut w = machine.world();
+    assert!(w.translate(0, NEAR, true, false, true).is_some());
+    assert_eq!(w.translate(0, NEAR + PAGE, true, false, true), None);
+}
+
+#[test]
+fn what_is_there_beside_a_page_stays_as_it_is() {
+    let (machine, shape) = machine(true, 40);
+    let mut one = One::new(&machine, shape);
+    one.set(NEAR + PAGE, (MEMORY + PAGE) | OPEN);
+    assert_eq!(one.fill(NEAR + PAGE), Ok(Filled::Mapped));
+    // The ARM system has another page there now, and has not told yet: a CPU may have either, but not both.
+    one.set(NEAR + PAGE, (MEMORY + 7 * PAGE) | OPEN);
+    one.set(NEAR, MEMORY | OPEN);
+    one.touch(NEAR);
+    assert_eq!(one.reach(NEAR + PAGE), Some(MEMORY + PAGE));
+}
+
+#[test]
 fn a_page_beside_the_last_one_is_found_by_the_tables_of_its_own_space() {
     let (machine, shape) = machine(true, 40);
     let mut one = One::new(&machine, shape);

@@ -14,7 +14,8 @@
 //! 2. **A fill looks again after it has written**, with a full barrier between, at each word that its walk
 //!    has read, and takes the entry back if one has changed. A vCPU that removes an ARM mapping writes, then has a full barrier,
 //!    then looks into the others' tables. So either the fill sees the removal, or the look sees the
-//!    entry.
+//!    entry. **The pages beside the one asked for** come in the same go where ARM's entries say the same of them,
+//!    and the words of these are read again too: all stay, or none.
 //! 3. **A `TLBI` for all vCPUs goes into a log** that each works through by itself: at a request,
 //!    and before it uses a set of tables again. The `dsb` that follows interrupts only the vCPUs
 //!    whose tables in use hold the mapping, and waits until they have worked through the log up to
@@ -48,9 +49,10 @@
 //! `tests/race` runs all of this on a simulated machine.
 use alloc::boxed::Box;
 use alloc::vec;
+use core::ops::Range;
 
 use crate::regime::Regime;
-use crate::walk::{Access, Fault, LastTable, Leaf, Noted, Path, Tables, Walker};
+use crate::walk::{Access, Beside, Fault, LastTable, Leaf, Noted, Path, TOGETHER, Tables, Walker};
 
 mod places;
 mod watch;
@@ -624,6 +626,26 @@ impl Shadow {
     fn put<H: Hardware>(&self, h: &H, table: usize, index: usize, entry: u64) {
         self.fill_line(h, table, index);
         h.store(self.word(table, index), entry);
+    }
+
+    /// Writes the entries of one mapping, `first` and what follows from it, if there is nothing yet. Whether it did.
+    fn put_all<H: Hardware>(&self, h: &H, table: usize, entries: Range<usize>, first: u64) -> bool {
+        let filled = h.load(self.filled(table));
+        let lines = !0 << (entries.start / LINE) & !0 >> (63 - (entries.end - 1) / LINE);
+        // Lines that never had an entry needn't be looked at, and mostly are in no cache.
+        if filled & lines != 0 {
+            let mut words = entries.clone().map(|index| self.word(table, index));
+            if words.any(|word| h.load(word) != 0) {
+                return false;
+            }
+        }
+        if filled & lines != lines {
+            h.store(self.filled(table), filled | lines);
+        }
+        for (entry, index) in (first..).step_by(1 << size(first)).zip(entries) {
+            h.store(self.word(table, index), entry);
+        }
+        true
     }
 
     /// An entry in the line of this one is about to be written.
@@ -1303,12 +1325,19 @@ impl Shadow {
                 .and_then(|leaf| self.kind(h, regime, va, leaf));
             if let Ok(Found::Page(leaf)) = found {
                 let part = largest_part(leaf, va);
-                self.map(h, &part, (va, access), walker.packed_last())?;
+                let beside = tables.beside(&part, regime.pa_bits);
+                self.map(h, &part, (va, access), walker.packed_last(), &beside)?;
                 h.fence();
+                // The page's entry and those of its neighbours: all of them stay, or none.
                 if tables.is_same() {
                     return Ok(Filled::Mapped);
                 }
-                self.drop_range(h, self.root_of(va), part.va, 1 << part.bits, true, true);
+                let len = if beside.iter().any(Option::is_some) {
+                    (TOGETHER as u64) << part.bits
+                } else {
+                    1 << part.bits
+                };
+                self.drop_range(h, self.root_of(va), part.va & !(len - 1), len, true, true);
                 continue;
             }
             // Nobody waits for a walk, so a table may have been given up and used for something else
@@ -1386,6 +1415,7 @@ impl Shadow {
         leaf: &Leaf,
         (va, access): (u64, Access),
         of: u64,
+        beside: &Beside,
     ) -> Result<(), Failed> {
         let high = is_high(leaf.va);
         let own = if leaf.bits >= LARGE_BITS {
@@ -1439,16 +1469,16 @@ impl Shadow {
         // One mapping's entries differ in their addresses alone.
         let value = value(h, leaf, leaf.va, own);
         let of_part = |n: usize| (n as u64) << own;
-        if !near
-            && all
-                .clone()
-                .all(|index| h.load(self.word(table, index)) == 0)
-        {
-            for line in all.clone().step_by(LINE) {
-                self.fill_line(h, table, line);
-            }
-            for index in all {
-                h.store(self.word(table, index), value + of_part(index - first));
+        if !near && self.put_all(h, table, all.clone(), value) {
+            // If nothing is at the pages beside it either, they are spared a fault of their own.
+            for &(va, pa) in beside.iter().flatten() {
+                let pa = h.guest_physical(pa);
+                if leaf.allows.write && self.watch.is_near(h, pa) {
+                    continue;
+                }
+                let first = (va >> own & 511) as usize;
+                let beside = first..first + all.len();
+                self.put_all(h, table, beside, value & !ADDRESS | pa);
             }
             return Ok(());
         }

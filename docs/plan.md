@@ -464,7 +464,8 @@ The same start just before 05716334, by which a `TLBI` for one program leaves wh
 each has tables of its own, 23 % after a `TLBI` for all vCPUs of that one page, 15 % after the program's tables were thrown away and 13 % after it had missed too many `TLBI`s to be told of each.
 
 - *A fault fills the pages beside its own as well*, up to the eight whose entries lie in one line of ARM's table: 43 % fewer faults, 1.98 million. But each took 4.3 us and not 2.4, 8.4 s together both times. In a test
-  program on plain memory a fill takes 780 cycles with seven neighbours and 425 without.
+  program on plain memory a fill takes 780 cycles with seven neighbours and 425 without. Now a fault fills up to
+  four, whose entries lie in two lines of our table, where nothing is yet: 45 % fewer faults by a later count, each 2 to 4 % dearer (`cargo xtask case fill`).
 - *An entry that a `TLBI` for all vCPUs names stays if ARM's table still says the same*: 32 % fewer faults, 2.37 million. For that 56 million entries were read again, 0.9 million of which had changed, and a change of
   tables took 15.4 us and not 5.5.
 
