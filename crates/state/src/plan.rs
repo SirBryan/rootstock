@@ -87,7 +87,11 @@ pub struct Plan {
 
 /// The ARM registers that are in a host register wherever units meet: those that most often pass something
 /// from one to another, by what programs do. 31 is SP. Units have [`host::OWN`] for the others.
-const X: [usize; 8] = [0, 1, 2, 19, 20, 21, 30, 31];
+///
+/// What they are depends on the compiler: LLVM takes X8 and X9 first for what lives between two calls. So
+/// these are for Linux's programs, most of which GCC makes, and [`MACOS`] is for those that Apple's makes.
+const LINUX: [usize; 8] = [0, 1, 2, 19, 20, 21, 30, 31];
+const MACOS: [usize; 8] = [0, 1, 8, 9, 19, 20, 30, 31];
 /// The host registers for them: the ones with shorter encodings first.
 const HOST: [u8; 8] = [7, 6, 3, 12, 13, 14, 15, 11];
 /// The vector registers in the order they get a host register: those that calls don't keep first.
@@ -103,16 +107,27 @@ impl Plan {
     /// The plan for a host with these features.
     #[must_use]
     pub fn new(features: Features) -> Plan {
+        Plan::of(LINUX, 5, features)
+    }
+
+    /// The same for a machine that runs macOS.
+    #[must_use]
+    pub fn for_macos(features: Features) -> Plan {
+        Plan::of(MACOS, 7, features)
+    }
+
+    /// `id` is that of the plan without AVX-512, and the next one is with it.
+    fn of(x: [usize; 8], id: u32, features: Features) -> Plan {
         let (id, vectors) = if features.has(Features::AVX512) {
-            (6, 32)
+            (id + 1, 32)
         } else {
-            (5, 16)
+            (id, 16)
         };
         let mut map = RegisterMap {
             x: [Home::Slot; 32],
             v: [Home::Slot; 32],
         };
-        for (arm, host) in X.into_iter().zip(HOST) {
+        for (arm, host) in x.into_iter().zip(HOST) {
             map.x[arm] = Home::Reg(host);
         }
         let hosts = (0..vectors).filter(|host| !V_SCRATCH.contains(host));
@@ -133,8 +148,20 @@ impl Plan {
 mod tests {
     use super::*;
 
-    fn plans() -> [Plan; 2] {
-        [Features::default(), Features::AVX512].map(Plan::new)
+    fn plans() -> [Plan; 4] {
+        let [few, all] = [Features::default(), Features::AVX512];
+        [
+            Plan::new(few),
+            Plan::new(all),
+            Plan::for_macos(few),
+            Plan::for_macos(all),
+        ]
+    }
+
+    #[test]
+    fn sp_is_in_the_same_register_in_every_plan() {
+        // The monitor's own ways between the levels count on it.
+        assert!(plans().iter().all(|plan| plan.map.x[31] == Home::Reg(11)));
     }
 
     fn registers(homes: &[Home; 32]) -> impl Iterator<Item = u8> {
@@ -164,7 +191,7 @@ mod tests {
 
     #[test]
     fn every_vector_register_has_exactly_one_task() {
-        for (plan, all) in plans().into_iter().zip([0xffff, u32::MAX]) {
+        for (plan, all) in plans().into_iter().zip([0xffff, u32::MAX].repeat(2)) {
             assert_eq!(
                 set(registers(&plan.map.v).chain(plan.vector_scratch())),
                 all
@@ -190,8 +217,12 @@ mod tests {
 
     #[test]
     fn plans_that_differ_have_different_numbers() {
-        let [narrow, wide] = plans();
-        assert_ne!(narrow.map, wide.map);
-        assert_ne!(narrow.id, wide.id);
+        let plans = plans();
+        for (at, plan) in plans.iter().enumerate() {
+            for other in &plans[at + 1..] {
+                assert_ne!(plan.map, other.map);
+                assert_ne!(plan.id, other.id);
+            }
+        }
     }
 }

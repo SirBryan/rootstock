@@ -92,15 +92,17 @@ fn compare(
 ) -> Result<(), Box<dyn Error>> {
     static TABLE: LazyLock<Table> = LazyLock::new(Table::new);
     let maker = Maker::new(&TABLE);
-    // What every CPU has, and all that this one has: other registers, and other code. They take turns.
-    let plans = [Features::default(), features()];
+    // What every CPU has, and all that this one has: other registers, and other code. Both for either guest. They
+    // take turns.
+    let plans = [Features::default(), features()]
+        .map(|features| [Plan::new(features), Plan::for_macos(features)]);
+    let plans = plans.as_flattened();
     let turns = plans.len() as u32;
-    for (turn, features) in (0..).zip(plans) {
-        let plan = Plan::new(features);
+    for (turn, plan) in (0..).zip(plans) {
         let translator = Translator::new(plan.clone());
         let mut tester = match by {
-            By::Hand => Tester::by_hand(translator, plan),
-            _ => Tester::new(translator, plan),
+            By::Hand => Tester::by_hand(translator, plan.clone()),
+            _ => Tester::new(translator, plan.clone()),
         }?;
         let numbers = numbers(&maker, turn, turns).into_iter();
         let score = match by {
@@ -109,8 +111,8 @@ fn compare(
         };
         let score = score?;
         println!(
-            "{kind:?} by {by:?}, {features:?}: {} blocks, {} unknown, {} wrong",
-            score.blocks, score.unknown, score.wrong
+            "{kind:?} by {by:?}, plan {}, {:?}: {} blocks, {} unknown, {} wrong",
+            plan.id, plan.features, score.blocks, score.unknown, score.wrong
         );
         for example in &score.examples {
             println!("{example}");
@@ -201,8 +203,8 @@ fn an_access_alone_can_fault_and_be_interrupted_anywhere() -> Result<(), Box<dyn
     let first = number("BLOCKS_FIRST")?.unwrap_or(0) * tries;
     let table = Table::new();
     let mut wrong = 0;
-    for features in [Features::default(), features()] {
-        let plan = Plan::new(features);
+    for plan in [Plan::new(Features::default()), Plan::for_macos(features())] {
+        let id = plan.id;
         let mut tester = Tester::new(Translator::new(plan.clone()), plan)?;
         let mut cases = 0;
         for leaf in table.leaves.iter().filter(|leaf| leaf.decoded()) {
@@ -210,13 +212,13 @@ fn an_access_alone_can_fault_and_be_interrupted_anywhere() -> Result<(), Box<dyn
             for case in numbers.filter_map(|number| Case::over_an_edge(leaf, number)) {
                 cases += 1;
                 if let Some(what) = compare_program(&mut tester, &case) {
-                    println!("{}, {features:?}: {what}", leaf.name);
+                    println!("{}, plan {id}: {what}", leaf.name);
                     wrong += 1;
                     break;
                 }
             }
         }
-        println!("{features:?}: {cases} cases");
+        println!("plan {id}: {cases} cases");
         assert!(cases > 300 * tries as usize, "too few accesses");
     }
     assert_eq!(wrong, 0, "see above");

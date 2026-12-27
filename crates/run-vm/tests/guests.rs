@@ -162,11 +162,11 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// Code that another build made, or for a CPU with other instructions, is not taken, and is still there for
-    /// those.
+    /// Code that another build made, for a CPU with other instructions, or for macOS's machine and its register plan
+    /// is not taken, and is still there for those.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-    fn a_translation_file_serves_each_build_and_cpu_with_its_own_code_alone() {
+    fn a_translation_file_serves_each_build_cpu_and_machine_with_its_own_code_alone() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         // One byte of a message is another.
         let message = b"MiB of heap left";
@@ -176,16 +176,26 @@ mod tests {
         let path = new_path("others");
         let first = kept(&monitor, &path, |_| ()).len();
         let mut len = first;
-        let mut added = |monitor: &[u8], without_sha| {
-            let now = kept(monitor, &path, |machine| machine.without_sha = without_sha).len();
+        let mut added = |monitor: &[u8], set: fn(&mut Machine<'_>)| {
+            let now = kept(monitor, &path, set).len();
             now - std::mem::replace(&mut len, now)
         };
+        let without_sha = |machine: &mut Machine<'_>| machine.without_sha = true;
+        let of_macos = |machine: &mut Machine<'_>| machine.firmware = (1 << 20, vec![0; 1 << 16]);
+        let with_uefi = |machine: &mut Machine<'_>| machine.firmware = (0, vec![0; 1 << 16]);
         let [all, few] = [first * 9 / 10, first / 10];
-        assert!(added(&other, false) > all, "another build");
-        assert!(added(&monitor, true) > all, "another CPU");
-        assert!(added(&monitor, false) < few);
-        assert!(added(&other, false) < few);
-        assert!(added(&monitor, true) < few);
+        assert!(added(&other, |_| ()) > all, "another build");
+        assert!(added(&monitor, without_sha) > all, "another CPU");
+        // Its code has another size, so what it would write by itself is the measure.
+        let alone = new_path("macos");
+        let whole = kept(&monitor, &alone, of_macos).len();
+        std::fs::remove_file(alone).unwrap();
+        assert!(added(&monitor, of_macos) > whole * 9 / 10, "another plan");
+        assert!(added(&monitor, |_| ()) < few);
+        assert!(added(&other, |_| ()) < few);
+        assert!(added(&monitor, without_sha) < few);
+        assert!(added(&monitor, of_macos) < few);
+        assert!(added(&monitor, with_uefi) < few, "Linux behind firmware");
         std::fs::remove_file(path).unwrap();
     }
 

@@ -25,7 +25,11 @@ fn no_instruction_needs_what_an_interrupt_loses() {
     let mut random = Random(0);
     let every = Features::AVX512.with(Features::GFNI).with(Features::SHA);
     let new = Features::DOT.with(Features::SHA512);
-    let plans = [Features::default(), every, new].map(Plan::new);
+    let plans = [
+        Plan::new(Features::default()),
+        Plan::for_macos(every),
+        Plan::new(new),
+    ];
     for leaf in table.leaves.iter().filter(|leaf| leaf.decoded()) {
         for _ in 0..60 {
             let word = random.word() & !(leaf.mask | leaf.loose) | leaf.value;
@@ -60,8 +64,7 @@ fn nor_do_instructions_done_together() {
     static TABLE: LazyLock<Table> = LazyLock::new(Table::new);
     let maker = Maker::new(&TABLE);
     let every = Features::AVX512.with(Features::GFNI).with(Features::SHA);
-    for features in [Features::default(), every] {
-        let plan = Plan::new(features);
+    for plan in [Plan::new(every), Plan::for_macos(Features::default())] {
         for kind in Kind::ALL {
             for number in LARGE..LARGE + 150 {
                 let words = maker.block(kind, number).words;

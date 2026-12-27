@@ -169,7 +169,12 @@ mod tests {
     #[test]
     fn a_unit_takes_no_more_than_is_said() {
         let every = Features::AVX512.with(Features::GFNI).with(Features::SHA);
-        let plans = [Features::default(), every].map(Plan::new);
+        let plans = [
+            Plan::new(Features::default()),
+            Plan::new(every),
+            Plan::for_macos(Features::default()),
+            Plan::for_macos(every),
+        ];
         let memory = Memory::new();
         let mut worst = Vec::new();
         let mut all = |name: &str, words: &[u32], table: &[u8]| {

@@ -21,17 +21,19 @@ use xlate::Translator;
 /// Compares one form in `every`, or in as many as the environment's `FORMS_EVERY` says.
 fn hold(group: Group, by_hand: bool, every: u32) -> Result<(), Box<dyn Error>> {
     let table = Table::new();
-    // What every CPU has, and all that this one has: other registers, and other code. They take turns.
-    let plans = [Features::default(), features()];
+    // What every CPU has, and all that this one has: other registers, and other code. Both for either guest. They
+    // take turns.
+    let plans = [Features::default(), features()]
+        .map(|features| [Plan::new(features), Plan::for_macos(features)]);
+    let plans = plans.as_flattened();
     let turns = plans.len() as u32;
     let mut wrong = 0;
-    for (turn, features) in (0..).zip(plans) {
-        let plan = Plan::new(features);
+    for (turn, plan) in (0..).zip(plans) {
         let translator = Translator::new(plan.clone());
         let mut tester = if by_hand {
-            Tester::by_hand(translator, plan)
+            Tester::by_hand(translator, plan.clone())
         } else {
-            Tester::new(translator, plan)
+            Tester::new(translator, plan.clone())
         }?;
         let (first, step) = match env::var("FORMS_EVERY") {
             Ok(every) => (0, every.parse()?),
@@ -60,7 +62,10 @@ fn hold(group: Group, by_hand: bool, every: u32) -> Result<(), Box<dyn Error>> {
                 score.name, score.unknown, score.forms
             );
         }
-        println!("{group:?}, {features:?}: {forms} forms, {unknown} unknown, {nearly} nearly");
+        println!(
+            "{group:?}, plan {}, {:?}: {forms} forms, {unknown} unknown, {nearly} nearly",
+            plan.id, plan.features
+        );
         wrong += sum(|s| s.wrong.len());
     }
     assert_eq!(wrong, 0, "see above");

@@ -39,7 +39,7 @@ fn every_unit_of_a_file_has_its_registers_where_it_says() {
     let files = std::env::var("CODE").unwrap();
     let every: usize = std::env::var("EVERY").map_or(1, |every| every.parse().unwrap());
     let all = Features::AVX512.with(Features::GFNI).with(Features::SHA);
-    let plans = [Features::default(), all].map(Plan::new);
+    let plans = [Plan::new(Features::default()), Plan::for_macos(all)];
     let [units, bad] = [0, 0].map(AtomicU64::new);
     for file in files.split(':') {
         let bytes = std::fs::read(file).unwrap();

@@ -168,8 +168,8 @@ fn found_code_can_be_translated_from_every_word() -> Result<(), Box<dyn Error>> 
         words,
     } in pages()?
     {
-        for features in [features(), Features::default()] {
-            let mut translator = Translator::new(Plan::new(features));
+        for plan in [Plan::for_macos(features()), Plan::new(Features::default())] {
+            let mut translator = Translator::new(plan);
             for start in 0..words.len() as u32 {
                 let made = catch_unwind(AssertUnwindSafe(|| {
                     let mut unit = Unit::default();
@@ -200,8 +200,7 @@ fn found_code_does_what_its_instructions_do() -> Result<(), Box<dyn Error>> {
     } in pages()?
     {
         let words: Vec<u32> = words.into_iter().map(stand_in).collect();
-        for features in [features(), Features::default()] {
-            let plan = Plan::new(features);
+        for plan in [Plan::for_macos(features()), Plan::new(Features::default())] {
             let mut tester = Tester::new(Translator::new(plan.clone()), plan)?;
             let starts = (first..words.len()).step_by(every);
             for (start, seed) in

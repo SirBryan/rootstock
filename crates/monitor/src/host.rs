@@ -60,6 +60,10 @@ const NO_MEMORY: Fault = Fault(0b01_0000);
 /// An x86 page.
 const PAGE: u64 = 4096;
 
+/// Where the firmware is in ARM's physical addresses as Apple's virtual machines lay them out, which macOS boots on.
+/// Other machines have theirs elsewhere, as at 0 for UEFI.
+const APPLES_FIRMWARE: u64 = 1 << 20;
+
 /// How often a vCPU has done `sev`.
 static EVENTS: AtomicU32 = AtomicU32::new(0);
 
@@ -72,8 +76,14 @@ pub(crate) fn make() {
     let cpus = start::boot().cpus as usize;
     tables::make(cpus);
     system::make();
-    let plan = Plan::new(percpu::features());
+    let firmware = start::boot().firmware;
+    let plan = if firmware.len != 0 && firmware.at == APPLES_FIRMWARE {
+        Plan::for_macos(percpu::features())
+    } else {
+        Plan::new(percpu::features())
+    };
     assert!(plan.map.x[31] == way::SP_HOME, "SP is not in r11");
+    log::log!("monitor: register plan {}", plan.id);
     let shares = Shares::of(heap::left() * PAGE);
     MACHINE.set(Machine {
         codes: Shared::new(

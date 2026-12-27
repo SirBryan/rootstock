@@ -24,6 +24,11 @@ struct Either {
 
 const MARK: u32 = 0xdead;
 
+/// Those of either guest: units keep other registers.
+fn plans() -> [Plan; 2] {
+    [Plan::new, Plan::for_macos].map(|plan| plan(Features::default()))
+}
+
 /// How many units had maps of their own, and not only one to free registers for an instruction.
 static MAPPED: AtomicU32 = AtomicU32::new(0);
 /// How many tables of switches were read.
@@ -348,109 +353,111 @@ fn run(tester: &mut Tester<Either>, (words, tables): (&[u32], &[u8]), seed: u64)
 
 #[test]
 fn registers_kept_elsewhere_are_the_same_registers() {
-    let plan = Plan::new(Features::default());
-    let either = Either {
-        translator: Translator::new(plan.clone()),
-        plan: plan.clone(),
-    };
-    let mut tester = Tester::new(either, plan).unwrap();
-    let (mut faults, mut done, mut interruptions) = (0, 0, 0);
-    let (mut with_switches, mut in_unit, mut by_lookup) = (0, 0, 0);
-    for seed in 1..400 {
-        let Program {
-            mut words,
-            tables,
-            cases,
-            ..
-        } = Program::random(seed);
-        words.push(0xd503_201f); // nop
-        let mut marked = words.clone();
-        marked.extend([0, MARK]);
-        let expected = run(&mut tester, (&marked, &tables), seed);
-        // Where the marked words end, there is one more that is undefined.
-        let expected = (
-            match expected.0 {
-                Outcome::Undefined => Outcome::Done,
-                other => other,
-            },
-            expected.1,
-            expected.2,
-        );
-        faults += u32::from(expected.0 != Outcome::Done);
-        done += u32::from(expected.0 == Outcome::Done);
-        ENTRIES.take();
-        let result = run(&mut tester, (&words, &tables), seed);
-        if !cases.is_empty() {
-            let gone_to = expected.1.x[28].wrapping_sub(start(seed).0.x[28]);
-            let asked_for = |at: &u32| ENTRIES.with_borrow(|entries| entries.contains(at));
-            with_switches += 1;
-            by_lookup += u32::from(gone_to > 0 && cases.iter().any(asked_for));
-            in_unit += u32::from(gone_to > 0 && !cases.iter().any(asked_for));
-        }
-        assert!(
-            result == expected,
-            "seed {seed}: {:?}\n{:#x?}\nand not {:?}\n{:#x?}\n{words:#010x?}",
-            result.0,
-            result.1,
-            expected.0,
-            expected.1
-        );
-        if seed % 8 != 0 {
-            continue;
-        }
-        // Every host instruction of the first turns, and then some.
-        for after in (1..).map(|n: u32| if n < 600 { n } else { 600 + (n - 600) * 37 }) {
-            tester.interrupt_after(after);
+    for plan in plans() {
+        let either = Either {
+            translator: Translator::new(plan.clone()),
+            plan: plan.clone(),
+        };
+        let mut tester = Tester::new(either, plan).unwrap();
+        let (mut faults, mut done, mut interruptions) = (0, 0, 0);
+        let (mut with_switches, mut in_unit, mut by_lookup) = (0, 0, 0);
+        for seed in 1..400 {
+            let Program {
+                mut words,
+                tables,
+                cases,
+                ..
+            } = Program::random(seed);
+            words.push(0xd503_201f); // nop
+            let mut marked = words.clone();
+            marked.extend([0, MARK]);
+            let expected = run(&mut tester, (&marked, &tables), seed);
+            // Where the marked words end, there is one more that is undefined.
+            let expected = (
+                match expected.0 {
+                    Outcome::Undefined => Outcome::Done,
+                    other => other,
+                },
+                expected.1,
+                expected.2,
+            );
+            faults += u32::from(expected.0 != Outcome::Done);
+            done += u32::from(expected.0 == Outcome::Done);
+            ENTRIES.take();
             let result = run(&mut tester, (&words, &tables), seed);
-            if !tester.was_interrupted() || after > 5000 {
-                break;
+            if !cases.is_empty() {
+                let gone_to = expected.1.x[28].wrapping_sub(start(seed).0.x[28]);
+                let asked_for = |at: &u32| ENTRIES.with_borrow(|entries| entries.contains(at));
+                with_switches += 1;
+                by_lookup += u32::from(gone_to > 0 && cases.iter().any(asked_for));
+                in_unit += u32::from(gone_to > 0 && !cases.iter().any(asked_for));
             }
-            interruptions += 1;
             assert!(
                 result == expected,
-                "seed {seed} interrupted after {after}: {:?}\n{:#x?}\nand not {:?}\n{:#x?}\n{words:#010x?}",
+                "seed {seed}: {:?}\n{:#x?}\nand not {:?}\n{:#x?}\n{words:#010x?}",
                 result.0,
                 result.1,
                 expected.0,
                 expected.1
             );
+            if seed % 8 != 0 {
+                continue;
+            }
+            // Every host instruction of the first turns, and then some.
+            for after in (1..).map(|n: u32| if n < 600 { n } else { 600 + (n - 600) * 37 }) {
+                tester.interrupt_after(after);
+                let result = run(&mut tester, (&words, &tables), seed);
+                if !tester.was_interrupted() || after > 5000 {
+                    break;
+                }
+                interruptions += 1;
+                assert!(
+                    result == expected,
+                    "seed {seed} interrupted after {after}: {:?}\n{:#x?}\nand not {:?}\n{:#x?}\n{words:#010x?}",
+                    result.0,
+                    result.1,
+                    expected.0,
+                    expected.1
+                );
+            }
         }
+        let mapped = MAPPED.load(Ordering::Relaxed);
+        let switches = SWITCHES.load(Ordering::Relaxed);
+        println!(
+            "{faults} faults, {done} done, {interruptions} interruptions, {mapped} units with maps, \
+             {switches} tables, {with_switches} with switches: {in_unit} went to cases in the unit, \
+             {by_lookup} out of it"
+        );
+        // Else this says nothing about switches. Some of those in the unit may be lookups that found a way in.
+        assert!(in_unit * 10 > with_switches && by_lookup * 10 > with_switches);
+        assert!(switches > 200);
+        assert!(faults > 20 && done > 200 && mapped > 200 && interruptions > 2000);
     }
-    let mapped = MAPPED.load(Ordering::Relaxed);
-    let switches = SWITCHES.load(Ordering::Relaxed);
-    println!(
-        "{faults} faults, {done} done, {interruptions} interruptions, {mapped} units with maps, \
-         {switches} tables, {with_switches} with switches: {in_unit} went to cases in the unit, \
-         {by_lookup} out of it"
-    );
-    // Else this says nothing about switches. Some of those in the unit may be lookups that found a way in.
-    assert!(in_unit * 10 > with_switches && by_lookup * 10 > with_switches);
-    assert!(switches > 200);
-    assert!(faults > 20 && done > 200 && mapped > 200 && interruptions > 2000);
 }
 
 /// What an interrupt or a fault finds is what the instructions one at a time have between two of them, so
 /// also what has just come to a host register, or goes back from one.
 #[test]
 fn whoever_stops_a_program_finds_its_registers() {
-    let plan = Plan::new(Features::default());
-    let either = Either {
-        translator: Translator::new(plan.clone()),
-        plan: plan.clone(),
-    };
-    let mut tester = Tester::new(either, plan).unwrap();
-    for seed in 1000..1060 {
-        let Program { words, tables, .. } = Program::random(seed);
-        let (state, mut memory) = start(seed);
-        memory[..tables.len()].copy_from_slice(&tables);
-        TABLES.set(tables);
-        let program = Case {
-            words,
-            state,
-            memory,
+    for plan in plans() {
+        let either = Either {
+            translator: Translator::new(plan.clone()),
+            plan: plan.clone(),
         };
-        if let Some(wrong) = compare_program(&mut tester, &program) {
-            panic!("seed {seed}: {wrong}\n{:#010x?}", program.words);
+        let mut tester = Tester::new(either, plan).unwrap();
+        for seed in 1000..1060 {
+            let Program { words, tables, .. } = Program::random(seed);
+            let (state, mut memory) = start(seed);
+            memory[..tables.len()].copy_from_slice(&tables);
+            TABLES.set(tables);
+            let program = Case {
+                words,
+                state,
+                memory,
+            };
+            if let Some(wrong) = compare_program(&mut tester, &program) {
+                panic!("seed {seed}: {wrong}\n{:#010x?}", program.words);
+            }
         }
     }
 }
@@ -494,27 +501,28 @@ fn switch_with_cases_apart(apart: usize) -> (Vec<u32>, Vec<u8>) {
 
 #[test]
 fn a_switch_keeps_its_registers_however_far_apart_its_cases_are() {
-    let plan = Plan::new(Features::default());
-    let either = Either {
-        translator: Translator::new(plan.clone()),
-        plan: plan.clone(),
-    };
-    let mut tester = Tester::new(either, plan).unwrap();
-    // The longest table, and one entry more or less.
-    for apart in [0, 200, 1009, 1010, 1011, 2000, 4000] {
-        let (mut words, table) = switch_with_cases_apart(apart);
-        let mut marked = words.clone();
-        marked.extend([0, MARK]);
-        words.push(0xd503_201f); // nop
-        let expected = run(&mut tester, (&marked, &table), 1);
-        let result = run(&mut tester, (&words, &table), 1);
-        assert_eq!(expected.0, Outcome::Undefined, "{apart}");
-        assert_eq!(result.0, Outcome::Done, "{apart}");
-        assert_eq!(
-            (&result.1.x, result.1.sp),
-            (&expected.1.x, expected.1.sp),
-            "{apart}"
-        );
+    for plan in plans() {
+        let either = Either {
+            translator: Translator::new(plan.clone()),
+            plan: plan.clone(),
+        };
+        let mut tester = Tester::new(either, plan).unwrap();
+        // The longest table, and one entry more or less.
+        for apart in [0, 200, 1009, 1010, 1011, 2000, 4000] {
+            let (mut words, table) = switch_with_cases_apart(apart);
+            let mut marked = words.clone();
+            marked.extend([0, MARK]);
+            words.push(0xd503_201f); // nop
+            let expected = run(&mut tester, (&marked, &table), 1);
+            let result = run(&mut tester, (&words, &table), 1);
+            assert_eq!(expected.0, Outcome::Undefined, "{apart}");
+            assert_eq!(result.0, Outcome::Done, "{apart}");
+            assert_eq!(
+                (&result.1.x, result.1.sp),
+                (&expected.1.x, expected.1.sp),
+                "{apart}"
+            );
+        }
     }
 }
 
@@ -561,44 +569,51 @@ fn loop_that_gives_a_register_back(
 
 #[test]
 fn a_loop_finds_what_a_function_wrote_to_a_register_that_only_the_outer_one_keeps_in_the_vcpu() {
-    let plan = Plan::new(Features::default());
-    let either = Either {
-        translator: Translator::new(plan.clone()),
-        plan: plan.clone(),
-    };
-    let mut tester = Tester::new(either, plan).unwrap();
-    let general: Words = (
-        |n| 0x9100_4000 | n << 5 | n,      // add n, n, #16
-        |n, to| 0x9100_0000 | n << 5 | to, // add to, n, #0
-    );
-    let vector: Words = (
-        |n| 0x4ee0_8400 | n << 16 | n << 5 | n, // add n.2d, n.2d, n.2d
-        |n, to| 0x4e08_3c00 | n << 5 | to,      // umov to, n.d[0]
-    );
-    let homes = [0, 1, 2, 8, 9, 16, 19, 29, 30, 31];
-    let without = |homes: &[u32], register| -> Vec<u32> {
-        let others = homes.iter().copied();
-        others.filter(|&other| other != register).collect()
-    };
-    let vectors = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20];
-    let cases = [
-        loop_that_gives_a_register_back(19, general, 3, &without(&homes, 19)),
-        loop_that_gives_a_register_back(31, general, 3, &without(&homes, 31)),
-        loop_that_gives_a_register_back(16, vector, 8, &without(&vectors, 16)),
-    ];
-    for (case, mut words) in cases.into_iter().enumerate() {
-        let mut marked = words.clone();
-        marked.extend([0, MARK]);
-        words.push(0xd503_201f); // nop
-        let expected = run(&mut tester, (&marked, &[]), 1);
-        let result = run(&mut tester, (&words, &[]), 1);
-        assert_eq!(expected.0, Outcome::Undefined, "case {case}");
-        assert_eq!(result.0, Outcome::Done, "case {case}");
-        assert_eq!(
-            (result.1.x, result.1.sp, result.1.v),
-            (expected.1.x, expected.1.sp, expected.1.v),
-            "case {case}"
+    for plan in plans() {
+        let is_macos = plan == Plan::for_macos(plan.features);
+        let either = Either {
+            translator: Translator::new(plan.clone()),
+            plan: plan.clone(),
+        };
+        let mut tester = Tester::new(either, plan).unwrap();
+        let general: Words = (
+            |n| 0x9100_4000 | n << 5 | n,      // add n, n, #16
+            |n, to| 0x9100_0000 | n << 5 | to, // add to, n, #0
         );
+        let vector: Words = (
+            |n| 0x4ee0_8400 | n << 16 | n << 5 | n, // add n.2d, n.2d, n.2d
+            |n, to| 0x4e08_3c00 | n << 5 | to,      // umov to, n.d[0]
+        );
+        // Those with a host register in the plan, and as many more as the units have of their own.
+        let homes: &[u32] = if is_macos {
+            &[0, 1, 8, 9, 10, 19, 29, 30, 31]
+        } else {
+            &[0, 1, 2, 8, 9, 16, 19, 29, 30, 31]
+        };
+        let without = |homes: &[u32], register| -> Vec<u32> {
+            let others = homes.iter().copied();
+            others.filter(|&other| other != register).collect()
+        };
+        let vectors = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20];
+        let cases = [
+            loop_that_gives_a_register_back(19, general, 3, &without(homes, 19)),
+            loop_that_gives_a_register_back(31, general, 3, &without(homes, 31)),
+            loop_that_gives_a_register_back(16, vector, 8, &without(&vectors, 16)),
+        ];
+        for (case, mut words) in cases.into_iter().enumerate() {
+            let mut marked = words.clone();
+            marked.extend([0, MARK]);
+            words.push(0xd503_201f); // nop
+            let expected = run(&mut tester, (&marked, &[]), 1);
+            let result = run(&mut tester, (&words, &[]), 1);
+            assert_eq!(expected.0, Outcome::Undefined, "case {case}");
+            assert_eq!(result.0, Outcome::Done, "case {case}");
+            assert_eq!(
+                (result.1.x, result.1.sp, result.1.v),
+                (expected.1.x, expected.1.sp, expected.1.v),
+                "case {case}"
+            );
+        }
     }
 }
 
@@ -606,50 +621,51 @@ fn a_loop_finds_what_a_function_wrote_to_a_register_that_only_the_outer_one_keep
 /// reads the place next. Else the test on every unit here says little. The few others store what is there.
 #[test]
 fn a_store_that_is_missing_is_told() {
-    let plan = Plan::new(Features::default());
-    let (mut told, mut silent) = (0, 0);
-    for seed in 1..60 {
-        let words = Program::random(seed).words;
-        let request = Request {
-            words: &words,
-            entry: 0,
-            ctx: Ctx(0),
-            tagged: &[],
-            ends: &unit::Words::NONE,
-            plan: &plan,
-            limit: 512,
-        };
-        let mut unit = Unit::default();
-        translate(&request, &mut NoPeek, &mut unit);
-        assert_eq!(wrong(&unit, &words, &plan.map), [], "seed {seed}");
-        // `mov [rbp + short], r64`, in a row of moves alone, which can be started again.
-        let rows: Vec<_> = unit.side.windows(2).map(|w| (w[0], w[1].host)).collect();
-        for (row, end) in rows {
-            let at = row.host as usize;
-            let [rex @ (0x48 | 0x4c), 0x89, operand, _] = unit.code[at..at + 4] else {
-                continue;
+    for plan in plans() {
+        let (mut told, mut silent) = (0, 0);
+        for seed in 1..60 {
+            let words = Program::random(seed).words;
+            let request = Request {
+                words: &words,
+                entry: 0,
+                ctx: Ctx(0),
+                tagged: &[],
+                ends: &unit::Words::NONE,
+                plan: &plan,
+                limit: 512,
             };
-            if operand & 0xc7 != 0x45 || row.commit != u16::MAX || (end - row.host) % 4 != 0 {
-                continue;
+            let mut unit = Unit::default();
+            translate(&request, &mut NoPeek, &mut unit);
+            assert_eq!(wrong(&unit, &words, &plan.map), [], "seed {seed}");
+            // `mov [rbp + short], r64`, in a row of moves alone, which can be started again.
+            let rows: Vec<_> = unit.side.windows(2).map(|w| (w[0], w[1].host)).collect();
+            for (row, end) in rows {
+                let at = row.host as usize;
+                let [rex @ (0x48 | 0x4c), 0x89, operand, _] = unit.code[at..at + 4] else {
+                    continue;
+                };
+                if operand & 0xc7 != 0x45 || row.commit != u16::MAX || (end - row.host) % 4 != 0 {
+                    continue;
+                }
+                // `nop dword [rax + 0]`
+                let store = [rex, 0x89, operand, unit.code[at + 3]];
+                unit.code[at..at + 4].copy_from_slice(&[0x0f, 0x1f, 0x40, 0]);
+                let found = wrong(&unit, &words, &plan.map);
+                if found.is_empty() {
+                    silent += 1;
+                } else {
+                    assert!(
+                        found
+                            .iter()
+                            .all(|wrong| matches!(wrong.what, What::OldInVcpu(_))),
+                        "{found:?}"
+                    );
+                    told += 1;
+                }
+                unit.code[at..at + 4].copy_from_slice(&store);
             }
-            // `nop dword [rax + 0]`
-            let store = [rex, 0x89, operand, unit.code[at + 3]];
-            unit.code[at..at + 4].copy_from_slice(&[0x0f, 0x1f, 0x40, 0]);
-            let found = wrong(&unit, &words, &plan.map);
-            if found.is_empty() {
-                silent += 1;
-            } else {
-                assert!(
-                    found
-                        .iter()
-                        .all(|wrong| matches!(wrong.what, What::OldInVcpu(_))),
-                    "{found:?}"
-                );
-                told += 1;
-            }
-            unit.code[at..at + 4].copy_from_slice(&store);
         }
+        println!("{told} of {} told", told + silent);
+        assert!(told > 100 && silent * 4 < told);
     }
-    println!("{told} of {} told", told + silent);
-    assert!(told > 100 && silent * 4 < told);
 }

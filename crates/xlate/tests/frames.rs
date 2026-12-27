@@ -192,8 +192,7 @@ fn number(name: &str) -> Result<Option<u32>, Box<dyn Error>> {
 fn a_function_with_loops_does_what_its_instructions_do() -> Result<(), Box<dyn Error>> {
     let count = number("FRAMES")?.unwrap_or(6);
     let first = number("FRAMES_FIRST")?.unwrap_or(0) * count;
-    for features in [Features::default(), features()] {
-        let plan = Plan::new(features);
+    for plan in [Plan::new(features()), Plan::for_macos(Features::default())] {
         let new = || Translator::new(plan.clone());
         let mut wrong = 0;
         for by_hand in [false, true] {
@@ -208,7 +207,7 @@ fn a_function_with_loops_does_what_its_instructions_do() -> Result<(), Box<dyn E
                 };
                 wrong += 1;
                 if wrong < 4 {
-                    println!("{number}, {features:?}, by hand {by_hand}: {what}");
+                    println!("{number}, plan {}, by hand {by_hand}: {what}", plan.id);
                 }
             }
         }
