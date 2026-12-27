@@ -94,6 +94,9 @@ impl std::fmt::Debug for Saved {
 /// What to run. [`Machine::new`] has a default for all but the monitor.
 pub struct Machine<'a> {
     pub cpus: u32,
+    /// The monitor gets a vCPU of its own beside those, of which the ARM machine isn't told, if this process may use a hardware thread
+    /// more than they are. QEMU decides that by itself.
+    pub own_cpu: bool,
     /// Bytes for the monitor's heap and for translated code; multiples of 2 MiB.
     pub heap: u64,
     pub cache: u64,
@@ -556,6 +559,8 @@ fn interrupt(thread: u64) {
 /// What the vCPUs' threads share.
 struct Common<'a> {
     vm: Fd,
+    /// The ARM machine's vCPUs. One of the monitor's own has this number.
+    arm_cpus: u32,
     low: Memory,
     run_size: usize,
     /// Set at the end; every vCPU then leaves.
@@ -654,9 +659,10 @@ impl Common<'_> {
         self.low.registers(at + u64::from(cpu) * size)
     }
 
-    /// Shows `look` all vCPUs' registers. Gives its panic, if there was one.
+    /// Shows `look` the registers of all vCPUs of the ARM machine. Gives its panic, if there was one.
     fn look(&self, cpus: u32, look: &mut Look) -> Option<Box<dyn Any + Send>> {
-        let all = self.park(cpus)?;
+        let mut all = self.park(cpus)?;
+        all.truncate(self.arm_cpus as usize);
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| look(&all))) {
             // The other threads end first, or nobody ever hears of it.
             self.end(End::Broken("a look at the registers panicked".to_owned()));
@@ -762,6 +768,7 @@ impl<'a> Machine<'a> {
     pub fn new(monitor: Vec<u8>) -> Machine<'a> {
         Machine {
             cpus: 1,
+            own_cpu: false,
             heap: 64 * MIB,
             cache: 64 * MIB,
             ram: Span {
@@ -871,7 +878,10 @@ impl<'a> Machine<'a> {
         if deadline == 0 {
             return Err(Error::new("this KVM has no TSC deadline timer"));
         }
-        let vcpus = (0..self.cpus)
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let is_own = self.own_cpu && has_work_for_own(&self.monitor);
+        let own_cpus = u32::from(is_own && has_room_for_own(self.cpus, threads));
+        let vcpus = (0..self.cpus + own_cpus)
             .map(|n| vm.make("KVM_CREATE_VCPU", kvm::CREATE_VCPU, c_ulong::from(n)))
             .collect::<Result<Vec<_>, _>>()?;
         let Some(first) = vcpus.first() else {
@@ -882,7 +892,7 @@ impl<'a> Machine<'a> {
         let store = self.store.as_deref();
         let store = store.map(|path| open(path, self.store_len)).transpose()?;
         let stored = store.as_ref().map(|(_, len)| *len);
-        let low = self.monitors(tsc_hz, stored, from.as_ref())?;
+        let low = self.monitors(tsc_hz, own_cpus, stored, from.as_ref())?;
         let (serial, mut console) = (Serial::new(), Vec::new());
         let (ram, firmware, serial) = match from {
             None => (self.memory()?, self.firmwares()?, serial),
@@ -922,7 +932,7 @@ impl<'a> Machine<'a> {
             let mut own = cpuid.clone();
             let count = own.count as usize;
             for entry in &mut own.entries[..count] {
-                own_cpuid(entry, n, self.cpus);
+                own_cpuid(entry, n, vcpus.len() as u32);
                 if self.without_sha && (entry.function, entry.index) == (7, 0) {
                     entry.ebx &= !(1 << 29);
                 }
@@ -954,6 +964,7 @@ impl<'a> Machine<'a> {
         let common = Common {
             store,
             vm,
+            arm_cpus: self.cpus,
             low,
             run_size,
             stop: AtomicBool::new(false),
@@ -968,7 +979,7 @@ impl<'a> Machine<'a> {
             parked: Mutex::default(),
             exits: vcpus.iter().filter_map(Fd::counts).collect(),
             counters: counted.then_some(self.count.len()),
-            turns: Turns::new(self.cpus),
+            turns: Turns::new(vcpus.len() as u32),
         };
         let started = Instant::now();
         let how = run_all(
@@ -1054,6 +1065,7 @@ impl<'a> Machine<'a> {
     fn monitors(
         &self,
         tsc_hz: u64,
+        own_cpus: u32,
         stored: Option<u64>,
         from: Option<&Saved>,
     ) -> Result<Memory, Error> {
@@ -1116,7 +1128,7 @@ impl<'a> Machine<'a> {
             reserved: 0,
             firmware: self.firmware(),
             engine: self.engine,
-            own_cpus: 0,
+            own_cpus,
             zero: 0,
             state,
         };
@@ -1185,6 +1197,19 @@ fn open(path: &Path, len: u64) -> Result<(File, u64), Error> {
     let len = had.next_multiple_of(PAGE).max(len);
     file.set_len(len).map_err(told)?;
     Ok((file, len))
+}
+
+/// Whether the monitor in this file has work for a vCPU of its own.
+fn has_work_for_own(monitor: &[u8]) -> bool {
+    let from = std::mem::offset_of!(abi::ImageHeader, own_cpus);
+    let says = monitor.get(from..from + size_of::<u32>());
+    says.is_some_and(|says| says != [0; 4])
+}
+
+/// Whether the monitor may have a vCPU beside the `cpus` of the ARM machine, on a host that gives this process so many `threads`. With
+/// fewer it would take its time from theirs.
+fn has_room_for_own(cpus: u32, threads: usize) -> bool {
+    cpus < abi::MAX_CPUS && threads > cpus as usize
 }
 
 /// What this vCPU's CPUID says beyond KVM's own: its number, and the timer mode that KVM names
@@ -1482,6 +1507,11 @@ fn run_loop(common: &Common, number: u32, vcpu: &Fd, page: *mut u8) -> Result<()
                     _ => common.end(End::Broken(format!("port {:#x} touched", io.port))),
                 }
             }
+            kvm::EXIT_MMIO if number >= common.arm_cpus => {
+                let at = state.mmio().at;
+                let what = format!("the monitor's own vCPU went to a device, at {at:#x}");
+                common.end(End::Broken(what));
+            }
             kvm::EXIT_MMIO => {
                 let m = state.mmio();
                 let answer = device(common, vcpu, m.at, m.write.then_some(m.data))?;
@@ -1578,13 +1608,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_vcpu_of_the_monitors_own_needs_a_thread_that_the_arm_machine_leaves() {
+        assert!(has_room_for_own(4, 5));
+        assert!(!has_room_for_own(4, 4));
+        assert!(!has_room_for_own(4, 1));
+        // No more numbers than the monitor has places for.
+        assert!(has_room_for_own(abi::MAX_CPUS - 1, 128));
+        assert!(!has_room_for_own(abi::MAX_CPUS, 128));
+    }
+
+    #[test]
+    fn a_monitor_that_says_nothing_of_a_vcpu_of_its_own_gets_none() {
+        let mut file = vec![0; size_of::<abi::ImageHeader>()];
+        assert!(!has_work_for_own(&file));
+        file[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(has_work_for_own(&file));
+        assert!(!has_work_for_own(&[]));
+    }
+
+    #[test]
     fn a_monitor_of_another_version_is_refused_by_name() {
         let told = |version: u32| {
             let mut file = vec![0; 4096];
             file[8..16].copy_from_slice(&abi::MAGIC.to_le_bytes());
             file[16..20].copy_from_slice(&version.to_le_bytes());
             file[24..32].copy_from_slice(&4096_u64.to_le_bytes());
-            let memory = Machine::new(file).monitors(1, None, None);
+            let memory = Machine::new(file).monitors(1, 0, None, None);
             memory.err().map(|error| error.to_string())
         };
         let (own, other) = (abi::VERSION, abi::VERSION - 1);
