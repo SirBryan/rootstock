@@ -833,7 +833,8 @@ impl Host for Own<'_> {
 
     fn compare(&mut self, looks: &mut [Look]) {
         let mut around = self.around();
-        self.codes.compare(&self.regime, &mut around, looks);
+        self.codes
+            .compare(self.shared, &self.regime, &mut around, looks);
     }
 
     fn copy_code(
@@ -1357,8 +1358,8 @@ impl Walks for Followed<'_> {
     }
 
     fn compare(&mut self, looks: &mut [Look]) {
-        let (codes, _, regime, around) = &mut self.of;
-        codes.compare(regime, *around, looks);
+        let (codes, shared, regime, around) = &mut self.of;
+        codes.compare(shared, regime, *around, looks);
     }
 }
 
@@ -1405,12 +1406,13 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
     let says = Arc::new(Says {
         va: 0,
         table: first.table,
+        means: first.means,
         entries: entries_of.map(|entry| (entry.at, entry.says)).into(),
     });
     let mut now = |at, entry| {
         guest.cpus().write(0, at, entry);
         let mut look = [Look::new(&says)];
-        codes.compare(&regime, &mut around, &mut look);
+        codes.compare(&shared, &regime, &mut around, &mut look);
         look[0].is_same
     };
     // The kernel's own bits of an entry say nothing.

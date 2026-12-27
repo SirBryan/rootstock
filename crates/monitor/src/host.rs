@@ -1440,7 +1440,8 @@ impl Host for Monitor {
             shadow: &mut self.shadow,
             here: &self.here,
         };
-        self.codes.compare(&self.regime, &mut around, looks);
+        self.codes
+            .compare(shared(), &self.regime, &mut around, looks);
     }
 
     fn copy_code(

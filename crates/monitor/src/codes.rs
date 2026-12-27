@@ -7,6 +7,7 @@
 //! All that vCPUs share for it is in [`Shared`], and what is one vCPU's in [`Codes`]. The machine around them, with
 //! the ARM tables to read and the other vCPUs to wait for, is [`Around`]: the monitor's own, or a test's that decides
 //! in which order the vCPUs take their steps.
+use alloc::collections::VecDeque;
 use core::ops::RangeInclusive;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
@@ -39,6 +40,30 @@ pub(crate) struct Shared {
     spaces: Lock<Spaces>,
     /// Whether EL1 has ever run code from a page of the high half that is one ASID's.
     kernels_own: AtomicBool,
+    meanings: Lock<Meanings>,
+}
+
+/// What vCPUs' registers have said lately of programs' tables, each with its number.
+struct Meanings {
+    all: VecDeque<(Regime, u64)>,
+    next: u64,
+}
+
+impl Meanings {
+    /// A kernel has one, or a few.
+    const MOST: usize = 16;
+
+    fn number(&mut self, meaning: Regime) -> u64 {
+        if let Some(&(_, number)) = self.all.iter().find(|its| its.0 == meaning) {
+            return number;
+        }
+        if self.all.len() == Meanings::MOST {
+            self.all.pop_front();
+        }
+        self.next += 1;
+        self.all.push_back((meaning, self.next));
+        self.next
+    }
 }
 
 /// The machine around one vCPU.
@@ -85,6 +110,8 @@ pub(crate) struct Codes {
     is_low: bool,
     /// The same of code in the high half that is for one ASID alone, since the vCPU had another ASID.
     is_own: bool,
+    /// What its registers said last of programs' tables, and the [number](Meanings) of that.
+    means: Option<(Regime, u64)>,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
     /// The first so many are the lines that EL0's `ic ivau`s have named since these were [worked off](Codes::work_off).
@@ -115,6 +142,10 @@ impl Shared {
             cache,
             spaces: Lock::new(Spaces::new()),
             kernels_own: AtomicBool::new(false),
+            meanings: Lock::new(Meanings {
+                all: VecDeque::new(),
+                next: 0,
+            }),
         }
     }
 
@@ -137,6 +168,7 @@ impl Codes {
             own: None,
             is_low: false,
             is_own: false,
+            means: None,
             queued: None,
             named: ([Lines::default(); NAMED], 0),
         }
@@ -182,6 +214,25 @@ impl Codes {
         })
     }
 
+    /// The number of what the registers say of a program's tables, wherever these are.
+    fn means(&mut self, shared: &Shared, regime: &Regime) -> u64 {
+        let nowhere = |half: Half| Half { table: 0, ..half };
+        let meaning = Regime {
+            low: regime.low.map(nowhere),
+            high: regime.high.map(nowhere),
+            asid: 0,
+            ..*regime
+        };
+        if let Some((last, number)) = self.means
+            && last == meaning
+        {
+            return number;
+        }
+        let number = shared.meanings.lock().number(meaning);
+        self.means = Some((meaning, number));
+        number
+    }
+
     /// Looks whether the vCPU's tables lead to some pages of code now, and let it run them. The cache may hold any of its locks.
     pub(crate) fn look(
         &mut self,
@@ -190,6 +241,7 @@ impl Codes {
         around: &mut impl Around,
         pages: &mut [Asked],
     ) {
+        let means = self.means(shared, regime);
         around.by_hand(|tables| {
             let mut walker = Walker::new(tables, regime);
             for page in pages {
@@ -200,6 +252,7 @@ impl Codes {
                 let entry = walked.and_then(|(_, entry)| entry);
                 page.entry = entry.map(|(table, says)| Said {
                     table: table.packed(),
+                    means,
                     at: table.index(key.va_page),
                     says,
                 });
@@ -215,12 +268,20 @@ impl Codes {
     }
 
     /// Whether the tables say the same now, of each where it is that table.
-    pub(crate) fn compare(&self, regime: &Regime, around: &mut impl Around, looks: &mut [Look]) {
+    pub(crate) fn compare(
+        &mut self,
+        shared: &Shared,
+        regime: &Regime,
+        around: &mut impl Around,
+        looks: &mut [Look],
+    ) {
+        let means = self.means(shared, regime);
         around.by_hand(|tables| {
             let mut walker = Walker::new(tables, regime);
             for Look { says, is_same } in looks {
                 let table = walker.last_table(says.va, true);
-                let table = table.filter(|table| table.packed() == says.table);
+                let table =
+                    table.filter(|table| (table.packed(), means) == (says.table, says.means));
                 let is_its = |table: &LastTable, &(at, entry): &(u16, u64)| {
                     table.entry(tables, at) == Some(entry)
                 };
@@ -290,7 +351,7 @@ impl Codes {
             ..*regime
         };
         if meaning(before) != meaning(now) {
-            let _: Moment = shared.cache.change_registers(self.number, COMMON, ALL);
+            self.forget(shared, COMMON, ALL);
         }
         if low(before) != low(now) && core::mem::take(&mut self.is_low) {
             self.forget(shared, KERNEL, LOW);

@@ -1362,6 +1362,7 @@ fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
 struct Own {
     pages: BTreeMap<u64, (u64, u64)>,
     table: u64,
+    means: u64,
     /// Whether the pages are this program's alone.
     alone: bool,
     looks: usize,
@@ -1380,6 +1381,7 @@ impl Walks for Own {
             });
             page.entry = there.map(|&(_, says)| Said {
                 table: self.table,
+                means: self.means,
                 at: ((va % (1 << 25)) >> 12) as u16,
                 says,
             });
@@ -1392,7 +1394,8 @@ impl Walks for Own {
             let first = says.va >> 25 << 25;
             let entry = |at: u16| self.pages.get(&(first + (u64::from(at) << 12)));
             let is_its = |&(at, says): &(u16, u64)| entry(at).is_some_and(|its| its.1 == says);
-            *is_same = (says.table == self.table).then(|| says.entries.iter().all(is_its));
+            let is_it = (says.table, says.means) == (self.table, self.means);
+            *is_same = is_it.then(|| says.entries.iter().all(is_its));
         }
     }
 }
@@ -1484,7 +1487,8 @@ fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
     assert!(find(own, 1, first(1)));
     assert_eq!(own.looks, 0);
     // But its registers may say something else of the same entries.
-    let _: Moment = (b.cache).change_registers(1, SpaceId::COMMON..=SpaceId::COMMON, EVERYWHERE);
+    own.means = 1;
+    let _: Moment = (b.cache).forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, EVERYWHERE);
     own.looks = 0;
     assert!(find(own, 1, first(1)));
     assert_eq!(own.looks, PAGES as usize);
@@ -1715,13 +1719,13 @@ fn a_vcpu_whose_registers_say_something_else_of_tables_has_no_run_again_by_what_
         b.cache.place(key, now, None, image, &b.at).unwrap();
     }
     b.cache.go_to(1, SpaceId::own(1, 0));
-    let mut find = |key: &Key| {
-        let there = b.cache.find_by(1, key, 0, b.cache.now(), &mut own);
-        b.cache.give_back_taken(1, &mut own);
+    let find = |own: &mut Own, key: &Key| {
+        let there = b.cache.find_by(1, key, 0, b.cache.now(), own);
+        b.cache.give_back_taken(1, own);
         assert!(there.is_some());
-        own.same
+        own.looks
     };
-    let range = || {
+    let range = |_: &mut Own| {
         let range = A..=keys[2].va_page;
         let _: Moment = b.cache.forget(Some(1), SpaceId(0)..=SpaceId::GLOBAL, range);
     };
@@ -1729,26 +1733,107 @@ fn a_vcpu_whose_registers_say_something_else_of_tables_has_no_run_again_by_what_
         let its = marks[1].iter();
         its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count()
     };
-    let all = |find: &mut dyn FnMut(&Key) -> usize| keys.iter().map(find).max();
-    // What a write of such a register makes it forget. The program's own pages keep their marks, as they have an ASID.
-    let write = || {
+    // The program's own pages keep their marks at that, as they have an ASID.
+    let write = |own: &mut Own| {
+        own.means += 1;
         let common = SpaceId::COMMON..=SpaceId::COMMON;
-        let _: Moment = b.cache.change_registers(1, common, EVERYWHERE);
+        let _: Moment = b.cache.forget(Some(1), common, EVERYWHERE);
     };
     // Before a `TLBI` for a range takes the marks, or behind it.
-    let orders: [&[&dyn Fn()]; 2] = [&[&write, &range], &[&range, &write]];
-    for order in orders {
+    for writes_first in [true, false] {
         // What the tables say is noted when it asks for a page again.
         for _ in 0..2 {
-            all(&mut find);
-            range();
+            for key in &keys {
+                find(&mut own, key);
+            }
+            range(&mut own);
         }
-        let before = find(&keys[0]);
+        let before = find(&mut own, &keys[0]);
         assert_eq!(has(), 3);
-        order.iter().for_each(|act| act());
-        assert_eq!(find(&keys[0]), before, "no table was compared");
+        if writes_first {
+            write(&mut own);
+            range(&mut own);
+        } else {
+            range(&mut own);
+            write(&mut own);
+        }
+        assert_eq!(find(&mut own, &keys[0]), before + 1);
         assert_eq!(has(), 1);
     }
+}
+
+#[test]
+fn a_vcpu_has_a_run_that_is_new_to_it_by_what_another_one_s_table_said() {
+    const PAGES: u64 = 5;
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    let keys = |n: u64| key(n + 1, A + n * PAGE);
+    let place = |n| {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(keys(n), now, None, image, &b.at).unwrap();
+    };
+    let mut own = Own::default();
+    // How many pages it looks at.
+    let find = |cpu: usize, own: &mut Own, n: u64| {
+        let before = own.looks;
+        let there = b.cache.find_by(cpu, &keys(n), 0, b.cache.now(), own);
+        assert!(there.is_some());
+        assert!(
+            marks[cpu]
+                .iter()
+                .any(|mark| mark.load(Ordering::SeqCst) != 0)
+        );
+        own.looks - before
+    };
+    let forget = |cpu| {
+        _ = b
+            .cache
+            .forget(Some(cpu), SpaceId(0)..=SpaceId::GLOBAL, EVERYWHERE)
+    };
+    for n in 0..PAGES {
+        place(n);
+        own.pages.insert(keys(n).va_page, (n + 1, n + 1));
+        find(0, &mut own, n);
+    }
+    // The table that they came by says the same to the others.
+    assert_eq!([1, 2].map(|cpu| find(cpu, &mut own, 1)), [0; 2]);
+    // Even when nobody is left who knows of it.
+    (0..3).for_each(forget);
+    assert_eq!(find(2, &mut own, 0), 0);
+    // It has a look at another table, or where the registers say something else.
+    let mut others = [
+        Own {
+            table: 1,
+            ..Own::default()
+        },
+        Own {
+            means: 1,
+            ..Own::default()
+        },
+    ];
+    for other in &mut others {
+        other.pages.clone_from(&own.pages);
+        forget(1);
+        assert_eq!(find(1, other, 0), PAGES as usize);
+    }
+    // Two tables are known.
+    forget(1);
+    assert_eq!(find(1, &mut others[0], 0), 0);
+    // Who knows the rest looks at the page that is new, and has its table say so.
+    let own = &mut others[1];
+    forget(2);
+    assert_eq!(find(2, own, 0), 0);
+    place(PAGES);
+    own.pages
+        .insert(keys(PAGES).va_page, (PAGES + 1, PAGES + 1));
+    assert_eq!(find(2, own, PAGES), 1);
+    forget(0);
+    assert_eq!(find(0, own, 0), 0);
+    // An entry that says something else is one that all look at, and the page that it was for leaves.
+    own.pages.insert(keys(3).va_page, (4, 99));
+    b.cache.unmark(None, keys(3).va_page..=keys(3).va_page);
+    assert_eq!(find(0, own, 0), 2);
+    forget(1);
+    assert_eq!(find(1, own, 0), 0);
 }
 
 #[test]

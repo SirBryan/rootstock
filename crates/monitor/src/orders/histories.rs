@@ -5327,6 +5327,43 @@ fn who_comes_back_to_a_program_gets_no_run_that_went_meanwhile() {
     }
 }
 
+/// A vCPU knows a run by its table, and is at another program while the run goes. The number is for a run by then that programs have in
+/// common, at other addresses, and the vCPU's tables lead to its pages as well. If it took a mark for what it had in its own program, no
+/// `TLBI` for what is common would find that.
+#[test]
+fn who_comes_back_to_a_program_does_not_have_a_common_run_as_its_own() {
+    let mut words = tables(&[&[Some(0), Some(1)], &[], &[Some(2)]], false);
+    for n in 0..PAGES {
+        words.insert(last(1) + n * 8, page(frame(PAGES + n), GLOBAL));
+    }
+    let range = |va, asid| {
+        let count = PAGES;
+        Drop::Pages { va, count, asid }
+    };
+    let knows = [Run(0), Back(0)];
+    let there = [
+        &knows[..],
+        &[Tlbi(range(0, None), All::Here), Dsb],
+        &knows,
+        &[Do::Program(C), Run(0), Tell, Await(2), Do::Program(A)],
+        // The other one has made this page.
+        &[Run(PAGE), Tell, Await(4), Run(PART)],
+    ];
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let changes = [
+        &[Await(1), Tlbi(range(0, None), EVERYWHERE), Dsb][..],
+        &[Code(frame(0)), Dsb, ic, Dsb],
+        &[Run(PART), Run(PAGE), Tell, Await(3)],
+        &[Write(last(1), page(frame(9), GLOBAL)), Dsb],
+        &[Tlbi(range(PART, Some(3)), EVERYWHERE), Dsb, Tell],
+    ];
+    hold(&History {
+        words,
+        cpus: vec![(A, there.concat()), (A, changes.concat())],
+        units: 32,
+    });
+}
+
 /// Another vCPU brings a page to a run that this one knows by its table. From its next look on it knows that page's entry too, and
 /// so finds that it is another one when it has dropped them all for itself.
 #[test]

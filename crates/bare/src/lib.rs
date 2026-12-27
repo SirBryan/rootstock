@@ -168,7 +168,7 @@ pub const CASES: &[Case] = cases! {
     "opening" 4
     "send" 1
     "switch" 1
-    "range" 1
+    "range" 2
     "page" 4
     "fill" 4
     "ends" 4

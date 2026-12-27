@@ -107,6 +107,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "page" => page::other(),
         "slept" => slept::other(),
         "slide" => slide::other(number),
+        "range" => range::other(),
         "fill" => fill::other(number),
         "aged" => aged::other(number),
         "begin" => begin::other(number),

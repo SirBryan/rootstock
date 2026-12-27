@@ -44,6 +44,8 @@ const NOT_YET: &[&str] = &[
     "cache/pages.rs MOST",
     "cache/runs.rs LOG",
     "cache/runs.rs MANY",
+    // Without its table's word a run is walked to, page by page, and the asks count those.
+    "cache/runs.rs TABLES",
     "cache/store/kept.rs FOR_A_WORD",
     "cache/store/kept.rs OUTDATED",
     "cache/store/kept.rs REFUSED",
@@ -55,6 +57,8 @@ const NOT_YET: &[&str] = &[
     "mmu/shadow/places.rs MOST",
     "mmu/shadow/watch.rs OPEN",
     "mmu/shadow/watch.rs WANTED",
+    // The same for all words of tables under registers that weren't seen for so long.
+    "monitor/codes.rs MOST",
     "monitor/host.rs KNOWN",
     "monitor/host.rs REACHED",
     // Without its place a vCPU goes back to a program by a lookup.

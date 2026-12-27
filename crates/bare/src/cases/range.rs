@@ -1,15 +1,29 @@
 //! A kernel has its programs' libraries mapped for all of them, and some programs have others at the same addresses. As it goes
 //! from one kind to the other it does a TLBI for all these addresses, on its own vCPU alone. Then the program runs what it ran
 //! before, in some 400 last-level tables, and nothing there has changed. Often it also does one for the ASID of a new program.
+//! And a program may be away when the kernel does one for all, or go on on a vCPU where it never was.
+use crate::cases::common::{Line, together};
 use crate::cases::visits::{FUNCTIONS, PAGE, PART, Program};
 use crate::cases::{Samples, now};
 use crate::mmu::{Granule, climb, fresh, reach};
+use crate::psci::cpu_off;
 
 const PARTS: u64 = 400;
 const PAGES: u64 = 10;
+/// Of a program's own code, in one table.
+const OWN_PAGES: u64 = 200;
+/// So many of these go to another vCPU, one after the other.
+const MOVE: u64 = 10;
 const ROUNDS: usize = 60;
 /// More than the second level of any CPU's caches has.
 const OTHER_DATA: u64 = 8 << 20;
+
+/// The program that the other vCPU is to run now, and how often it has done so.
+static ROOT: Line = Line::new();
+static ASID: Line = Line::new();
+static CAME: Line = Line::new();
+/// What the first time took there, and the second.
+static TOOK: [Line; 2] = [const { Line::new() }; 2];
 
 pub(crate) fn run() -> ! {
     climb(Granule::K16, main)
@@ -83,4 +97,70 @@ extern "C" fn main() {
         to(&other);
         to(&one);
     });
+    let own = Program::new(3, 1, OWN_PAGES, false);
+    let forget_away = || {
+        set!("ttbr0_el1", nothing);
+        maintain!("tlbi vmalle1");
+        read(data);
+        own.switch_to();
+    };
+    let run = || own.run(1);
+    let nothing_before = || own.switch_to();
+    part("a program's own run of 200 pages", 1, nothing_before, run);
+    let name = "the same, that was away at a TLBI for everything";
+    part(name, 1, forget_away, run);
+    together(2);
+    let names = [
+        "400 runs of all programs that another vCPU has found",
+        "again",
+    ];
+    moves(names, PARTS, [one, other].into_iter());
+    let names = [
+        "a run of 200 pages of a program that another vCPU has run",
+        "the second time there",
+    ];
+    let new = |n| Program::new(4 + n, 1, OWN_PAGES, false);
+    moves(names, 1, (0..MOVE).map(new));
+    ROOT.set(0);
+    ASID.add(1);
+}
+
+/// Each program is run here, and then for the first time by the other vCPU, and once more there.
+fn moves(names: [&'static str; 2], times: u64, programs: impl Iterator<Item = Program>) {
+    let mut samples = names.map(Samples::beside);
+    for program in programs {
+        // Another one may have had others for all programs at these addresses.
+        maintain!("tlbi vmalle1");
+        program.switch_to();
+        program.run(2);
+        let (root, asid) = program.root();
+        let came = CAME.get();
+        ROOT.set(root);
+        ASID.set(asid);
+        CAME.wait_for(|now| now != came);
+        for (samples, took) in samples.iter_mut().zip(&TOOK) {
+            samples.add(took.get(), times);
+        }
+    }
+    samples.into_iter().for_each(Samples::tell);
+}
+
+pub(crate) fn other() -> ! {
+    let mut last = 0;
+    loop {
+        last = ASID.wait_for(|asid| asid != last);
+        let root = ROOT.get();
+        if root == 0 {
+            cpu_off();
+        }
+        let program = Program::of((root, last));
+        maintain!("tlbi vmalle1");
+        program.switch_to();
+        for took in &TOOK {
+            let since = now();
+            program.run(1);
+            took.set(now() - since);
+        }
+        CAME.add(1);
+    }
 }

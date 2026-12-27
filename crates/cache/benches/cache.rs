@@ -1141,6 +1141,7 @@ impl Walks for Entries {
             });
             page.entry = found.then_some(Said {
                 table: (n / in_table) as u64,
+                means: 0,
                 at: (n % in_table) as u16,
                 says,
             });
