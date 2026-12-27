@@ -26,6 +26,8 @@ commands:
            --before MONITOR to take turns with another monitor's file, --x86 for an x86-64 kernel beside it,
            --counts for what the time went to
   check    format, lints, docs and every test, side by side: what a commit must pass
+           --part K/N is a share of it, for N machines side by side: the first has all but the
+           workspace's tests, the others have these; --own takes a second, for what only reads the sources
   disk     what one read of a virtual machine's disk takes, beside an x86-64 machine: ROOTSTOCK_QEMU names a QEMU with the
            accelerator, ROOTSTOCK_QEMU_PC one for x86-64; [WAY...] says how QEMU reads, and `storm`
            looks for lost interrupts instead: crates/disk/README.md
@@ -51,7 +53,15 @@ fn main() -> ExitCode {
         ["arm64", args @ ..] => arm64::run(root, args),
         ["budget", args @ ..] => budget::run(args),
         ["case", args @ ..] => case::run(root, args),
-        ["check"] => check::run(root),
+        ["check"] => check::run(root, None),
+        ["check", "--own"] => check::own(root),
+        ["check", "--part", part] => match check::Part::parse(part) {
+            Some(part) => check::run(root, Some(part)),
+            None => {
+                eprintln!("xtask: --part takes a part and how many there are, two at least: 1/3");
+                ExitCode::from(2)
+            }
+        },
         ["disk", ways @ ..] => disk::run(root, ways),
         ["frames"] => frames::run(root),
         ["programs", args @ ..] => programs::run(root, args),

@@ -34,7 +34,7 @@ cargo xtask check
 
 It runs, side by side and each in a target directory of its own under `target/`: rustfmt; clippy for
 the host, for Linux on x86-64 and on arm64, for a Mac, and, for every `#![no_std]` crate, for the bare CPU; the
-tests; the docs; and the manifest checks. Every commit passes it. Never loosen a check to get past it:
+tests; the docs; and the manifest checks. Machines can share it: `--part 1/3` to `3/3` are the whole check together, as in CI. Every commit passes it. Never loosen a check to get past it:
 fix the code, or change the rule in a commit that says why.
 
 While working, `cargo nextest run -p <crate>` is quicker.

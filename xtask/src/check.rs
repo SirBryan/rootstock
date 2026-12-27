@@ -23,6 +23,39 @@ struct Step {
     env: &'static [(&'static str, &'static str)],
 }
 
+/// The step whose tests take as long as all others together.
+const TESTS: &str = "tests";
+
+/// A part of the check, so that machines can share it: the first of N has all but the workspace's tests, and the others
+/// have these, by the hash of their names. All N together are the check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Part {
+    number: u32,
+    of: u32,
+}
+
+impl Part {
+    /// From "2/3". There are two parts at least, or nobody would have the tests.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (number, of) = text.split_once('/')?;
+        let part = Self {
+            number: number.parse().ok()?,
+            of: of.parse().ok()?,
+        };
+        (part.of >= 2 && (1..=part.of).contains(&part.number)).then_some(part)
+    }
+
+    /// Whether the step `name` is in this part.
+    fn has(self, name: &str) -> bool {
+        (name == TESTS) == (self.number > 1)
+    }
+
+    /// nextest's share of the tests.
+    fn share(self) -> String {
+        format!("--partition=hash:{}/{}", self.number - 1, self.of - 1)
+    }
+}
+
 /// Which packages a step is for. A step for none is left out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Packages {
@@ -209,7 +242,7 @@ const STEPS: &[Step] = &[
         env: &[],
     },
     Step {
-        name: "tests",
+        name: TESTS,
         args: &["nextest", "run", "--locked"],
         packages: Packages::Workspace,
         rest: &[],
@@ -257,6 +290,12 @@ const STEPS: &[Step] = &[
     },
 ];
 
+/// Our own checks, which only read the sources and take a tenth of a second.
+const OWN: [(&str, Problems); 2] = [
+    ("manifests", manifests::problems),
+    ("vectors", vectors::problems),
+];
+
 const DENY_WARNINGS: &[&str] = &["--", "-Dwarnings"];
 
 struct Outcome {
@@ -266,8 +305,8 @@ struct Outcome {
     took: Duration,
 }
 
-/// Runs every check, prints each one's result as it ends, and fails if any failed.
-pub(crate) fn run(root: &Path) -> ExitCode {
+/// Runs every check, or those of one part, prints each one's result as it ends, and fails if any failed.
+pub(crate) fn run(root: &Path, part: Option<Part>) -> ExitCode {
     let start = Instant::now();
     let libraries = match manifests::libraries(root) {
         Ok(libraries) => libraries,
@@ -280,17 +319,23 @@ pub(crate) fn run(root: &Path) -> ExitCode {
     thread::scope(|scope| {
         let (sender, outcomes) = mpsc::channel();
         for step in STEPS {
-            let Some(packages) = package_args(step.packages, &libraries) else {
+            if part.is_some_and(|part| !part.has(step.name)) {
+                continue;
+            }
+            let Some(mut packages) = package_args(step.packages, &libraries) else {
                 continue;
             };
+            if step.name == TESTS {
+                packages.extend(part.map(Part::share));
+            }
             let sender = sender.clone();
-            scope.spawn(move || sender.send(run_step(root, step, &packages)));
+            let alone = part.is_some_and(|part| part.number > 1);
+            scope.spawn(move || sender.send(run_step(root, step, &packages, alone)));
         }
-        let own = [
-            ("manifests", manifests::problems as Problems),
-            ("vectors", vectors::problems),
-        ];
-        for (name, problems) in own {
+        for (name, problems) in OWN {
+            if part.is_some_and(|part| !part.has(name)) {
+                continue;
+            }
             let sender = sender.clone();
             scope.spawn(move || sender.send(look(root, name, problems)));
         }
@@ -316,6 +361,18 @@ pub(crate) fn run(root: &Path) -> ExitCode {
     }
 }
 
+/// Runs our own checks alone: what to look at before the rest is worth its minutes.
+pub(crate) fn own(root: &Path) -> ExitCode {
+    let mut code = ExitCode::SUCCESS;
+    for (name, problems) in OWN {
+        if let Some(problems) = look(root, name, problems).failure {
+            println!("FAILED  {name}\n{problems}");
+            code = ExitCode::FAILURE;
+        }
+    }
+    code
+}
+
 /// Cargo's arguments that choose `packages`, or `None` where the workspace has none of them.
 fn package_args(packages: Packages, libraries: &[Library]) -> Option<Vec<String>> {
     if packages == Packages::Workspace {
@@ -332,10 +389,18 @@ fn package_args(packages: Packages, libraries: &[Library]) -> Option<Vec<String>
     (!args.is_empty()).then_some(args)
 }
 
-fn run_step(root: &Path, step: &Step, packages: &[String]) -> Outcome {
+/// `alone`: nothing else runs beside it, so its output can be read as it comes, and a failure is known at once.
+fn run_step(root: &Path, step: &Step, packages: &[String], alone: bool) -> Outcome {
     let start = Instant::now();
     // `cargo fmt` alone calls the workspace `--all`.
     let fmt = step.args.first() == Some(&"fmt");
+    let to = || {
+        if alone {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        }
+    };
     let output = Command::new("cargo")
         .args(step.args)
         .args(
@@ -348,6 +413,8 @@ fn run_step(root: &Path, step: &Step, packages: &[String]) -> Outcome {
         .env("CARGO_TARGET_DIR", root.join(step.target_dir))
         .envs(step.env.iter().copied())
         .stdin(Stdio::null())
+        .stdout(to())
+        .stderr(to())
         .output();
     let failure = match output {
         Ok(output) if output.status.success() => None,
@@ -392,5 +459,41 @@ fn look(root: &Path, name: &'static str, problems: Problems) -> Outcome {
         name,
         failure,
         took: start.elapsed(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_parts_together_are_the_whole_check() {
+        for of in 2..5 {
+            let parts: Vec<Part> = (1..=of)
+                .map(|number| Part::parse(&format!("{number}/{of}")).unwrap())
+                .collect();
+            for step in STEPS {
+                let with = parts.iter().filter(|part| part.has(step.name)).count();
+                // Each step once, and the tests in as many shares as there are other parts.
+                let expected = if step.name == TESTS {
+                    of as usize - 1
+                } else {
+                    1
+                };
+                assert_eq!(with, expected, "{}", step.name);
+            }
+            let shares: Vec<String> = parts[1..].iter().map(|part| part.share()).collect();
+            let all: Vec<String> = (1..of)
+                .map(|share| format!("--partition=hash:{share}/{}", of - 1))
+                .collect();
+            assert_eq!(shares, all);
+        }
+    }
+
+    #[test]
+    fn a_part_that_would_leave_something_out_is_refused() {
+        for text in ["", "1", "1/1", "0/3", "4/3", "1/0", "-1/3", "a/b"] {
+            assert_eq!(Part::parse(text), None, "{text}");
+        }
     }
 }
