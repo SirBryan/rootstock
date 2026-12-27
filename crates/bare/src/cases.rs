@@ -17,6 +17,7 @@ mod click;
 pub(crate) mod common;
 mod device;
 mod disk;
+mod ends;
 mod engine;
 mod events;
 mod exits;
@@ -80,6 +81,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "range" => range::run(),
         "fill" => fill::run(),
         "begin" => begin::run(),
+        "ends" => ends::run(),
         _ => say!("{name} is listed and not there"),
     }
 }
@@ -101,6 +103,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "slide" => slide::other(number),
         "fill" => fill::other(number),
         "begin" => begin::other(number),
+        "ends" => ends::other(number),
         _ => {
             say!("{name} has nothing to do for vCPU {number}");
             crate::psci::off()
