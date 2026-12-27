@@ -3,7 +3,7 @@
 
 use runtime::{Access, Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Flags, Plan, Vcpu};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, JMP, MapId, Reloc, Row, Stub, Unit};
+use unit::{CALL, Ctx, EntryPoint, Exit, FlagsAt, Home, JMP, MapId, Reloc, Row, Stub, Unit};
 
 /// Knows ADD of an immediate, LDR and STR of an X register without an offset, B, SVC, HVC and BRK; LDRH,
 /// by `Stub::Mem`; and SUBS of 0, by `Stub::Op`. All else is undefined, and so are registers that the
@@ -129,7 +129,11 @@ impl Translate for Small {
             });
             out.code.extend(piece.before);
             if let Some(id) = piece.stub {
-                out.code.push(0xe8);
+                if id.comes_back() {
+                    out.code.extend([CALL, 0, 0, 0, 0, JMP]);
+                } else {
+                    out.code.push(CALL);
+                }
                 out.relocs.push(Reloc::Stub {
                     at: out.code.len() as u32,
                     id,

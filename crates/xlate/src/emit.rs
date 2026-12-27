@@ -1781,22 +1781,18 @@ impl<'a> Emitter<'a> {
     pub(crate) fn stub(&mut self, id: Stub) {
         // It may change any register.
         self.zeros = Zeros::default();
-        let comes_back = matches!(
-            id,
-            Stub::SysRead | Stub::SysWrite | Stub::Op(_) | Stub::Mem(_)
-        );
-        let to = if comes_back || id == Stub::Tables {
+        let to = if id == Stub::Tables {
             self.asm.call()
         } else {
-            // The CPU takes it that who is called returns, and would guess the next return wrong, and each one after it. But it
-            // knows a call of what is right behind for what it is: a way to have one's own address.
+            // The CPU expects the one that is called to return, and would guess the next return wrong, and each one after it.
+            // But it knows a call of what is right behind for what it is: a way to have one's own address.
             let _behind = self.asm.call();
             // An interrupt here finds a word more on the stack.
             self.asm.changed_elsewhere();
             self.asm.jump()
         };
-        if comes_back {
-            // It goes on behind the call, and what it did is not to be done twice.
+        if id.comes_back() {
+            // What it did is not to be done twice.
             self.asm.changed_elsewhere();
         }
         self.out.relocs.push(Reloc::Stub {

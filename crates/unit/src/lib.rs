@@ -244,6 +244,21 @@ pub enum Stub {
     Mem(u16),
 }
 
+impl Stub {
+    /// Where a unit goes on, counted from the address that it left a stub of those that [come back](Stub::comes_back): behind
+    /// the `jmp` there.
+    pub const BEHIND: u64 = 5;
+
+    /// Whether the unit goes on once the runtime has done what it asks for.
+    #[must_use]
+    pub const fn comes_back(self) -> bool {
+        matches!(
+            self,
+            Stub::SysRead | Stub::SysWrite | Stub::Op(_) | Stub::Mem(_)
+        )
+    }
+}
+
 /// A place in the code that depends on where the unit runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reloc {

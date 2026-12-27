@@ -369,6 +369,7 @@ impl<const N: usize> Bytes<N> {
 ///
 /// # Safety
 /// That of [`runtime::Host::enter`], and `vcpu` is this vCPU's.
+#[inline(always)]
 pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Left {
     let me = percpu::me();
     let way = &me.way;
@@ -406,9 +407,24 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
     way.trap.set(trap);
     way.vcpu.set(vcpu);
     way.inside.set(Some(el));
-    // SAFETY: the caller's word. `vcpu` goes along because the code changes it, by an address that
-    // the compiler does not know is one of it.
-    unsafe { go(frame, &interrupted, vcpu) };
+    // Entered by a jump and left by one, all the way from the loop that calls this: translated code calls and returns by
+    // itself, and a return of ours in between would take the CPU's guess for one of its returns, and spoil those after.
+    // SAFETY: the caller's word, and `go` is called by hand: it comes back behind the jump with the stack and the registers
+    // as a function leaves them. `vcpu` goes along because the code changes it, by an address that the compiler does not
+    // know is one of it.
+    unsafe {
+        core::arch::asm!(
+            "lea rax, [rip + 2f]",
+            "push rax",
+            "jmp {go}",
+            "2:",
+            go = sym go,
+            in("rdi") frame,
+            in("rsi") &raw const interrupted,
+            in("rdx") &raw mut *vcpu,
+            clobber_abi("sysv64"),
+        )
+    };
     // Not always the level it was entered at: `short` goes from one to the other.
     let el = way.inside.replace(None).unwrap_or(el);
     let left = way.left.take().unwrap_or_else(|| {
@@ -437,10 +453,11 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
     left
 }
 
-/// Loads the frame, and goes to translated code by the five words that `iretq` takes. That is slow, and only for one
-/// instruction alone. To ring 3 it is `sysretq` otherwise, which leaves its own values in `rcx` and `r11`: what these are to
-/// be, and where to go, [`land`] has from the `Cpu` page. In ring 0 no interrupt can come between `sti` and what follows the
-/// jump, where it finds a unit.
+/// Is jumped to, with the address to go back to on the stack. Loads the frame, and goes to translated code by the
+/// five words that `iretq` takes. That is slow, and only for one instruction alone. To ring 3 it is `sysretq`
+/// otherwise, which leaves its own values in `rcx` and `r11`: what these are to be, and where to go, [`land`] has
+/// from the `Cpu` page. In ring 0 no interrupt can come between `sti` and what follows the jump, where it finds a
+/// unit.
 ///
 /// Behind each `sysretq` is an `int3`: the CPU has begun what follows before it knows that it is to go elsewhere, and that stops it.
 ///
@@ -640,8 +657,10 @@ unsafe extern "sysv64" fn short_tables() {
         "pop rdi",
         "pop rsi",
         "mov rsp, gs:[{RSP}]",
+        // By the return that the CPU expects. The word is where the call had it.
+        "push gs:[{BEHIND}]",
         "sti",
-        "jmp gs:[{BEHIND}]",
+        "ret",
         RSP = const RSP,
         HOST_RSP = const HOST_RSP,
         BEHIND = const BEHIND,
@@ -927,8 +946,8 @@ unsafe extern "sysv64" fn save() {
     )
 }
 
-/// Saves the vector registers in the frame, which nothing of the monitor's has touched, and returns
-/// from [`go`]. `rsp` is what `go` left in `host_rsp`.
+/// Saves the vector registers in the frame, which nothing of the monitor's has touched, and goes back to
+/// where [`go`] was entered from, by a jump. `rsp` is what `go` left in `host_rsp`.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn way_out() {
     naked_asm!(
@@ -949,7 +968,8 @@ unsafe extern "sysv64" fn way_out() {
         "pop r12",
         "pop rbx",
         "pop rbp",
-        "ret",
+        "pop rcx",
+        "jmp rcx",
         FRAME = const FRAME,
         WIDE = const WIDE,
         MXCSR = const offset_of!(Frame, mxcsr),

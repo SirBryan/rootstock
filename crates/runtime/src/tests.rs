@@ -223,7 +223,11 @@ impl Translator {
 }
 
 fn call(out: &mut Unit, id: Stub) {
-    out.code.push(CALL);
+    if id.comes_back() {
+        out.code.extend([CALL, 0, 0, 0, 0, JMP]);
+    } else {
+        out.code.push(CALL);
+    }
     out.relocs.push(Reloc::Stub {
         at: out.code.len() as u32,
         id,
@@ -462,6 +466,8 @@ struct Machine<'a> {
     /// How often it had the ARM tables walked for that, and how often the page copied.
     walks: u32,
     copies: u32,
+    /// The address behind the last call.
+    called: u64,
     /// Host instructions run, and at how many the interrupt comes.
     steps: u64,
     interrupt_at: u64,
@@ -616,8 +622,11 @@ impl Machine<'_> {
                 }
                 CALL | JMP => {
                     let distance = i32::from_le_bytes(bytes(frame.rip + 1));
-                    frame.rip += 5;
-                    let to = frame.rip.wrapping_add_signed(distance.into());
+                    let behind = frame.rip + 5;
+                    let to = behind.wrapping_add_signed(distance.into());
+                    if op == CALL {
+                        self.called = behind;
+                    }
                     if let Some(stub) = to
                         .checked_sub(self.stubs.0)
                         .filter(|&at| at < STUBS.len() as u64)
@@ -627,11 +636,12 @@ impl Machine<'_> {
                         if matches!(stub, Stub::Link | Stub::Lookup | Stub::Walk) {
                             self.leave_unit();
                         }
+                        frame.rip = self.called;
                         return Left::Stub(stub);
                     }
-                    assert_eq!(op, JMP);
+                    assert!(op == JMP || to == behind);
                     // Not to the exit's own stub.
-                    if bytes(to) != [CALL] {
+                    if op == JMP && bytes(to) != [CALL] {
                         self.leave_unit();
                     }
                     frame.rip = to;
@@ -1032,6 +1042,7 @@ fn ready<T>(
         walks: 0,
         copies: 0,
         steps: 0,
+        called: 0,
         interrupt_at,
         interrupts: 0,
         interrupted: None,

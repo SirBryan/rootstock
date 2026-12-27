@@ -663,6 +663,9 @@ impl<'a> Runtime<'a> {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &at.origin, &at.moves);
+                    if stub.comes_back() {
+                        self.frame.rip = rip.wrapping_add(Stub::BEHIND);
+                    }
                     let way = self.stub(vcpu, host, translator, stub, &at);
                     self.exits.keep(at);
                     way
@@ -829,7 +832,7 @@ impl<'a> Runtime<'a> {
         None
     }
 
-    /// Does what a stub is for. `None`: go on behind the call.
+    /// Does what a stub is for. `None`: the unit goes on where the frame says.
     fn stub(
         &mut self,
         vcpu: &mut Vcpu,

@@ -372,6 +372,10 @@ impl Check<'_> {
             Goes::Either(distance) => self.come(Some(row), target(distance), places),
             Goes::To(distance) => {
                 match self.calls.get(&(next - 4)) {
+                    Some(Some(stub)) if stub.comes_back() => {
+                        places.clear = false;
+                        return self.come(Some(row), next, places);
+                    }
                     // One that has the runtime do the instruction, with the registers where its row says.
                     Some(Some(stub)) if !matches!(stub, Stub::Lookup | Stub::Walk | Stub::Link) => {
                     }
@@ -393,10 +397,8 @@ impl Check<'_> {
                     self.come(Some(row), target(distance), places);
                     return self.come(None, next, Places::at_entry(self.plan));
                 }
-                // A function, and those stubs that go on behind the call.
-                Some(None | Some(Stub::SysRead | Stub::SysWrite | Stub::Op(_) | Stub::Mem(_))) => {
-                    places.clear = false;
-                }
+                // A function.
+                Some(None) => places.clear = false,
                 Some(Some(_)) => return,
             },
             Goes::Away => return self.go_out(&row, at, places),

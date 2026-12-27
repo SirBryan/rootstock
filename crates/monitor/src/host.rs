@@ -997,6 +997,7 @@ impl Around for Waits<'_> {
 }
 
 impl Host for Monitor {
+    #[inline(always)]
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         patience::done();
         let open = !pan(&self.regime, vcpu);

@@ -488,12 +488,13 @@ mod tests {
     }
 
     #[test]
-    fn only_a_stub_that_comes_back_is_called() {
+    fn only_a_stub_that_returns_is_called() {
         for (word, stub, called) in [
+            (0xd500_409f, Stub::Tables, true),
             (0xd400_0001, Stub::Svc, false),
             (0xd69f_03e0, Stub::Eret, false),
             (0xd508_871f, Stub::Tlbi, false),
-            (0xd51b_4403, Stub::SysWrite, true),
+            (0xd51b_4403, Stub::SysWrite, false),
         ] {
             let unit = unit(Ctx::EL1, &[word]);
             let at = unit.relocs.iter().find_map(|reloc| match reloc {
