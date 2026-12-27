@@ -557,7 +557,6 @@ struct Page {
     code: Number,
     /// Every entry of its live units. There is at least one.
     starts: Starts,
-    digest: Option<PageDigest>,
     /// Its place in `by_age`.
     age: u64,
     /// Its address, or its space, was dropped, and nothing leads to its units. They are right for whoever
@@ -987,8 +986,10 @@ impl Cache {
         if inner.runs.is_none() {
             inner.wake(&key);
         }
-        if let Some(page) = inner.pages.get_mut(&key) {
-            page.digest = digest.or(page.digest);
+        if digest.is_some()
+            && let Some(code) = inner.code_at(&key)
+        {
+            code.set_digest(digest);
         }
         Ok((placed, inner.code[level].area.run(at)))
     }
@@ -1126,12 +1127,19 @@ impl Cache {
     /// since, so it says where to look for units, and not whether they are the right ones.
     #[must_use]
     pub fn digest(&self, key: &Key) -> Option<PageDigest> {
+        // Nearly always it is that of the page itself.
+        let page = self.records.at_place(key);
+        let digest = page.and_then(|(number, life)| self.records.code(number)?.digest_in(life));
+        if digest.is_some() {
+            return digest;
+        }
         let inner = self.inner.lock();
+        let digest = |page: &Page| self.records.code(page.code)?.digest();
         let first = first_of(key.frame);
         let same = |its_key: &Key| its_key.frame == key.frame;
         let pages = inner.pages.range(first..);
         let mut pages = pages.take_while(|(its_key, _)| same(its_key));
-        pages.find_map(|(_, page)| page.digest).or_else(|| {
+        pages.find_map(|(_, page)| digest(page)).or_else(|| {
             let (its_key, digest) = inner.made_room.range(first..).next()?;
             same(its_key).then_some(*digest)
         })
@@ -1577,8 +1585,8 @@ impl Cache {
             last = Some(key);
             if let Dropped::Frames(_) = dropped {
                 let inner = &mut *inner;
-                if let Some(page) = inner.pages.get_mut(&key) {
-                    page.digest = None;
+                if let Some(code) = inner.code_at(&key) {
+                    code.set_digest(None);
                 }
                 let changed = inner.changed.get_or_insert_with(key.frame, || {
                     inner.ages += 1;
@@ -2046,7 +2054,6 @@ impl Inner {
             let page = Page {
                 code: record,
                 starts: Starts::NONE,
-                digest: None,
                 age: self.ages,
                 asleep,
                 slept: Moment::PAST,
@@ -2362,7 +2369,7 @@ impl Inner {
 
     /// Keeps the digest of a page whose units are about to go, though its words stay.
     fn remember(&mut self, key: &Key) {
-        if let Some(digest) = self.pages.get(key).and_then(|page| page.digest) {
+        if let Some(digest) = self.code_at(key).and_then(Code::digest) {
             if self.made_room.len() >= self.most_remembered() {
                 self.made_room.clear();
             }

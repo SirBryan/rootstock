@@ -222,7 +222,8 @@ impl Bench {
 
     /// As if the digest had come with the page's last unit.
     fn set_digest(&self, key: &Key, digest: PageDigest) {
-        self.cache.inner.lock().pages.get_mut(key).unwrap().digest = Some(digest);
+        let inner = self.cache.inner.lock();
+        inner.code_at(key).unwrap().set_digest(Some(digest));
     }
 
     /// The bytes of a frame change, and someone comes there who sees that.
@@ -1032,6 +1033,23 @@ fn a_tlbi_for_addresses_without_code_takes_no_lock() {
     assert!(b.cache.let_go(data(A)));
     let _locked = b.cache.inner.lock();
     assert_eq!(data(A), Moment::PAST);
+}
+
+#[test]
+fn the_digest_of_a_page_with_units_takes_no_lock() {
+    let b = bench();
+    let digest = PageDigest(7);
+    let since = b.cache.now();
+    let unit = image(&piece(0, 0));
+    let placed = b.cache.place(key(1, A), since, Some(digest), &unit, &b.at);
+    assert!(placed.is_ok());
+    let locked = b.cache.inner.lock();
+    assert_eq!(b.cache.digest(&key(1, A)), Some(digest));
+    drop(locked);
+    // The same frame elsewhere has the same words.
+    assert_eq!(b.cache.digest(&key(1, B)), Some(digest));
+    b.change(1);
+    assert_eq!(b.cache.digest(&key(1, A)), None);
 }
 
 #[test]
@@ -2171,9 +2189,10 @@ fn the_pages_that_came_first_make_room() {
     // The last unit is of the oldest page, which gets no younger by it.
     let units = CODE as u64 / 64;
     let page = |frame| key(frame, A);
+    let its_digest = |frame| PageDigest(frame + 1);
     for frame in 0..units - 1 {
         b.place(page(frame), &piece(0, 0)).unwrap();
-        b.set_digest(&page(frame), PageDigest(frame));
+        b.set_digest(&page(frame), its_digest(frame));
     }
     b.place(page(0), &piece(2, 0)).unwrap();
     assert_eq!(
@@ -2207,10 +2226,10 @@ fn the_pages_that_came_first_make_room() {
     assert!(!gone(share), "EL0's stay when EL1 needs room");
 
     let digest = |frame: u64| b.cache.digest(&page(frame));
-    assert!((0..units - 1).all(|frame| digest(frame) == Some(PageDigest(frame))));
+    assert!((0..units - 1).all(|frame| digest(frame) == Some(its_digest(frame))));
     b.change(1);
-    assert_eq!((digest(0), digest(1)), (Some(PageDigest(0)), None));
-    assert_eq!(digest(2), Some(PageDigest(2)));
+    assert_eq!((digest(0), digest(1)), (Some(its_digest(0)), None));
+    assert_eq!(digest(2), Some(its_digest(2)));
     b.cache.drop_changed(same);
     assert_eq!((digest(0), digest(2)), (None, None));
 }

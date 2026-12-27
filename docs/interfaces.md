@@ -416,7 +416,7 @@ impl Cache {
     pub fn marking(self, sets: Box<[&'static MarkSet]>) -> Cache;            // each vCPU finds pages by itself: these are the marks of each. For all of the monitor's; `run-user` has one program and no marks
     /// The unit and the host address, which this vCPU may enter from now on. `None` if there is no unit, `look` does not find the page, or its bytes may have changed after `since` or wait for `compare`.
     pub fn find(&self, cpu: usize, k: &Key, word: u32, since: Moment, look: impl FnMut(&mut [Asked])) -> Option<Found>;
-    /// `compare` and `tagged` take the lock only for a frame that may have been dropped or met a tag.
+    /// `compare` and `tagged` take the lock only for a frame that may have been dropped or met a tag, and `digest` only for a page without units.
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
     pub fn place(&self, k: Key, walk: impl Into<Walk>, digest: Option<PageDigest>, u: &Image, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
     /// The rest of a page's units that the translation file has, some at a time, once the first of them that is asked for is there: `is_new` says beforehand that the page has none.

@@ -8,6 +8,7 @@ use unit::Ctx;
 use super::starts::{Entries, Head, Starts};
 use crate::moments::Moment;
 use crate::orders::step;
+use crate::store::PageDigest;
 use crate::{Key, NONE};
 
 /// The record. Its number may be another page's one day, and `life` says so.
@@ -28,6 +29,8 @@ pub(crate) struct Code {
     used: AtomicBool,
     /// See [`Code::came`].
     came: AtomicU64,
+    /// Of its words, or 0 if it is not known.
+    digest: AtomicU64,
 }
 
 /// No page has this address.
@@ -50,6 +53,7 @@ impl Code {
             starts: AtomicPtr::new(ptr::null_mut()),
             used: AtomicBool::new(false),
             came: AtomicU64::new(Moment::PAST.0),
+            digest: AtomicU64::new(0),
         }
     }
 
@@ -113,6 +117,7 @@ impl Code {
         self.starts.store(ptr::null_mut(), Ordering::Release);
         self.used.store(false, Ordering::Relaxed);
         self.set_came(Moment::PAST);
+        self.set_digest(None);
     }
 
     pub(crate) fn run(&self) -> u32 {
@@ -152,6 +157,28 @@ impl Code {
 
     pub(crate) fn set_came(&self, moment: Moment) {
         self.came.store(moment.0, Ordering::Relaxed);
+    }
+
+    /// The digest of its words. It tells where to look for units, and not whether they are right.
+    pub(crate) fn digest(&self) -> Option<PageDigest> {
+        let digest = self.digest.load(Ordering::Relaxed);
+        (digest != 0).then_some(PageDigest(digest))
+    }
+
+    /// The same for whoever has no lock, if the page still is the one that had `life`.
+    pub(crate) fn digest_in(&self, life: u32) -> Option<PageDigest> {
+        step();
+        let digest = self.digest()?;
+        // What was read is not from a later life, if this one still is.
+        fence(Ordering::Acquire);
+        (self.life() == life).then_some(digest)
+    }
+
+    pub(crate) fn set_digest(&self, digest: Option<PageDigest>) {
+        step();
+        // `Release`: whoever reads it sees that an earlier life is over.
+        self.digest
+            .store(digest.map_or(0, |digest| digest.0), Ordering::Release);
     }
 
     /// Notes that somebody came here. Mostly somebody has, and then the line stays with whoever else reads it.
