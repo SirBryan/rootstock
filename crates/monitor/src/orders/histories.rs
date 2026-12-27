@@ -2116,7 +2116,22 @@ fn what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is() {
         last: true,
     };
     let write = |entry| Write(last(1) + 8, entry);
+    // It has all pages as they were, and links them again once the others may not go there any more.
+    const SAME: Program = (4, root(3));
     for global in [false, GLOBAL] {
+        let mut words = tables(
+            &[
+                &[Some(0), Some(1)],
+                &[Some(2), Some(3)],
+                &[None],
+                &[Some(4), Some(5)],
+            ],
+            global,
+        );
+        for n in 0..PAGES {
+            words.insert(last(4) + n * 8, page(frame(n), global));
+            words.insert(last(5) + n * 8, page(frame(PAGES + n), global));
+        }
         let asid = if global { None } else { Some(1) };
         let its = Drop::Pages {
             va: PART,
@@ -2136,13 +2151,13 @@ fn what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is() {
             let there: Vec<Do> = there.copied().chain([Do::Program(A)]).collect();
             for between in [&[][..], &there] {
                 hold(&History {
-                    words: tables(&[&[Some(0), Some(1)], &[Some(2), Some(3)], &[None]], global),
+                    words: words.clone(),
                     cpus: vec![
                         (
                             A,
                             [&runs[..], &[Tell], between, &own, &runs, &runs].concat(),
                         ),
-                        (C, change.to_vec()),
+                        (SAME, [&change[..], &runs, &runs].concat()),
                         (A, runs.to_vec()),
                     ],
                     units: 48,
@@ -2284,6 +2299,71 @@ fn what_comes_back_by_another_mapping_goes_with_the_tlbis_for_that() {
             ],
             units: 48,
         });
+    }
+}
+
+/// One of the pages is no longer global when they come back. The next program has a page of its own there, and the others are its as well.
+#[test]
+fn what_comes_back_for_one_program_alone_is_not_the_next_ones() {
+    let range = Drop::Pages {
+        va: 0,
+        count: PART / PAGE + PAGES,
+        asid: None,
+    };
+    let runs = [Run(0), Run(PART), Run(PART + PAGE)];
+    let mut words = tables(&[&[Some(0), Some(1)], &[Some(0), Some(3)], &[None]], GLOBAL);
+    for n in 0..PAGES {
+        words.insert(last(3) + n * 8, page(frame(PAGES + n), GLOBAL));
+    }
+    words.insert(last(3) + 8, page(frame(9), false));
+    let change = [
+        Await(1),
+        Write(last(1) + 8, page(frame(PAGES + 1), false)),
+        Dsb,
+        Tell,
+    ];
+    let own = [Tell, Await(2), Tlbi(range, All::Here), Dsb];
+    hold(&History {
+        words,
+        cpus: vec![
+            (
+                A,
+                [&runs[..], &own, &runs, &runs, &[Do::Program(B)], &runs].concat(),
+            ),
+            (C, change.to_vec()),
+        ],
+        units: 48,
+    });
+}
+
+/// Another program goes on from a page that both have to one of its own, and links the two, just as the first gets the page back that it had
+/// dropped for itself. It has another one behind it, and nobody does a `TLBI` for that.
+#[test]
+fn what_another_program_puts_beside_a_page_does_not_come_back_with_it() {
+    let range = Drop::Pages {
+        va: 0,
+        count: PART / PAGE + PAGES,
+        asid: None,
+    };
+    let own = [Tlbi(range, All::Here), Dsb];
+    let runs = [Run(0), Run(PART), Run(PART + PAGE)];
+    let mut words = tables(&[&[Some(0), Some(1)], &[Some(0), Some(3)]], GLOBAL);
+    words.insert(last(3), page(frame(PAGES), GLOBAL));
+    for first in [&[Tell][..], &[Tell, Await(2)]] {
+        for comes in [&[Await(1)][..], &[Await(1), Run(PART), Tell]] {
+            // Whoever waits for a second word gets it.
+            if first.len() == 2 && comes.len() == 1 {
+                continue;
+            }
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&runs[..2], first, &own, &runs, &runs].concat()),
+                    (B, [comes, &runs[1..], &runs[1..]].concat()),
+                ],
+                units: 48,
+            });
+        }
     }
 }
 
