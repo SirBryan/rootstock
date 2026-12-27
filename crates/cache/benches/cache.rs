@@ -979,6 +979,22 @@ fn ranges() {
         quiet();
         took
     };
+    // As macOS does it for the libraries of a program that ends: the first table of each range, how many, and the part of the last one.
+    let as_macos = || {
+        let large = [(0, 64, 1), (64, 16, 1), (80, 6, 1), (86, 6, 1)];
+        let all = large.into_iter().chain((92..106).map(|n| (n, 1, 1)));
+        let all = all.chain((106..110).map(|n| (n, 1, 40)));
+        let begin = Instant::now();
+        for (first, tables, part) in all {
+            let first = LIBRARIES + (first * IN_TABLE) as u64 * PAGE;
+            let len = (tables * IN_TABLE / part) as u64 * PAGE;
+            b.cache
+                .unmark(Some(&only(RUNS as u32)), first..=first + len - 1);
+        }
+        let took = begin.elapsed().as_nanos() as f64;
+        quiet();
+        took
+    };
     println!("{} runs in {} tables", TABLES * RUNS, TABLES);
     for (what, marked) in [
         ("nothing found since the last", 0),
@@ -997,6 +1013,17 @@ fn ranges() {
             }
             print_row(&format!("TLBI of {tables} tables, {what}"), &mut times);
         }
+        let mut times = Vec::new();
+        for round in 0..41 {
+            for cpu in 0..CPUS {
+                let first = mix(round * CPUS + cpu) % (TABLES * RUNS);
+                let its = all.clone().cycle().skip(first).step_by(7).take(marked);
+                its.for_each(|run| find(cpu, run));
+            }
+            quiet();
+            times.push(as_macos());
+        }
+        print_row(&format!("22 TLBIs as macOS sends, {what}"), &mut times);
     }
     // One program goes on, a page of each of its runs after the other, as others end: ten a second as a script runs or apps open.
     let entries = (0..TABLES * IN_TABLE).map(|n| AtomicUsize::new(n + 1));

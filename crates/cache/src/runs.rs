@@ -78,10 +78,11 @@ const WIDEST: u8 = 48;
 /// the runs that its programs have found.
 const FEW_PAGES: usize = 64;
 
-/// A `TLBI` for so many bytes is mostly one of those by which a program that ends gives its addresses back, or that has a vCPU go to
-/// other libraries. macOS sends 36 for an end, 20 of them for as much of the libraries. What all programs have in common is as
-/// it was then, but each vCPU has to look, and it looks at much [at once](Runs::give_back) once it has forgotten it.
-const MUCH: u64 = 1 << 20;
+/// A `TLBI` for more bytes than this is mostly one of those by which a program that ends gives its addresses back, or that has a vCPU
+/// go to other libraries. macOS sends 36 for an end, 24 of them for as much of the libraries. What all programs have in common is as
+/// it was then, but each vCPU has to look, and it looks at much [at once](Runs::give_back) once it has forgotten it. For
+/// [fewer pages](FEW) it would look at those alone, but not for more.
+const MUCH: u64 = FEW as u64 * PAGE;
 
 /// How many sets a run has at least before those are left out that have forgotten its mark. The order model's guests are few.
 const MANY: usize = if cfg!(feature = "orders") { 1 } else { 64 };
@@ -128,9 +129,9 @@ fn halves(parts: &RangeInclusive<u64>) -> impl Iterator<Item = u64> + Clone {
         .map(|(half, _)| half)
 }
 
-/// Whether they are [`MUCH`].
+/// Whether they are more than [`MUCH`].
 fn are_many(va: &RangeInclusive<u64>) -> bool {
-    va.end() - va.start() >= orders::few(MUCH as usize) as u64 - 1
+    va.end() - va.start() >= orders::few(MUCH as usize) as u64
 }
 
 /// The tables of the last level whose runs are forgotten at a `TLBI` for these addresses, if those are the runs that all programs have in
@@ -1241,76 +1242,120 @@ impl Runs {
         va: &RangeInclusive<u64>,
         moments: &Moments,
     ) -> Option<Moment> {
-        let parts = part(*va.start())..=part(*va.end());
-        let halves = halves(&parts).map(|half| half..=half);
         let cpus = cpu.map_or(0..self.vcpus.len(), |cpu| cpu..cpu + 1);
         let mut any = false;
+        for number in cpus {
+            let vcpu = &mut *self.vcpu(number);
+            any |= self.lose(number, vcpu, spaces, va, cpu.is_some(), moments);
+        }
+        // Now, and not the last of theirs: another may have made some vCPU forget first, but after that one.
+        any.then(|| moments.next())
+    }
+
+    /// The same for all vCPUs, by a `TLBI` for these addresses in `spaces` or in every one, and for what all programs have in
+    /// common in the tables of `parts`.
+    fn forget_all(
+        &self,
+        spaces: Option<&RangeInclusive<SpaceId>>,
+        va: &RangeInclusive<u64>,
+        parts: &Range<u64>,
+        moments: &Moments,
+    ) -> Moment {
+        let programs = SpaceId::own(0, 0)..=SpaceId::own(u16::MAX, u8::MAX);
+        let common = SpaceId::COMMON..=SpaceId::COMMON;
+        let its = parts.start << TABLE..=(parts.end << TABLE).wrapping_sub(1);
+        let mut any = false;
+        for number in 0..self.vcpus.len() {
+            let vcpu = &mut *self.vcpu(number);
+            any |= self.lose(
+                number,
+                vcpu,
+                spaces.unwrap_or(&programs),
+                va,
+                false,
+                moments,
+            );
+            if !parts.is_empty() {
+                any |= self.lose(number, vcpu, &common, &its, false, moments);
+            }
+        }
+        if any { moments.next() } else { Moment::PAST }
+    }
+
+    /// The same for one vCPU: whether it may be in code of one of the spaces. `alone`: the others keep theirs.
+    fn lose(
+        &self,
+        cpu: usize,
+        vcpu: &mut Vcpu,
+        spaces: &RangeInclusive<SpaceId>,
+        va: &RangeInclusive<u64>,
+        alone: bool,
+        moments: &Moments,
+    ) -> bool {
+        let parts = part(*va.start())..=part(*va.end());
+        let halves = halves(&parts).map(|half| half..=half);
         let is_range = *va != (0..=u64::MAX);
         // At a range of a program's addresses that say something else now for this vCPU alone.
-        let is_other = is_range && cpu.is_some() && spaces.end().is_always();
+        let is_other = is_range && alone && spaces.end().is_always();
         // Or a program has ended. Its `TLBI` names what all have in common too, but that is mostly as it was.
         let is_end = is_range && *spaces == (SpaceId::COMMON..=SpaceId::COMMON);
         let may_come_back = is_other || is_end;
         // The registers may say something else of tables from now on.
-        let may_mean_others = cpu.is_some() && !may_come_back;
-        for cpu in cpus {
-            let vcpu = &mut *self.vcpu(cpu);
-            vcpu.times += 1;
-            while vcpu.lost.front().is_some_and(|&(at, _)| moments.passed(at)) {
-                vcpu.lost.pop_front();
-            }
-            vcpu.meant += u64::from(may_mean_others);
-            any |= spaces.contains(&vcpu.now) || spaces.end().is_always();
-            let Vcpu {
-                now,
-                sets,
-                lost,
-                is_taken,
-                named,
-                meant,
-                ..
-            } = vcpu;
-            // When all their marks are taken. Those of its program and of the kernel are two lists.
-            let mut lose = |gone: &mut Vec<u32>| {
-                gone.sort_unstable();
-                lost.push_back((moments.next(), core::mem::take(gone)));
-            };
-            let mut gone = Vec::new();
-            for (&space, runs) in sets.range_mut(spaces.clone()) {
-                let is_in_use = space.is_always() || *now == space;
-                let may_come_back = may_come_back && space != SpaceId::GLOBAL;
-                let mut forget = |&(part, number): &Its, seen: &mut Seen| {
-                    if seen.has && is_in_use {
-                        self.marks.take(cpu, number);
-                        gone.push(number);
-                        // In small pieces of memory, as a space may have many.
-                        if gone.len() == PIECE {
-                            lose(&mut gone);
-                        }
+        let may_mean_others = alone && !may_come_back;
+        vcpu.times += 1;
+        while vcpu.lost.front().is_some_and(|&(at, _)| moments.passed(at)) {
+            vcpu.lost.pop_front();
+        }
+        vcpu.meant += u64::from(may_mean_others);
+        let may_be_in = spaces.contains(&vcpu.now) || spaces.end().is_always();
+        let Vcpu {
+            now,
+            sets,
+            lost,
+            is_taken,
+            named,
+            meant,
+            ..
+        } = vcpu;
+        // When all their marks are taken. Those of its program and of the kernel are two lists.
+        let mut lose = |gone: &mut Vec<u32>| {
+            gone.sort_unstable();
+            lost.push_back((moments.next(), core::mem::take(gone)));
+        };
+        let mut gone = Vec::new();
+        for (&space, runs) in sets.range_mut(spaces.clone()) {
+            let is_in_use = space.is_always() || *now == space;
+            let may_come_back = may_come_back && space != SpaceId::GLOBAL;
+            let mut forget = |&(part, number): &Its, seen: &mut Seen| {
+                if seen.has && is_in_use {
+                    self.marks.take(cpu, number);
+                    gone.push(number);
+                    // In small pieces of memory, as a space may have many.
+                    if gone.len() == PIECE {
+                        lose(&mut gone);
                     }
-                    let is_known = seen.known.as_ref().is_some_and(|its| its.meant == *meant);
-                    if may_come_back && is_known {
-                        *is_taken |= seen.has;
-                        *named = with_part(*named, part);
-                        (seen.has, seen.to) = (false, None);
-                        return false;
-                    }
-                    true
-                };
-                // Only those that are named are looked at: a kernel says so of a part of what a vCPU has found again and again.
-                for parts in halves.clone().chain([parts.clone()]) {
-                    let its = (*parts.start(), 0)..=(*parts.end(), u32::MAX);
-                    for _ in runs.extract_if(its, &mut forget) {}
                 }
-            }
-            // Only these are looked at: a kernel may have had thousands of programs.
-            for _ in sets.extract_if(spaces.clone(), |_, runs| runs.is_empty()) {}
-            if !gone.is_empty() {
-                lose(&mut gone);
+                let is_known = seen.known.as_ref().is_some_and(|its| its.meant == *meant);
+                if may_come_back && is_known {
+                    *is_taken |= seen.has;
+                    *named = with_part(*named, part);
+                    (seen.has, seen.to) = (false, None);
+                    return false;
+                }
+                true
+            };
+            // Only those that are named are looked at: a kernel says so of a part of what a vCPU has found again and again.
+            for parts in halves.clone().chain([parts.clone()]) {
+                let its = (*parts.start(), 0)..=(*parts.end(), u32::MAX);
+                for _ in runs.extract_if(its, &mut forget) {}
             }
         }
-        // Now, and not the last from above: another may have made some vCPU forget first, but after that one.
-        any.then(|| moments.next())
+        // Only these are looked at: a kernel may have had thousands of programs.
+        for _ in sets.extract_if(spaces.clone(), |_, runs| runs.is_empty()) {}
+        if !gone.is_empty() {
+            lose(&mut gone);
+        }
+        may_be_in
     }
 
     /// How often one had to wait for the lock of a run, and for that of a vCPU.
@@ -1745,6 +1790,13 @@ impl Cache {
             return Moment::PAST;
         }
         let dropped = Dropped::Mapping(va.clone());
+        if are_many(&va) {
+            // Before the cache's lock, so that one time with it is enough, unless there is more to do.
+            let last = runs.forget_all(spaces, &va, &forgotten_parts(&va), &self.moments);
+            let mut inner = self.inner.lock();
+            self.reclaim(&mut inner);
+            return last.max(self.unmark_runs(inner, runs, spaces, &va, Some(va.clone())));
+        }
         // The order model's `TLBI`s name few, and are to go both ways.
         let few = orders::few(FEW_PAGES);
         let mut last = Moment::PAST;
@@ -1755,9 +1807,8 @@ impl Cache {
             self.reclaim(&mut inner);
             last = last.max(inner.last_retired(&dropped, &self.moments));
             let named = || inner.places.at(&va).chain(inner.places.within_wide(&va));
-            let at_least = if are_many(&va) { 0 } else { few };
-            if named().nth(at_least).is_some() {
-                return last.max(self.unmark_runs(inner, runs, spaces, &va));
+            if named().nth(few).is_some() {
+                return last.max(self.unmark_runs(inner, runs, spaces, &va, None));
             }
             let has_code = named().next().is_some();
             pages.clear();
@@ -1827,10 +1878,9 @@ impl Cache {
         runs: &Runs,
         spaces: Option<&RangeInclusive<SpaceId>>,
         va: &RangeInclusive<u64>,
+        mut forgotten: Option<RangeInclusive<u64>>,
     ) -> Moment {
-        let programs = SpaceId::own(0, 0)..=SpaceId::own(u16::MAX, u8::MAX);
         let mut last = Moment::PAST;
-        let mut forgotten = None;
         let mut done = BTreeSet::new();
         loop {
             let wide = inner.places.widened(va.clone());
@@ -1843,12 +1893,6 @@ impl Cache {
             let mixed =
                 mixed.flat_map(|at| names.mixed.range((*at.start(), 0)..=(*at.end(), u32::MAX)));
             let forgets = forgotten_parts(va);
-            let has_some = !forgets.is_empty()
-                && names
-                    .common
-                    .range((forgets.start, 0)..(forgets.end, 0))
-                    .next()
-                    .is_some();
             // Those before them and behind, that some page is found in by a large mapping, or all if none are forgotten.
             let beside = [
                 (*parts.start(), 0)..(forgets.start, 0),
@@ -1865,14 +1909,7 @@ impl Cache {
             drop(inner);
             if forgotten.as_ref() != Some(&wide) {
                 // First, so that a walk from before counts for nothing by the time that this has the cache's lock again.
-                let own = runs.forget(None, spaces.unwrap_or(&programs), &wide, &self.moments);
-                last = last.max(own.unwrap_or(Moment::PAST));
-                if has_some {
-                    let va = forgets.start << TABLE..=(forgets.end << TABLE).wrapping_sub(1);
-                    let common = SpaceId::COMMON..=SpaceId::COMMON;
-                    let common = runs.forget(None, &common, &va, &self.moments);
-                    last = last.max(common.unwrap_or(Moment::PAST));
-                }
+                last = last.max(runs.forget_all(spaces, &wide, &forgets, &self.moments));
                 forgotten = Some(wide.clone());
             }
             for &number in &new {
