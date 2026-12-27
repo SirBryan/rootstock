@@ -13,6 +13,11 @@ threads-required = 4
 filter = "(package(cache) and test(model::)) or (package(monitor) and test(orders::))"
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# The longest of all begin first: begun last, one of them ran alone for minutes after everything else.
+[[profile.default.overrides]]
+filter = "package(monitor) and test(orders::)"
+priority = 100
+
 # Each goes through millions of orders of steps, on a thread for every CPU, so on a busy host they take each other's time.
 [[profile.default.overrides]]
 filter = "package(mmu) and binary(race)"

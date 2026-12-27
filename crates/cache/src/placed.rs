@@ -124,7 +124,8 @@ impl Known {
 /// Values in chunks that are made as they are needed, and never move.
 pub(crate) struct Chunked<T> {
     chunks: Box<[AtomicPtr<T>]>,
-    value: fn() -> T,
+    /// Makes the values of one chunk: all of them in one call, as there are some thousand.
+    values: Box<dyn Fn() -> Box<[T]> + Send + Sync>,
     its: PhantomData<Box<[T]>>,
 }
 
@@ -132,11 +133,11 @@ impl<T> Chunked<T> {
     const EACH: usize = CHUNK / size_of::<T>();
 
     /// Of up to `most` values, each `value()` at first.
-    pub(crate) fn new(most: usize, value: fn() -> T) -> Chunked<T> {
+    pub(crate) fn new(most: usize, value: impl Fn() -> T + Send + Sync + 'static) -> Chunked<T> {
         let chunks = (0..most.div_ceil(Self::EACH)).map(|_| AtomicPtr::new(ptr::null_mut()));
         Chunked {
             chunks: chunks.collect(),
-            value,
+            values: Box::new(move || (0..Self::EACH).map(|_| value()).collect()),
             its: PhantomData,
         }
     }
@@ -176,8 +177,7 @@ impl<T> Chunked<T> {
         if !chunk.load(Ordering::Relaxed).is_null() {
             return 0;
         }
-        let values: Box<[T]> = (0..Self::EACH).map(|_| (self.value)()).collect();
-        let values = Box::into_raw(values);
+        let values = Box::into_raw((self.values)());
         let (none, order) = (ptr::null_mut(), Ordering::AcqRel);
         step();
         if chunk

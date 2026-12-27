@@ -4,8 +4,13 @@
 use alloc::vec::Vec;
 use core::ops::{Index, IndexMut};
 
-/// Bytes at a time: a power of two, as an allocator may give one in any case.
-pub(crate) const CHUNK: usize = 1 << 16;
+/// Bytes at a time: a power of two, as an allocator may give one in any case. The tests of orders make a new cache for each of some
+/// hundred thousand orders, and most of their time went into chunks for the few pages that each has.
+pub(crate) const CHUNK: usize = if cfg!(feature = "orders") {
+    1 << 13
+} else {
+    1 << 16
+};
 
 pub(crate) struct Chunks<T>(Vec<Vec<T>>);
 
@@ -57,16 +62,17 @@ mod tests {
 
     #[test]
     fn what_was_pushed_is_where_it_was_said_to_be() {
+        const EACH: u32 = Chunks::<u32>::EACH as u32;
         let mut chunks = Chunks::new();
         assert_eq!((chunks.len(), chunks.bytes()), (0, 0));
-        for value in 0..16384 * 2 + 1 {
+        for value in 0..EACH * 2 + 1 {
             assert_eq!(chunks.push(value), value);
             assert_eq!(chunks.len(), value as usize + 1);
         }
-        chunks[16384] = 7;
+        chunks[EACH] = 7;
         assert_eq!(
-            [0, 16383, 16384, 32768].map(|at| chunks[at]),
-            [0, 16383, 7, 32768]
+            [0, EACH - 1, EACH, 2 * EACH].map(|at| chunks[at]),
+            [0, EACH - 1, 7, 2 * EACH]
         );
         assert_eq!(chunks.bytes(), 3 * CHUNK);
     }

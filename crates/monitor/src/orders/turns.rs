@@ -18,12 +18,40 @@ const MOST: usize = 200_000;
 const OF_A_PAGE: usize = super::tlb::PAGE as usize;
 pub(crate) const EVERYBODY_WAITS: &str = "everybody waits";
 
+/// Some of the tasks, a bit for each. Every step of every order goes through these, and most stay with the same task.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Is {
-    Ready,
-    /// It has asked for others to run first: what it waits for is not there.
-    Waiting,
-    Done,
+struct Tasks(u8);
+
+impl Tasks {
+    const NONE: Tasks = Tasks(0);
+
+    fn first(count: usize) -> Tasks {
+        assert!(count <= 8, "{count} tasks");
+        Tasks(((1_u16 << count) - 1) as u8)
+    }
+
+    fn one(task: usize) -> Tasks {
+        Tasks(1 << task)
+    }
+
+    fn has(self, task: usize) -> bool {
+        self.0 >> task & 1 != 0
+    }
+
+    fn with(self, others: Tasks) -> Tasks {
+        Tasks(self.0 | others.0)
+    }
+
+    fn but(self, others: Tasks) -> Tasks {
+        Tasks(self.0 & !others.0)
+    }
+
+    /// Those behind `me`, round and round, without itself.
+    fn behind(self, me: usize) -> impl Iterator<Item = usize> {
+        (me + 1..me + 8)
+            .map(|n| n % 8)
+            .filter(move |&n| self.has(n))
+    }
 }
 
 /// Who goes on.
@@ -50,7 +78,9 @@ pub(crate) struct Pick {
 
 struct State {
     now: usize,
-    is: Vec<Is>,
+    ready: Tasks,
+    /// They have asked for others to run first: what they wait for is not there. Who is in neither is done.
+    waiting: Tasks,
     choice: Choice,
     steps: usize,
     /// For each step at which others were ready, which these were: the choices not taken.
@@ -85,6 +115,12 @@ thread_local! {
     static NOW: RefCell<Option<Rc<Turns>>> = const { RefCell::new(None) };
 }
 
+/// Gives `act` the tasks that take turns now, if there are any. A task that others go on behind borrows them all the while, as each of
+/// them does: only [`run`] takes them away, when all are done.
+fn now<T>(act: impl FnOnce(&Turns) -> T) -> Option<T> {
+    NOW.with_borrow(|turns| turns.as_deref().map(act))
+}
+
 /// The task is about to do what others may see, or to see what they did.
 pub(crate) fn step() {
     ask(false);
@@ -97,26 +133,21 @@ pub(crate) fn wait() {
 
 /// It can't go on before `other` has done something.
 pub(crate) fn wait_for(other: usize) {
-    if let Some(turns) = NOW.with_borrow(Clone::clone) {
-        turns.state.borrow_mut().other = Some(other);
-    }
+    now(|turns| turns.state.borrow_mut().other = Some(other));
     ask(true);
 }
 
 /// The task has looked at what others may change, and goes by it from here on. By random numbers it often stops right here for long: that
 /// finds what it takes for granted.
 pub(crate) fn looked() {
-    if let Some(turns) = NOW.with_borrow(Clone::clone) {
-        turns.state.borrow_mut().has_looked = true;
-    }
+    now(|turns| turns.state.borrow_mut().has_looked = true);
 }
 
 /// How many are few, for what has another way for many: one, so that no history needs many. But in a third of the orders all are few, as
 /// the other way is to be seen as well. In another third the addresses of one page are few and those of more are many, so that one
 /// `TLBI` goes this way and the next one that.
 pub(crate) fn few() -> usize {
-    let turns = NOW.with_borrow(Clone::clone);
-    let few = turns.map(|turns| {
+    let few = now(|turns| {
         let state = &mut *turns.state.borrow_mut();
         state.few_asked = true;
         state.few
@@ -126,9 +157,7 @@ pub(crate) fn few() -> usize {
 
 /// The plan begins.
 pub(crate) fn start() {
-    if let Some(turns) = NOW.with_borrow(Clone::clone) {
-        turns.state.borrow_mut().started = true;
-    }
+    now(|turns| turns.state.borrow_mut().started = true);
 }
 
 fn ask(waits: bool) {
@@ -136,9 +165,7 @@ fn ask(waits: bool) {
     if std::thread::panicking() {
         return;
     }
-    if let Some(turns) = NOW.with_borrow(Clone::clone) {
-        turns.step(waits);
-    }
+    now(|turns| turns.step(waits));
 }
 
 /// Those that panic here do so again where they were started, and it is said there.
@@ -175,7 +202,8 @@ pub(crate) fn run(choice: Choice, all_are_few: bool, tasks: Vec<Box<dyn FnOnce()
     let turns = Rc::new(Turns {
         state: RefCell::new(State {
             now: 0,
-            is: vec![Is::Ready; count],
+            ready: Tasks::first(count),
+            waiting: Tasks::NONE,
             choice,
             steps: 0,
             others: Vec::new(),
@@ -238,8 +266,10 @@ impl Turns {
             state.steps += 1;
             assert!(state.steps < MOST, "{EVERYBODY_WAITS}");
             let at = state.steps;
-            state.is[me] = if waits { Is::Waiting } else { Is::Ready };
-            if !waits {
+            if waits {
+                state.ready = state.ready.but(Tasks::one(me));
+                state.waiting = state.waiting.with(Tasks::one(me));
+            } else {
                 state.nobody_waits();
             }
             state.now = state.next(at, me, waits);
@@ -257,45 +287,45 @@ impl Turns {
     /// Who goes on behind a task that is done, by its place in [`Turns::paused`].
     fn done(&self, me: usize) -> usize {
         let state = &mut *self.state.borrow_mut();
-        state.is[me] = Is::Done;
         state.nobody_waits();
+        state.ready = state.ready.but(Tasks::one(me));
         state.steps += 1;
         let to = if self.has_failed.get() {
             // The others end one after the other.
-            state.is.iter().position(|is| *is != Is::Done)
+            (0..8).find(|&n| state.ready.has(n))
         } else {
             let to = state.next(state.steps, me, true);
             (to != me).then_some(to)
         };
         state.now = to.unwrap_or(me);
-        to.unwrap_or(state.is.len())
+        to.unwrap_or(state.naps.len())
     }
 }
 
 impl State {
     /// Whatever the others wait for may be there now.
     fn nobody_waits(&mut self) {
-        for is in self.is.iter_mut().filter(|is| **is == Is::Waiting) {
-            *is = Is::Ready;
-        }
+        self.ready = self.ready.with(self.waiting);
+        self.waiting = Tasks::NONE;
     }
 
     /// Who goes on at the step `at`, where `me` can or `must` not.
     fn next(&mut self, at: usize, me: usize, must: bool) -> usize {
         let other = self.other.take();
         let has_looked = core::mem::take(&mut self.has_looked);
+        let not_done = self.ready.with(self.waiting);
         if self.started
             && let Choice::Plan(plan) = &mut self.choice
             && let Some(first) = plan.front_mut()
         {
             // If who is waited for waits as well, the plan goes on without the first one.
             let waited = self.waited.take();
-            if let Some(waited) = waited.filter(|_| !must || self.is[me] == Is::Done) {
+            if let Some(waited) = waited.filter(|_| !must || !not_done.has(me)) {
                 return waited;
             }
             if let Some(other) = other
                 && waited.is_none()
-                && self.is[other] != Is::Done
+                && not_done.has(other)
             {
                 self.waited = Some(me);
                 return other;
@@ -306,32 +336,25 @@ impl State {
             }
             plan.pop_front();
             while let Some(&(to, _)) = plan.front() {
-                if self.is[to] != Is::Done {
+                if not_done.has(to) {
                     return to;
                 }
                 plan.pop_front();
             }
         }
-        let count = self.is.len();
-        let after = (me + 1..count).chain(0..me);
-        let ready: Vec<usize> = after.clone().filter(|&n| self.is[n] == Is::Ready).collect();
-        let awake: Vec<usize> = ready
-            .iter()
-            .copied()
-            .filter(|&n| self.naps[n] <= at)
-            .collect();
+        let others = self.ready.but(Tasks::one(me));
         if must {
             // Round and round, or else with those that wait, as one of them has to find what it waits for.
-            let first = awake.first().or(ready.first()).copied();
-            let waiting = || after.clone().find(|&n| self.is[n] == Is::Waiting);
-            let to = first.or_else(waiting).unwrap_or(me);
+            let awake = others.behind(me).find(|&n| self.naps[n] <= at);
+            let first = awake.or_else(|| others.behind(me).next());
+            let to = first.or_else(|| self.waiting.behind(me).next());
+            let to = to.unwrap_or(me);
             self.naps[to] = 0;
             return to;
         }
-        if ready.is_empty() {
+        if others == Tasks::NONE {
             return me;
         }
-        let these = ready.iter().fold(0, |these, n| these | 1 << n);
         match &mut self.choice {
             Choice::Seed {
                 state,
@@ -349,16 +372,23 @@ impl State {
                     (*naps, [10, 30, 100, 1000])
                 };
                 let napping = naps != 0 && (random >> 20).is_multiple_of(naps);
-                if awake.is_empty() || !random.is_multiple_of(*one_in) && !napping {
+                if !random.is_multiple_of(*one_in) && !napping {
                     return me;
                 }
+                let until = &self.naps;
+                let awake = || others.behind(me).filter(|&n| until[n] <= at);
+                let count = awake().count();
+                if count == 0 {
+                    return me;
+                }
+                let to = awake().nth((random / *one_in) as usize % count);
                 if napping {
                     self.naps[me] = at + long[(random >> 40) as usize % 4];
                 }
-                awake[(random / *one_in) as usize % awake.len()]
+                to.unwrap_or(me)
             }
             Choice::Given(picks) => {
-                self.others.push((at, these));
+                self.others.push((at, others.0));
                 let pick = picks.iter().find(|pick| pick.at == at);
                 pick.map_or(me, |pick| pick.to)
             }

@@ -132,7 +132,9 @@ mod tests {
             let cache = Cache::new(user, kernel, 1, 1024).taking(most);
             // Not all that it has from the beginning is noted.
             let first = BYTES.load(Relaxed) - before - cache.tally().notes as usize;
-            assert!(first < 200 << 10, "{first} bytes before the first unit");
+            // With `orders` chunks are an eighth as large, and lists of them have eight times as many places.
+            let least = if cfg!(feature = "orders") { 800 } else { 200 } << 10;
+            assert!(first < least, "{first} bytes before the first unit");
             let mut rooms = 0;
             for n in 0..UNITS {
                 let page = n / u64::from(units_in_page);

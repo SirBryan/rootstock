@@ -22,6 +22,9 @@ const VCPUS: usize = 4;
 const TURNS: u64 = 40_000;
 /// Turns of the vCPUs between two drops of a thread that drops for no reason.
 const PACE: u64 = 8;
+/// So many turns the vCPUs may be ahead of the changes. Where other work has the host's CPUs, each thread runs for a long while alone:
+/// the vCPUs went through a thousand turns in which nothing was dropped, and linked 92 units in all ten rounds.
+const LEAD: u64 = 64;
 /// Two of them have one ASID, with other tables.
 const SPACES: usize = 4;
 /// Room for lookup tables: for one, and those that vCPUs may still be in.
@@ -72,11 +75,17 @@ struct Guest {
     stop: AtomicBool,
     /// Turns of all vCPUs in which they had a table.
     turns: AtomicU64,
+    /// Changes that are finished.
+    changes: AtomicU64,
 }
 
 impl Guest {
     fn is_over(&self) -> bool {
         self.turns.load(Ordering::Relaxed) >= TURNS || self.stop.load(Ordering::Relaxed)
+    }
+
+    fn is_ahead(&self) -> bool {
+        self.turns.load(Ordering::Relaxed) > self.changes.load(Ordering::Relaxed) + LEAD
     }
 }
 
@@ -308,6 +317,13 @@ impl Vcpu<'_> {
     fn go(&mut self) -> [u64; 4] {
         let mut last = va(0);
         while !self.guest.is_over() {
+            if self.guest.is_ahead() {
+                // Nobody waits for it meanwhile, so the changes catch up at once.
+                self.cache.away(self.number);
+                std::thread::yield_now();
+                continue;
+            }
+            self.quiet();
             // Every other turn goes on where the last one began, as what a vCPU has found is mostly gone by the time that it comes
             // to the same place by chance.
             let goes_on = self.random.below(2) == 0;
@@ -455,6 +471,7 @@ fn change(cache: &Cache, guest: &Guest) {
     };
     let mut done = 0;
     while !guest.is_over() {
+        guest.changes.store(done, Ordering::Relaxed);
         if done > guest.turns.load(Ordering::Relaxed) {
             std::thread::yield_now();
             continue;
@@ -565,6 +582,7 @@ fn round(is_marking: bool, number: u64) -> ([u64; 4], u64) {
         }),
         stop: AtomicBool::new(false),
         turns: AtomicU64::new(0),
+        changes: AtomicU64::new(0),
     };
     std::thread::scope(|scope| {
         let vcpus: [_; VCPUS] = core::array::from_fn(|number| {

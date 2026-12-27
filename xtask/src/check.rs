@@ -243,11 +243,28 @@ const STEPS: &[Step] = &[
     },
     Step {
         name: TESTS,
-        args: &["nextest", "run", "--locked"],
+        // The cache's have a step of their own: here they'd get the features that the monitor's tests want of it.
+        args: &["nextest", "run", "--locked", "--exclude=cache"],
         packages: Packages::Workspace,
         rest: &[],
         target_dir: "target/check-tests",
         env: &[],
+    },
+    // With chunks of the size that users get, which `orders` makes smaller.
+    Step {
+        name: "cache tests",
+        args: &[
+            "nextest",
+            "run",
+            "--locked",
+            "--package=cache",
+            "--features=cache/checks",
+        ],
+        packages: Packages::Named,
+        rest: &[],
+        target_dir: "target/check-cache",
+        // Otherwise what any crate of the workspace asks for is on for all (.cargo/config.toml).
+        env: &[("CARGO_RESOLVER_FEATURE_UNIFICATION", "selected")],
     },
     // Counting is a feature, so the tests of all don't have it.
     Step {

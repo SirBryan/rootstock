@@ -32,7 +32,8 @@ mod lines;
 mod links;
 mod lock;
 mod marks;
-#[cfg(test)]
+// Its room for notes is so small that chunks of another size leave it nothing to do.
+#[cfg(all(test, not(feature = "orders")))]
 mod model;
 mod moments;
 #[cfg(feature = "orders")]
