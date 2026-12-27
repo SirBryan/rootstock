@@ -33,12 +33,20 @@ pub(crate) fn init() {
         LOOP
     };
     KIND.store(kind, Relaxed);
-    if !(0..TRIES).any(|_| waits()) {
+    if kind == AMD
+        && !(0..TRIES).any(|_| waits())
+        && IN_VAIN.fetch_add(1, Relaxed) + 1 == start::boot().cpus
+    {
         KIND.store(LOOP, Relaxed);
     }
 }
 
-/// How often [`init`] looks whether the CPU waits. An interrupt of the host's may end some.
+/// How many vCPUs have never seen the CPU wait. It takes all of them, as one can be out of luck.
+static IN_VAIN: AtomicU32 = AtomicU32::new(0);
+
+/// How often [`init`] looks on each vCPU whether the CPU waits. An interrupt of the host's may end some.
+///
+/// Only for AMD's. No hypervisor can pass over `umwait`: it works, or it is refused.
 const TRIES: u32 = 8;
 
 /// Whether the CPU waits for about as long as it is told to.
