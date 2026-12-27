@@ -65,6 +65,17 @@ impl Random {
         ways
     }
 
+    /// Where units are to end for a second version that begins there: at the places that are known, and seldom at others.
+    fn splits(&mut self, known: &Words) -> Words {
+        let mut splits = known.clone();
+        if self.below(4) == 0 {
+            for all in &mut splits.0 {
+                *all |= self.next() & self.next() & self.next() & self.next();
+            }
+        }
+        splits
+    }
+
     /// Words that are said to have met tags: all that have, as a stub asks for a new unit until it is there, and some more.
     fn tagged(&mut self, known: &[u16], entry: u32) -> Vec<u16> {
         let more = (0..self.below(5)).map(|_| entry as usize + self.below(64));
@@ -154,10 +165,11 @@ impl<T: Translate> Translate for Misled<T> {
         for _ in 0..TRIES {
             let (ends, tagged) = (random.ends(hints.ends), random.tagged(hints.tagged, entry));
             let ways = [random.ways(), random.ways()];
+            let splits = random.splits(hints.splits);
             let hints = Hints {
                 tagged: &tagged,
                 ends: &ends,
-                splits: hints.splits,
+                splits: &splits,
                 ways: (random.below(4) != 0).then_some([&ways[0], &ways[1]]),
             };
             // The first time to see which words it lists by these hints. Then all others change.
