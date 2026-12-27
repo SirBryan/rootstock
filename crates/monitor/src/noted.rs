@@ -5,15 +5,20 @@
 //! them. So it is asked of code that runs again, and what runs once pays nothing.
 //!
 //! The pages have their turn in the cache's order, some at a time. Once all have had it, it begins again, after longer and longer pauses.
+//! With what is new of a page its quick units in the file are made [once more](runtime::renew), so that what never runs is out of the way
+//! at the next start. Those of this run stay as they are.
+//!
 //! It is all on the stack of [`idle`], which [breathes](idle::breathe) in front of whatever takes long, with no lock held.
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use by_hand::Translator;
 #[cfg(doc)]
 use cache::Cache;
 use cache::Key;
 use cache::store::{PageDigest, Profile};
+use runtime::renew::{Page, Renewed, renew};
 use unit::notes::Notes;
 
 use crate::{guest, host, idle, log, start, x86};
@@ -31,7 +36,10 @@ const NEVER: u64 = u64::MAX;
 
 /// What this works with, kept from one time to the next.
 struct Own {
+    /// Made when it is first needed.
+    translator: Option<Translator>,
     words: Vec<u32>,
+    tagged: Vec<u16>,
     /// The pages that have stops, and the last one that had its turn.
     stopped: Vec<Key>,
     last: Option<Key>,
@@ -42,7 +50,9 @@ struct Place(UnsafeCell<Own>);
 // SAFETY: only the work uses it, which one vCPU does at a time.
 unsafe impl Sync for Place {}
 static OWN: Place = Place(UnsafeCell::new(Own {
+    translator: None,
     words: Vec::new(),
+    tagged: Vec::new(),
     stopped: Vec::new(),
     last: None,
     pause: FIRST,
@@ -64,15 +74,18 @@ pub(crate) fn go_over() {
     // SAFETY: one vCPU at a time does the work, goes on with it only where it was, and calls this nowhere in it.
     let own = unsafe { &mut *OWN.0.get() };
     let (from, second, before) = (x86::rdtsc(), start::boot().tsc_hz, own.stopped.len());
-    let mut new = 0;
+    let (mut new, mut anew, mut full) = (0, 0, 0);
     for key in core::mem::take(&mut own.stopped) {
         idle::breathe();
-        new += u64::from(own.look_at(&key));
+        let came = own.look_at(&key);
+        new += u64::from(came.is_some());
+        anew += u64::from(matches!(came, Some(Renewed::Units(_))));
+        full += u64::from(came == Some(Renewed::Full));
         host::cache().go_by(&key, &mut idle::breathe);
     }
     if new != 0 {
         log::log!(
-            "monitor: more is known of how {new} of {before} pages run, found in {} ms; vCPUs have come to {} stops",
+            "monitor: more is known of how {new} of {before} pages run, units of {anew} made anew, no room for {full}, in {} ms; vCPUs have come to {} stops",
             (x86::rdtsc() - from) * 1000 / second,
             host::cache().stops_passed()
         );
@@ -109,17 +122,32 @@ impl Own {
         self.stopped.push(*key);
     }
 
-    /// Keeps what the units of a page say. Whether something of it is new.
-    fn look_at(&mut self, key: &Key) -> bool {
+    /// Makes the units of a page anew by what they say, and keeps that. `None`: nothing of it is new.
+    fn look_at(&mut self, key: &Key) -> Option<Renewed> {
         let words = guest::words(key, &mut self.words);
-        let Some((digest, mut notes)) = known(key, words) else {
-            return false;
-        };
-        let is_new = host::cache().ways(key, words, &mut notes, &mut idle::breathe);
-        if is_new && let Some(profile) = Profile::new(&notes.encode()) {
-            host::kept().profiled(digest, key.ctx, &profile);
+        let (digest, mut notes) = known(key, words)?;
+        let (cache, kept) = (host::cache(), host::kept());
+        if !cache.ways(key, words, &mut notes, &mut idle::breathe) {
+            return None;
         }
-        is_new
+        idle::breathe();
+        cache.tagged(key.frame, &mut self.tagged);
+        let page = Page {
+            words,
+            va_page: key.va_page,
+            ctx: key.ctx,
+            tagged: &self.tagged,
+            ways: &notes.all_ways(words),
+        };
+        let translator = self.translator.get_or_insert_with(host::translator);
+        let came = renew(kept, digest, &page, translator, &mut idle::breathe);
+        // Without room for the units it is new the next time too.
+        if came != Renewed::Full
+            && let Some(profile) = Profile::new(&notes.encode())
+        {
+            kept.profiled(digest, key.ctx, &profile);
+        }
+        Some(came)
     }
 }
 

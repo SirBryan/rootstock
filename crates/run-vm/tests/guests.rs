@@ -411,12 +411,13 @@ mod tests {
     }
 
     /// While a program has nothing to do, somebody asks which ways its branches take. The case runs its code again after a rest, and rests
-    /// once more. At its next start it is known already, and only what goes another way then adds to it.
+    /// once more. At its next start it is known already, and only what goes another way then adds to it. By what is new the units are made anew.
+    /// Somebody looks some 4 and 12 seconds after the first time that there was time for it, so once before the code runs again and once behind it.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn the_ways_that_branches_take_are_known_at_the_next_start() {
         let path = new_path("ways");
-        let number = CASES.iter().position(|of| of.name == "ways").unwrap();
+        let number = CASES.iter().position(|of| of.name == "sides").unwrap();
         for start in 0..2 {
             let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
             machine.ram = Span {
@@ -425,7 +426,7 @@ mod tests {
             };
             machine.load.push((LOAD, file("ROOTSTOCK_BARE")));
             machine.arm_entry = LOAD;
-            machine.arm_x0 = (PROGRAMS.len() + number) as u64 | 5 << RESTS_AT;
+            machine.arm_x0 = (PROGRAMS.len() + number) as u64 | 8 << RESTS_AT;
             machine.store = Some(path.clone());
             machine.limit = Duration::from_secs(120);
             let outcome = machine.run().unwrap();
@@ -436,13 +437,17 @@ mod tests {
                 outcome.console,
                 outcome.log
             );
-            let told = outcome.log.lines().filter_map(|line| {
-                let (_, told) = line.split_once("more is known of how ")?;
-                told.split_once(' ')?.0.parse::<u64>().ok()
+            let [new, anew] = ["more is known of how ", "units of "].map(|what| {
+                let told = outcome.log.lines().filter_map(|line| {
+                    line.split_once("more is known of how ")?;
+                    let (_, told) = line.split_once(what)?;
+                    told.split_once(' ')?.0.parse::<u64>().ok()
+                });
+                told.sum::<u64>()
             });
-            let new: u64 = told.sum();
-            println!("more is known of {new} pages");
+            println!("more is known of {new} pages, units of {anew} are made anew");
             assert_eq!(new >= 512, start == 0, "{new}: {}", outcome.log);
+            assert_eq!(anew >= 512, start == 0, "{anew}: {}", outcome.log);
         }
         std::fs::remove_file(path).unwrap();
     }

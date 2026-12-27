@@ -8,6 +8,7 @@ mod exchange;
 mod exits;
 mod host;
 mod registers;
+pub mod renew;
 mod slots;
 #[cfg(test)]
 mod tests;
