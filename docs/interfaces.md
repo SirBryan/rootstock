@@ -29,7 +29,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `aes` | The AES engine of the `vmapple` board as macOS uses it: its registers, its commands, the cipher | yes |
 | `suspend` | The state of a machine as bytes: out of one monitor, and into another. Pure logic | yes |
 | `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes |
-| `regret` | Which bounds throw something away, and in a monitor that counts: how often that was needed again, and what it cost. `cache` and `runtime` tell it; without the feature `counts` every call is empty | yes |
+| `regret` | Which bounds throw something away, and in a monitor that counts: how often that was needed again, and what it cost. `cache`, `mmu` and `runtime` tell it; without the feature `counts` every call is empty | yes |
 | `inplace` | For arm64 hosts ([how](arm64-host.md)): which instructions the host's CPU can't do, and what takes their place. Pure logic | yes |
 | `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator |
 | `monitor-arm64` | The same program for arm64 hosts, by `inplace` instead of the translator: start, page tables, copies of code and their stubs, all vCPUs | the program |
