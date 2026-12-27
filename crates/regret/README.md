@@ -3,6 +3,8 @@
 Counts what a bound had thrown away and somebody needed again. Tables, lists and caches here all have bounds, and one that is
 too small shows nowhere: what went is made again, and that looks like work.
 
+The same goes for what is undone for another reason, as links between units are.
+
 Every bound that throws something away has a name in one list, `bounds!` in [`src/lib.rs`](src/lib.rs). Its owner says three things:
 
 - `thrown`: this went because there was no more room.

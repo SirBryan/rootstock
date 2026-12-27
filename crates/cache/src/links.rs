@@ -7,6 +7,8 @@
 
 use alloc::vec::Vec;
 
+use regret::Bound;
+
 use crate::chunks::Chunks;
 use crate::x86::{EXIT_BACK, EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD};
 use crate::{Area, Inner, Key, NONE, Placed, level};
@@ -143,12 +145,48 @@ impl Inner {
     }
 
     /// Cuts one link: the exit jumps to its stub.
-    pub(crate) fn ask_again(&mut self, level: usize, exit: u32) {
+    pub(crate) fn ask_again(&mut self, level: usize, exit: u32, why: Bound) {
+        self.tell_cut(level, exit, why);
         self.unlink(level, exit);
         let area = &mut self.code[level].area;
         let at = displacement_of(area, exit);
         // Both are in one area, less than 2 GiB long.
         area.store(at, (exit - EXIT_CALL).wrapping_sub(at + 4));
+    }
+
+    /// Tells that a link is about to go, if there is one and that is counted.
+    pub(crate) fn tell_cut(&self, level: usize, exit: u32, why: Bound) {
+        if regret::ON
+            && self.link_of(level, exit).is_some()
+            && let Some(name) = self.name_of(level, exit)
+        {
+            regret::thrown(why, name);
+        }
+    }
+
+    /// Tells that a link is there, which took from `since` on, by [`regret::now`]. Whether it went before, for each of the reasons.
+    pub(crate) fn tell_made(&self, level: usize, exit: u32, since: u64) -> [bool; 3] {
+        let name = if regret::ON { self.name_of(level, exit) } else { None };
+        [Bound::LinkGone, Bound::LinkAsleep, Bound::LinkRun].map(|why| {
+            name.is_some_and(|name| {
+                let again = regret::needed(why, name);
+                let is_known = again.is_known();
+                again.took(since);
+                is_known
+            })
+        })
+    }
+
+    /// A hash of where an exit is in the ARM code and where it goes, which is the same for a unit that is made again.
+    fn name_of(&self, level: usize, exit: u32) -> Option<u64> {
+        let (_, unit, pc) = self.exit(level, exit)?;
+        let at = displacement_of(&self.code[level].area, exit) - unit.at;
+        let word = unit.notes().side.locate(at)?.word;
+        Some(regret::hash(&[
+            unit.key.va_page + 4 * u64::from(word),
+            unit.key.ctx.0.into(),
+            pc,
+        ]))
     }
 
     /// The exits that are linked to a unit.
@@ -169,13 +207,15 @@ impl Inner {
         for exit in self.exits_of(slot) {
             let link = self.link_of(level, exit);
             if link.is_some_and(|link| self.placed.of(link.to).key != *key) {
-                self.ask_again(level, exit);
+                self.ask_again(level, exit, Bound::LinkAsleep);
             }
         }
     }
 
-    /// Has the exits that are linked to a unit ask again, but for those of the page `but`.
+    /// Has the exits that are linked to a unit ask again, but for those of the page `but`: that falls asleep, and without it the
+    /// unit goes.
     pub(crate) fn cut_links(&mut self, level: usize, slot: u32, but: Option<&Key>) {
+        let why = but.map_or(Bound::LinkGone, |_| Bound::LinkAsleep);
         let mut linked = self.slots[slot].linked_here;
         while linked != NONE {
             let Link { exit, after, .. } = *self.links.get(linked);
@@ -184,7 +224,7 @@ impl Inner {
                 from.is_some_and(|(_, unit)| unit.key == *but)
             });
             if !stays {
-                self.ask_again(level, exit);
+                self.ask_again(level, exit, why);
             }
             linked = after;
         }

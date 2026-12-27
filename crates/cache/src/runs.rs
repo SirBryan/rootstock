@@ -1871,7 +1871,7 @@ impl Inner {
             link.is_some_and(|link| self.placed.of(link.to).run() == Some(from))
         }));
         for exit in cut {
-            self.ask_again(level, exit);
+            self.ask_again(level, exit, regret::Bound::LinkRun);
         }
     }
 

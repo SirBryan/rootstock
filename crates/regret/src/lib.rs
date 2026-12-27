@@ -30,6 +30,12 @@ bounds! {
     AtHand "units at hand" [],
     /// There were more units that this run has added to the file than are noted.
     Added "units that the file got" [],
+    /// A jump from one unit to another, of which one went.
+    LinkGone "links as a unit went" [],
+    /// The same, and the page of one fell asleep or moved.
+    LinkAsleep "links as a page fell asleep" [],
+    /// The same, and the page of one came to another run.
+    LinkRun "links as a page changed its run" [],
 }
 
 /// Cycles of the CPU's clock, or 0 if nothing is counted.

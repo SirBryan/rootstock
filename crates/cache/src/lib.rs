@@ -2400,6 +2400,7 @@ impl Inner {
         const GONE: usize = 1;
         const ASLEEP: usize = 2;
         const FULL: usize = 3;
+        let since = regret::now();
         let Some((slot, from, pc)) = self.exit(level, exit) else {
             return false;
         };
@@ -2438,6 +2439,7 @@ impl Inner {
         self.add_link(level, exit, to.unit.slot);
         self.code[level].area.store(at, distance);
         self.linking[LINKED] += 1;
+        self.tell_made(level, exit, since);
         true
     }
 
@@ -2855,6 +2857,7 @@ impl Inner {
             self.unfreed[level] += len.next_multiple_of(GRAIN) + gates;
             self.unfreed_notes += notes as usize;
             for exit in self.exits_of(slot) {
+                self.tell_cut(level, exit, regret::Bound::LinkGone);
                 self.unlink(level, exit);
             }
         }

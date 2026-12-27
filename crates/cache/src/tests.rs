@@ -3339,6 +3339,33 @@ fn no_place_but_that_of_an_exit_is_linked() {
     assert!(b.cache.link(exit, to));
 }
 
+#[test]
+fn a_link_that_was_cut_is_known_by_its_reason_when_it_is_made_again() {
+    let b = bench();
+    let (here, there) = (key(1, A), key(2, B));
+    let from = b.place(here, &piece(0, (B - A) as i64)).unwrap();
+    let to = b.place(there, &piece(0, 0)).unwrap();
+    let place = |exit| b.cache.place_of(exit).unwrap();
+    let (level, exit) = place(b.asked(from));
+    let made = |exit| b.cache.inner.lock().tell_made(level, exit, regret::now());
+    let known = |by: [bool; 3]| by.map(|by| by && regret::ON);
+    let link = |from: Found, to| assert!(b.cache.link(b.asked(from), to));
+    link(from, to);
+    assert_eq!(made(exit), [false; 3], "it is made for the first time");
+
+    b.cache.inner.lock().sleep(&there);
+    assert_eq!(made(exit), known([false, true, false]));
+    assert_eq!(made(exit), [false; 3], "it counts once");
+
+    b.cache.inner.lock().wake(&there);
+    link(from, b.find(&there, 0).unwrap());
+    b.change(1);
+    b.cache.drop_changed(same);
+    let from = b.place(here, &piece(0, (B - A) as i64)).unwrap();
+    // The unit is another one, at another place perhaps.
+    assert_eq!(made(place(b.asked(from)).1), known([true, false, false]));
+}
+
 /// Most units have some that nobody ever takes.
 #[test]
 fn only_a_linked_exit_has_a_record() {
