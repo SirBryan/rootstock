@@ -159,6 +159,7 @@ pub const CASES: &[Case] = cases! {
     "own-page" 4
     "click" 4
     "opening" 4
+    "send" 1
     "switch" 1
     "range" 1
     "page" 4

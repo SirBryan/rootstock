@@ -27,6 +27,7 @@ mod lookup;
 mod own_page;
 mod page;
 mod range;
+mod send;
 mod slept;
 mod slide;
 mod switch;
@@ -59,6 +60,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "kernel-calls" => kernel_calls::run(),
         "kicks" => kicks::run(),
         "lookup" => lookup::run(),
+        "send" => send::run(),
         "own-page" => own_page::run(),
         "click" => click::click(),
         "opening" => click::opening(),
