@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use cache::store::{Act, File, Identity, Kept, PageDigest, Room, Sink};
 use cache::{
-    Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, MARKS, Mapping,
-    MarkSet, Moment, PAGE, PlaceError, Table, Waits,
+    Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, Look, MARKS, Mapping,
+    MarkSet, Moment, PAGE, PlaceError, Said, Table, Waits, Walks,
 };
 use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, JMP, MapId, RegisterMap, Reloc, Row, SpaceId,
@@ -991,6 +991,101 @@ fn ranges() {
                 times.push(end(tables));
             }
             print_row(&format!("TLBI of {tables} tables, {what}"), &mut times);
+        }
+    }
+    // One program goes on, a page of each of its runs after the other, as others end: ten a second as a script runs or apps open.
+    let entries = (0..TABLES * IN_TABLE).map(|n| AtomicUsize::new(n + 1));
+    let mut own = Entries {
+        entries: entries.collect(),
+        first: LIBRARIES,
+        every: RUNS,
+        calls: 0,
+        words: 0,
+    };
+    b.cache.go_to(1, SpaceId(0));
+    let mut goes_on = || {
+        let (mut shut, mut open) = (0, 0);
+        own.words = 0;
+        let begin = Instant::now();
+        for table in 0..TABLES {
+            for page in 0..PAGES_IN_RUN {
+                let calls = own.calls;
+                let key = key(table, 0, page);
+                if b.cache
+                    .find_by(1, &key, 0, b.cache.now(), &mut own)
+                    .is_none()
+                {
+                    fail("a page is not found");
+                }
+                b.cache.give_back_taken(1, &mut own);
+                let was_shut = own.calls != calls;
+                (shut, open) = (shut + usize::from(was_shut), open + usize::from(!was_shut));
+            }
+        }
+        (begin.elapsed().as_nanos() as f64, shut, open, own.words)
+    };
+    goes_on();
+    let (mut ends, mut times, mut counts) = (Vec::new(), Vec::new(), [0; 3]);
+    for _ in 0..41 {
+        ends.push(end(TABLES));
+        let (took, shut, open, words) = goes_on();
+        times.push(took);
+        counts = [shut, open, words];
+    }
+    let (_, shut, _, _) = goes_on();
+    print_row("a program ends", &mut ends);
+    print_row("another goes on in its runs", &mut times);
+    let [now, open, words] = counts;
+    println!(
+        "  gates shut for it: {now}, open: {open}, entries read: {words}; without an end shut: {shut}"
+    );
+}
+
+/// A program's tables in memory, where what it has at an address is one word.
+struct Entries {
+    entries: Vec<AtomicUsize>,
+    first: u64,
+    /// The program has one page of so many.
+    every: usize,
+    calls: usize,
+    words: usize,
+}
+
+impl Entries {
+    fn says(&self, va: u64) -> (usize, u64) {
+        let n = ((va - self.first) / PAGE) as usize;
+        (n, self.entries[n].load(Ordering::Relaxed) as u64)
+    }
+}
+
+impl Walks for Entries {
+    fn look(&mut self, pages: &mut [Asked]) {
+        self.calls += 1;
+        self.words += pages.len();
+        for page in pages {
+            let (n, says) = self.says(page.key.va_page);
+            let in_table = ((32 << 20) / PAGE) as usize;
+            let found = (n % in_table).is_multiple_of(self.every);
+            page.found = found.then_some(Mapping {
+                global: true,
+                ..Mapping::PAGE
+            });
+            page.entry = found.then_some(Said {
+                table: (n / in_table) as u64,
+                at: (n % in_table) as u16,
+                says,
+            });
+        }
+    }
+
+    fn compare(&mut self, looks: &mut [Look]) {
+        self.calls += 1;
+        for look in looks {
+            let table = look.says.va >> 25 << 25;
+            let is_as_before =
+                |&(at, says): &(u16, u64)| self.says(table + u64::from(at) * PAGE).1 == says;
+            look.is_same = Some(look.says.entries.iter().all(is_as_before));
+            self.words += look.says.entries.len();
         }
     }
 }

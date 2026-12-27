@@ -215,7 +215,7 @@ struct Vcpu {
     marked: u64,
     /// As [`Tally::asks`](crate::Tally::asks).
     asks: [(u64, u64); 4],
-    /// Whether a `TLBI` for a range took marks from this vCPU alone since it [looked](Runs::give_back) last.
+    /// Whether a `TLBI` for a range took marks from this vCPU that it [may have again](Runs::give_back), since it looked last.
     is_taken: bool,
     /// From the first to the last addresses of the runs that such ones named and that it may have again. The next program's lie beside
     /// those of the last, and it had no mark for them.
@@ -1048,7 +1048,8 @@ impl Runs {
 
     /// Gives vCPU `cpu` the marks again that a `TLBI` for a range took from it, of all runs that its tables lead to now. A kernel
     /// sends one when it goes to a program with other libraries in their place, and mostly the next program runs what the last but
-    /// one ran. One look at a table for each takes much less than a way out of translated code.
+    /// one ran. And it sends one to all vCPUs when a program ends, for all its addresses, where the others go on with the same
+    /// libraries. One look at a table for each takes much less than a way out of translated code.
     ///
     /// Those that they don't lead to are for the next time, as the kernel goes back and forth.
     pub(crate) fn give_back(&self, cpu: usize, walks: &mut dyn Walks) {
@@ -1102,12 +1103,19 @@ impl Runs {
                     let run = self.run(its.1).filter(|_| is_same);
                     if run.is_some_and(|run| self.has_as_before((cpu, times), (space, its), run)) {
                         back += 1;
-                    } else if let Some(runs) = self.vcpu(cpu).sets.get_mut(&space)
-                        // By now it may be the number of another run, which came off one that the vCPU has.
-                        && runs.get(&its).is_some_and(|seen| !seen.has)
-                    {
-                        // Whoever asks looks at the pages, and the next time they are known.
-                        runs.remove(&its);
+                    } else {
+                        let vcpu = &mut *self.vcpu(cpu);
+                        if vcpu.times != times {
+                            // Somebody made it forget meanwhile. What it kept is as good as before, for the next look.
+                            vcpu.is_taken = true;
+                            vcpu.named = with_part(vcpu.named, its.0);
+                        } else if let Some(runs) = vcpu.sets.get_mut(&space)
+                            // By now it may be the number of another run, which came off one that the vCPU has.
+                            && runs.get(&its).is_some_and(|seen| !seen.has)
+                        {
+                            // Whoever asks looks at the pages, and the next time they are known.
+                            runs.remove(&its);
+                        }
                     }
                 }
                 let vcpu = &mut *self.vcpu(cpu);
@@ -1203,8 +1211,12 @@ impl Runs {
         let halves = halves(&parts).map(|half| half..=half);
         let cpus = cpu.map_or(0..self.vcpus.len(), |cpu| cpu..cpu + 1);
         let mut any = false;
-        // At another range of a program's addresses that say something else now for this vCPU alone.
-        let may_come_back = cpu.is_some() && spaces.end().is_always() && *va != (0..=u64::MAX);
+        let is_range = *va != (0..=u64::MAX);
+        // At a range of a program's addresses that say something else now for this vCPU alone.
+        let is_other = is_range && cpu.is_some() && spaces.end().is_always();
+        // Or a program has ended. Its `TLBI` names what all have in common too, but that is mostly as it was.
+        let is_end = is_range && *spaces == (SpaceId::COMMON..=SpaceId::COMMON);
+        let may_come_back = is_other || is_end;
         // The registers may say something else of tables from now on.
         let may_mean_others = cpu.is_some() && !may_come_back;
         for cpu in cpus {
@@ -1245,8 +1257,7 @@ impl Runs {
                     let is_known = seen.known.as_ref().is_some_and(|its| its.meant == *meant);
                     if may_come_back && is_known {
                         *is_taken |= seen.has;
-                        let (first, last) = named.unwrap_or((part, part));
-                        *named = Some((first.min(part), last.max(part)));
+                        *named = with_part(*named, part);
                         (seen.has, seen.to) = (false, None);
                         return false;
                     }
@@ -1838,6 +1849,12 @@ impl Asked {
             entry: None,
         }
     }
+}
+
+/// The first and the last of some addresses' parts, and of one more.
+fn with_part(parts: Option<(u64, u64)>, part: u64) -> Option<(u64, u64)> {
+    let (first, last) = parts.unwrap_or((part, part));
+    Some((first.min(part), last.max(part)))
 }
 
 /// What a `TLBI` may name to have a page of code found again: any address of the mapping, and any ASID if it is global.

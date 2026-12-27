@@ -1526,6 +1526,106 @@ fn a_vcpu_has_the_runs_again_of_a_program_whose_libraries_lie_beside_the_last_on
 }
 
 #[test]
+fn what_the_end_of_a_program_takes_from_all_vcpus_they_have_again_at_the_first_page() {
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    // Where a TLBI names few pages, the vCPUs are asked to look at those again.
+    const RUNS: u64 = 40;
+    let at = |n: u64| A + (n << 25);
+    let keys: Vec<Key> = (0..2 * RUNS)
+        .map(|n| key(n + 1, at(n / 2) + n % 2 * PAGE))
+        .collect();
+    for &key in &keys {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(key, now, None, image, &b.at).unwrap();
+    }
+    let pages = keys.iter().map(|key| (key.va_page, (key.frame, key.frame)));
+    let mut own = Own {
+        pages: pages.collect(),
+        ..Own::default()
+    };
+    let find = |own: &mut Own, cpu: usize, key: &Key| {
+        let there = b.cache.find_by(cpu, key, 0, b.cache.now(), own);
+        b.cache.give_back_taken(cpu, own);
+        there.is_some()
+    };
+    let has = || {
+        [0, 1].map(|cpu: usize| {
+            let its = marks[cpu].iter();
+            its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count() as u64
+        })
+    };
+    let ends = || {
+        let range = 0..=(RUNS << 25) - 1;
+        b.cache.unmark(Some(&SpaceId::all_of(9)), range)
+    };
+    for cpu in [0, 1] {
+        b.cache.go_to(cpu, SpaceId::own(cpu as u16 + 1, 0));
+    }
+    // What the tables say is noted when all of a run's pages are looked at.
+    for _ in 0..2 {
+        assert!((0..2).all(|cpu| keys.iter().all(|key| find(&mut own, cpu, key))));
+        assert_eq!(has(), [RUNS; 2]);
+        let moment = ends();
+        assert_eq!(has(), [0; 2]);
+        // Both may still be in code by the marks that they had.
+        assert!(!b.cache.passed(moment));
+        (0..2).for_each(|cpu| b.cache.quiet(cpu));
+        assert!(b.cache.passed(moment));
+    }
+    for cpu in [0, 1] {
+        (own.looks, own.same) = (0, 0);
+        assert!(find(&mut own, cpu, &keys[0]));
+        assert_eq!((own.looks, own.same), (0, RUNS as usize));
+    }
+    assert_eq!(has(), [RUNS; 2]);
+
+    // The kernel changed an entry before that, for a page that nobody ran since.
+    let last = keys.last().unwrap();
+    own.pages.insert(last.va_page, (77, 77));
+    ends();
+    assert!(find(&mut own, 1, &keys[0]));
+    assert_eq!(has(), [0, RUNS - 1]);
+    assert!(!find(&mut own, 1, last));
+
+    // Another program ends as a vCPU looks at what the last one took from it. What it saw is no word for what comes after that.
+    ends();
+    let mut late = Late {
+        own: &mut own,
+        then: Some(&ends),
+    };
+    assert!(
+        b.cache
+            .find_by(1, &keys[0], 0, b.cache.now(), &mut late)
+            .is_some()
+    );
+    let before = has()[1];
+    late.then = Some(&ends);
+    b.cache.give_back_taken(1, &mut late);
+    assert_eq!((before, has()), (1, [0; 2]));
+    assert!(find(&mut own, 1, &keys[0]));
+    assert_eq!(has(), [0, RUNS - 1]);
+}
+
+/// Tables that a vCPU looks at as a whole, and right behind the first look something happens.
+struct Late<'a> {
+    own: &'a mut Own,
+    then: Option<&'a dyn Fn() -> Moment>,
+}
+
+impl Walks for Late<'_> {
+    fn look(&mut self, pages: &mut [Asked]) {
+        self.own.look(pages);
+    }
+
+    fn compare(&mut self, looks: &mut [Look]) {
+        self.own.compare(looks);
+        if let Some(then) = self.then.take() {
+            then();
+        }
+    }
+}
+
+#[test]
 fn a_vcpu_whose_registers_say_something_else_of_tables_has_no_run_again_by_what_they_said() {
     let (b, marks) = marking_in(bench_of(1 << 16));
     let keys = [0, 1, 2].map(|n| key(n + 1, A + (n << 25)));

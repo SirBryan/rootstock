@@ -484,7 +484,7 @@ pub struct Tally {
     /// never had the run in this space; since a `TLBI` of all of the
     /// space; since one by address; since another page came to the run.
     pub asks: [(u64, u64); 4],
-    /// How often a vCPU looked at once at all that a `TLBI` for a range had taken from it alone, how many runs it had again after
+    /// How often a vCPU looked at once at all that a `TLBI` for a range had taken from it, how many runs it had again after
     /// that, and how many not, as its tables led elsewhere.
     pub given_back: [u64; 3],
     /// How often some pages left a run for one of their own, and how many.
@@ -2082,7 +2082,7 @@ impl Cache {
         self.moments.is_behind(cpu, moment)
     }
 
-    /// Gives vCPU `cpu` again what a `TLBI` for a range took from it alone, as far as its tables still lead there. For a vCPU
+    /// Gives vCPU `cpu` again what a `TLBI` for a range took from it, as far as its tables still lead there. For a vCPU
     /// that goes to code of EL0, and has just found some.
     pub fn give_back_taken(&self, cpu: usize, walks: &mut dyn Walks) {
         if let Some(runs) = &self.runs {
