@@ -196,6 +196,7 @@ fn template() -> Unit {
         flags: flags[mix(n) % 4],
         map: MapId((n % 5) as u16),
         commit: (n % 5) as u16,
+        enter: n % 5 != 0,
     };
     // Loops have others of the registers at hand.
     let map = |n: usize| {

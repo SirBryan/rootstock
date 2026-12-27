@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use a64_tests::case::Case;
-use a64_tests::compare::compare_program;
+use a64_tests::compare::{compare_changed, compare_program};
 use a64_tests::places::{What, wrong};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
@@ -523,6 +523,41 @@ fn a_switch_keeps_its_registers_however_far_apart_its_cases_are() {
                 "{apart}"
             );
         }
+    }
+}
+
+/// The unit goes by the index, and not by the address that was made of it.
+#[test]
+fn a_switch_that_a_debugger_changes_goes_where_its_register_says() {
+    let mut words = vec![
+        0x9240_0417,   // and x23, x0, #3
+        adr(24, 1, 4), // adr x24, table
+        0x3877_6b18,   // ldrb w24, [x24, x23]
+        0x1000_0079,   // adr x25, the first case
+        0x8b18_0b39,   // add x25, x25, x24, lsl #2
+        0xd61f_0320,   // br x25
+    ];
+    for case in 0..4 {
+        words.push(0x9100_0484 + (case << 10)); // add x4, x4, #case + 1
+        words.push(0x1400_0000 | (7 - 2 * case)); // b, to the end
+    }
+    // Behind four bytes, as a table at the start can't be read here.
+    let tables = [0, 0, 0, 0, 0, 2, 4, 6];
+    for plan in plans() {
+        let either = Either {
+            translator: Translator::new(plan.clone()),
+            plan: plan.clone(),
+        };
+        let mut tester = Tester::new(either, plan).unwrap();
+        let (state, mut memory) = start(1);
+        memory[..8].copy_from_slice(&tables);
+        TABLES.set(tables.to_vec());
+        let program = Case {
+            words: words.clone(),
+            state,
+            memory,
+        };
+        assert_eq!(compare_changed(&mut tester, &program), None);
     }
 }
 

@@ -117,6 +117,22 @@ impl<'a> Entries<'a> {
             .take_while(move |start| start.word == word)
             .chain(others)
     }
+
+    /// The last ones before a word, the last one first.
+    pub(crate) fn before(self, word: u32) -> [Option<&'a Start>; 4] {
+        let mut last = [None; 4];
+        let first = self.sorted.partition_point(|start| start.word < word);
+        let sorted = self.sorted[..first].iter().rev().take(last.len());
+        let others = self.others.iter().filter(|start| start.word < word);
+        for start in sorted.chain(others) {
+            let is_later = |other: &Option<&Start>| other.is_none_or(|it| it.word < start.word);
+            if let Some(at) = last.iter().position(is_later) {
+                last[at..].rotate_right(1);
+                last[at] = Some(start);
+            }
+        }
+        last
+    }
 }
 
 // SAFETY: it is the only one that frees the memory, and has no tie to a thread.
@@ -318,6 +334,9 @@ mod tests {
         for word in 0..MOST / 2 {
             let its = slots(&starts, word);
             assert!(its.len() == 2 && its[0] < its[1], "{word}: {its:?}");
+            let before = starts.entries().before(word);
+            let words = before.map(|start| start.map(|start| start.word));
+            assert_eq!(words, [1, 1, 2, 2].map(|back| word.checked_sub(back)));
         }
     }
 }

@@ -13,6 +13,7 @@ mod search;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::mem::{offset_of, take};
 use core::ops::Range;
 use core::sync::atomic::AtomicU64;
@@ -253,6 +254,14 @@ pub(crate) struct Emitter<'a> {
     /// Where the registers were then, and the map that its row names if it is another one.
     row_map: Held,
     row_named: Option<MapId>,
+    /// Whether that row is one to [enter](Row::enter), as far as its own code goes. Only what starts an ARM instruction
+    /// says so.
+    row_enters: bool,
+    /// The first of the rows since the last place that whoever comes from elsewhere may be at, if something is known by now
+    /// that they don't bring: of the vector registers, or that EFLAGS has the flags as well as memory.
+    known_since: Option<usize>,
+    /// The code of the row that is being written counts on that.
+    counted_on: Cell<bool>,
     /// What [`Emitter::put_back`] goes back to.
     displaced: Option<Held>,
     /// Where each step's code is, once it is there.
@@ -320,6 +329,9 @@ impl<'a> Emitter<'a> {
             row_cold: 0,
             row_map: now,
             row_named: None,
+            row_enters: false,
+            known_since: None,
+            counted_on: Cell::new(false),
             displaced: None,
             places,
             doors: take(&mut buffers.doors),
@@ -512,20 +524,20 @@ impl<'a> Emitter<'a> {
             self.rearrange(there, step.word, NEVER);
             self.gains = gains;
         }
-        let before = self.begin();
+        let before = self.start();
         let mut result = emit(self, &step.inst);
         let lost = self.lost.or(self.asm.flags_lost()).is_some();
         let spoiled = kept != 0 && lost && self.row_flags != FlagsAt::Saved;
         if result.is_ok() && (spoiled || self.wants_saved) {
             self.rewind(before);
             self.save(step.word, 1);
-            self.begin();
+            self.start();
             result = emit(self, &step.inst);
             debug_assert!(!self.wants_saved, "it has what it asked for: {step:?}");
         }
         if result.is_err() {
             self.rewind(before);
-            self.begin();
+            self.start();
             // The runtime reads the flags where the row says they are.
             self.stub(Stub::Undefined);
         }
@@ -623,9 +635,37 @@ impl<'a> Emitter<'a> {
         self.now = to;
     }
 
-    /// Starts the row of an instruction.
+    /// Starts the row of an instruction with all of its code to come, on the main way.
+    fn start(&mut self) -> Before {
+        let before = self.begin();
+        // With the pages of programs open, what is known of addresses counts, and nobody finds them so.
+        self.row_enters = !self.open;
+        self.known_since = if self.zeros.is_any() || self.flags.saved && self.flags.host.is_some() {
+            self.known_since.or(Some(self.out.side.len()))
+        } else {
+            None
+        };
+        before
+    }
+
+    /// What comes now counts on something known that is more than the ARM CPU's state.
+    pub(crate) fn count_on_known(&self) {
+        self.counted_on.set(true);
+    }
+
+    /// The same for what the instructions behind `word` have left: nobody comes in there, or at this one.
+    pub(crate) fn count_on_since(&mut self, word: u32) {
+        let rows = self.out.side.iter_mut().rev();
+        rows.take_while(|row| row.word > word)
+            .for_each(|row| row.enter = false);
+        self.row_enters = false;
+    }
+
+    /// Starts a row.
     fn begin(&mut self) -> Before {
         (self.fused, self.done, self.rowed) = (1, 0, 0);
+        self.row_enters = false;
+        self.counted_on.set(false);
         self.lost = None;
         self.made_flags = false;
         self.wants_saved = false;
@@ -658,6 +698,7 @@ impl<'a> Emitter<'a> {
         self.out.exits.truncate(before.exits);
         self.cold.truncate(before.cold);
         self.out.side.truncate(before.rows);
+        self.known_since = self.known_since.map(|since| since.min(before.rows));
         let end = self.asm.position();
         self.jumps.retain(|(jump, _)| jump.end() <= end);
     }
@@ -688,6 +729,15 @@ impl<'a> Emitter<'a> {
             "{} reads the upper half of a ymm or k1 behind a change: save the flags first",
             self.steps[self.at].inst
         );
+        if self.counted_on.take()
+            && let Some(since) = self.known_since
+        {
+            self.row_enters = false;
+            for row in self.out.side.iter_mut().skip(since) {
+                row.enter = false;
+            }
+            self.known_since = Some(self.out.side.len());
+        }
         if self.asm.position() != start {
             let named = self.row_named;
             let map = named.unwrap_or_else(|| self.maps.id(&self.row_map));
@@ -698,6 +748,7 @@ impl<'a> Emitter<'a> {
                 flags: self.row_flags,
                 map,
                 commit,
+                enter: self.row_enters && commit != 0,
             });
         }
         let end = self.asm.position();
@@ -728,6 +779,7 @@ impl<'a> Emitter<'a> {
             flags,
             map,
             commit,
+            enter: false,
         });
     }
 
@@ -1271,6 +1323,10 @@ impl<'a> Emitter<'a> {
     /// NZCV in EFLAGS, from memory if they aren't there.
     fn host_flags(&mut self) -> Form {
         if let Some(form) = self.flags.host {
+            if self.flags.saved {
+                // Its row says that they are in memory.
+                self.count_on_known();
+            }
             return form;
         }
         self.asm
@@ -1392,6 +1448,7 @@ impl<'a> Emitter<'a> {
         self.end_row(self.steps[self.at].word, self.done);
         let _: Mark = self.asm.begin();
         (self.rowed, self.lost, self.row_flags) = (self.done, None, self.flags.at());
+        self.row_enters = false;
         let here = self.asm.position();
         for cold in &mut self.cold[self.row_cold..] {
             if let Away::Flags(_, back) = &mut cold.to {
@@ -1591,7 +1648,8 @@ impl<'a> Emitter<'a> {
         // becomes a large number.
         let mut index = RAX;
         match self.sum_of_place(register) {
-            Some((place, entry, 2)) if place % 4 == 0 => {
+            Some((place, entry, 2, since)) if place % 4 == 0 => {
+                self.count_on_since(since);
                 let entry = self.read(entry, RAX);
                 match place / 4 - i64::from(first) {
                     0 => index = entry,
@@ -1600,7 +1658,8 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            Some((place, entry, 0)) => {
+            Some((place, entry, 0, since)) => {
+                self.count_on_since(since);
                 let entry = self.read(entry, RAX);
                 let bytes = place - i64::from(first) * 4;
                 self.asm.lea(Width::B64, RAX, Mem::at(entry, bytes as i32));
@@ -1633,8 +1692,8 @@ impl<'a> Emitter<'a> {
     }
 
     /// The place, a register and a shift whose sum the instruction right before put in `register`, if the
-    /// other register still has what was added. Compilers go to a case so.
-    fn sum_of_place(&self, register: Reg) -> Option<(i64, Reg, u8)> {
+    /// other register still has what was added, and the word that made the place. Compilers go to a case so.
+    fn sum_of_place(&self, register: Reg) -> Option<(i64, Reg, u8, u32)> {
         // What every way to here goes through, last first.
         let step = self.steps[self.at];
         let before = self.steps[..self.at].iter().rev();
@@ -1659,7 +1718,8 @@ impl<'a> Emitter<'a> {
         let place = run.find(|step| step.inst.defs().x >> rn.0 & 1 != 0)?;
         match place.inst {
             Inst::Adr { off, .. } if rd == register && rm != rd && rm != Reg::ZR => {
-                Some((i64::from(place.word) * 4 + i64::from(off), rm, amount))
+                let to = i64::from(place.word) * 4 + i64::from(off);
+                Some((to, rm, amount, place.word))
             }
             _ => None,
         }

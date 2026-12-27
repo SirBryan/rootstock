@@ -40,6 +40,9 @@ pub(crate) struct Side<'a> {
 const RARE: u8 = 254;
 const WIDE: u8 = 255;
 
+/// Beside the flags' tag in a wide row: [`Row::enter`].
+const ENTER: u8 = 1 << 7;
+
 /// Stands for `u16::MAX` in a byte for `commit`: the instruction may always be started again.
 const NEVER: u8 = u8::MAX;
 
@@ -199,10 +202,12 @@ impl Packer {
             let is_far = u32::from(ahead.wrapping_add(128) > 255);
             let is_away = u32::from(ahead.wrapping_add(1) > 1);
             let word_is = is_away + is_far + u32::from(ahead != 0);
+            let enters = forms::enters(row.commit, word_is == 1);
+            let is_odd = u32::from(row.enter != enters);
             let code = own
                 | u32::from(row.commit as u8) << 8
                 | u32::from(row.len) << 16
-                | (state.unwrap_or(0) | map_is << 3 | word_is << 5) << 24;
+                | (state.unwrap_or(0) | map_is << 3 | word_is << 5 | is_odd << 7) << 24;
             let (mut value, mut len) = match forms::number(code) {
                 Some(number) => (number.into(), 1),
                 None => (u64::from(RARE) | u64::from(code) << 8, 5),
@@ -260,6 +265,7 @@ const fn behind(row: &Row) -> u16 {
 /// All that is in a row, behind [`WIDE`].
 fn wide(row: &Row, own: u32) -> u128 {
     let (tag, value) = forms::flags_code(row.flags);
+    let tag = if row.enter { tag | ENTER } else { tag };
     u128::from(u32::from_le_bytes([WIDE, row.len, tag, value]))
         | u128::from(own) << 32
         | u128::from(row.word) << 64
@@ -320,6 +326,21 @@ impl<'a> Side<'a> {
 
     pub(crate) fn count(self) -> usize {
         self.count as usize
+    }
+
+    /// The row in which a vCPU may go on with this word, in the code from `host` on, where a unit is entered at an earlier one. As a
+    /// unit has its words in order, but for what is off its main way, it ends at the first later one.
+    pub(crate) fn way_in(self, host: u32, word: u32) -> Option<Row> {
+        /// A unit has fewer. Behind it there may be others: a page's from the file are one.
+        const MOST: usize = 2048;
+        let blocks = self.block_of(host)..=self.index.len() / Start::len(self.is_wide);
+        let rows = blocks.flat_map(|block| self.run(block));
+        let ways = rows
+            .skip_while(|row| row.host < host)
+            .take(MOST)
+            .filter(|row| row.enter);
+        ways.take_while(|row| row.word <= word)
+            .find(|row| row.word == word)
     }
 
     pub(crate) fn rows(self) -> impl Iterator<Item = Row> + use<'a> {
@@ -385,9 +406,10 @@ fn unpack(bytes: &mut &[u8], now: &mut Start) -> Option<Row> {
             host: now.host,
             word: u32::from_le_bytes(take(bytes)?),
             len,
-            flags: forms::flags_of(tag, value)?,
+            flags: forms::flags_of(tag & !ENTER, value)?,
             commit: u16::from_le_bytes(take(bytes)?),
             map: MapId(u16::from_le_bytes(take(bytes)?)),
+            enter: tag & ENTER != 0,
         };
         (row, own)
     } else {
@@ -409,16 +431,18 @@ fn unpack(bytes: &mut &[u8], now: &mut Start) -> Option<Row> {
             }
             WordIs::Far => u16::from_le_bytes(take(bytes)?),
         };
+        let commit = match form.commit {
+            NEVER => u16::MAX,
+            commit => commit.into(),
+        };
         let row = Row {
             host: now.host,
             word: word.into(),
             len: form.len,
             flags: form.flags,
             map: MapId(map),
-            commit: match form.commit {
-                NEVER => u16::MAX,
-                commit => commit.into(),
-            },
+            commit,
+            enter: forms::enters(commit, form.word == WordIs::Again) != form.is_odd,
         };
         (row, form.own.into())
     };
@@ -467,6 +491,11 @@ mod tests {
                 flags,
                 map,
                 commit,
+                enter: if strange {
+                    below(2) == 0
+                } else {
+                    forms::enters(commit, false)
+                },
             });
             host += 1 + match below(16) {
                 0 => 60 + below(6),
@@ -573,7 +602,7 @@ mod tests {
         let mut rows = rows(4096, 0);
         for (row, host) in rows.iter_mut().zip((0..).step_by(4)) {
             (row.host, row.commit, row.flags) = (host, 4, FlagsAt::Saved);
-            row.len = 1;
+            (row.len, row.enter) = (1, true);
         }
         for (row, word) in rows.iter_mut().zip(0..) {
             row.word = word;

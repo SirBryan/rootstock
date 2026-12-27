@@ -46,7 +46,7 @@ pub use sums::PageDigest;
 use sums::sum;
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x0c";
+pub const MAGIC: [u8; 8] = *b"rootstk\x0d";
 
 /// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
 /// may leave it, goes to the next multiple first.
@@ -433,6 +433,7 @@ mod tests {
             flags,
             map: MapId(at as u16 % 2),
             commit: 0x1234,
+            enter: at % 2 == 0,
         };
         let stubs = STUBS
             .into_iter()

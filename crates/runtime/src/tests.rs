@@ -3,6 +3,8 @@
 //! the end and wherever the host is asked in between.
 extern crate std;
 
+mod slots;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -49,6 +51,10 @@ const FLOAT: u32 = 12;
 const FLOAT_ADD: u32 = 13;
 /// What the host does for it is X5 += 1.
 const FLOAT_TRAPPED: u32 = 14;
+/// Does nothing. Its host code stores the register in the vCPU.
+const FILL: u32 = 15;
+/// Does nothing. Its host code counts on the vCPU's place of the register, and takes it from there.
+const TAKE: u32 = 16;
 
 /// The instruction after which FPCR is not 0 any more.
 const FPCR_AT: u32 = 18;
@@ -88,11 +94,6 @@ const PROGRAM: [u32; 28] = [
     word(SVC, 2, 0),
 ];
 
-/// The word of the program at an ARM address.
-fn at(pc: u64) -> u32 {
-    PROGRAM[(pc - PAGE) as usize / 4]
-}
-
 fn memory(va: u64) -> u64 {
     va * 3
 }
@@ -106,22 +107,21 @@ fn seen(cpu: &Cpu) -> Seen {
     (cpu.pc, x)
 }
 
-/// Every state the program goes through, before each instruction.
-fn expected() -> Vec<Seen> {
-    let (mut pc, mut x) = (0, [0u64; 20]);
-    x[19] = X19;
+/// Every state that `program` goes through from this one, before each instruction.
+fn expected(program: &[u32], (pc, mut x): Seen) -> Vec<Seen> {
+    let mut pc = (pc - PAGE) as usize / 4;
     let mut states = Vec::new();
     loop {
         states.push((PAGE + pc as u64 * 4, x));
-        let (op, operand) = (PROGRAM[pc] >> 24, u64::from(PROGRAM[pc] >> 5 & 0xffff));
-        let register = (PROGRAM[pc] & 31) as usize;
+        let (op, operand) = (program[pc] >> 24, u64::from(program[pc] >> 5 & 0xffff));
+        let register = (program[pc] & 31) as usize;
         pc += 1;
         match op {
             ADD => x[register] += operand,
             LOAD | MEM => x[register] = memory(x[0]),
             OP | FLOAT | FLOAT_ADD => x[3] += x[0],
-            MRS if PROGRAM[pc - 1] >> 5 & 0xffff == FPCR => x[register] = 1 << 25 | 1 << 22,
-            MRS if PROGRAM[pc - 1] >> 5 & 0xffff == FPSR => x[register] = 1 << 27 | 1,
+            MRS if program[pc - 1] >> 5 & 0xffff == FPCR => x[register] = 1 << 25 | 1 << 22,
+            MRS if program[pc - 1] >> 5 & 0xffff == FPSR => x[register] = 1 << 27 | 1,
             MRS => x[register] = 700 + operand,
             LOOP => {
                 x[register] -= 1;
@@ -191,6 +191,9 @@ const RAISE: u8 = 6;
 const OPEN: u8 = 7;
 const LOAD_OPENED: u8 = 8;
 const SHUT: u8 = 9;
+/// The vCPU's place of an ARM register from a host register, and the other way.
+const TO_SLOT: u8 = 10;
+const FROM_SLOT: u8 = 11;
 const ZF: u64 = 1 << 6;
 
 /// Makes units of at most this many instructions.
@@ -204,6 +207,10 @@ struct Translator {
     words: u32,
     /// It says where an instruction is in the middle of a unit, and ends units where others begin.
     middles: bool,
+    /// Its rows say that a vCPU may go on there.
+    enters: bool,
+    /// All rows but a unit's first have a map of their own, as where a unit keeps registers otherwise than the plan does.
+    maps: bool,
 }
 
 impl Translator {
@@ -258,6 +265,9 @@ impl Translate for Translator {
         let mut at = entry;
         let mut open = true;
         let ends = |at| at != entry && self.middles && hints.ends.has(at);
+        if self.maps {
+            out.maps.push(self.plan.map.clone());
+        }
         while open && ((at - entry) as usize) < self.limit && !ends(at) {
             let word = words[at as usize];
             let (op, operand, register) = (word >> 24, word >> 5 & 0xffff, word & 31);
@@ -266,8 +276,9 @@ impl Translate for Translator {
                 word: at,
                 len: 1,
                 flags: FlagsAt::Saved,
-                map: MapId::PLAN,
+                map: MapId((self.maps && at != entry).into()),
                 commit,
+                enter: self.enters && commit != 0,
             };
             let opens = op == LOAD && operand == 1;
             if opens {
@@ -302,6 +313,10 @@ impl Translate for Translator {
                     out.code
                         .extend([NOP, LOADR, 0, self.home(0), MOVE, self.home(register), 0]);
                     commit = 1;
+                }
+                FILL | TAKE => {
+                    let op = if op == FILL { TO_SLOT } else { FROM_SLOT };
+                    out.code.extend([op, register as u8, self.home(register)]);
                 }
                 OP => call(out, Stub::Op(7)),
                 MEM => call(out, Stub::Mem(8)),
@@ -421,7 +436,10 @@ impl Translate for Translator {
 struct Machine<'a> {
     cache: &'a Cache,
     stubs: Stubs,
+    program: &'static [u32],
     expected: Vec<Seen>,
+    /// Set if the program is made to go wrong: whether it was seen in a state that it can't get to.
+    wrong: Option<bool>,
     /// Addresses that can be read. Others fault once.
     mapped: BTreeSet<u64>,
     faults: u32,
@@ -444,6 +462,10 @@ struct Machine<'a> {
     steps: u64,
     interrupt_at: u64,
     interrupts: u32,
+    /// Where the vCPU was at the last one.
+    interrupted: Option<u64>,
+    /// At an interrupt the vCPU goes on at the same place with the registers of another program.
+    switches: bool,
     written: Option<u64>,
     space: SpaceId,
     /// What the vCPU has found, where gates ask for it.
@@ -464,12 +486,18 @@ struct Machine<'a> {
 const SENTINEL: u64 = 0x7000;
 
 impl Machine<'_> {
-    fn check(&self, vcpu: &Vcpu) {
+    fn check(&mut self, vcpu: &Vcpu) {
         let now = seen(&vcpu.cpu);
-        assert!(
-            self.expected.contains(&now),
-            "{now:x?} is no state of the program"
-        );
+        let good = self.expected.contains(&now);
+        match &mut self.wrong {
+            Some(wrong) => *wrong |= !good,
+            None => assert!(good, "{now:x?} is no state of the program"),
+        }
+    }
+
+    /// The word of the program at an ARM address.
+    fn at(&self, pc: u64) -> u32 {
+        self.program[(pc - PAGE) as usize / 4]
     }
 
     fn leave_unit(&mut self) {
@@ -479,7 +507,7 @@ impl Machine<'_> {
     }
 
     /// Runs host code until it leaves.
-    fn execute(&mut self, frame: &mut Frame) -> Left {
+    fn execute(&mut self, frame: &mut Frame, cpu: &mut Cpu) -> Left {
         let returns = &mut frame.gpr[usize::from(RETURNS)];
         if core::mem::take(&mut self.dropped) {
             assert_eq!(*returns, SENTINEL, "a return address into a dropped unit");
@@ -547,6 +575,14 @@ impl Machine<'_> {
                 }
                 MOVE => {
                     gpr[a] = gpr[b];
+                    frame.rip += 3;
+                }
+                TO_SLOT => {
+                    cpu.x[a] = gpr[b];
+                    frame.rip += 3;
+                }
+                FROM_SLOT => {
+                    gpr[b] = cpu.x[a];
                     frame.rip += 3;
                 }
                 DEC => {
@@ -621,8 +657,10 @@ impl Host for Machine<'_> {
         );
         let map = Plan::new(Features::default()).map;
         for (old, home) in vcpu.cpu.x.iter().zip(&map.x) {
-            // Without debug assertions the right values stay there.
+            // Without debug assertions the right values stay there. And where a unit may go on in the middle with a map
+            // of its own, it may count on them.
             if cfg!(debug_assertions)
+                && self.program == PROGRAM
                 && let Home::Reg(home) = *home
             {
                 let now = frame.gpr[usize::from(home)];
@@ -659,7 +697,7 @@ impl Host for Machine<'_> {
             frame.gpr[0] = to;
             return Left::Back;
         }
-        let left = self.execute(frame);
+        let left = self.execute(frame, &mut vcpu.cpu);
         frame.eflags &= !Frame::TRAP;
         left
     }
@@ -700,7 +738,7 @@ impl Host for Machine<'_> {
     ) -> Result<(), Fault> {
         assert_eq!(page.frame, FRAME);
         self.copies += 1;
-        to[..PROGRAM.len()].copy_from_slice(&PROGRAM);
+        to[..self.program.len()].copy_from_slice(self.program);
         Ok(())
     }
 
@@ -719,13 +757,13 @@ impl Host for Machine<'_> {
             Exception::Svc(2) => Next::Leave,
             Exception::Unaligned(Access { va, write }) => {
                 assert_eq!(self.faults % 2, 1, "the CPU told the address");
-                match self.data_fault(vcpu, at(vcpu.cpu.pc), va, write) {
+                match self.data_fault(vcpu, self.at(vcpu.cpu.pc), va, write) {
                     AfterFault::Next(next) => next,
                     AfterFault::ByHand => panic!("no device has asked for alignment"),
                 }
             }
             Exception::Undefined(word) => {
-                assert_eq!(word, at(vcpu.cpu.pc));
+                assert_eq!(word, self.at(vcpu.cpu.pc));
                 assert_eq!(word >> 24, LOAD);
                 Next::Leave
             }
@@ -735,7 +773,7 @@ impl Host for Machine<'_> {
 
     fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault {
         self.check(vcpu);
-        assert_eq!(word, at(vcpu.cpu.pc), "the one at `pc`");
+        assert_eq!(word, self.at(vcpu.cpu.pc), "the one at `pc`");
         assert_eq!((va, write), (vcpu.cpu.x[0], false));
         if self.device && !core::mem::take(&mut self.failed) {
             self.by_hand += 1;
@@ -787,6 +825,12 @@ impl Host for Machine<'_> {
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next {
         self.check(vcpu);
         self.interrupts += 1;
+        self.interrupted = Some(vcpu.cpu.pc);
+        if self.switches {
+            vcpu.cpu.x[1] += 400;
+            vcpu.cpu.x[2] += 500;
+            self.expected = expected(self.program, seen(&vcpu.cpu));
+        }
         self.dropped |= self.recalled.is_some();
         Next::Resume
     }
@@ -827,6 +871,7 @@ fn area(len: usize) -> Area {
 /// How the program is run.
 #[derive(Clone, Copy)]
 struct Setup {
+    program: &'static [u32],
     /// Instructions in a unit at most.
     limit: usize,
     /// Bytes for code.
@@ -844,6 +889,7 @@ struct Setup {
 /// Runs the program to its end, and returns how many host instructions that took.
 fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
     run_all(Setup {
+        program: &PROGRAM,
         limit,
         code,
         interrupt_at,
@@ -922,6 +968,7 @@ fn ready<T>(
     run: impl FnOnce(&mut Machine<'_>, &mut Vcpu, &mut Runtime<'_>, &mut Translator) -> T,
 ) -> T {
     let Setup {
+        program,
         limit,
         code,
         interrupt_at,
@@ -957,7 +1004,9 @@ fn ready<T>(
     let mut machine = Machine {
         cache: &cache,
         stubs,
-        expected: expected(),
+        program,
+        expected: Vec::new(),
+        wrong: None,
         mapped: BTreeSet::new(),
         faults: 0,
         tries: 1,
@@ -971,6 +1020,8 @@ fn ready<T>(
         steps: 0,
         interrupt_at,
         interrupts: 0,
+        interrupted: None,
+        switches: false,
         written: None,
         space: SpaceId(1),
         marks,
@@ -984,12 +1035,15 @@ fn ready<T>(
     let mut vcpu = Vcpu::RESET;
     vcpu.cpu.x[19] = X19;
     vcpu.cpu.pc = PAGE;
+    machine.expected = expected(program, seen(&vcpu.cpu));
     let mut translator = Translator {
         limit,
         hands,
         plan: plan.clone(),
         made: 0,
         middles: false,
+        enters: false,
+        maps: false,
         words: 0,
     };
     let mut runtime = Runtime::new(&cache, &addresses, &plan, 0);
@@ -1262,6 +1316,7 @@ fn a_vcpu_that_is_asked_between_two_units_lets_go_before_it_runs_the_next() {
 
 /// With loads that only the host can do.
 const DEVICE: Setup = Setup {
+    program: &PROGRAM,
     limit: PROGRAM.len(),
     code: 1 << 16,
     interrupt_at: u64::MAX,
@@ -1421,6 +1476,57 @@ fn the_way_back_from_an_interrupt_goes_to_the_next_unit_and_is_not_kept() {
     assert!(more > 5, "{more}");
 }
 
+#[test]
+fn a_vcpu_goes_on_in_the_middle_of_the_unit_that_it_was_interrupted_in() {
+    let run = |limit, interrupt_at| {
+        let setup = Setup {
+            limit,
+            interrupt_at,
+            device: false,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            translator.enters = true;
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+            (machine.steps, translator.made)
+        })
+    };
+    for limit in [3, PROGRAM.len()] {
+        let (steps, made) = run(limit, u64::MAX);
+        for at in 1..steps {
+            assert_eq!(run(limit, at).1, made, "{limit} in a unit, at {at}");
+        }
+    }
+}
+
+/// The runtime is not to be asked each time.
+#[test]
+fn a_place_that_a_vcpu_often_comes_back_to_gets_a_unit_of_its_own() {
+    let setup = Setup {
+        device: false,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        translator.enters = true;
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        let (pc, x) = machine.expected[2];
+        let mut returns = machine.cache.tally().returns;
+        // The program itself comes back to some places.
+        for time in 0..Came::OFTEN + 4 {
+            *vcpu = Vcpu::RESET;
+            (vcpu.cpu.pc, machine.written) = (pc, None);
+            vcpu.cpu.x[..20].copy_from_slice(&x);
+            vcpu.private.ctx = Ctx(0);
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+            let before = core::mem::replace(&mut returns, machine.cache.tally().returns);
+            assert!(returns != before || time > 0, "none at first");
+            assert!(returns == before || time < Came::OFTEN, "time {time}");
+        }
+    });
+}
+
 /// However often it is interrupted, and wherever: a page has one such unit for a word at most.
 #[test]
 fn a_vcpu_that_comes_back_to_a_word_again_finds_the_unit_it_had_there() {
@@ -1503,6 +1609,36 @@ fn what_an_eret_of_the_host_goes_on_in_the_middle_of_is_not_kept() {
             assert_eq!(kept.tally().made, before.1 + u64::from(first));
         });
     }
+}
+
+/// A kernel is interrupted as well, and goes back into itself.
+#[test]
+fn what_an_eret_within_el1_goes_on_in_the_middle_of_gets_no_unit() {
+    ready(DEVICE, None, |machine, vcpu, runtime, translator| {
+        translator.enters = true;
+        let mut made = 0;
+        for eret in [false, true] {
+            *vcpu = Vcpu::RESET;
+            (vcpu.cpu.pc, vcpu.private.ctx) = (PAGE, Ctx::EL1);
+            vcpu.cpu.x[19] = X19;
+            if eret {
+                // Behind a FLOAT, which the runtime does, so a unit begins at the word before.
+                let mut states = machine.expected.iter().copied();
+                let (pc, x) = states.find(|(pc, _)| *pc == PAGE + 14 * 4).unwrap();
+                vcpu.cpu.x[..20].copy_from_slice(&x);
+                machine.eret = Some((pc, Ctx::EL1));
+            }
+            machine.written = None;
+            let before = machine.cache.tally().returns;
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+            if eret {
+                assert!(machine.cache.tally().returns != before);
+                assert_eq!(translator.made, made);
+            }
+            made = translator.made;
+        }
+    });
 }
 
 #[test]

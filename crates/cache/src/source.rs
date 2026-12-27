@@ -315,6 +315,7 @@ mod tests {
             flags: FlagsAt::Saved,
             map: MapId::PLAN,
             commit: 0,
+            enter: false,
         };
         let rows = (3..10).chain(60..98);
         let relocs = [(Stub::Lookup, 5), (Stub::Op(3), 44)];

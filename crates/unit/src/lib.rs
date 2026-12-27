@@ -167,6 +167,9 @@ pub struct Row {
     pub map: MapId,
     /// From this byte of the row on, the instruction must not be started again.
     pub commit: u16,
+    /// A vCPU may go on at its start whatever it did before, with the registers and flags where the row has them: the code
+    /// from here on counts on nothing else.
+    pub enter: bool,
 }
 
 /// The row that holds the host offset `host`, in a table sorted by host offset.
@@ -418,6 +421,7 @@ mod tests {
             flags: FlagsAt::Saved,
             map: MapId::PLAN,
             commit: 0,
+            enter: false,
         }
     }
 

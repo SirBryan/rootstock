@@ -125,6 +125,7 @@ impl Translate for Small {
                 flags: FlagsAt::Saved,
                 map: MapId::PLAN,
                 commit: piece.before.len() as u16 + u16::from(calls),
+                enter: true,
             });
             out.code.extend(piece.before);
             if let Some(id) = piece.stub {

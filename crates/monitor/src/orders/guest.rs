@@ -1,9 +1,10 @@
 //! A guest whose vCPUs do what is on their lists, and the machine that runs it.
 //!
 //! EL1 has one page of code, which all programs have in common; each of its instructions does what is next on the
-//! vCPU's list. A unit of EL0 holds one instruction, which goes on to the same place in the next page or in that of the
-//! next table, by a jump that is linked, or wherever the list says, as a branch to a register does. So a program's code
-//! does nothing, and is wrong only where it is another page's than the vCPU may run.
+//! vCPU's list. An instruction of EL0 goes on to the same place in the next page or in that of the next table, by a jump
+//! that is linked, or wherever the list says, as a branch to a register does. So a program's code does nothing, and is
+//! wrong only where it is another page's than the vCPU may run. A unit holds two that do the same: the second is for who
+//! comes back to the middle.
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
@@ -35,10 +36,12 @@ pub(crate) enum Do {
     Run(u64),
     /// The same again and again, until all others are done, or do the same.
     Loop(u64),
-    /// EL0 calls a function there. It comes back to the caller's own address, as a unit is one instruction.
+    /// EL0 calls a function there. It comes back to the caller's own address.
     Bl(u64),
     /// EL0 returns to there, by the return stack if that is what the last pair on it says.
     Ret(u64),
+    /// EL0 goes on at the instruction behind this one, where an interrupt stopped it once.
+    Back(u64),
     /// EL1 does, for once.
     Call(u64),
     /// On the next way to EL1 nobody keeps where EL0's return stack is: the way back is with its place of before.
@@ -94,6 +97,8 @@ const JUMPS: [(u32, u64); 3] = [(3, 4), (11, PAGE), (19, PART)];
 const JUMP_LEN: u32 = 5;
 /// Where the unit has its own ARM address, behind the jumps.
 const ITS_PC: u32 = 24;
+/// Where the unit's second instruction is, between them.
+const SECOND: u32 = 8;
 /// A jump that is not linked goes to its stub, which is so near to the unit's start. No other unit is.
 const STUBS: u64 = 83;
 
@@ -226,25 +231,28 @@ impl<'a> Own<'a> {
         }
     }
 
-    /// The unit at the host address `at` is what the vCPU runs now: it must be one that an ARM CPU could run. Returns its
-    /// ARM address.
-    fn check(&self, at: u64) -> u64 {
+    /// The unit at the host address `at` is what the vCPU runs now: it must be one that an ARM CPU could run. Returns the ARM
+    /// address and the host's of its start.
+    fn check(&self, at: u64) -> (u64, u64) {
         // SAFETY: only read. If the cache is wrong, and gave the unit's memory away, this finds another one, or none.
         let origin = unsafe { self.shared.cache.origin(at) };
         let Some(origin) = origin else {
             panic!("vCPU {} runs what is no unit any more", self.number);
         };
-        let its_pc = (origin.start + u64::from(ITS_PC)) as *const u64;
+        let host = origin.start - u64::from(origin.row.host);
+        let its_pc = (host + u64::from(ITS_PC)) as *const u64;
         // SAFETY: only read, in the unit.
         let its_pc = unsafe { its_pc.read_volatile() };
+        let second = u64::from(origin.row.host == SECOND);
         assert_eq!(
-            its_pc, origin.pc,
+            its_pc + second * 4,
+            origin.pc,
             "vCPU {} has another address",
             self.number
         );
         if (KERNEL..KERNEL + PAGE).contains(&origin.pc) {
             assert_eq!(origin.key.frame, KERNEL_FRAME, "of the kernel");
-            return origin.pc;
+            return (its_pc, host);
         }
         let page = origin.pc & !(PAGE - 1);
         let code = origin.instruction.unwrap_or_default() >> 5;
@@ -258,7 +266,7 @@ impl<'a> Own<'a> {
             cpus.frames(self.number, page),
             cpus.code(origin.key.frame),
         );
-        origin.pc
+        (its_pc, host)
     }
 
     /// Where the jump at `at` leads.
@@ -314,7 +322,7 @@ impl<'a> Own<'a> {
         };
         step();
         assert_eq!(
-            self.check(host),
+            self.check(host).0,
             to,
             "vCPU {} returns to other code",
             self.number
@@ -405,7 +413,7 @@ impl<'a> Own<'a> {
                 frame.eflags &= !Frame::TRAP;
                 return Left::Interrupted;
             }
-            let pc = self.check(frame.rip);
+            let (pc, host) = self.check(frame.rip);
             let el1 = vcpu.private.ctx.has(Ctx::EL1);
             let next = self.list.front().copied();
             let to = match next {
@@ -478,6 +486,7 @@ impl<'a> Own<'a> {
                     continue;
                 }
                 Some(Do::Bl(to) | Do::Ret(to) | Do::Call(to)) => to,
+                Some(Do::Back(to)) => to + 4,
                 Some(Do::Program(_)) => return asks(frame, Stub::SysWrite),
                 Some(Do::Tlbi(..)) => return asks(frame, Stub::Tlbi),
                 Some(Do::Dsb) => return asks(frame, Stub::DsbIsh),
@@ -493,10 +502,9 @@ impl<'a> Own<'a> {
                 return asks(frame, Stub::Eret);
             }
             if !el1 && let Some(jump) = JUMPS.iter().find(|jump| to == pc + jump.1) {
-                let start = frame.rip;
                 // The next one's code, its gate or, if the jump is not linked, a stub that asks for the link.
-                let next = Own::jump(start + u64::from(jump.0));
-                if (start..start + STUBS).contains(&next) {
+                let next = Own::jump(host + u64::from(jump.0));
+                if (host..host + STUBS).contains(&next) {
                     // SAFETY: a stub's bytes, which were there before the unit.
                     let stub = unsafe { (next as *const u8).read_volatile() };
                     assert_eq!(stub, CALL, "a stub");
@@ -707,25 +715,28 @@ impl Memory for Own<'_> {
     }
 }
 
-/// Makes a unit of one instruction.
+/// Makes a unit of two instructions, which do the same.
 struct One;
 
 impl One {
     fn unit(entry: u32, out: &mut Unit) {
         const NOP: u8 = 0x90;
-        out.used.push(entry..entry + 1);
+        out.used.push(entry..entry + 2);
         out.entries.push(EntryPoint {
             word: entry,
             host: 0,
         });
-        out.side.push(Row {
-            host: 0,
-            word: entry,
-            len: 1,
-            flags: FlagsAt::Saved,
-            map: MapId::PLAN,
-            commit: u16::MAX,
-        });
+        // The second does what the first does, for who comes back to the middle.
+        out.side
+            .extend([(0, entry), (SECOND, entry + 1)].map(|(host, word)| Row {
+                host,
+                word,
+                len: 1,
+                flags: FlagsAt::Saved,
+                map: MapId::PLAN,
+                commit: u16::MAX,
+                enter: host == SECOND,
+            }));
         for (host, by) in JUMPS {
             out.code.resize(host as usize, NOP);
             out.exits.push(Exit {

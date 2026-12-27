@@ -4,6 +4,10 @@
 //! runtime stores every register whenever the vCPU leaves a unit. So a unit that reads an old place by mistake
 //! goes wrong once in millions of times. With debug assertions, the runtime takes that luck away before it enters
 //! one: the places hold what the code left there, or rubbish where a unit starts.
+//!
+//! In one case the runtime's own filling counts as well: where it puts a vCPU into the middle of a unit. That is what the
+//! row's `enter` is a promise of, and the code behind the row may be some that knows a register to be in its place. It
+//! holds until the vCPU leaves the unit the next time. What is in the places then is again only what the code left.
 
 use alloc::boxed::Box;
 
@@ -30,6 +34,8 @@ const fn rubbish(register: usize) -> u64 {
 impl Slots {
     pub(crate) const NONE: Slots = Slots(None);
 
+    /// Takes what is in the vCPU's places now for what a unit may find there. So this is called when code has just left, before the
+    /// runtime stores anything, and when the runtime puts the vCPU into the middle of a unit.
     pub(crate) fn note(&mut self, cpu: &Cpu) {
         let left = self.0.get_or_insert_with(|| {
             Box::new(Left {

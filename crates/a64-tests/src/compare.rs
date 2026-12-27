@@ -253,7 +253,110 @@ fn interrupted(machine: &mut impl Disturbed, block: &Case, trace: &Trace) -> Opt
             (false, None) => break,
         }
     }
-    (1..8).find_map(|after| disturbed(machine, block, trace, Disturbance::Interrupts(after)).1)
+    (1..8)
+        .find_map(|after| disturbed(machine, block, trace, Disturbance::Interrupts(after)).1)
+        .or_else(|| changed(machine, block))
+}
+
+/// The same where a run comes back from an interrupt with other registers. As that takes long, each block has it at a few places, and
+/// others at other ones.
+fn changed(machine: &mut impl Disturbed, block: &Case) -> Option<String> {
+    let first = block.words.iter().fold(0, |all, word| all ^ word) % 29;
+    let places = (first..).step_by(29).zip(Others::ALL.into_iter().cycle());
+    places
+        .take(Others::ALL.len())
+        .map_while(|(after, others)| changed_at(machine, block, after, others))
+        .find_map(|wrong| wrong)
+}
+
+/// What a program that comes back from an interrupt with other registers does otherwise than its instructions do with those, one at a
+/// time: for each place that it can be interrupted at.
+pub fn compare_changed(machine: &mut impl Disturbed, program: &Case) -> Option<String> {
+    Others::ALL.into_iter().find_map(|others| {
+        (0..)
+            .map_while(|after| changed_at(machine, program, after, others))
+            .find_map(|wrong| wrong)
+    })
+}
+
+/// Which registers are others.
+#[derive(Clone, Copy, Debug)]
+enum Others {
+    All,
+    Even,
+    Odd,
+    /// The even ones, but these a little: what counts something is still in range mostly.
+    EvenByTwo,
+}
+
+impl Others {
+    const ALL: [Others; 4] = [Others::All, Others::Even, Others::Odd, Others::EvenByTwo];
+}
+
+/// `None`: the run ends before that.
+fn changed_at<M: Disturbed>(
+    machine: &mut M,
+    block: &Case,
+    after: u32,
+    others: Others,
+) -> Option<Option<String>> {
+    type Memory = Box<[u8; WINDOW_BYTES]>;
+    // The state it goes on with, and what comes of it.
+    let run = |machine: &mut M, by, change: &dyn Fn(&State) -> State| {
+        let (mut state, mut memory) = (block.state, block.memory.clone());
+        let mut window = Window {
+            at: WINDOW_AT,
+            bytes: &mut memory,
+        };
+        let mut from: Option<(State, Memory)> = None;
+        let mut seen = |state: &mut State, memory: &[u8; WINDOW_BYTES]| {
+            *state = change(state);
+            from = Some((*state, Box::new(*memory)));
+        };
+        let outcome = machine.run_disturbed(&block.words, &mut state, &mut window, by, &mut seen);
+        Some((from?, outcome, (state, memory)))
+    };
+    let other = |state: &State| other_registers(state, others);
+    // A run with other registers may never end, which this finds out beforehand.
+    let (mut from, ..) = run(machine, Disturbance::Interrupt(after), &|state| *state)?;
+    from.0 = other(&from.0);
+    if block::trace_from(machine, block, from, false).is_none() {
+        return Some(None);
+    }
+    let by = Disturbance::Changes(after);
+    let (from, outcome, end) = run(machine, by, &other)?;
+    let pc = from.0.pc;
+    // Mostly it is the same state. But there may have been units already, or others.
+    let trace = block::trace_from(machine, block, from, false);
+    let what = trace.and_then(|trace| unlike(block, &trace, outcome, &end));
+    Some(what.map(|what| format!("{by:x?}, {others:?} other registers at {pc:#x}: {what}")))
+}
+
+/// Others in these registers. Addresses of the window stay there, and have the same alignment. SP and the flags count as even.
+fn other_registers(state: &State, others: Others) -> State {
+    let window = WINDOW_AT..WINDOW_AT + WINDOW_BYTES as u64;
+    let is_one = |n: usize| match others {
+        Others::All => true,
+        Others::Even | Others::EvenByTwo => n.is_multiple_of(2),
+        Others::Odd => !n.is_multiple_of(2),
+    };
+    let other = |x: u64| match others {
+        _ if window.contains(&x) => x ^ 64,
+        Others::EvenByTwo => x ^ 2,
+        _ => !x,
+    };
+    let mut to = *state;
+    for n in (0..32).filter(|&n| is_one(n)) {
+        // No zeros above a scalar any more, and quite a few NaNs.
+        to.v[n] = !to.v[n];
+        if let Some(x) = to.x.get_mut(n) {
+            *x = other(*x);
+        }
+    }
+    if is_one(0) {
+        (to.sp, to.nzcv) = (other(to.sp), to.nzcv ^ 15 << 28);
+    }
+    to
 }
 
 /// Calls `wrong` for each block whose instructions do alone what the chip did, and again for smaller
@@ -435,7 +538,7 @@ fn disturbed(
     };
     let live = live_flags(&block.words);
     let (mut count, mut wrong) = (0, None);
-    let mut seen = |state: &State, memory: &[u8; WINDOW_BYTES]| {
+    let mut seen = |state: &mut State, memory: &[u8; WINDOW_BYTES]| {
         if wrong.is_none() {
             wrong = between(trace, &live, state, memory, disturbance).map(|what| {
                 let pc = state.pc;

@@ -16,8 +16,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::{Kept, PageDigest};
-use cache::{Addresses, Cache, ExitId, Found, Image, Key, Moment, Origin, PlaceError, Table};
-use state::{Plan, Ready, Vcpu, host::RETURNS};
+use cache::{
+    Addresses, Cache, ExitId, Found, Image, Key, Middle, Moment, Origin, PlaceError, Table, WayBack,
+};
+use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, Malformed, RegisterMap, SpaceId, Stub, Unit, Words};
 
 use slots::Slots;
@@ -72,6 +74,9 @@ pub struct Runtime<'a> {
     interrupted: bool,
     float_traps: u64,
     slots: Slots,
+    /// Where the vCPU has come back to lately in the middle of units, by [`place_of`] the address. Many are places that it comes back to
+    /// again and again, as a kernel's copy from a program.
+    places: Box<[Option<Came>; PLACES]>,
     /// The words of the page that is translated whose units take tags out.
     tagged: Vec<u16>,
     /// And those that end the unit.
@@ -86,6 +91,24 @@ const TRIES: u32 = 32;
 /// time that this takes is not much, and what is jumped to again and again is there soon.
 pub const SECONDS: u32 = 128;
 
+const PLACES: usize = 128;
+
+/// A place in the middle of a unit, where the vCPU has come back to.
+#[derive(Clone, Copy)]
+struct Came {
+    pc: u64,
+    ctx: Ctx,
+    place: Middle,
+    times: u8,
+}
+
+impl Came {
+    /// So often, and the place gets a unit of its own: then the lookup table leads there, without the runtime. Coming back by the
+    /// runtime takes more than a microsecond, and making a unit some 20 (Zen 4, `dist`, December 2026). So by the time that a
+    /// place has cost what its unit does it gets that, and what comes back seldom never does.
+    const OFTEN: u8 = 16;
+}
+
 /// Who has the vCPU come for the code of an address.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asks {
@@ -95,6 +118,18 @@ enum Asks {
     Code,
     /// The gate of the unit at that address, which was shut.
     Gate,
+}
+
+/// The code of an address, as units meet or in the middle of one.
+enum Start {
+    Entry(Found),
+    Row(Origin),
+}
+
+/// The same for the frame: an entry is a host address.
+enum To {
+    Entry(u64),
+    Row(Origin),
 }
 
 /// Where translated code left for.
@@ -129,6 +164,7 @@ impl<'a> Runtime<'a> {
             interrupted: false,
             float_traps: 0,
             slots: Slots::NONE,
+            places: Box::new([None; PLACES]),
             tagged: Vec::new(),
             ends: Words::NONE,
         }
@@ -201,7 +237,7 @@ impl<'a> Runtime<'a> {
         // It may go on in the middle of what one unit has already.
         let returns = exit.is_none() && asks == Asks::Host;
         let mut tries = 0;
-        let (start, table) = loop {
+        let (to, table) = loop {
             // Translated code would go there without asking, so the way back from a system call or an
             // exception takes no walk and no copy either. An exit is to be linked, which needs the unit. And behind a
             // gate that was shut there is another.
@@ -210,10 +246,16 @@ impl<'a> Runtime<'a> {
                 && let Some(table) = self.table(ctx)
                 && let Some(start) = self.cache.look_up(table, pc)
             {
-                break (start, table);
+                break (To::Entry(start), table);
             }
-            let found = match self.code(vcpu, host, translator, returns, &mut exit) {
-                Ok(Ok(found)) => found,
+            if returns
+                && let Some(table) = self.table(ctx)
+                && let Some(row) = self.again(&vcpu.cpu, ctx)
+            {
+                break (To::Row(row), table);
+            }
+            let start = match self.code(vcpu, host, translator, returns, &mut exit) {
+                Ok(Ok(start)) => start,
                 Ok(Err(fault)) => {
                     return after(host.exception(vcpu, Exception::Fetch(fault)), pc);
                 }
@@ -221,12 +263,16 @@ impl<'a> Runtime<'a> {
             };
             // Asked for again, as making room for the code lets go of it.
             if let Some(table) = self.table(ctx) {
+                let found = match start {
+                    Start::Entry(found) => found,
+                    Start::Row(row) => break (To::Row(row), table),
+                };
                 // Translated code gets there by itself next time. The cache refuses what another vCPU has just dropped.
                 match exit {
                     Some(exit) => self.cache.link(exit, found),
                     None => self.cache.enter(table, found),
                 };
-                break (found.host, table);
+                break (To::Entry(found.host), table);
             }
             if tries == TRIES {
                 return Way::Stop(Stopped::NoRoom);
@@ -245,7 +291,17 @@ impl<'a> Runtime<'a> {
             (to.lookup, to.lookup_mask) = (table.at, table.mask);
             (to.second, to.second_mask) = (table.second, table.second_mask);
         }
-        registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, start);
+        let (frame, cpu) = (&mut *self.frame, &mut vcpu.cpu);
+        match to {
+            To::Entry(host) => registers::enter(frame, cpu, self.plan, host),
+            To::Row(row) => {
+                registers::enter_row(frame, cpu, self.plan, &row);
+                if cfg!(debug_assertions) {
+                    // The code there may count on places that the code before it fills, and the runtime has filled all.
+                    self.slots.note(cpu);
+                }
+            }
+        }
         // Before the vCPU runs anything: `jump` goes by `ready` alone, and may be asked before the runtime has settled
         // in this level again.
         for (ready, stale) in vcpu.private.ready.iter_mut().zip(&mut self.stale) {
@@ -294,8 +350,8 @@ impl<'a> Runtime<'a> {
     /// Finds the code of `vcpu.cpu.pc`, or has it made. `exit` is forgotten if that took a `quiet`.
     ///
     /// The vCPU `returns` if no code went there. Then it was mostly stopped there by an interrupt or a fault, which can be
-    /// at any instruction, and what follows is in some unit already. Nobody keeps the one for the way back to that, as the
-    /// place is another one each time.
+    /// at any instruction, and what follows is in some unit already. It goes on in the middle of that if it can. If not, nobody
+    /// keeps what it gets, as the place is another one each time.
     fn code(
         &mut self,
         vcpu: &Vcpu,
@@ -303,7 +359,7 @@ impl<'a> Runtime<'a> {
         translator: &mut impl Translate,
         returns: bool,
         exit: &mut Option<ExitId>,
-    ) -> Result<Result<Found, Fault>, Stopped> {
+    ) -> Result<Result<Start, Fault>, Stopped> {
         let (mut tries, mut gave) = (0, 0);
         loop {
             let since = self.cache.now();
@@ -321,9 +377,34 @@ impl<'a> Runtime<'a> {
             };
             let (cache, number) = (self.cache, self.number);
             let find = |host: &mut _| {
-                cache.find(number, &key, word, since, |pages| Host::look(host, pages))
+                let look = |pages: &mut [_]| Host::look(host, pages);
+                let found = cache.find(number, &key, word, since, look)?;
+                Some(Start::Entry(found))
             };
-            if let Some(found) = find(host) {
+            let times = self.came(vcpu.cpu.pc, key.ctx).map_or(0, |came| came.times);
+            let in_middle = returns && times < Came::OFTEN;
+            let places = &mut self.places;
+            let mut find_first = |host: &mut _| {
+                if !in_middle {
+                    return find(host);
+                }
+                let look = |pages: &mut [_]| Host::look(host, pages);
+                let near = match cache.find_back(number, &key, word, since, look)? {
+                    WayBack::Entry(found) => return Some(Start::Entry(found)),
+                    WayBack::Near(near) => near,
+                };
+                // SAFETY: this vCPU asks nobody and waits for nobody in between, so it is not quiet.
+                let (place, row) = unsafe { cache.row_near(&near, word) }?;
+                let (pc, ctx) = (vcpu.cpu.pc, key.ctx);
+                places[place_of(pc)] = Some(Came {
+                    pc,
+                    ctx,
+                    place,
+                    times: times + 1,
+                });
+                registers::has_flags(&vcpu.cpu, row.row.flags).then_some(Start::Row(row))
+            };
+            if let Some(found) = find_first(host) {
                 return Ok(Ok(found));
             }
             // A change after the walk is one after `since` as well, so `place` refuses what is made of
@@ -333,7 +414,7 @@ impl<'a> Runtime<'a> {
             }
             let words = &self.words[..page.words];
             if self.cache.compare(frame, since, words)
-                && let Some(found) = find(host)
+                && let Some(found) = find_first(host)
             {
                 return Ok(Ok(found));
             }
@@ -443,6 +524,25 @@ impl<'a> Runtime<'a> {
                 Err(error) => return Err(Stopped::Unit(Some(error))),
             }
         }
+    }
+
+    /// What is known of an address that the vCPU has come back to lately in the middle of a unit.
+    fn came(&mut self, pc: u64, ctx: Ctx) -> Option<&mut Came> {
+        let came = self.places[place_of(pc)].as_mut();
+        came.filter(|came| (came.pc, came.ctx) == (pc, ctx))
+    }
+
+    /// The row there, if the vCPU may go to it without a walk.
+    fn again(&mut self, cpu: &Cpu, ctx: Ctx) -> Option<Origin> {
+        let (cache, number) = (self.cache, self.number);
+        let came = self.came(cpu.pc, ctx)?;
+        if came.times >= Came::OFTEN {
+            return None;
+        }
+        // SAFETY: it goes there now, or not at all.
+        let row = unsafe { cache.again(number, &came.place) }?;
+        came.times += 1;
+        registers::has_flags(cpu, row.row.flags).then_some(row)
     }
 
     /// Has all the units of a page at once that an earlier start made, or this one before the page's had to go. One by one,
@@ -846,6 +946,11 @@ impl<H: Host> Peek for Peeks<'_, H> {
         let pointer = u64::from_le_bytes(pointer);
         read.then(|| pointer.wrapping_sub(self.va_page).cast_signed())
     }
+}
+
+/// Where an address is in [`Runtime::places`].
+const fn place_of(pc: u64) -> usize {
+    (pc >> 2) as usize % PLACES
 }
 
 /// What the code to run now depends on.

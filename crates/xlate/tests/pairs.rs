@@ -412,7 +412,7 @@ fn a_search_is_told_from_a_copy_of_its_bytes_between_two_loads() {
             at: WINDOW_AT,
             bytes: &mut memory,
         };
-        let mut seen = |state: &State, _: &[u8; WINDOW_BYTES]| {
+        let mut seen = |state: &mut State, _: &[u8; WINDOW_BYTES]| {
             // Behind the first load of the third round and of those after it.
             if state.pc == CODE_AT + 4 && state.x[1] > WINDOW_AT + 32 {
                 told.push((state.x[1] - WINDOW_AT, state.x[9], state.v[2]));

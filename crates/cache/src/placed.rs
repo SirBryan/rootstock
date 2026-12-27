@@ -493,6 +493,19 @@ impl Left {
         unsafe { self.0.at(host) }.map(|(_, _, inside)| host - u64::from(inside))
     }
 
+    /// The row in which a vCPU may go on with a word of the page, if the unit that is entered at `host` with an earlier one goes there.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Left::origin`].
+    pub(crate) unsafe fn way_in(&self, host: u64, word: u32) -> Option<Origin> {
+        // SAFETY: the caller's word.
+        let (slot, unit, inside) = unsafe { self.0.at(host) }?;
+        let notes = unit.notes();
+        self.0
+            .origin(slot, unit, &notes, notes.side.way_in(inside, word)?)
+    }
+
     /// The row behind that of `origin`.
     ///
     /// # Safety

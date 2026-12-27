@@ -105,6 +105,7 @@ mod tests {
             flags: FlagsAt::Saved,
             map: MapId::PLAN,
             commit: 0,
+            enter: false,
         };
         let mut code = vec![0x90; 136];
         let exits = [123, 131];

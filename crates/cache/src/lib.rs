@@ -146,6 +146,36 @@ pub struct Found {
     pub host: u64,
 }
 
+/// The code of a word that a vCPU comes back to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WayBack {
+    Entry(Found),
+    /// No unit begins there.
+    Near(Near),
+}
+
+/// The last entries of a page before a word, the last one first: one of these units may go on to the word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Near {
+    /// The page's, as long as it has this `life`.
+    number: Number,
+    life: u32,
+    entries: [Option<Found>; 4],
+}
+
+/// A row in the middle of a unit, by the entry that it was found by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Middle {
+    /// As in [`Near`].
+    number: Number,
+    life: u32,
+    /// The unit, and a word that it is entered at.
+    unit: UnitId,
+    word: u32,
+    /// The host address of the row's first byte.
+    start: u64,
+}
+
 /// What the code at a host address was made from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin {
@@ -264,6 +294,8 @@ pub struct Cache {
     tables_dropped: Line<AtomicU64>,
     /// The last of [`Tally::links`].
     busy: AtomicU64,
+    /// As [`Tally::returns`].
+    returns: [AtomicU64; 3],
     /// What `inner` has names for, for those that don't take its lock.
     runs: Option<Arc<Runs>>,
     /// Where there is code, for a `TLBI`.
@@ -448,6 +480,9 @@ pub struct Tally {
     /// How often somebody needed a page at another address, how many of it were awake then at others, and how
     /// many of these nobody used.
     pub copies: [u64; 3],
+    /// How often a vCPU was to go on where no unit begins, after an interrupt or a fault mostly: in the middle of a unit, in one where
+    /// it had come back to before, and where none has the word in a row to enter.
+    pub returns: [u64; 3],
     /// Units that went to make room for what is kept about others, or for the code of others.
     pub gone_for_notes: u64,
     pub gone_for_code: u64,
@@ -762,6 +797,7 @@ impl Cache {
             put_off: PutOff::new(),
             not_tagged: tagged.absent(),
             not_changed: changed.absent(),
+            returns: [const { AtomicU64::new(0) }; 3],
             runs: None,
             parts: places.parts.clone(),
             inner: Lock::new(Inner {
@@ -888,13 +924,106 @@ impl Cache {
         key: &Key,
         word: u32,
         since: Moment,
-        mut look: impl FnMut(&mut [Asked]),
+        look: impl FnMut(&mut [Asked]),
     ) -> Option<Found> {
+        self.find_among((cpu, key, since), look, |_, entries| {
+            Some(self.found(key, entries.of(word).next()?))
+        })
+    }
+
+    /// The same for a vCPU that comes back from elsewhere, and may do so in the middle of a unit: [`Cache::row_near`].
+    #[must_use]
+    pub fn find_back(
+        &self,
+        cpu: usize,
+        key: &Key,
+        word: u32,
+        since: Moment,
+        look: impl FnMut(&mut [Asked]),
+    ) -> Option<WayBack> {
+        self.find_among((cpu, key, since), look, |(number, life), entries| {
+            let found = |start: &Start| self.found(key, start);
+            Some(match entries.of(word).next() {
+                Some(start) => WayBack::Entry(found(start)),
+                None => WayBack::Near(Near {
+                    number,
+                    life,
+                    entries: entries.before(word).map(|start| start.map(found)),
+                }),
+            })
+        })
+    }
+
+    /// The row in which a vCPU may go on with a word of its page behind one of these entries, with the registers and flags where that
+    /// has them. No code may lead there. It takes no lock.
+    ///
+    /// # Safety
+    ///
+    /// This vCPU got `near` for that word from [`Cache::find_back`], and has not been [`Cache::quiet`] or away since.
+    #[must_use]
+    pub unsafe fn row_near(&self, near: &Near, word: u32) -> Option<(Middle, Origin)> {
+        let &Near {
+            number,
+            life,
+            entries,
+        } = near;
+        let found = entries.iter().flatten().find_map(|&entry| {
+            // SAFETY: whoever frees the unit waits for this vCPU.
+            let row = unsafe { self.left.way_in(entry.host, word) }?;
+            let place = Middle {
+                number,
+                life,
+                unit: entry.unit,
+                word: row.row.word - ((row.pc - entry.pc) / 4) as u32,
+                start: row.start,
+            };
+            Some((place, row))
+        });
+        self.returns[usize::from(found.is_none()) * 2].fetch_add(1, Ordering::Relaxed);
+        found
+    }
+
+    /// What [`Cache::row_near`] has found once, if vCPU `cpu` may go there without a walk, as [`Cache::follow`] says of an entry. For
+    /// that the page must still be for the same frame, address and context, and enter that very unit at that word, and this vCPU
+    /// have its mark now. It takes no lock.
+    ///
+    /// # Safety
+    ///
+    /// This vCPU is not away, and what is returned is of no use to it after its next [`Cache::quiet`].
+    #[must_use]
+    pub unsafe fn again(&self, cpu: usize, place: &Middle) -> Option<Origin> {
+        let &Middle {
+            number,
+            life,
+            unit,
+            word,
+            start,
+        } = place;
+        let code = self.records.code(number)?;
+        let (run, stands) = self.entries((code, life), |entries| {
+            entries.of(word).any(|start| start.slot == unit.slot)
+                && self.left.generation(unit.slot) == unit.generation
+        })?;
+        if !stands || !self.may(cpu)(run) {
+            return None;
+        }
+        self.returns[1].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the unit is the same as then, and whoever frees it waits for this vCPU.
+        unsafe { self.left.origin(start) }
+    }
+
+    fn find_among<T>(
+        &self,
+        (cpu, key, since): (usize, &Key, Moment),
+        mut look: impl FnMut(&mut [Asked]),
+        its: impl Fn((Number, u32), pages::Entries<'_>) -> Option<T>,
+    ) -> Option<T> {
         let mut look = |pages: &mut [Asked]| self.parts.walk(pages, &mut look);
         // Nearly always there is a page, and this is asked very often.
         if let Some((number, life)) = self.records.at_place(key)
             && let Some(code) = self.records.code(number)
-            && let Some((run, found)) = self.entry((code, life, key), word)
+            && let Some((run, found)) =
+                self.entries((code, life), |entries| its((number, life), entries))
         {
             let found = found?;
             if self.may(cpu)(run) {
@@ -919,8 +1048,12 @@ impl Cache {
                 self.put_to_sleep(&mut inner, unused);
             }
         }
-        self.let_in(&mut inner, cpu, key, since, &mut look)
-            .then(|| inner.start(key, word))?
+        if !self.let_in(&mut inner, cpu, key, since, &mut look) {
+            return None;
+        }
+        let page = inner.pages.get(key)?;
+        let life = self.records.code(page.code)?.life();
+        its((page.code, life), page.starts.entries())
     }
 
     /// Compares what was made from a frame, if its bytes were said to change, with `words`, a copy taken
@@ -1283,7 +1416,9 @@ impl Cache {
         self.records.with_address(ctx, pc, |code, life, key| {
             let word = ((pc - key.va_page) / 4) as u32;
             if found.is_none()
-                && let Some((run, to)) = self.entry((code, life, key), word)
+                && let Some((run, to)) = self.entries((code, life), |entries| {
+                    Some(self.found(key, entries.of(word).next()?))
+                })
                 && self.may(cpu)(run)
             {
                 found = to;
@@ -1292,36 +1427,38 @@ impl Cache {
         found
     }
 
-    /// The run of a page, `None` if any vCPU may enter it, and the code of its word, if there is any. `None`: it is asleep, or its
-    /// record, which had `life` when it was good for `key`, is another's. A hot path, so without the lock.
-    fn entry(
+    /// The run of a page, `None` if any vCPU may enter it, and what `its` finds among its entries. `None`: it is asleep, or its
+    /// record, which had `life` when it was good for some key, is another's. A hot path, so without the lock.
+    fn entries<T>(
         &self,
-        (code, life, key): (&Code, u32, &Key),
-        word: u32,
-    ) -> Option<(Option<u32>, Option<Found>)> {
+        (code, life): (&Code, u32),
+        its: impl FnOnce(pages::Entries<'_>) -> T,
+    ) -> Option<(Option<u32>, T)> {
         let run = code.run();
         if run == Code::ASLEEP {
             return None;
         }
         // SAFETY: the vCPU is not away, as it is to use what this returns before its next `quiet`.
-        let start = unsafe { code.starts() }.of(word).next();
-        let found = start.map(|start| {
-            let area = &self.codes[level(key.ctx)];
-            // SAFETY: the area lives as long as the cache, and the gate until every vCPU has been quiet.
-            let gate = |Gate(gate)| behind_gate(gate, |at| unsafe { area.word(at) });
-            Found {
-                unit: UnitId {
-                    slot: start.slot,
-                    generation: self.left.generation(start.slot),
-                },
-                pc: key.pc(word),
-                host: area.run(start.way().unwrap_or_else(gate)),
-            }
-        });
-        // Then all of this was so while the page was good for `key`, and that unit was awake: it falls asleep before its
-        // generation is another, and before its page is somewhere else.
+        let found = its(unsafe { code.starts() });
+        // Then all of this was so while the page was good for its key, and a unit that was found was awake: it falls asleep
+        // before its generation is another, and before its page is somewhere else.
         let stays = code.run() == run && code.life() == life;
         stays.then_some(((run != Code::OPEN).then_some(run), found))
+    }
+
+    /// An entry of a page's unit, for whoever is not away, or has the lock.
+    fn found(&self, key: &Key, start: &Start) -> Found {
+        let area = &self.codes[level(key.ctx)];
+        // SAFETY: the area lives as long as the cache, and the gate until every vCPU has been quiet.
+        let gate = |Gate(gate)| behind_gate(gate, |at| unsafe { area.word(at) });
+        Found {
+            unit: UnitId {
+                slot: start.slot,
+                generation: self.left.generation(start.slot),
+            },
+            pc: key.pc(start.word),
+            host: area.run(start.way().unwrap_or_else(gate)),
+        }
     }
 
     /// Has what [`Inner::replaced`] names wait until every vCPU has been quiet.
@@ -1783,6 +1920,10 @@ impl Cache {
             unmarked: runs.map_or(0, |runs| runs.unmarked.load(Ordering::Relaxed)),
             taken_over: inner.taken_over,
             copies: inner.copies,
+            returns: self
+                .returns
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed)),
             links: [
                 inner.linking[0],
                 inner.linking[1],

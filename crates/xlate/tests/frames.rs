@@ -14,7 +14,9 @@ use a64_tests::case::Case;
 use a64_tests::compare::compare_program;
 use a64_tests::{CODE_AT, State, WINDOW_AT, WINDOW_BYTES};
 use run_user::{Tester, features};
+use runtime::{Hints, NoPeek, Translate};
 use state::{Features, Plan};
+use unit::{Ctx, Unit};
 use xlate::Translator;
 
 struct Random(u64);
@@ -214,4 +216,20 @@ fn a_function_with_loops_does_what_its_instructions_do() -> Result<(), Box<dyn E
         assert_eq!(wrong, 0, "see above");
     }
     Ok(())
+}
+
+#[test]
+fn a_vcpu_can_come_back_to_most_instructions_of_a_unit() {
+    let mut translator = Translator::new(Plan::for_macos(Features::default()));
+    let (mut words, mut ways) = (0, 0);
+    for number in 0..100 {
+        let mut unit = Unit::default();
+        let page = function(number).words;
+        assert!(translator.translate(&page, 0, Ctx::TBI, &Hints::NONE, &mut NoPeek, &mut unit));
+        words += unit.used.iter().map(|range| range.len()).sum::<usize>();
+        ways += unit.side.iter().filter(|row| row.enter).count();
+    }
+    println!("{ways} rows to enter for {words} instructions");
+    // Two that are done together have one.
+    assert!(ways * 100 > words * 85);
 }

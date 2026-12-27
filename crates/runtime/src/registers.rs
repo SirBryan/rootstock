@@ -124,11 +124,30 @@ pub(crate) fn load_flags(frame: &mut Frame, cpu: &Cpu, flags: FlagsAt) -> bool {
     true
 }
 
+/// Whether EFLAGS can have the ARM CPU's flags as a row with `flags` expects them. A program may have changed them since the row was
+/// left, to some that its instruction never makes.
+pub(crate) fn has_flags(cpu: &Cpu, flags: FlagsAt) -> bool {
+    let nzcv = to_arm(FlagsAt::Saved, cpu.flags, 0);
+    match flags {
+        FlagsAt::Saved => true,
+        FlagsAt::SavedAnd(_) => false,
+        _ => to_arm(flags, cpu.flags, to_eflags(flags, nzcv)) == nzcv,
+    }
+}
+
 /// The frame a unit is entered with.
 pub(crate) fn enter(frame: &mut Frame, cpu: &mut Cpu, plan: &Plan, host: u64) {
     load(frame, cpu, &plan.map);
     frame.eflags = Frame::RESET.eflags;
     frame.rip = host;
+}
+
+/// The same in the middle of it, for a row that says so and whose flags [`has_flags`] is true of.
+pub(crate) fn enter_row(frame: &mut Frame, cpu: &mut Cpu, plan: &Plan, row: &Origin) {
+    load(frame, cpu, row.map.as_ref().unwrap_or(&plan.map));
+    frame.eflags = Frame::RESET.eflags;
+    load_flags(frame, cpu, row.row.flags);
+    frame.rip = row.start;
 }
 
 /// X0 to X30, then SP, as [`RegisterMap::x`] counts them.
@@ -293,5 +312,29 @@ mod tests {
         assert_eq!(to_arm(FlagsAt::Saved, cpu.flags, 0), 0);
         store(&mut cpu, &mut frame, &plan.map, FlagsAt::Borrow);
         assert_eq!(to_arm(FlagsAt::Saved, cpu.flags, 0), 0b0110 << 28);
+    }
+
+    #[test]
+    fn flags_that_a_row_can_not_have_keep_a_vcpu_out_of_it() {
+        let compared = FlagsAt::FpCompare { swapped: false };
+        // N alone is less, Z and C equal, C greater, and C and V unordered.
+        for (nzcv, [logic, compare]) in [
+            (0b0000, [true, false]),
+            (0b0100, [true, false]),
+            (0b1000, [true, true]),
+            (0b0110, [false, true]),
+            (0b0010, [false, true]),
+            (0b0011, [false, true]),
+            (0b1111, [false, false]),
+        ] {
+            let mut cpu = Cpu::RESET;
+            cpu.flags = Flags::from_arm(nzcv << 28);
+            for at in [FlagsAt::Saved, FlagsAt::Borrow, FlagsAt::Carry] {
+                assert!(has_flags(&cpu, at), "{nzcv:04b} as {at:?}");
+            }
+            assert_eq!(has_flags(&cpu, FlagsAt::Logic), logic, "{nzcv:04b}");
+            assert_eq!(has_flags(&cpu, compared), compare, "{nzcv:04b}");
+            assert!(!has_flags(&cpu, FlagsAt::SavedAnd(HostFlags(1))));
+        }
     }
 }

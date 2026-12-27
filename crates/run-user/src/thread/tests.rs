@@ -107,6 +107,7 @@ impl Bench {
             flags: FlagsAt::Saved,
             map: MapId::PLAN,
             commit: 0,
+            enter: false,
         });
         let key = Key {
             frame: self.next,

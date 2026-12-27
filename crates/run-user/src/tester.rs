@@ -8,11 +8,11 @@ use a64_tests::{Disturbance, Disturbed, Machine, Outcome, State, WINDOW_AT, WIND
 use cache::Cache;
 use linux_user::Rights;
 use runtime::{
-    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
-    Runtime, Stopped, SysReg, Translate, Undone,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next,
+    PAGE_WORDS, Peek, Reach, Runtime, Stopped, SysReg, Translate, Undone,
 };
-use state::{Flags, Plan, Vcpu, to_arm};
-use unit::{Ctx, FlagsAt, SpaceId, Stub};
+use state::{Cpu, Flags, Plan, Vcpu, to_arm};
+use unit::{Ctx, FlagsAt, SpaceId, Stub, Unit};
 
 use crate::guest::Guest;
 use crate::limit::Limit;
@@ -48,8 +48,8 @@ pub struct Tester<T> {
     window: Guest,
     by_hand: bool,
     limit: Limit,
-    /// What the units in the cache were made from: the address, and the words.
-    made_from: (u64, Vec<u32>),
+    /// What the units in the cache were made from: the address, the words, and whether by [`Closed`].
+    made_from: (u64, Vec<u32>, bool),
     interrupted: bool,
 }
 
@@ -74,7 +74,7 @@ struct Case<'a, 'd> {
 
 /// What a run is disturbed with, and who is told.
 struct Disturbing<'a> {
-    seen: &'a mut dyn FnMut(&State, &[u8; WINDOW_BYTES]),
+    seen: &'a mut dyn FnMut(&mut State, &[u8; WINDOW_BYTES]),
     by: Disturbance,
     /// The host instructions until the interrupt.
     steps: Option<u32>,
@@ -125,7 +125,7 @@ impl<T: Translate> Tester<T> {
             vcpu: Box::new(Vcpu::RESET),
             window,
             by_hand: false,
-            made_from: (0, Vec::new()),
+            made_from: (0, Vec::new(), false),
             interrupted: false,
         })
     }
@@ -155,10 +155,12 @@ impl<T: Translate> Disturbed for Tester<T> {
         state: &mut State,
         memory: &mut Window<'_>,
         disturbance: Disturbance,
-        seen: &mut dyn FnMut(&State, &[u8; WINDOW_BYTES]),
+        seen: &mut dyn FnMut(&mut State, &[u8; WINDOW_BYTES]),
     ) -> Outcome {
         let steps = match disturbance {
-            Disturbance::Interrupt(after) | Disturbance::Interrupts(after) => Some(after),
+            Disturbance::Interrupt(after)
+            | Disturbance::Interrupts(after)
+            | Disturbance::Changes(after) => Some(after),
             Disturbance::Faults | Disturbance::Pages => None,
         };
         let disturbing = Disturbing {
@@ -182,11 +184,13 @@ impl<T: Translate> Tester<T> {
         memory: &mut Window<'_>,
         disturbed: Option<Disturbing<'_>>,
     ) -> Outcome {
-        if (self.made_from.0, &*self.made_from.1) != (state.pc, words) {
+        let by = disturbed.as_ref().map(|disturbing| disturbing.by);
+        let closed = matches!(by, Some(Disturbance::Interrupts(after)) if after % 2 == 0);
+        if (self.made_from.0, &*self.made_from.1, self.made_from.2) != (state.pc, words, closed) {
             // Translated afresh, also where the words are the same: that they are to be translated in another
             // way may be all that the others say.
             self.cache.drop_changed(|_, _, _| false);
-            self.made_from = (state.pc, words.to_vec());
+            self.made_from = (state.pc, words.to_vec(), closed);
         }
         assert_eq!(memory.at, WINDOW_AT, "where every case has it");
         if !self.by_hand {
@@ -210,7 +214,12 @@ impl<T: Translate> Tester<T> {
         };
         let mut runtime = Runtime::new(&self.cache, &self.code, &self.plan, 0);
         self.limit.turn();
-        let stopped = runtime.run(&mut self.vcpu, &mut case, &mut self.translator);
+        let (vcpu, translator) = (&mut self.vcpu, &mut self.translator);
+        let stopped = if closed {
+            runtime.run(vcpu, &mut case, &mut Closed(translator))
+        } else {
+            runtime.run(vcpu, &mut case, translator)
+        };
         self.limit.turn();
         assert_eq!(stopped, Stopped::Left, "the translator's units don't run");
         let outcome = case.outcome;
@@ -222,6 +231,47 @@ impl<T: Translate> Tester<T> {
             assert_eq!(copied, Ok(()), "the window went away");
         }
         outcome
+    }
+}
+
+/// A translator whose units are entered at their entries alone, so that others begin wherever a run is interrupted.
+struct Closed<'a, T>(&'a mut T);
+
+impl<T: Translate> Translate for Closed<'_, T> {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        hints: &Hints<'_>,
+        peek: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        let made = self.0.translate(words, entry, ctx, hints, peek, out);
+        out.side.iter_mut().for_each(|row| row.enter = false);
+        made
+    }
+
+    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+        self.0.goes_on(word, ctx)
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.0.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.0.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.0.reach(vcpu, word)
     }
 }
 
@@ -247,7 +297,10 @@ fn load(vcpu: &mut Vcpu, state: &State) {
     *vcpu = Vcpu::RESET;
     // As macOS has it for its programs.
     vcpu.private.ctx = Ctx::TBI;
-    let cpu = &mut vcpu.cpu;
+    set(&mut vcpu.cpu, state);
+}
+
+fn set(cpu: &mut Cpu, state: &State) {
     (cpu.x, cpu.sp, cpu.pc) = (state.x, state.sp, state.pc);
     cpu.v = state.v.map(|v| [v as u64, (v >> 64) as u64]);
     cpu.flags = Flags::from_arm(state.nzcv);
@@ -358,7 +411,7 @@ impl Case<'_, '_> {
     }
 
     /// Tells what a disturbance found.
-    fn show(&mut self, vcpu: &Vcpu) {
+    fn show(&mut self, vcpu: &mut Vcpu) {
         self.close(0);
         let Some(disturbing) = &mut self.disturbed else {
             return;
@@ -370,7 +423,11 @@ impl Case<'_, '_> {
             let copied = self.window.read(WINDOW_AT, &mut memory);
             assert_eq!(copied, Ok(()), "the window went away");
         }
-        (disturbing.seen)(&arm(vcpu), &memory);
+        let mut state = arm(vcpu);
+        (disturbing.seen)(&mut state, &memory);
+        if matches!(disturbing.by, Disturbance::Changes(_)) {
+            set(&mut vcpu.cpu, &state);
+        }
     }
 
     /// Lets the frame run until the interrupt that is to come, or, with the window open, until the
@@ -841,6 +898,7 @@ mod tests {
                 flags: FlagsAt::Saved,
                 map: MapId::PLAN,
                 commit: 1,
+                enter: true,
             });
             true
         }

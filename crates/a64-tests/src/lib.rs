@@ -105,20 +105,25 @@ pub enum Disturbance {
     /// An interrupt after this many host instructions.
     Interrupt(u32),
     /// The same, and then again and again, each time after one more. The run goes on where it was interrupted as
-    /// if it had just come there.
+    /// if it had just come there. With an even number, code of its own begins there, and with an odd one it goes on in
+    /// the code that it was in where it can.
     Interrupts(u32),
     /// Every access to the window faults once, and works when it is tried again.
     Faults,
     /// The same for each page of 4 KiB that an access touches: one over the end of a page faults twice, the
     /// second time with a half of it done.
     Pages,
+    /// An interrupt after this many host instructions, that the run comes back from with other registers, at the same instruction: a
+    /// debugger may have written them.
+    Changes(u32),
 }
 
 /// A [`Machine`] that can be disturbed while it runs, as by an interrupt of a real one or by a page that
 /// is not there yet.
 pub trait Disturbed: Machine {
     /// Runs `words` as [`Machine::run`] does, with a disturbance. Each time it takes effect, `seen` gets
-    /// the registers and the window as the system that handles it would find them.
+    /// the registers and the window as the system that handles it would find them. After [`Disturbance::Changes`] the run goes on
+    /// with the registers that `seen` leaves.
     ///
     /// A run that ends before the interrupt never calls `seen`. What a system may lose on the way there and back,
     /// by docs/interfaces.md, the machine overwrites.
@@ -128,6 +133,6 @@ pub trait Disturbed: Machine {
         state: &mut State,
         memory: &mut Window<'_>,
         disturbance: Disturbance,
-        seen: &mut dyn FnMut(&State, &[u8; WINDOW_BYTES]),
+        seen: &mut dyn FnMut(&mut State, &[u8; WINDOW_BYTES]),
     ) -> Outcome;
 }

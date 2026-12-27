@@ -97,6 +97,7 @@ pub(super) fn place(el: El, frame: u64, bytes: Bytes) -> Found {
             flags: FlagsAt::Saved,
             map: MapId::PLAN,
             commit: 0,
+            enter: false,
         });
     }
     let (key, since) = (key(el, frame), cache().now());

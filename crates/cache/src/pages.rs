@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use index::Index;
 pub(crate) use record::Code;
-pub(crate) use starts::{Gate, Start, Starts};
+pub(crate) use starts::{Entries, Gate, Start, Starts};
 use unit::Ctx;
 
 use crate::chunks::CHUNK;

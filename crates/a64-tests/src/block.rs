@@ -1258,7 +1258,16 @@ fn is_comparable(inst: &Inst, state: &State) -> bool {
 /// Runs a block one instruction at a time, and keeps the states between them if `keep` says so.
 /// `None`: it takes too long, or machines may differ in an access it makes.
 pub fn trace(machine: &mut dyn Machine, block: &Case, keep: bool) -> Option<Trace> {
-    let (mut state, mut memory) = (block.state, block.memory.clone());
+    trace_from(machine, block, (block.state, block.memory.clone()), keep)
+}
+
+/// The same from another state on, which may be anywhere in the block.
+pub(crate) fn trace_from(
+    machine: &mut dyn Machine,
+    block: &Case,
+    (mut state, mut memory): (State, Box<[u8; WINDOW_BYTES]>),
+    keep: bool,
+) -> Option<Trace> {
     let mut hash = Hash::default();
     let (mut steps, mut length) = (Vec::new(), 0);
     let most = if block.words.len() > 100 {

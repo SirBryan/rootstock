@@ -113,7 +113,9 @@ fn covered(lanes: Lanes, esz: Size) -> u128 {
 /// What is known of the vector registers: which are zero from some bit on, a bit for each, which are equal,
 /// and what the scratch registers still have. It holds inside a straight run of code: whoever enters it
 /// elsewhere may bring anything.
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// Whoever is told that something is known counts on it: [`Emitter::counted_on`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Zeros {
     from_32: u32,
     from_64: u32,
@@ -141,6 +143,12 @@ pub(crate) struct Spread {
     pub(crate) lane: u8,
     pub(crate) esz: Size,
     pub(crate) lanes: Lanes,
+}
+
+impl Zeros {
+    pub(crate) fn is_any(&self) -> bool {
+        *self != Zeros::default()
+    }
 }
 
 /// The bits of [`Zeros::numbers`] for these lanes, S or D.
@@ -189,6 +197,14 @@ impl Emitter<'_> {
         })
     }
 
+    /// Something is known or not. If so, the code that comes counts on it.
+    fn counted_on(&self, known: bool) -> bool {
+        if known {
+            self.count_on_known();
+        }
+        known
+    }
+
     /// Whether all bits from `size` on, S or D, are known to be zero.
     pub(crate) fn vector_is_low(&self, register: V, size: Size) -> bool {
         let known = match size {
@@ -196,7 +212,7 @@ impl Emitter<'_> {
             Size::D => self.zeros.from_64,
             _ => 0,
         };
-        known >> register.0 & 1 != 0
+        self.counted_on(known >> register.0 & 1 != 0)
     }
 
     /// From here on `to`, which was just written, has all that `from` has.
@@ -224,12 +240,12 @@ impl Emitter<'_> {
 
     /// Whether it still has it.
     pub(crate) fn vector_has_spread(&self, spread: Spread) -> bool {
-        self.zeros.spread == Some((spread, self.asm.scratch_writes()[0]))
+        self.counted_on(self.zeros.spread == Some((spread, self.asm.scratch_writes()[0])))
     }
 
     /// Whether they still have it.
     pub(crate) fn vector_has_rounds(&self, state: [V; 2]) -> bool {
-        self.zeros.rounds == Some((state, self.asm.scratch_writes()))
+        self.counted_on(self.zeros.rounds == Some((state, self.asm.scratch_writes())))
     }
 
     /// Sees to it that the upper halves of the CPU's registers are clear.
@@ -242,6 +258,8 @@ impl Emitter<'_> {
         if self.zeros.clear != writes {
             self.asm.clear_halves();
             self.zeros.clear = writes;
+        } else {
+            self.count_on_known();
         }
     }
 
@@ -252,7 +270,7 @@ impl Emitter<'_> {
 
     /// Whether these lanes, of [`number_bits`], are known to be no NaN.
     pub(crate) fn vector_has_numbers(&self, register: V, bits: u8) -> bool {
-        self.zeros.numbers[usize::from(register.0)] & bits == bits
+        self.counted_on(self.zeros.numbers[usize::from(register.0)] & bits == bits)
     }
 
     /// From here on they are.
@@ -262,11 +280,8 @@ impl Emitter<'_> {
 
     /// Whether two registers are known to be equal.
     pub(crate) fn vector_are_same(&self, a: V, b: V) -> bool {
-        a == b
-            || self
-                .zeros
-                .same
-                .is_some_and(|(c, d)| (a, b) == (c, d) || (b, a) == (c, d))
+        let known = |(c, d)| (a, b) == (c, d) || (b, a) == (c, d);
+        a == b || self.counted_on(self.zeros.same.is_some_and(known))
     }
 
     /// Where to put a new value: the register's home, or `scratch`. [`Emitter::vector_write`] ends it.

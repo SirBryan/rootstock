@@ -13,6 +13,13 @@ pub(super) struct Form {
     pub(super) flags: FlagsAt,
     pub(super) map: MapIs,
     pub(super) word: WordIs,
+    /// `Row::enter` is not what it is for most rows like this one: [`enters`].
+    pub(super) is_odd: bool,
+}
+
+/// Whether most rows like this one can be entered: those that begin an instruction, of which a part can be done again.
+pub(super) const fn enters(commit: u16, is_again: bool) -> bool {
+    commit != 0 && !is_again
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,7 +44,8 @@ pub(super) enum WordIs {
 }
 
 impl Form {
-    /// From 4 bytes: `own`, `commit`, `len`, and then from the lowest bit on 3 of [`state`], 2 of `map` and 2 of `word`.
+    /// From 4 bytes: `own`, `commit`, `len`, and then from the lowest bit on 3 of [`state`], 2 of `map`, 2 of `word` and
+    /// `is_odd`.
     pub(super) const fn of([own, commit, len, state]: [u8; 4]) -> Option<Form> {
         Some(Form {
             own,
@@ -58,13 +66,13 @@ impl Form {
                 2 => MapIs::Other,
                 _ => return None,
             },
-            word: match state >> 5 {
+            word: match state >> 5 & 3 {
                 0 => WordIs::Next,
                 1 => WordIs::Again,
                 2 => WordIs::Near,
-                3 => WordIs::Far,
-                _ => return None,
+                _ => WordIs::Far,
             },
+            is_odd: state >> 7 != 0,
         })
     }
 

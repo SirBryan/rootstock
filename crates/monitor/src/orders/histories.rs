@@ -10,7 +10,9 @@ use std::vec::Vec;
 use super::guest::{All, Do, History, KERNEL_FRAME, KERNEL_TABLE, run};
 use super::tlb::{Drop, KERNEL, OFF, PAGE, PAGES, PART, PARTS, Program, block, page, table};
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
-use Do::{Await, Bl, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Unkept, Write};
+use Do::{
+    Await, Back, Bl, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Unkept, Write,
+};
 
 const GLOBAL: bool = true;
 
@@ -3394,6 +3396,84 @@ fn an_entry_of_one_level_is_not_the_other_levels() {
     }
 }
 
+/// An interrupt stopped the vCPU in the middle of a unit, where it has come back to before. Meanwhile the code is another, or the
+/// page is, or the whole part, and others have the memory of what was dropped, or the same unit made again.
+#[test]
+fn who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went() {
+    let changes = [
+        [
+            Code(frame(0)),
+            Dsb,
+            Tlbi(Drop::Code(frame(0)), EVERYWHERE),
+            Dsb,
+        ],
+        [
+            Write(last(0), page(frame(9), GLOBAL)),
+            Dsb,
+            all_at(0, EVERYWHERE),
+            Dsb,
+        ],
+        [
+            Write(root(0), to(Some(1))),
+            Dsb,
+            Tlbi(Drop::Asid(1), EVERYWHERE),
+            Dsb,
+        ],
+    ];
+    let others = [Run(PART), Run(PART + PAGE), Run(2 * PAGE), Run(3 * PAGE)];
+    for change in changes {
+        let own = [
+            &[Run(0), Back(0), Back(0)],
+            &change[..],
+            &others,
+            &[Back(0)],
+        ]
+        .concat();
+        let made = [&[Run(0), Back(0)], &change[..], &[Run(0), Back(0)]].concat();
+        let its = [&[Await(1)], &change[..], &[Run(0)], &others].concat();
+        let waits = vec![Run(0), Back(0), Tell, Back(0), Loop(0), Back(0)];
+        let goes = vec![Run(0), Back(0), Tell, Back(0), Back(0), Back(0)];
+        let runs = vec![Run(0), Back(0), Run(PAGE)];
+        for (first, second) in [
+            (waits, its.clone()),
+            (goes, its),
+            (own, runs.clone()),
+            (made, runs),
+        ] {
+            for units in [4, 32] {
+                hold(&History {
+                    words: tables(&[&[Some(0), Some(1)]], GLOBAL),
+                    cpus: vec![(A, first.clone()), (A, second.clone())],
+                    units,
+                });
+            }
+        }
+    }
+}
+
+/// Two programs have other code at one address, and a vCPU remembers one place for both. Or the second is the first with other
+/// tables, and has its number.
+#[test]
+fn who_comes_back_to_the_middle_of_a_unit_finds_its_own_programs_code() {
+    const AGAIN: Program = (1, root(1));
+    for (global, other) in [(false, B), (GLOBAL, B), (false, AGAIN)] {
+        let there = [Do::Program(other), Back(0), Run(0), Back(0), Do::Program(A)];
+        let first = [&[Run(0), Back(0)], &there[..], &[Back(0), Back(0)]].concat();
+        let drops = [Tlbi(Drop::Asid(1), EVERYWHERE), Dsb];
+        let runs = [Back(0), Run(0), Back(0)];
+        let mut words = tables(&[&[Some(0)], &[Some(1)]], global);
+        if global {
+            // Both have the one page.
+            words.insert(root(1), to(Some(0)));
+        }
+        hold(&History {
+            words,
+            cpus: vec![(A, first), (other, [&runs, &drops[..], &runs].concat())],
+            units: 32,
+        });
+    }
+}
+
 #[test]
 fn el1_goes_on_with_its_own_programs_code() {
     hold(&History {
@@ -3587,7 +3667,7 @@ fn random(number: u64) -> History {
         let mut list = Vec::new();
         for _ in 0..3 + random.below(6) {
             let va = random.below(PARTS) * PART + random.below(2) * PAGE;
-            match random.below(15) {
+            match random.below(18) {
                 0..5 => list.push(Run(va)),
                 5 => {
                     let by = [PAGE, PART][random.below(2) as usize];
@@ -3600,6 +3680,8 @@ fn random(number: u64) -> History {
                 10 | 11 => list.push(Do::Program(PROGRAMS[random.below(4) as usize])),
                 // It only has the cache believe so.
                 12 => list.push(Sleep(0)),
+                13 => list.push(Back(va)),
+                14 | 15 => list.extend([Run(va), Back(va)]),
                 _ => kernel_step(random, global, &mut list),
             }
         }

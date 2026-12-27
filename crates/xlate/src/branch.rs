@@ -119,8 +119,8 @@ impl Emitter<'_> {
                 // Nothing is left to do: a write of a register that changes how code runs leaves the unit,
                 // and so does a DSB that has waited for dropped code, on every vCPU that may be in it. Only
                 // a reading of the counter before it is to come before a load behind it.
-                BarrierOp::Isb if self.orders_the_counter(self.here()) => self.asm.wait_for_all(),
-                BarrierOp::Isb | BarrierOp::Sb => {}
+                BarrierOp::Isb => self.order_the_counter(),
+                BarrierOp::Sb => {}
                 BarrierOp::Clrex => {
                     let address = Mem::state(offset_of!(Cpu, excl_addr));
                     self.asm.store_imm(Width::B64, address, -1);
@@ -166,9 +166,7 @@ impl Emitter<'_> {
         let other = self.asm.jump_if(Cc::A);
         self.leave(other, Away::For(Stub::Hvc), false);
         // As the way through the hypervisor would have it, like an ISB.
-        if self.orders_the_counter(self.here()) {
-            self.asm.wait_for_all();
-        }
+        self.order_the_counter();
         let to = self.dest(Reg(0), RAX);
         self.asm.mov_imm(to, 0);
         self.write(Reg(0), to);

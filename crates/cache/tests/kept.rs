@@ -85,6 +85,7 @@ mod tests {
                 flags: FlagsAt::Saved,
                 map: MapId::PLAN,
                 commit: 0,
+                enter: false,
             }],
             code: vec![0x90; 16],
             ..Unit::default()

@@ -254,6 +254,7 @@ mod tests {
                 flags: [FlagsAt::Saved, FlagsAt::Borrow][random.below(2) as usize],
                 map: [MapId::PLAN, MapId(1), MapId(2)][random.below(3) as usize],
                 commit: random.below(9) as u16,
+                enter: random.below(2) == 0,
             });
         }
         // The first, and perhaps others.

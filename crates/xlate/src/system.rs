@@ -449,10 +449,11 @@ impl Emitter<'_> {
     /// reading at the next ISB.
     fn virtual_counter(&mut self, rt: Reg) {
         let before = self.here().checked_sub(1);
-        if !before
-            .is_some_and(|before| self.is_isb_before(before) && self.orders_the_counter(before))
-        {
-            self.asm.wait_for_all();
+        let isb = before
+            .filter(|&before| self.is_isb_before(before) && self.ordered_since(before).is_none());
+        match isb {
+            Some(isb) => self.count_on_since(self.steps()[isb].word),
+            None => self.asm.wait_for_all(),
         }
         self.asm.rdtsc();
         self.asm.shift(Width::B64, Shift::Shl, RDX, 32);
@@ -465,23 +466,31 @@ impl Emitter<'_> {
         self.write(rt, RAX);
     }
 
-    /// Whether the ISB at this step may be the first behind a reading of the counter. What came before the
-    /// block is not known: it may be another unit's.
-    pub(crate) fn orders_the_counter(&self, isb: usize) -> bool {
+    /// What an ISB does for a reading of the counter before it, unless another has.
+    pub(crate) fn order_the_counter(&mut self) {
+        match self.ordered_since(self.here()) {
+            Some(before) => self.count_on_since(before),
+            None => self.asm.wait_for_all(),
+        }
+    }
+
+    /// The word of the ISB before the one at this step, if there is no reading of the counter in between: this one has nothing to
+    /// do then. What came before the block is not known: it may be another unit's.
+    fn ordered_since(&self, isb: usize) -> Option<u32> {
         let mut at = isb;
         while let Some(before) = at.checked_sub(1).filter(|_| !self.steps()[at].leader) {
             match self.steps()[before].inst {
                 Inst::Mrs {
                     reg: SysReg::CNTVCT_EL0,
                     ..
-                } => return true,
+                } => return None,
                 Inst::Barrier {
                     op: BarrierOp::Isb, ..
-                } => return false,
+                } => return Some(self.steps()[before].word),
                 _ => at = before,
             }
         }
-        true
+        None
     }
 
     /// Whether this step is an ISB that nothing but the next one follows.

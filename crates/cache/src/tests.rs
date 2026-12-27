@@ -179,6 +179,7 @@ fn piece(word: u32, target: i64) -> Unit {
         flags: FlagsAt::Saved,
         map: MapId::PLAN,
         commit: 0,
+        enter: false,
     };
     Unit {
         code: vec![0x90, 0x90, 0x90, JMP, 0, 0, 0, 0],
@@ -293,6 +294,148 @@ fn a_unit_is_found_by_the_words_it_can_be_entered_at() {
     ] {
         assert_eq!(b.find(&other, 4), None);
     }
+}
+
+/// Of words 4 to 5, 8 to 9 and 5 to 6. The last of each is in a row that can be entered.
+fn ways_in(b: &Bench, page: Key) -> [Found; 3] {
+    [4, 8, 5].map(|word| b.place(page, &with_way_in(word)).unwrap())
+}
+
+fn with_way_in(word: u32) -> Unit {
+    let mut unit = piece(word, 0);
+    unit.side[1].enter = true;
+    unit.side[1].commit = 5;
+    unit
+}
+
+/// The row for vCPU 0 to come back to at a word where no unit begins.
+fn way_back(b: &Bench, page: &Key, word: u32) -> Option<(Middle, Origin)> {
+    match b.cache.find_back(0, page, word, b.cache.now(), all)? {
+        WayBack::Entry(found) => panic!("{found:?}"),
+        // SAFETY: no other thread frees units meanwhile.
+        WayBack::Near(near) => unsafe { b.cache.row_near(&near, word) },
+    }
+}
+
+fn again(b: &Bench, place: &Middle) -> Option<Origin> {
+    // SAFETY: as before.
+    unsafe { b.cache.again(0, place) }
+}
+
+#[test]
+fn whoever_comes_back_to_a_word_goes_on_in_a_unit_that_has_it() {
+    let b = bench();
+    let page = key(1, A);
+    let [first, second, last] = ways_in(&b, page);
+    let row = |word| {
+        let (_, row) = way_back(&b, &page, word)?;
+        Some((row.start, row.pc, row.row.word))
+    };
+    assert_eq!(row(9), Some((second.host + 3, A + 36, 9)));
+    assert_eq!(row(6), Some((last.host + 3, A + 24, 6)));
+    // A unit begins there.
+    let back = |word| b.cache.find_back(0, &page, word, b.cache.now(), all);
+    assert_eq!(back(4), Some(WayBack::Entry(first)));
+    assert_eq!(back(5), Some(WayBack::Entry(last)));
+    // None has it, or none in a row to enter.
+    assert_eq!(row(7), None);
+    b.place(page, &piece(12, 0)).unwrap();
+    assert_eq!(row(13), None);
+    assert_eq!(b.cache.tally().returns, [2, 0, 2]);
+    // Nor does code come there by itself.
+    assert_eq!(b.find(&page, 9), None);
+}
+
+/// Between an interrupt and the way back its program may have lost the page, or another one runs.
+#[test]
+fn a_row_is_a_way_in_only_where_an_entry_of_its_page_is_one() {
+    let nowhere = |pages: &mut [Asked]| pages.iter_mut().for_each(|page| page.found = None);
+    let (b, _) = marking();
+    let page = key(1, A);
+    let lost = || {
+        let since = b.cache.now();
+        let back = b.cache.find_back(0, &page, 9, since, nowhere);
+        back.is_none()
+    };
+    ways_in(&b, page);
+    let (place, row) = way_back(&b, &page, 9).unwrap();
+    assert_eq!(again(&b, &place).as_ref(), Some(&row));
+    // Another way that FPCR can be, another level, another address, and another frame, which has a unit at that address too.
+    let ctx = Ctx::FP_ONE_NAN;
+    let others = [
+        Key { ctx, ..page },
+        Key { ctx: EL1, ..page },
+        key(1, B),
+        key(2, A),
+    ];
+    for other in others {
+        assert_eq!(way_back(&b, &other, 9), None);
+        ways_in(&b, other);
+        let (its, row) = way_back(&b, &other, 9).unwrap();
+        assert_eq!(row.key, other);
+        assert_eq!(again(&b, &its), Some(row));
+    }
+    // The page of the first is still the vCPU's own.
+    assert_eq!(again(&b, &place), Some(row));
+    // Another address space, whose tables lead nowhere.
+    b.cache.quiet(0);
+    b.cache.go_to(0, SpaceId(6));
+    assert_eq!(again(&b, &place), None);
+    assert!(lost());
+    b.cache.quiet(0);
+    b.cache.go_to(0, SpaceId(5));
+    assert!(way_back(&b, &page, 9).is_some());
+    assert!(again(&b, &place).is_some());
+    // A mapping that went, and other words.
+    b.cache.unmark(None, A..=A);
+    assert_eq!(again(&b, &place), None);
+    assert!(lost());
+    assert!(way_back(&b, &page, 9).is_some());
+    b.change(1);
+    assert_eq!(again(&b, &place), None);
+    assert_eq!(way_back(&b, &page, 9), None);
+}
+
+/// Everything is where it was, but the ARM code is another.
+#[test]
+fn a_vcpu_goes_on_only_in_the_very_unit_that_it_remembers() {
+    let b = bench();
+    let page = key(1, A);
+    let before = ways_in(&b, page);
+    let (place, row) = way_back(&b, &page, 9).unwrap();
+    b.change(1);
+    assert_eq!(again(&b, &place), None);
+    b.cache.quiet(0);
+    // This one takes its own memory before that of the others is free.
+    b.place(key(9, B), &piece(0, 0)).unwrap();
+    let now = ways_in(&b, page);
+    let hosts = |found: [Found; 3]| found.map(|found| (found.pc, found.host));
+    assert_eq!(hosts(before), hosts(now), "the same memory");
+    let (new, its) = way_back(&b, &page, 9).unwrap();
+    assert_eq!((its.start, its.pc), (row.start, row.pc));
+    assert_eq!(again(&b, &place), None);
+    assert_eq!(again(&b, &new).as_ref(), Some(&its));
+
+    // The page stays, but for this unit: the second time that it is met it goes.
+    let first = b.origin(now[1].host).unwrap();
+    assert!(!b.cache.met(&first) && b.cache.met(&first));
+    assert_eq!(again(&b, &new), None, "though its memory is still there");
+    assert!(again(&b, &way_back(&b, &page, 6).unwrap().0).is_some());
+    b.cache.quiet(0);
+    // Others that are entered there, now in its slot, now in its memory, and now in both. What is freed last is used first.
+    let mut seen = [[false; 2]; 2];
+    for round in 0..12 {
+        if round % 3 == 2 {
+            b.place(key(9 + round, B), &piece(4, 0)).unwrap();
+        }
+        let last = b.place(page, &with_way_in(8)).unwrap();
+        assert_eq!(again(&b, &new), None, "round {round}");
+        let is_same = [last.unit.slot == now[1].unit.slot, last.host == now[1].host];
+        seen[usize::from(is_same[0])][usize::from(is_same[1])] = true;
+        assert!(b.cache.met(&b.origin(last.host).unwrap()));
+        b.cache.quiet(0);
+    }
+    assert!(seen[0][1] && seen[1][1], "{seen:?}");
 }
 
 #[test]

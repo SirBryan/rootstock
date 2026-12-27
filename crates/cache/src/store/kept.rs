@@ -848,6 +848,7 @@ mod tests {
                     flags: FlagsAt::Saved,
                     map: MapId::PLAN,
                     commit: 0,
+                    enter: false,
                 }],
                 used: once(words).collect(),
                 ..Unit::default()
