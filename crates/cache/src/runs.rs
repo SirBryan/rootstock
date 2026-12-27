@@ -63,6 +63,11 @@ const PIECE: usize = 1024;
 /// If a vCPU's tables lead to none of so many pages beside the one that it asks for, it looks at no more of the run.
 const FEW: usize = 16;
 
+/// The order model's runs are small, and are to go both ways.
+fn few() -> usize {
+    orders::few(FEW).min(FEW)
+}
+
 /// How many runs are looked at for one that a page can come to.
 const LOOKED_AT: usize = 8;
 
@@ -460,7 +465,11 @@ impl Run {
         let Some(from) = from else {
             let all = key.into_iter().copied().chain(self.others(key, None));
             // Of a large run those come first that say whether it is worth to look at the rest.
-            let all = all.take(if self.is_large() { 1 + FEW } else { usize::MAX });
+            let all = all.take(if self.is_large() {
+                1 + few()
+            } else {
+                usize::MAX
+            });
             return (in_pieces(all), usize::from(has_forgotten));
         };
         let log = self.log.range(from as usize..);
@@ -475,7 +484,7 @@ impl Run {
 
     /// Whether the first pages that a set looks at are not all.
     fn is_large(&self) -> bool {
-        self.pages.all.len() > 1 + FEW
+        self.pages.all.len() > 1 + few()
     }
 
     /// All its pages but `key`, in order, or those behind another one.
@@ -498,7 +507,7 @@ fn in_pieces(mut pages: impl Iterator<Item = Key>) -> Vec<Vec<Asked>> {
         if list.is_empty() {
             return lists;
         }
-        most = if lists.is_empty() { FEW } else { PIECE };
+        most = if lists.is_empty() { few() } else { PIECE };
         lists.push(list);
     }
 }

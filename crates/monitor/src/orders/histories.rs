@@ -5007,3 +5007,135 @@ fn a_tlbi_for_a_whole_table_waits_for_who_lost_its_mark_to_another() {
         hold_stops(&history, &[(0, 1, 40), (1, 1, 60)], &[2, 0, 1]);
     }
 }
+
+/// The kernel takes all entries of a table away, and they come back one by one, one of them as another page, while two vCPUs run
+/// these pages in different orders, and a program that has only one of them in common. So the pages leave the run that they were in, by
+/// themselves or together, and are in another one in the end. Then one of them changes once more.
+#[test]
+fn pages_that_went_together_and_come_back_one_by_one_are_found_as_they_are() {
+    let at = |n: u64| last(0) + n * 8;
+    let all = Drop::Pages {
+        va: 0,
+        count: PAGES,
+        asid: None,
+    };
+    let all = [Dsb, Tlbi(all, EVERYWHERE), Dsb];
+    let back = |n| [Write(at(n), page(frame(n), GLOBAL)), Dsb];
+    let up = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    let down = [3, 1, 2, 0].map(|n| Run(n * PAGE));
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL);
+    words.insert(last(1), page(frame(0), GLOBAL));
+    for other in [0, 1, 3] {
+        let changes = [
+            &[Await(2), Start][..],
+            &[0, 1, 2, 3].map(|n| Write(at(n), 0)),
+            &all,
+            &back(2),
+            &back(1),
+            &[Write(at(3), page(frame(9), GLOBAL)), Dsb],
+            &back(0),
+            &[Write(at(other), page(frame(10), GLOBAL)), Dsb],
+            &[all_at(other * PAGE, EVERYWHERE), Dsb],
+        ];
+        let history = History {
+            words: words.clone(),
+            cpus: vec![
+                (A, [&up[..], &[Tell, Await(3)], &down, &up].concat()),
+                (A, [&down[..], &[Tell, Await(3)], &up, &down].concat()),
+                (C, changes.concat()),
+                (B, [Await(3), Run(0), Run(PAGE), Run(0)].to_vec()),
+            ],
+            units: 64,
+        };
+        hold_some(&history);
+        // All are back before anybody asks, and one is another page.
+        hold_stops(&history, &[(1, 7, 300)], &[2, 1, 0, 3]);
+        hold_stops(&history, &[(0, 7, 300), (2, 7, 300)], &[1, 3, 0, 2]);
+        hold_stops(&history, &[(2, 7, 300), (0, 5, 300)], &[2, 1, 0, 3]);
+    }
+}
+
+/// A program finds a page in a run whose pages are nearly all its own, but for one. While it looks at them, the first of them leaves
+/// for a program that has no other. Another vCPU has looked at all of them, and forgets them for itself alone, as the last one is
+/// another by then.
+#[test]
+fn who_finds_the_first_pages_of_a_run_looks_at_all_the_others() {
+    const D: Program = (4, root(3));
+    let at = |table: u64, n: u64| last(table) + n * 8;
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[Some(2)], &[Some(3)]], GLOBAL);
+    words.insert(at(1, 0), page(frame(0), GLOBAL));
+    for n in [0, 2, 3] {
+        words.insert(at(2, n), page(frame(n), GLOBAL));
+    }
+    words.extend((0..PAGES).map(|n| (at(3, n), page(frame(n), GLOBAL))));
+    let all = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    let own = Drop::Pages {
+        va: 0,
+        count: PAGES,
+        asid: None,
+    };
+    let itself = [
+        &[Await(2)][..],
+        &all,
+        &[Write(at(3, 3), page(frame(20), GLOBAL)), Dsb],
+        &[Tlbi(own, All::Here), Dsb],
+        &all,
+    ];
+    let history = History {
+        words,
+        cpus: vec![
+            (A, [&all[..], &[Tell, Start], &all].concat()),
+            (
+                C,
+                vec![Await(2), Run(3 * PAGE), Run(PAGE), Run(0), Run(2 * PAGE)],
+            ),
+            (B, vec![Await(2), Run(0), Run(PAGE)]),
+            (D, itself.concat()),
+        ],
+        units: 64,
+    };
+    hold_some(&history);
+    hold_stops(&history, &[(1, 1, 400)], &[2, 1, 0, 3]);
+    hold_stops(&history, &[(3, 7, 400)], &[2, 3, 1, 0]);
+}
+
+/// A vCPU is in a page of a run as another program finds that page there beside others than its own. The page or the others get another run
+/// then, whichever are fewer. The vCPU is in that one by the mark that it had, and whoever changes the page waits for it.
+#[test]
+fn who_is_in_a_page_that_moves_to_another_run_is_waited_for() {
+    let along = [0, 4, 8, 12].map(Run);
+    let runs = [Run(PAGE), Run(2 * PAGE), Run(0)];
+    // The other program has the page alone, or it and all but one.
+    for same in [&[0][..], &[0, 1, 3]] {
+        let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL);
+        words.extend(
+            same.iter()
+                .map(|&n| (last(1) + n * 8, page(frame(n), GLOBAL))),
+        );
+        for at in [0, 2] {
+            let goes = along.map(|run| match run {
+                Run(to) => Run(at * PAGE + to),
+                other => other,
+            });
+            let change = [
+                Await(3),
+                Write(last(0) + at * 8, page(frame(9), GLOBAL)),
+                Dsb,
+                all_at(at * PAGE, EVERYWHERE),
+                Dsb,
+            ];
+            let first = [&runs[..], &[Run(3 * PAGE)], &goes, &[Tell, Start, Dsb]];
+            let history = History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&first.concat()[..], &goes, &goes].concat()),
+                    (B, vec![Await(2), Run(0), Run(PAGE), Tell]),
+                    (C, change.to_vec()),
+                ],
+                units: 64,
+            };
+            hold_some(&history);
+            hold_stops(&history, &[(0, 1, 100)], &[1, 2, 0]);
+        }
+    }
+}
