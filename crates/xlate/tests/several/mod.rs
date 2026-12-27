@@ -120,6 +120,7 @@ impl Host for Vm<'_> {
             words: PAGE_WORDS,
             frame: 0,
             space: SPACE,
+            for_all: false,
         })
     }
 

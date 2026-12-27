@@ -308,7 +308,7 @@ pub trait Host: Memory {
     fn call_others(&mut self);                                                          // every other vCPU leaves translated code; does not wait for it
 }
 pub enum Undone { Fault(Access), Unaligned(Access), Unknown }                           // why an instruction was not done by hand
-pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }            // words: 4096, or 1024 for a 4 KiB page
+pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId, pub for_all: bool }   // words: 4096, or 1024 for a 4 KiB page. for_all: mapped for every ASID, though the space is a program's own
 ```
 
 - **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read`, `write` and
@@ -389,9 +389,9 @@ pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: Spac
 pub const fn frame(at: u64, words: usize) -> u64;       // `Key::frame`: which page of ARM memory, and of which size. All that takes a frame takes this
 impl Cache {
     pub fn now(&self) -> Moment;                                             // taken before the walk and the copy of the page (rule 6)
-    pub fn find(&self, k: &Key, word: u32, since: Moment) -> Option<Found>;  // the unit and the host address; `None` if the page was put to sleep after `since`, or waits for `compare`
+    pub fn find(&self, k: &Key, word: u32, walk: impl Into<Walk>) -> Option<Found>;  // the unit and the host address; `None` if the page was put to sleep after the walk began, or waits for `compare`. Walk { since: Moment, for_all: bool }
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
-    pub fn place(&self, k: Key, since: Moment, words: &[u32], digest: Option<PageDigest>, u: &Unit, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
+    pub fn place(&self, k: Key, walk: impl Into<Walk>, words: &[u32], digest: Option<PageDigest>, u: &Unit, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     /// Where an exit goes, and the code there if its page is awake: linked, without a walk. And the same for an address that was in neither table, entered there. `may` is `Parts::has`.
     /// Where vCPUs went lately they find without the lock, and only link or enter it if they can have the lock at once.
@@ -414,7 +414,7 @@ impl Cache {
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
     /// memory, a few at each taking of the lock.
     pub fn drop_changed(&self, read: impl FnMut(&Key, u32, &mut [u32]) -> bool) -> Moment;
-    pub fn drop_mapping(&self, spaces: Option<RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now, in every space or these and the global one, but in a region only if `spaces` is that: TLBI
+    pub fn drop_mapping(&self, spaces: Option<RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now, in every space, or in these, the global one and wherever a walk found it mapped `for_all`; in a region only if `spaces` is that: TLBI
     pub fn drop_spaces(&self, spaces: RangeInclusive<SpaceId>) -> Moment;    // the spaces' addresses mean something else now: their own units
     pub fn drop_tables(&self) -> Moment;                                     // an eighth of the lookup tables, those asked for longest ago, when there is no room for one more
     pub fn tally(&self) -> Tally;                                            // how full it is, and why units have gone
@@ -709,6 +709,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     | Any part, at a TLBI for one vCPU | Nobody. The addresses are noted in the same way, and that vCPU sets its flags again before it next runs a program. Another that comes earlier compares the entries for it |
     | Any part, at a TLBI by ASID | It is not for global pages, but for what the ASID's tables lead to: the flags are looked at as above, and no entry is compared |
     | A space with no vCPU in it, at a TLBI for all, by address or by ASID | Nobody, and none is needed: its units go to sleep whether anything has changed or not, and only a new walk wakes them |
+    | A page in a program's own space, at a TLBI by address with another ASID | It is not for the page, unless that is mapped for all ASIDs, which no `Key` tells. So each walk to a page says whether it was, and the cache notes it with the page, under its lock, until that sleeps (`Walk::for_all`). If it is news for a page that is awake, the TLBI may have passed it by since the walk began: then the vCPU walks again. A vCPU that looks over its code has walked too, and says it as well |
     | A program's own space, and the kernel's code, at a TLBI for one vCPU of all or of the ASID | That vCPU, and for a program's each one that comes there later: its own tables lead there when it looks. A TLBI of an ASID is not for the kernel's |
     | A region that is emptied, to be used for other tables | It has no vCPU in it, and all its code is dropped under its lock. Who comes back is let in by the tables that it has then |
     | The x86 tables of a program that the vCPU does not run, at a TLBI for that vCPU | Nobody. They are compared before they are used again (`mmu`) |

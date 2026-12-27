@@ -684,6 +684,7 @@ impl Host for Machine<'_> {
             words: PAGE_WORDS,
             frame: FRAME,
             space: self.page_space,
+            for_all: false,
         })
     }
 

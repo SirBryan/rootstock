@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use unit::SpaceId;
 
-use crate::Key;
 use crate::lock::Line;
 use crate::orders::step;
+use crate::{Key, Walk};
 
 /// A point in the order of drops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -135,15 +135,15 @@ impl Moments {
 #[derive(Clone, Debug)]
 pub(crate) enum Dropped {
     Frames(RangeInclusive<u64>),
-    /// In some spaces and the global one, in one region, or in all but the regions.
+    /// In some spaces and the global one, and what is for all; in one region; or in all but the regions.
     Mapping(Option<RangeInclusive<SpaceId>>, RangeInclusive<u64>),
     Spaces(RangeInclusive<SpaceId>),
     Everything,
 }
 
 impl Dropped {
-    /// Whether the drop is for what `key` was translated from.
-    pub(crate) fn hits(&self, key: &Key) -> bool {
+    /// Whether the drop is for what `key` was translated from, by a mapping [`for_all`](Walk::for_all) or for its space.
+    pub(crate) fn hits(&self, key: &Key, for_all: bool) -> bool {
         match self {
             Dropped::Frames(frames) => frames.contains(&key.frame),
             Dropped::Mapping(spaces, va) => {
@@ -151,7 +151,8 @@ impl Dropped {
                     None => space.as_region().is_none(),
                     Some(spaces) => {
                         let region = spaces.start().as_region().is_some();
-                        spaces.contains(&space) || space == SpaceId::GLOBAL && !region
+                        let for_all = for_all || space == SpaceId::GLOBAL;
+                        spaces.contains(&space) || for_all && !region
                     }
                 };
                 key.va_page <= *va.end()
@@ -190,14 +191,14 @@ impl Recent {
         self.drops[self.newest] = (at, dropped);
     }
 
-    /// Whether a drop after `since` was for `key`, or may have been, as it is not known any more.
-    pub(crate) fn overtook(&self, key: &Key, since: Moment) -> bool {
+    /// Whether a drop after a walk's `since` was for `key`, or may have been, as it is not known any more.
+    pub(crate) fn overtook(&self, key: &Key, Walk { since, for_all }: Walk) -> bool {
         let (newer, older) = self.drops.split_at(self.newest + 1);
         for (at, dropped) in newer.iter().rev().chain(older.iter().rev()) {
             if *at <= since {
                 return false;
             }
-            if dropped.hits(key) {
+            if dropped.hits(key, for_all) {
                 return true;
             }
         }

@@ -11,7 +11,7 @@ use runtime::{CodePage, PAGE_WORDS};
 use state::{Parts, Ready};
 use unit::{Ctx, SpaceId};
 
-use crate::blocks::{Alone, Blocks};
+use crate::blocks::Blocks;
 use crate::lock::Lock;
 use crate::regions::{Code, Member, REGIONS, Regions};
 use crate::spaces::{Program, Spaces};
@@ -23,7 +23,6 @@ const KNOWN: u32 = cache::PAGE.ilog2();
 pub(crate) struct Shared {
     pub(crate) cache: Cache,
     pub(crate) blocks: Blocks,
-    alone: Alone,
     spaces: Lock<Spaces>,
     regions: Regions,
 }
@@ -48,12 +47,13 @@ fn look_over(
         let mut walker = Walker::new(tables, regime);
         shared.cache.look_over(spaces, |key| {
             let el0 = !key.ctx.has(Ctx::EL1);
-            walker.walk(key.va_page, el0).is_ok_and(|leaf| {
-                let words = 1 << (leaf.bits.min(KNOWN) - 2);
-                cache::frame(leaf.at(key.va_page), words) == key.frame
-                    && leaf.check(Access::Fetch, el0, false).is_ok()
-                    && (leaf.allows.global || key.space != SpaceId::GLOBAL)
-            })
+            let leaf = walker.walk(key.va_page, el0).ok()?;
+            let words = 1 << (leaf.bits.min(KNOWN) - 2);
+            let (is_all, global) = (key.space == SpaceId::GLOBAL, leaf.allows.global);
+            let still = cache::frame(leaf.at(key.va_page), words) == key.frame
+                && leaf.check(Access::Fetch, el0, false).is_ok()
+                && (global || !is_all);
+            still.then_some(global && !is_all)
         });
     });
 }
@@ -92,7 +92,6 @@ impl Shared {
         Shared {
             cache,
             blocks: Blocks::new(),
-            alone: Alone::new(),
             spaces: Lock::new(Spaces::new()),
             regions: Regions::new(REGIONS),
         }
@@ -168,48 +167,43 @@ impl Codes {
         /// Stands for the space that the vCPU is in.
         const OWN: SpaceId = SpaceId::own(0, 0);
         let member = &self.member;
-        let mut page = loop {
-            let (page, is_alone) = around.by_hand(|tables| {
-                let walk = || loop {
-                    let (leaf, place) = Walker::new(tables, regime)
-                        .walk_in_last(at, el0)
-                        .and_then(|found| check(&found.0).map(|()| found))?;
-                    if leaf.bits <= KNOWN || shared.blocks.note(at, leaf.bits) {
-                        return Ok::<(Leaf, Option<(LastTable, u64)>), Fault>((leaf, place));
-                    }
-                };
-                let (leaf, is_shared) = if el0 && regime.on && is_low(at) {
-                    let code = &shared.cache;
-                    shared.regions.find(member, at, tables, walk, code)?
+        let mut page = around.by_hand(|tables| {
+            let walk = || loop {
+                let (leaf, place) = Walker::new(tables, regime)
+                    .walk_in_last(at, el0)
+                    .and_then(|found| check(&found.0).map(|()| found))?;
+                if leaf.bits <= KNOWN || shared.blocks.note(at, leaf.bits) {
+                    return Ok::<(Leaf, Option<(LastTable, u64)>), Fault>((leaf, place));
+                }
+            };
+            let (leaf, is_shared) = if el0 && regime.on && is_low(at) {
+                let code = &shared.cache;
+                shared.regions.find(member, at, tables, walk, code)?
+            } else {
+                (walk()?.0, false)
+            };
+            // With the MMU off, a walk speaks of 4 KiB only because nothing says more.
+            let words = if leaf.bits < KNOWN && regime.on {
+                PAGE_WORDS / 4
+            } else {
+                PAGE_WORDS
+            };
+            let page = CodePage {
+                words,
+                frame: leaf.at(at) & !(words as u64 * 4 - 1),
+                space: if !regime.on {
+                    SpaceId::FLAT
+                } else if is_shared {
+                    SpaceId::region(member.region())
+                } else if leaf.allows.global && !is_low(at) {
+                    SpaceId::GLOBAL
                 } else {
-                    (walk()?.0, false)
-                };
-                let is_alone = leaf.allows.global && is_low(at) && regime.on && !is_shared;
-                // With the MMU off, a walk speaks of 4 KiB only because nothing says more.
-                let words = if leaf.bits < KNOWN && regime.on {
-                    PAGE_WORDS / 4
-                } else {
-                    PAGE_WORDS
-                };
-                let page = CodePage {
-                    words,
-                    frame: leaf.at(at) & !(words as u64 * 4 - 1),
-                    space: if !regime.on {
-                        SpaceId::FLAT
-                    } else if is_shared {
-                        SpaceId::region(member.region())
-                    } else if leaf.allows.global && !is_low(at) {
-                        SpaceId::GLOBAL
-                    } else {
-                        OWN
-                    },
-                };
-                Ok((page, is_alone))
-            })?;
-            if !is_alone || shared.alone.note(at) {
-                break page;
-            }
-        };
+                    OWN
+                },
+                for_all: leaf.allows.global && is_low(at) && regime.on && !is_shared,
+            };
+            Ok(page)
+        })?;
         if page.space == OWN {
             let own = self.enter_own(shared, regime, around);
             page.space = own.within(self.member.region());
@@ -365,15 +359,10 @@ impl Codes {
             Op::Range { asid, va, len } => {
                 let last = va.saturating_add(len - 1);
                 let (first, last) = shared.blocks.around(va, last);
-                let mut spaces = asid.map(SpaceId::all_of);
                 if is_low(first) {
                     self.unshare(shared, around, (&(first..=last), None, all), ready);
-                    // It is for what is global there too.
-                    if spaces.is_some() && shared.alone.is_any(first, last) {
-                        spaces = None;
-                    }
                 }
-                cache.drop_mapping(spaces, first..=last)
+                cache.drop_mapping(asid.map(SpaceId::all_of), first..=last)
             }
         };
         self.queue(dropped);

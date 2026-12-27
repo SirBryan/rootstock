@@ -94,6 +94,25 @@ pub struct Key {
     pub space: SpaceId,
 }
 
+/// What the walk of ARM's tables that led to a [`Key`] says beside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Walk {
+    /// The walk began after this. An older one may tell of a mapping that is gone.
+    pub since: Moment,
+    /// The mapping is for every ASID, though the page is in a program's own space.
+    pub for_all: bool,
+}
+
+impl From<Moment> for Walk {
+    /// Of a mapping that is for the key's space.
+    fn from(since: Moment) -> Walk {
+        Walk {
+            since,
+            for_all: false,
+        }
+    }
+}
+
 impl Key {
     /// Whether its units are a region's, whose code a vCPU of another program may not run: from elsewhere they are entered
     /// by a gate, which asks.
@@ -360,6 +379,9 @@ struct Places {
     by_va: BTreeSet<(u64, SpaceId, u64, Ctx)>,
     /// The same of all, with the space first.
     by_space: BTreeSet<(SpaceId, u64, u64, Ctx)>,
+    /// Those of `by_va`, in the spaces of programs, that a walk has led to since they last woke by a mapping for every ASID.
+    /// A drop for another program is for them too.
+    for_all: BTreeSet<(u64, SpaceId, u64, Ctx)>,
 }
 
 impl Places {
@@ -374,6 +396,7 @@ impl Places {
     fn unlist(&mut self, key: &Key) {
         self.by_va.remove(&by_va(key));
         self.by_space.remove(&by_space(key));
+        self.for_all.remove(&by_va(key));
     }
 
     /// The pages of a space that begin at these addresses, the last first.
@@ -401,6 +424,33 @@ impl Places {
         let last = (last, SpaceId::GLOBAL, u64::MAX, Ctx(u32::MAX));
         let mut keys = self.by_va.range((from, Bound::Included(last)));
         keys.next().map(|&(va_page, space, frame, ctx)| Key {
+            frame,
+            va_page,
+            ctx,
+            space,
+        })
+    }
+
+    fn is_for_all(&self, key: &Key) -> bool {
+        self.for_all.contains(&by_va(key))
+    }
+
+    /// The page after `after` with one of these addresses, of those that go with a drop for any program. None of `but`.
+    fn next_for_all(
+        &self,
+        (first, last): (u64, u64),
+        after: Option<Key>,
+        but: &RangeInclusive<SpaceId>,
+    ) -> Option<Key> {
+        let start = (first, SpaceId(0), 0, Ctx(0));
+        let from = after.map_or(Bound::Included(start), |key| Bound::Excluded(by_va(&key)));
+        if first > last {
+            return None;
+        }
+        let end = (last, SpaceId::GLOBAL, u64::MAX, Ctx(u32::MAX));
+        let mut keys = self.for_all.range((from, Bound::Included(end)));
+        let next = keys.find(|(_, space, ..)| !but.contains(space));
+        next.map(|&(va_page, space, frame, ctx)| Key {
             frame,
             va_page,
             ctx,
@@ -546,8 +596,8 @@ const _: () = assert!(Block::gate(0, Block::GATES) <= Block::LEN);
 
 /// Dropped, with memory that a vCPU may still be using.
 enum Retired {
-    /// Of one key, and the slot of the first. [`NONE`], if its page only fell asleep.
-    Units(Key, u32),
+    /// Of one key, the slot of the first, or [`NONE`] if its page only fell asleep, and whether it is in [`Places::for_all`].
+    Units(Key, u32, bool),
     Table {
         level: usize,
         at: u32,
@@ -685,15 +735,15 @@ impl Cache {
         self.moments.now()
     }
 
-    /// The code of a page's word, counted from the page's first. `key` comes from a walk begun after
-    /// `since`: an older one may tell of a mapping that is gone.
+    /// The code of a page's word, counted from the page's first. `key` comes from `walk`.
     #[must_use]
-    pub fn find(&self, key: &Key, word: u32, since: Moment) -> Option<Found> {
+    pub fn find(&self, key: &Key, word: u32, walk: impl Into<Walk>) -> Option<Found> {
+        let walk = walk.into();
         let mut inner = self.inner.lock();
         // Nearly always there is a page, and this is asked very often.
-        inner.find(key, word, since).or_else(|| {
+        inner.find(key, word, walk).or_else(|| {
             let took = inner.take_over(key, &self.moments);
-            took.then(|| inner.find(key, word, since)).flatten()
+            took.then(|| inner.find(key, word, walk)).flatten()
         })
     }
 
@@ -728,17 +778,18 @@ impl Cache {
     }
 
     /// Copies a unit into memory. `words` is the copy of the page it was made from, taken after
-    /// `since`, and `digest` is theirs, if anybody will ask for it. Returns the unit and the address of its first
+    /// the walk's `since`, and `digest` is theirs, if anybody will ask for it. Returns the unit and the address of its first
     /// byte, which is where a vCPU that has found nothing may go.
     pub fn place(
         &self,
         key: Key,
-        since: Moment,
+        walk: impl Into<Walk>,
         words: &[u32],
         digest: Option<PageDigest>,
         unit: &Unit,
         addresses: &dyn Addresses,
     ) -> Result<(UnitId, u64), PlaceError> {
+        let walk = walk.into();
         unit.check().map_err(PlaceError::Malformed)?;
         if unit
             .used
@@ -754,7 +805,7 @@ impl Cache {
         let ready = Ready::new(unit, words).ok_or(PlaceError::Full)?;
         let mut inner = self.inner.lock();
         // Units of a frame that nobody has compared since are asleep, all of them.
-        if inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, since) {
+        if inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, walk) {
             return Err(PlaceError::Overtaken);
         }
         self.reclaim(&mut inner);
@@ -780,7 +831,7 @@ impl Cache {
             inner.code[level].extents.give(at, len);
             return Err(PlaceError::OutOfReach);
         };
-        inner.wake(&key);
+        inner.wake(&key, walk.for_all);
         if let Some(page) = inner.pages.get_mut(&key) {
             page.digest = digest.or(page.digest);
         }
@@ -1059,8 +1110,8 @@ impl Cache {
         }
     }
 
-    /// Addresses mean something else now (`tlbi`): drops what was reached by them, in `spaces` and the global one,
-    /// or in every space if `None`. But what is a region's stays, unless `spaces` is that: the caller sees for
+    /// Addresses mean something else now (`tlbi`): drops what was reached by them, in `spaces` and the global one, and in
+    /// others by a mapping [for all](Walk::for_all), or in every space if `None`. But what is a region's stays, unless `spaces` is that: the caller sees for
     /// itself which of the mappings there are others now, as few ever are.
     pub fn drop_mapping(
         &self,
@@ -1078,36 +1129,48 @@ impl Cache {
                 return inner.places.next_in(&spaces, at, after);
             }
             let past = after.is_some_and(|key| key.space == SpaceId::GLOBAL);
+            let of_others = after.filter(|key| !past && !spaces.contains(&key.space));
+            if of_others.is_some() {
+                return inner.places.next_for_all(at, of_others, &spaces);
+            }
             let own = (!past).then(|| inner.places.next_in(&spaces, at, after));
             own.flatten()
                 .or_else(|| inner.places.next_in(&GLOBAL, at, after))
+                .or_else(|| inner.places.next_for_all(at, None, &spaces))
         })
     }
 
     /// A vCPU alone has done a `TLBI`, and may run what is here of `spaces` if its own tables lead there now: `still`
-    /// says so of a page by its key, for each that can be reached, in the order of the spaces and addresses. The others
-    /// are dropped. What is found from here on is by a walk that is later than this.
+    /// says so of a page by its key, for each that can be reached, in the order of the spaces and addresses, and whether
+    /// by a mapping [for all](Walk::for_all). The others are dropped. What is found from here on is by a walk that is later than this.
     ///
     /// That vCPU is in no translated code meanwhile, and is [quiet](Cache::quiet) before it goes on.
-    pub fn look_over(&self, spaces: &RangeInclusive<SpaceId>, mut still: impl FnMut(&Key) -> bool) {
+    pub fn look_over(
+        &self,
+        spaces: &RangeInclusive<SpaceId>,
+        mut still: impl FnMut(&Key) -> Option<bool>,
+    ) {
         let mut inner = self.inner.lock();
         let moment = self.moments.next();
         inner.recent.note(moment, Dropped::Spaces(spaces.clone()));
         let mut last = None;
         loop {
             let pages = inner.places.of(spaces, last).take(LOOKED_AT_ONCE);
-            let (mut moved, mut count) = (None, 0);
+            let (mut news, mut count) = (None, 0);
             for key in pages {
                 (last, count) = (Some(key), count + 1);
-                if !still(&key) {
-                    moved = last;
+                let for_all = still(&key);
+                if for_all.is_none() || for_all == Some(true) && !inner.places.is_for_all(&key) {
+                    news = Some((key, for_all.is_some()));
                     break;
                 }
             }
-            if let Some(key) = moved {
-                self.put_to_sleep(&mut inner, key);
-            } else if count < LOOKED_AT_ONCE {
-                return;
+            match news {
+                // The walk was under the lock, so no drop has overtaken it.
+                Some((key, true)) => inner.wake(&key, true),
+                Some((key, false)) => self.put_to_sleep(&mut inner, key),
+                None if count < LOOKED_AT_ONCE => return,
+                None => {}
             }
             inner = inner.give_way();
         }
@@ -1268,6 +1331,7 @@ impl Cache {
 
     /// Cuts off a page that is awake, for whoever does not find it again by a walk.
     fn put_to_sleep(&self, inner: &mut Inner, key: Key) {
+        let for_all = inner.places.is_for_all(&key);
         if inner.sleep(&key) {
             // When all is written, as for a cut. There is nothing to free then.
             let moment = self.moments.next();
@@ -1275,7 +1339,7 @@ impl Cache {
                 page.slept = moment;
             }
             inner.slept += 1;
-            let slept = Retired::Units(key, NONE);
+            let slept = Retired::Units(key, NONE, for_all);
             inner.retired.push_back((moment, slept));
         } else {
             self.cut(inner, key, None, Why::Dropped);
@@ -1284,13 +1348,14 @@ impl Cache {
 
     /// Cuts off the units of a key, or one of them.
     fn cut(&self, inner: &mut Inner, key: Key, only: Option<u32>, why: Why) {
+        let for_all = inner.places.is_for_all(&key);
         let (first, units) = inner.cut(&key, only);
         inner.gone[why as usize] += units as u64;
         // When every cut is written.
         let moment = self.moments.next();
         inner
             .retired
-            .push_back((moment, Retired::Units(key, first)));
+            .push_back((moment, Retired::Units(key, first, for_all)));
     }
 
     /// Frees the memory of the units dropped first, one page's, if every vCPU has been quiet since.
@@ -1299,7 +1364,7 @@ impl Cache {
         while let Some((moment, first)) = inner.retired.front()
             && self.moments.passed(*moment)
         {
-            let frees = !matches!(first, Retired::Units(_, NONE));
+            let frees = !matches!(first, Retired::Units(_, NONE, _));
             inner.reclaim_first();
             if frees {
                 return true;
@@ -1496,21 +1561,25 @@ impl Inner {
         true
     }
 
-    fn find(&mut self, key: &Key, word: u32, since: Moment) -> Option<Found> {
-        if self.pages.get(key)?.asleep
-            && (self.changed.contains_key(&key.frame) || self.recent.overtook(key, since))
-        {
+    fn find(&mut self, key: &Key, word: u32, walk: Walk) -> Option<Found> {
+        let asleep = self.pages.get(key)?.asleep;
+        // A drop for another program passed a page by that is awake, if nobody had found that it is for all.
+        let is_news = asleep || walk.for_all && !self.places.is_for_all(key);
+        if is_news && (self.changed.contains_key(&key.frame) || self.recent.overtook(key, walk)) {
             return None;
         }
-        self.wake(key);
+        self.wake(key, walk.for_all);
         self.start(key, word)
     }
 
-    /// Lets addresses lead to a page's units again, if it is asleep.
-    fn wake(&mut self, key: &Key) {
+    /// Lets addresses lead to a page's units again, if it is asleep, and notes a mapping for all.
+    fn wake(&mut self, key: &Key, for_all: bool) {
         let Some(page) = self.pages.get_mut(key) else {
             return;
         };
+        if for_all {
+            self.places.for_all.insert(by_va(key));
+        }
         if core::mem::take(&mut page.asleep) {
             let [awake, asleep] = &mut self.by_age;
             let from = core::mem::replace(&mut page.age, self.ages);
@@ -2197,7 +2266,7 @@ impl Inner {
     /// memory.
     fn last_retired(&self, dropped: &Dropped) -> Moment {
         let hit = |retired: &Retired| match retired {
-            Retired::Units(key, _) => dropped.hits(key),
+            Retired::Units(key, _, for_all) => dropped.hits(key, *for_all),
             Retired::Table { .. } => false,
         };
         let last = self.retired.iter().rfind(|(_, retired)| hit(retired));
@@ -2211,7 +2280,7 @@ impl Inner {
             Some((_, Retired::Table { level, at, len })) => {
                 return self.tables[level].extents.give(at, len);
             }
-            Some((_, Retired::Units(_, first))) => first,
+            Some((_, Retired::Units(_, first, _))) => first,
         };
         while dropped != NONE {
             let slot = dropped;

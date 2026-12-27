@@ -450,6 +450,7 @@ impl Host for Case<'_, '_> {
             words: PAGE_WORDS,
             frame: va & !(PAGE - 1),
             space: SPACE,
+            for_all: false,
         })
     }
 

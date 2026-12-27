@@ -102,9 +102,20 @@ impl Space {
     }
 }
 
-/// A page's mapping: how often it changed, and the frame.
+/// Of a mapping that is for every ASID, though the page is a program's own.
+const FOR_ALL: u64 = 0x80;
+
+/// A page's mapping: how often it changed, and the frame, with or without [`FOR_ALL`].
 fn mapping(generation: u64, frame: u64) -> u64 {
     generation << 8 | frame
+}
+
+/// What a walk says that began after `since` and found this mapping.
+fn walk(since: Moment, map: u64) -> Walk {
+    Walk {
+        since,
+        for_all: map & FOR_ALL != 0,
+    }
 }
 
 /// The guest: what is written now, and what a finished drop has made certain.
@@ -212,7 +223,7 @@ impl Vcpu<'_> {
             let since = self.cache.now();
             let (owner, space) = self.space.of(self.flag(pc).is_set());
             let map = self.guest.maps[owner][page as usize].load(Ordering::SeqCst);
-            let frame = map & 0xff;
+            let (frame, walk) = (map % FOR_ALL, walk(since, map));
             let version = self.guest.bytes[frame as usize].load(Ordering::SeqCst);
             let key = Key {
                 frame,
@@ -220,12 +231,12 @@ impl Vcpu<'_> {
                 ctx: Ctx(0),
                 space,
             };
-            if let Some(found) = self.cache.find(&key, word, since) {
+            if let Some(found) = self.cache.find(&key, word, walk) {
                 return found;
             }
             self.cache
                 .compare(key.frame, since, &[version; WORDS as usize]);
-            if let Some(found) = self.cache.find(&key, word, since) {
+            if let Some(found) = self.cache.find(&key, word, walk) {
                 self.kept += 1;
                 return found;
             }
@@ -242,14 +253,10 @@ impl Vcpu<'_> {
             };
             let from = (owner as u64) << 8 | frame;
             let unit = translate(word, target, from, version);
-            match self.cache.place(
-                key,
-                since,
-                &[version; WORDS as usize],
-                None,
-                &unit,
-                &self.at,
-            ) {
+            match self
+                .cache
+                .place(key, walk, &[version; WORDS as usize], None, &unit, &self.at)
+            {
                 Ok(_) | Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) => {
                     self.cache.make_room(Ctx(0));
@@ -435,15 +442,16 @@ impl Vcpu<'_> {
                     let page = pc & !(PAGE - 1);
                     let (owner, space) = self.space.of(self.flag(pc).is_set());
                     let map = &self.guest.maps[owner][page_of(pc) as usize];
-                    let frame = map.load(Ordering::SeqCst) & 0xff;
+                    let map = map.load(Ordering::SeqCst);
                     let key = Key {
-                        frame,
+                        frame: map % FOR_ALL,
                         va_page: page,
                         ctx: Ctx(0),
                         space,
                     };
                     // Making it might be quiet, after which the exit has no meaning.
-                    match self.cache.find(&key, (pc % PAGE / 4) as u32, since) {
+                    let walk = walk(since, map);
+                    match self.cache.find(&key, (pc % PAGE / 4) as u32, walk) {
                         Some(to) => {
                             self.linked += u64::from(self.cache.link(exit, to));
                             host = to.host;
@@ -520,16 +528,27 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
             let is_shared = page >= SHARED && random.below(2) == 0;
             let (owner, code) = space.of(is_shared);
             let map = &guest.maps[owner][page as usize];
-            let generation = (map.load(Ordering::SeqCst) >> 8) + 1;
+            let before = map.load(Ordering::SeqCst);
+            let generation = (before >> 8) + 1;
             let frame = random.below(FRAMES);
             let frames = &guest.frames[owner][page as usize];
             frames.lock().unwrap().push(frame);
-            map.store(mapping(generation, frame), Ordering::SeqCst);
+            let for_all = if !is_shared && random.below(4) == 0 {
+                FOR_ALL
+            } else {
+                0
+            };
+            map.store(mapping(generation, frame | for_all), Ordering::SeqCst);
             let at = va(page)..=va(page) + 3;
             let asid = SpaceId::all_of(space.asid());
             finish(match random.below(8) {
                 // What is a region's goes by its name alone.
                 _ if is_shared => cache.drop_mapping(Some(code..=code), at),
+                // For what is for all any ASID will do, one that no program has too.
+                4..8 if before & FOR_ALL != 0 => {
+                    let other = random.below((SPACES / 2 + 1).into()) as u16;
+                    cache.drop_mapping(Some(SpaceId::all_of(other)), at)
+                }
                 1 => cache.drop_mapping(None, at),
                 // Page by page, with the vCPUs going on between two of them.
                 2 => cache.drop_mapping(None, 0..=u64::MAX),

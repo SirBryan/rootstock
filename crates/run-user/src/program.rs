@@ -227,6 +227,7 @@ impl<O: Os> Host for Running<'_, O> {
             words: PAGE_WORDS,
             frame: page,
             space: SPACE,
+            for_all: false,
         })
     }
 

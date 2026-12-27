@@ -512,7 +512,7 @@ fn a_look_leaves_the_pages_that_are_still_there_as_they_are() {
     let mut seen = Vec::new();
     b.cache.look_over(&only(5), |key| {
         seen.push((key.va_page, key.frame));
-        key.frame != 3
+        (key.frame != 3).then_some(false)
     });
     assert_eq!(
         seen,
@@ -529,8 +529,52 @@ fn a_look_leaves_the_pages_that_are_still_there_as_they_are() {
     }
     let again = b.find(&key(3, B + PAGE, 5), 5).unwrap();
     assert_eq!(again.host, moved.host, "it only sleeps");
-    b.cache.look_over(&only(5), |_| true);
+    b.cache.look_over(&only(5), |_| Some(false));
     assert!(!b.cache.enter(table, moved) && b.cache.enter(table, stays));
+}
+
+/// A `TLBI` for an address and one ASID is for a global mapping there too, whatever the ASID.
+#[test]
+fn a_drop_for_another_program_is_for_what_a_walk_found_mapped_for_all() {
+    let b = bench();
+    let (all, of_5) = (key(1, A, 5), key(2, B, 5));
+    let walk = |since, for_all| Walk { since, for_all };
+    let are_awake = || [all, of_5].map(|key| !b.cache.inner.lock().pages[&key].asleep);
+    let drop_for = |asid| b.cache.drop_mapping(Some(only(asid)), A..=B);
+
+    b.cache.quiet(0);
+    b.place(of_5, &piece(0, 0)).unwrap();
+    let (unit, now) = (piece(0, 0), b.cache.now());
+    let placed = b
+        .cache
+        .place(all, walk(now, true), &WORDS, None, &unit, &b.at);
+    placed.unwrap();
+    let moment = drop_for(6);
+    assert_eq!(are_awake(), [false, true]);
+    assert_eq!(b.cache.find(&all, 0, walk(now, true)), None);
+    assert!(!b.cache.passed(moment), "a vCPU may be in it");
+    assert_eq!(drop_for(7), moment);
+    b.cache.quiet(0);
+
+    // Found by a mapping of its own space, then by one for all: that walk may have been before the drop, which passed the
+    // page by.
+    let before = b.cache.now();
+    assert!(b.cache.find(&all, 0, before).is_some());
+    drop_for(6);
+    assert_eq!(are_awake(), [true; 2]);
+    assert_eq!(b.cache.find(&all, 0, walk(before, true)), None);
+    let now = b.cache.now();
+    assert!(b.cache.find(&all, 0, walk(now, true)).is_some());
+    assert!(b.cache.find(&all, 0, now).is_some(), "it stays noted");
+    drop_for(6);
+    assert_eq!(are_awake(), [false, true]);
+
+    // A vCPU that looks where its tables lead now walks as well.
+    assert!(b.find(&all, 0).is_some());
+    b.cache
+        .look_over(&only(5), |key| Some(key.va_page == all.va_page));
+    drop_for(6);
+    assert_eq!(are_awake(), [false, true]);
 }
 
 #[test]

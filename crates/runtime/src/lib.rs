@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::{Kept, PageDigest};
-use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
+use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table, Walk};
 use state::{Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
 
@@ -376,7 +376,11 @@ impl<'a> Runtime<'a> {
                 ctx: ctx(vcpu),
                 space,
             };
-            if let Some(found) = self.cache.find(&key, word, since) {
+            let walk = Walk {
+                since,
+                for_all: page.for_all,
+            };
+            if let Some(found) = self.cache.find(&key, word, walk) {
                 return Ok(Ok((found, space)));
             }
             // A change after the walk is one after `since` as well, so `place` refuses what is made of
@@ -386,7 +390,7 @@ impl<'a> Runtime<'a> {
             }
             let words = &self.words[..page.words];
             if self.cache.compare(frame, since, words)
-                && let Some(found) = self.cache.find(&key, word, since)
+                && let Some(found) = self.cache.find(&key, word, walk)
             {
                 return Ok(Ok((found, space)));
             }
@@ -406,7 +410,7 @@ impl<'a> Runtime<'a> {
             let place = |unit: &Unit| {
                 let (cache, addresses) = (self.cache, self.addresses);
                 let digest = kept.map(|(_, digest)| digest);
-                let (id, start) = cache.place(key, since, words, digest, unit, addresses)?;
+                let (id, start) = cache.place(key, walk, words, digest, unit, addresses)?;
                 let entry = unit.entries.iter().find(|entry| entry.word == word);
                 Ok(entry.map(|entry| Found {
                     unit: id,

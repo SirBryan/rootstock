@@ -168,6 +168,8 @@ pub struct CodePage {
     /// [`SpaceId::GLOBAL`] if the mapping is. If it is of the vCPU's own space, that is the one that its
     /// registers name now.
     pub space: SpaceId,
+    /// The mapping is for every ASID, though the page is in a program's own space.
+    pub for_all: bool,
 }
 
 /// The most words a page has.
