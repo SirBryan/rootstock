@@ -8,6 +8,11 @@
 //! kernel has its own vCPU forget them all by one `TLBI` for a range each time, and several hundred pieces of code are
 //! run again behind it, unchanged.
 //!
+//! What the CPU meets there is as in a desktop's menus, by its counters on a Zen 4, for 1,000 of x86's instructions. In programs 67 lines of
+//! code aren't in L1 (the desktop has 71), 26 aren't in L2 (22), and 6 guesses are wrong (5); in 42 to 54 % of the cycles the oldest
+//! instruction waits for a load (52), and 53 to 63 % of the places for new ones are empty (58). In the kernel and the monitor it is 60 lines
+//! (54 to 65), 11 to 22 (12 to 21), and 44 to 64 % (54). The numbers below that say how much code and data there is were chosen by that.
+//!
 //! Each case times all of that, and then with one thing left out at a time. So the difference between two monitors has its
 //! cause where it goes away.
 use core::arch::asm;
@@ -231,6 +236,8 @@ const PART: u64 = 1 << 25;
 /// Each program's own code, data, and what all have of the list of calls.
 const OWN: u64 = 0x1_0000_0000;
 const HEAP: u64 = OWN + 8 * PART;
+/// The rings of the vCPUs, all in the first table of the data.
+const RINGS: u64 = HEAP + 64 * PAGE;
 const LIST: u64 = OWN + 16 * PART;
 /// The libraries: so many tables, each with so many groups of two pages, one with code that calls and one that is called.
 /// The pages of a group came at the same time, and those of two groups did not.
@@ -250,11 +257,14 @@ const CALLS: u64 = 4;
 const NEW: u64 = 2;
 
 /// The kernel's functions, the bytes from one to the next, and how many a step calls.
-const FUNCTIONS: u64 = 8192;
+const FUNCTIONS: u64 = 1280;
 const APART: u64 = 256;
 const KERNEL_CALLS: u64 = 200;
-/// The memory that it reads, a word for each call: more than any CPU has caches for.
+/// The memory that it reads, a word for each call: more than any CPU has caches for. Most words are of its first part, and one of
+/// so many calls is anywhere.
 const DATA: u64 = 64 << 20;
+const NEAR: u64 = 256 << 10;
+const FAR_CALLS: u64 = 64;
 
 /// `add x1, x1, x2`; `eor x2, x2, x1, lsl #3`; `ldr x3, [x21, #...]`; `str x3, [x21, #...]`.
 const WORK: [u32; 4] = [0x8b02_0021, 0xca01_0c42, 0xf940_02a3, 0xf900_02a3];
@@ -272,9 +282,15 @@ const DRIVER: [u32; 5] = [
     0xf940_02c9,
 ];
 const SVC_0: u32 = 0xd400_0001;
-/// The instructions of a function's loop, and its rounds.
+/// The instructions of a function, which one in so many goes through so often: the CPU can't know which.
 const BODY: usize = 28;
-const TURNS: u32 = 2;
+const LOOPS: u64 = 4;
+const TURNS: u32 = 10;
+/// `ldr x24, [x24]`: from one line to the next of a long ring that has no order to see. Each function has so many of them.
+const FOLLOW: u32 = 0xf940_0318;
+const FOLLOWS: usize = 1;
+/// The lines of each vCPU's ring.
+const RING: u64 = 1 << 10;
 /// So many functions are on a page that calls, each with the calls of so many others; and on one that is called.
 const CALLERS: u64 = 14;
 const INNER: u64 = 24;
@@ -342,6 +358,14 @@ fn world() -> &'static World {
     unsafe { &*WORLD.0.get() }
 }
 
+/// Puts everything else out of the CPU's caches.
+fn empty_caches() {
+    for at in (0..DATA).step_by(64) {
+        // SAFETY: memory of ours.
+        black_box(unsafe { ((world().data + at) as *const u64).read_volatile() });
+    }
+}
+
 fn write(at: u64, value: u64) {
     // SAFETY: memory of ours by its address in the high half.
     unsafe { (at as *mut u64).write_volatile(value) };
@@ -358,15 +382,26 @@ fn branch_and_link(from: u64, to: u64) -> u32 {
     0x9400_0000 | (to.wrapping_sub(from) / 4) as u32 & 0x3ff_ffff
 }
 
-/// The loop that each function of a library is.
-fn body(seed: u64) -> impl Iterator<Item = u32> {
+/// What each function of a library does, by its number.
+fn body(seed: u64, number: u64) -> impl Iterator<Item = u32> {
     let work = (0..BODY as u32).map(move |n| {
         let kind = WORK[n as usize % 4];
         let slot = (n * 13 + seed as u32 * 7) % 512;
-        if n % 4 < 2 { kind } else { kind | slot << 10 }
+        if n % 4 == 2 && n as usize / 4 < FOLLOWS {
+            FOLLOW
+        } else if n % 4 < 2 {
+            kind
+        } else {
+            kind | slot << 10
+        }
     });
     let back = 0x5400_0001 | ((-(BODY as i32 + 1)) as u32 & 0x7_ffff) << 5;
-    [0x5280_000a | TURNS << 5]
+    let turns = if number.is_multiple_of(LOOPS) {
+        TURNS
+    } else {
+        1
+    };
+    [0x5280_000a | turns << 5]
         .into_iter()
         .chain(work)
         .chain([COUNT, back])
@@ -429,14 +464,14 @@ fn libraries(count: u64) -> Tables {
                 let to = pages(to)[1] + inside(to, LONG[1], (function * INNER + n) % CALLED);
                 branch_and_link(calls + 4 * n, to)
             });
-            let words = [X23_IS_X30].into_iter().chain(body(at));
+            let words = [X23_IS_X30].into_iter().chain(body(at, group + function));
             put(frame + at, words.chain(inner).chain([RET_X23]));
         }
         tables.map(caller, 3, frame, LIBRARY);
         let frame = fresh(1);
         for function in 0..CALLED {
             let at = inside(group, LONG[1], function);
-            put(frame + at, body(at).chain([RET]));
+            put(frame + at, body(at, group * 5 + function).chain([RET]));
         }
         tables.map(called, 3, frame, LIBRARY);
     }
@@ -462,7 +497,20 @@ fn come_apart(libraries: &Tables, own: &mut Vcpu) {
     }
 }
 
-fn program(number: usize, libraries: &Tables, list: u64) -> Program {
+/// Each line of a ring has the address of the next one.
+fn rings() -> u64 {
+    let frames = fresh(CPUS as u64 * RING * 64 / PAGE);
+    for n in 0..CPUS as u64 * RING {
+        let (cpu, line) = (n / RING, n % RING);
+        // Through all of them, as RING is a power of two.
+        let next = (line * 1_664_525 + 1_013_904_223) % RING;
+        let to = RINGS + (cpu * RING + next) * 64;
+        write(reach::<u64>(frames + n * 64) as u64, to);
+    }
+    frames
+}
+
+fn program(number: usize, libraries: &Tables, [list, rings]: [u64; 2]) -> Program {
     let tables = Tables::new(Granule::K16);
     let own = MEMORY | USER | NOT_GLOBAL;
     let driver = fresh(1);
@@ -494,6 +542,9 @@ fn program(number: usize, libraries: &Tables, list: u64) -> Program {
         tables.map(stays, 3, fresh(1), own);
     }
     if running {
+        for at in (0..CPUS as u64 * RING * 64).step_by(PAGE as usize) {
+            tables.map(RINGS + at, 3, rings + at, own | READ_ONLY);
+        }
         for n in 0..(LISTED * 8).div_ceil(PAGE) {
             let at = PAGE * n;
             tables.map(LIST + at, 3, list + at, MEMORY | USER | READ_ONLY);
@@ -534,8 +585,10 @@ fn time(ways: Range<usize>) {
     let world = unsafe { &mut *WORLD.0.get() };
     world.empty = fresh(1);
     world.functions = reach::<u8>(functions) as u64;
+    let shared = [list, rings()];
     for (number, its) in world.programs.iter_mut().enumerate() {
-        *its = program(number, if number == OTHER { &other } else { &most }, list);
+        let libraries = if number == OTHER { &other } else { &most };
+        *its = program(number, libraries, shared);
     }
     world.data = reach::<u8>(fresh(DATA / PAGE)) as u64;
     maintain!("ic ialluis");
@@ -556,6 +609,10 @@ fn time(ways: Range<usize>) {
             Samples::beside(others),
         ];
         for _ in 0..ROUNDS {
+            if named(way).1.cold {
+                empty_caches();
+                samples[0].leave_out();
+            }
             let took = own.round(way);
             for (samples, took) in samples.iter_mut().zip(took) {
                 samples.add(took, 1);
@@ -582,6 +639,8 @@ struct Vcpu {
     program: usize,
     /// Its place in the list of calls.
     call: u64,
+    /// And in its ring.
+    line: u64,
     random: u64,
     /// Steps since it went to the program with other libraries.
     there: u64,
@@ -603,6 +662,7 @@ impl Vcpu {
             steps: 0,
             program: 0,
             call: number as u64 * ALL * CALLERS / CPUS as u64,
+            line: RINGS + number as u64 * RING * 64,
             random: 0x9e37_79b9_7f4a_7c15 + number as u64,
             there: 0,
             gone: 0,
@@ -667,18 +727,14 @@ impl Vcpu {
         frame.x[20] = count;
         frame.x[21] = HEAP + PAGE * (8 + cpu);
         frame.x[22] = HEAP + PAGE * cpu;
+        frame.x[24] = self.line;
         self.program(&mut frame, self.number);
+        self.line = frame.x[24];
     }
 
     /// Goes all steps of the chain in one way. How long that took, how much of it the vCPU ran, and how much the others did.
     fn round(&mut self, way: usize) -> [u64; 3] {
         WAY.store(way, SeqCst);
-        if named(way).1.cold {
-            for at in (0..DATA).step_by(64) {
-                // SAFETY: memory of ours.
-                black_box(unsafe { ((world().data + at) as *const u64).read_volatile() });
-            }
-        }
         let since = now();
         let before: [u64; CPUS] = from_fn(|cpu| slept(cpu, since));
         for _ in 0..STEPS {
@@ -760,12 +816,13 @@ impl Vcpu {
     /// The kernel's own part of a step: calls through a register, in an order without a pattern.
     fn kernel(&mut self) {
         let mut random = self.random;
-        for _ in 0..KERNEL_CALLS {
+        for n in 0..KERNEL_CALLS {
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
             let to = world().functions + function(random % FUNCTIONS);
-            let word = world().data + (random >> 20) % (DATA / 64) * 64;
+            let from = if n % FAR_CALLS == 0 { DATA } else { NEAR };
+            let word = world().data + (random >> 20) % (from / 64) * 64;
             // SAFETY: the function changes these registers and nothing else.
             unsafe {
                 asm!("ldr {word}, [{word}]", "blr {to}", to = in(reg) to, word = inout(reg) word => _, inout("x1") random => _, inout("x2") to => _,

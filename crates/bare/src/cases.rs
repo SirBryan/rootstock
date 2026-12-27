@@ -3,7 +3,8 @@
 //!
 //! A case has parts, each with a name. It writes `begin NAME` where a part begins that is measured, and `NAME: MIDDLE ns, LEAST to
 //! MOST, of COUNT` behind it, both by [`Samples`]. Between them stands `turn TIMES` now and then and `end TIMES` in the end: how
-//! often it was done since the line before, for what the CPU has counted from the one to the other. All parts together take a few seconds. What a case does for the first time is
+//! often it was done since the line before, for what the CPU has counted from the one to the other; `skip 0` leaves that out, as something was
+//! only got ready. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod all;
 mod begin;
@@ -128,6 +129,13 @@ impl Samples {
             all: [0; MOST],
             count: 0,
             since: None,
+        }
+    }
+
+    /// What the CPU has counted since the last line isn't the part's: something was got ready. Nothing if some of the part is in it.
+    pub(crate) fn leave_out(&self) {
+        if self.since == Some((0, 0)) {
+            say!("skip 0");
         }
     }
 

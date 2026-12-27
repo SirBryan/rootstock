@@ -23,7 +23,7 @@ mod on_kvm {
     /// The entry that makes a monitor with self-tests run one, by the number in `arm_x0`.
     const SELFTEST: u64 = u64::MAX;
     /// What a case writes for this program alone.
-    const MARKS: [&str; 3] = ["begin ", "turn ", "end "];
+    const MARKS: [&str; 4] = ["begin ", "skip ", "turn ", "end "];
 
     /// For an event that is to count in ARM's code alone.
     const RING_3: u64 = 1 << 16;
@@ -303,6 +303,12 @@ mod on_kvm {
                 part = control
                     .count(&numbers(turn, rings))
                     .then(|| name.to_owned());
+            } else if line.starts_with("skip ") && part.is_some() {
+                // The same events from nothing.
+                begun = others(control, turn).is_some();
+                if !control.count(&numbers(turn, rings)) {
+                    part = None;
+                }
             } else if let Some((mark @ ("turn" | "end"), times)) = line.split_once(' ') {
                 let Some(name) = part.take() else { return };
                 let of = control.counts();
