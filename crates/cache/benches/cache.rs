@@ -1,5 +1,5 @@
-//! What the cache costs with as much code in it as a start of macOS translates: `cargo bench -p cache
-//! --profile dist`, some ten seconds. `-- full`: only with a store that stays full, `-- kept`: only the units on
+//! What the cache costs with as much code in it as a start of macOS translates: `cargo timed -p cache
+//! --bench cache`, some ten seconds. `-- full`: only with a store that stays full, `-- kept`: only the units on
 //! their way to the file, `-- ranges`: only a program's end,
 //! `-- libraries`: only a program's start beside others.
 //!
@@ -432,6 +432,10 @@ fn print_times(times: &mut [f64]) {
 }
 
 fn main() {
+    assert!(
+        !cache::is_for_tests(),
+        "this times the tests' own work: `cargo timed` in place of `cargo bench --profile dist`"
+    );
     if std::env::args().any(|arg| arg == "full") {
         return full_store();
     }

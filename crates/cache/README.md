@@ -45,8 +45,11 @@ thread's instructions, so it needs Linux and a machine that lets it count. Whate
 macOS start has:
 
 ```sh
-cargo bench -p cache --profile dist --bench cache
+cargo timed -p cache --bench cache
 ```
+
+`cargo timed` is `cargo bench` with the profile that users get, and without the cache's comparisons that its and the monitor's tests ask for:
+with them a new unit costs six times as much to pack. A benchmark that was built with them says so and stops.
 
 With `-- full` it only times a store that stays full while four threads run, link and place more code than it holds.
 With `-- kept` it only times what each new unit costs on its way to the translation file.

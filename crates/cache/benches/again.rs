@@ -1,5 +1,5 @@
-//! What a start finds in the translation file that another one left which was ended without a word: `cargo bench -p cache
-//! --bench again --profile dist`, some ten seconds.
+//! What a start finds in the translation file that another one left which was ended without a word: `cargo timed -p cache
+//! --bench again`, some ten seconds.
 //!
 //! The units come as in a start of macOS to its desktop: 280,000 in three minutes, for 1,300 pages of the kernel, which get some
 //! all the time, and for 13,200 of programs, which get most of theirs at once. A vCPU has nothing to do every
@@ -142,6 +142,10 @@ fn run(disk: &InMemory, all: &[Comes], span: Range<u64>) -> [usize; 2] {
 }
 
 fn main() {
+    assert!(
+        !cache::is_for_tests(),
+        "this times the tests' own work: `cargo timed` in place of `cargo bench --profile dist`"
+    );
     let all = all();
     for end in [30_000, 90_000, 180_000, 240_000] {
         let disk = InMemory::new(1 << 30);

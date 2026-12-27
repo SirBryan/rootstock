@@ -97,6 +97,17 @@ use x86::{
     SHUT_LEN, SHUT_OPCODE, behind_gate, displacement, front_gate, gate_to, relocate, write_exit,
 };
 
+/// Whether this build does more than what users get: it compares each unit that it makes with what it was made of, and asks at each
+/// step who takes the next one. Cargo builds a benchmark with all that any test of the workspace asks for, so each asks this first.
+#[must_use]
+pub fn is_for_tests() -> bool {
+    cfg!(any(
+        debug_assertions,
+        feature = "checks",
+        feature = "orders"
+    ))
+}
+
 /// The largest ARM page.
 pub const PAGE: u64 = 16384;
 

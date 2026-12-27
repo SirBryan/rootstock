@@ -1,5 +1,5 @@
 //! What a unit costs when it is translated, and when it comes from the translation file:
-//! `cargo bench -p run-user --profile dist --bench store`, on one thread.
+//! `cargo timed -p run-user --bench store`, on one thread.
 //!
 //! 200 pages of 16 KiB with 50 functions of 40 instructions each: arithmetic, loads and stores,
 //! comparisons with branches, calls. Each step is timed for a page at a time. Printed is the time for
@@ -7,6 +7,10 @@
 
 #[cfg(target_arch = "x86_64")]
 fn main() {
+    assert!(
+        !cache::is_for_tests(),
+        "this times the tests' own work: `cargo timed` in place of `cargo bench --profile dist`"
+    );
     if let Err(error) = bench::run() {
         eprintln!("store bench: {error}");
         std::process::exit(1);

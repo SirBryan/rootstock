@@ -1,4 +1,4 @@
-//! What a page of code costs that a start finds in the translation file: `cargo bench -p cache --bench pages --profile dist`, some
+//! What a page of code costs that a start finds in the translation file: `cargo timed -p cache --bench pages`, some
 //! seconds. By one vCPU alone, by four at once, which wait for each other where the cache or the units at hand have one lock, and by
 //! four that have nothing in common, to see how much of the difference is the CPU's.
 //!
@@ -406,6 +406,10 @@ impl Bench<'_> {
 }
 
 fn main() {
+    assert!(
+        !cache::is_for_tests(),
+        "this times the tests' own work: `cargo timed` in place of `cargo bench --profile dist`"
+    );
     fill_pool();
     let disk = file();
     println!(

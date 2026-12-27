@@ -42,7 +42,7 @@ branches inside of a unit. That needs a large core of an Intel CPU of the 12th t
 What a unit costs from the file, and what to translate it:
 
 ```sh
-cargo bench -p run-user --profile dist --bench store
+cargo timed -p run-user --bench store
 ```
 
 ## Where things are

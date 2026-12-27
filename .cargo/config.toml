@@ -1,5 +1,8 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+# `cargo bench` gives a crate what the tests of any other ask of it: the cache would compare each unit that it makes. So:
+# `cargo timed -p cache --bench pages`.
+timed = ["--config", "resolver.feature-unification='selected'", "bench", "--profile", "dist"]
 
 [build]
 # kache, a local compiler cache, where it is installed; plain rustc elsewhere and on CI.
