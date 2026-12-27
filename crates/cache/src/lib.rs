@@ -131,7 +131,7 @@ impl Key {
 }
 
 /// A placed unit. It never names another one, even after its own is gone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnitId {
     slot: u32,
     generation: u32,

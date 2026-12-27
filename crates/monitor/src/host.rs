@@ -147,7 +147,7 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     #[cfg(feature = "counts")]
     let translator = &mut counts::Timed(translator);
     #[cfg(feature = "checks")]
-    let translator = &mut crate::checks::Twice(translator);
+    let translator = &mut crate::checks::again::Twice(translator);
     runtime.run(vcpu, host, translator)
 }
 
@@ -585,6 +585,54 @@ impl Monitor {
         let rsp = frame.gpr[usize::from(state::host::RETURNS)];
         let at = (vcpu.private.ctx.with(vcpu.cpu.float_ctx()), frame.rip, rsp);
         self.checks.look(who, &self.regime, &mut around, at);
+        self.make_again(vcpu, frame.rip);
+    }
+
+    /// Makes a unit again that is there, and compares.
+    #[cfg(feature = "checks")]
+    fn make_again(&mut self, vcpu: &Vcpu, rip: u64) {
+        /// Reads by the tables of now.
+        struct Reads<'a> {
+            host: &'a mut Monitor,
+            vcpu: &'a Vcpu,
+            va_page: u64,
+        }
+
+        impl runtime::Peek for Reads<'_> {
+            fn read(&mut self, at: i64, to: &mut [u8]) -> bool {
+                let va = self.va_page.wrapping_add_signed(at);
+                self.host.peek(self.vcpu, va, to)
+            }
+
+            fn pointer(&mut self, at: i64) -> Option<i64> {
+                let mut pointer = [0; 8];
+                let read = self.read(at, &mut pointer);
+                read.then(|| (u64::from_le_bytes(pointer).wrapping_sub(self.va_page)).cast_signed())
+            }
+        }
+
+        let Some((key, image)) = self.checks.next(shared(), rip) else {
+            return;
+        };
+        let mut words = vec::Vec::new();
+        let words = crate::checks::read(&key, &mut words);
+        if !image.is_of(words) {
+            return;
+        }
+        let (mut known, mut tagged) = (unit::Words::NONE, vec::Vec::new());
+        let digest = cache::store::PageDigest::of(words);
+        MACHINE.get().kept.known(digest, key.ctx, &mut known);
+        cache().known(&key, &mut known);
+        cache().tagged(key.frame, &mut tagged);
+        let number = self.here.number;
+        let mut reads = Reads {
+            host: self,
+            vcpu,
+            va_page: key.va_page,
+        };
+        let hints = (&known, &tagged[..]);
+        let came = crate::checks::again::make(&image.unit(), (words, key.ctx), hints, &mut reads);
+        self.checks.came(number, &key, &came);
     }
 
     /// Stops for the VMM, if it asks for that.

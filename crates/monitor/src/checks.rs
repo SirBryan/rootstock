@@ -18,24 +18,26 @@
 //!   come, so that is looked at again after some time.
 //! - **The lookup table** of the context, some entries at each look.
 //! - **Each translation**, which is made a second time by a translator that has made nothing before, from the same words and
-//!   with the same answers from memory.
+//!   with the same answers from memory. And units that are there, of the file of an earlier start too: see [`again`].
 //!
-//! What it does not see: registers and flags on the way in, a translation that is wrong each time, and what an earlier start has
-//! left in the file, but for the words that it is of. The tests of `xlate` and the program `endings` of `bare` are for those.
+//! What it does not see: registers and flags on the way in, and a translation that is wrong each time. The tests of `xlate` and
+//! the program `endings` of `bare` are for those.
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use cache::{Flaw, Key, Place, UnitId};
 use mmu::{Access, Regime, Tables, Walker};
-use runtime::{Hints, Host, PAGE_WORDS, Peek, Reach, Translate, Undone};
-use state::{Cpu, Vcpu};
-use unit::{Ctx, Unit};
+use runtime::PAGE_WORDS;
+use unit::Ctx;
 
 use crate::codes::{Around, Codes, Shared, words};
 use crate::log::log;
 use crate::vcpus::{self, El};
 use crate::x86;
-use crate::{code, guest, host};
+use crate::{code, guest};
+use again::Came;
+
+pub(crate) mod again;
 
 /// Every so many entries to EL0, and to EL1.
 const EVERY: [u64; 2] = [4, 16];
@@ -46,6 +48,8 @@ const PAIRS: u64 = 6;
 const DOUBTS: usize = 64;
 /// Units of the pages with marks at each look.
 const UNITS: usize = 4;
+/// So many units aren't made again soon.
+const LAST: usize = 1 << 14;
 /// Lines about what is wrong, of each vCPU.
 const LINES: u64 = 24;
 
@@ -97,6 +101,11 @@ pub(crate) struct Checks {
     /// A page's words.
     words: Vec<u32>,
     turn: usize,
+    /// The page that a unit is made again of next, and the last ones that were.
+    next: Option<Key>,
+    done: BTreeSet<UnitId>,
+    /// Parts of units that were made again, and those of them whose instructions came elsewhere.
+    again: [u64; 2],
     /// Pages, pairs, spaces and units that were compared.
     compared: [u64; 4],
     /// Pages that EL0 may enter by another program's global mapping, while its own tables don't lead there.
@@ -115,6 +124,9 @@ impl Checks {
             old: Vec::new(),
             words: Vec::new(),
             turn: 0,
+            next: None,
+            done: BTreeSet::new(),
+            again: [0; 2],
             compared: [0; 4],
             borrowed: 0,
             wrong: 0,
@@ -166,8 +178,9 @@ impl Checks {
             self.told = all;
             let [pages, pairs, spaces, units] = self.compared;
             let (borrowed, wrong) = (self.borrowed, self.wrong);
+            let [again, elsewhere] = self.again;
             log!(
-                "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units: {wrong} wrong"
+                "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units, and made {again} parts of units again, {elsewhere} of them with others beside: {wrong} wrong"
             );
         }
     }
@@ -185,6 +198,7 @@ impl Checks {
         let marked = cache.marked(cpu, !el0, place);
         let pages = marked.iter().flat_map(|its| &its.pages);
         let from = self.turn % 32 / UNITS * UNITS;
+        self.next = pages.clone().nth(from).copied();
         for key in pages.skip(from).take(UNITS) {
             self.compared[3] += 1;
             let words = &mut self.words;
@@ -286,6 +300,38 @@ impl Checks {
         }
     }
 
+    /// A unit that is to be made again, and its page: the one to be entered, or another one of now and then. Each of them once.
+    pub(crate) fn next(&mut self, shared: &Shared, rip: u64) -> Option<(Key, cache::Image)> {
+        let cache = &shared.cache;
+        let is_new = |unit: &UnitId| !self.done.contains(unit);
+        let here = cache.unit_at(rip).filter(is_new);
+        let other = || cache.unit_of(&self.next?, self.turn).filter(is_new);
+        let unit = here.or_else(other)?;
+        self.next = None;
+        if self.done.len() == LAST {
+            self.done.clear();
+        }
+        self.done.insert(unit);
+        cache.image(unit)
+    }
+
+    /// What has come of its parts.
+    pub(crate) fn came(&mut self, cpu: usize, key: &Key, parts: &[Came]) {
+        for part in parts {
+            self.again[0] += 1;
+            match *part {
+                Came::Same => {}
+                Came::Elsewhere => self.again[1] += 1,
+                Came::Other(at) => self.say(
+                    cpu,
+                    format_args!(
+                        "a unit of {key:x?} is another when it is made again, from byte {at:#x} on"
+                    ),
+                ),
+            }
+        }
+    }
+
     /// The unit that has a host address, where the vCPU is about to be.
     fn look_at_unit(&mut self, (cpu, shared): (usize, &Shared), at: u64) {
         let words = &mut self.words;
@@ -322,7 +368,7 @@ impl Checks {
 }
 
 /// The words that a page has now. None, if it is not in the RAM.
-fn read<'a>(key: &Key, to: &'a mut Vec<u32>) -> &'a [u32] {
+pub(crate) fn read<'a>(key: &Key, to: &'a mut Vec<u32>) -> &'a [u32] {
     let words = if key.frame & 1 == 0 {
         PAGE_WORDS
     } else {
@@ -336,110 +382,4 @@ fn read<'a>(key: &Key, to: &'a mut Vec<u32>) -> &'a [u32] {
     // SAFETY: the RAM is mapped for good, `to` is as long, and a page and words are aligned.
     unsafe { x86::copy_words(from.cast(), to.as_mut_ptr(), words) };
     to
-}
-
-/// A translator whose units are made twice, and compared.
-pub(crate) struct Twice<'a, T>(pub(crate) &'a mut T);
-
-/// What a translator has read of memory.
-enum Peeked {
-    Bytes(i64, bool, Vec<u8>),
-    Pointer(i64, Option<i64>),
-}
-
-/// Writes down what memory answers.
-struct Notes<'a> {
-    peek: &'a mut dyn Peek,
-    all: Vec<Peeked>,
-}
-
-impl Peek for Notes<'_> {
-    fn read(&mut self, at: i64, to: &mut [u8]) -> bool {
-        let read = self.peek.read(at, to);
-        self.all.push(Peeked::Bytes(at, read, to.to_vec()));
-        read
-    }
-
-    fn pointer(&mut self, at: i64) -> Option<i64> {
-        let pointer = self.peek.pointer(at);
-        self.all.push(Peeked::Pointer(at, pointer));
-        pointer
-    }
-}
-
-/// Answers the same again.
-struct Again(alloc::vec::IntoIter<Peeked>);
-
-impl Peek for Again {
-    fn read(&mut self, at: i64, to: &mut [u8]) -> bool {
-        match self.0.next() {
-            Some(Peeked::Bytes(its, read, bytes)) if its == at && bytes.len() == to.len() => {
-                to.copy_from_slice(&bytes);
-                read
-            }
-            _ => false,
-        }
-    }
-
-    fn pointer(&mut self, at: i64) -> Option<i64> {
-        match self.0.next() {
-            Some(Peeked::Pointer(its, pointer)) if its == at => pointer,
-            _ => None,
-        }
-    }
-}
-
-/// Units that came out otherwise the second time.
-static OTHERWISE: AtomicU64 = AtomicU64::new(0);
-
-impl<T: Translate> Translate for Twice<'_, T> {
-    fn translate(
-        &mut self,
-        words: &[u32],
-        entry: u32,
-        ctx: Ctx,
-        hints: &Hints<'_>,
-        peek: &mut dyn Peek,
-        out: &mut Unit,
-    ) -> bool {
-        let mut notes = Notes {
-            peek,
-            all: Vec::new(),
-        };
-        if !self.0.translate(words, entry, ctx, hints, &mut notes, out) {
-            return false;
-        }
-        let mut again = Again(notes.all.into_iter());
-        let mut unit = Unit::default();
-        host::translator().translate(words, entry, ctx, hints, &mut again, &mut unit);
-        if unit != *out && OTHERWISE.fetch_add(1, Ordering::Relaxed) < LINES {
-            let at = out.code.iter().zip(&unit.code).position(|(a, b)| a != b);
-            log!(
-                "checks: WRONG: the unit of word {entry} for {ctx:x?} is another the second time, from byte {at:?} on"
-            );
-        }
-        true
-    }
-
-    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
-        self.0.goes_on(word, ctx)
-    }
-
-    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
-        self.0.operate(number, cpu, word);
-    }
-
-    fn access(
-        &mut self,
-        number: u16,
-        vcpu: &mut Vcpu,
-        word: u32,
-        host: &mut dyn Host,
-    ) -> Result<(), Undone> {
-        self.0.access(number, vcpu, word, host)
-    }
-
-    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
-        self.0.reach(vcpu, word)
-    }
 }

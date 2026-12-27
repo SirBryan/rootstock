@@ -28,9 +28,9 @@ it can't show.
 
 `cargo xtask vm --checks bare_programs_see` asks the same of the monitor as it runs: before some of the entries into
 translated code it compares the marks, the space and the return stack with ARM's tables, and units, gates, links and the lookup
-table with what they are to be. The feature `checks` does the same
-with any other guest, and says in lines with `checks:` what is wrong and how much it has compared. What it can't see is said
-in [`checks.rs`](src/checks.rs).
+table with what they are to be. It makes each new unit twice, and units that are there once more, so that what the translation
+file has brought is compared too. The feature `checks` does the same with any other guest, and says in lines with `checks:`
+what is wrong and how much it has compared. What it can't see is said in [`checks.rs`](src/checks.rs).
 
 To see where the time goes, `cargo xtask vm --counts --no-capture linux_runs` starts Linux on a monitor with the
 feature `counts`. It names everything that translated code is left for, how often that was and how long it took. A

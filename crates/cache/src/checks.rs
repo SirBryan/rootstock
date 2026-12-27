@@ -8,7 +8,7 @@ use crate::links::{displacement_of, word_of};
 use crate::pages::Gate;
 use crate::runs::Runs;
 use crate::x86::{EXIT_CALL, FRONT, FRONT_GATE_LEN, SHUT_LEN, displacement, front_gate, gate_to};
-use crate::{Addresses, Cache, Inner, Key, MARKS, UnitId, level};
+use crate::{Addresses, Cache, Image, Inner, Key, MARKS, UnitId, level};
 
 /// Some pages of a run whose mark a vCPU has, as the gates read it.
 #[derive(Debug)]
@@ -125,12 +125,8 @@ impl Cache {
     ) -> Option<(UnitId, Key, Option<Flaw>)> {
         let inner = self.inner.lock();
         let (_, slot) = inner.placed.whose(host)?;
-        let id = UnitId {
-            slot,
-            generation: inner.placed.generation(slot),
-        };
         let key = inner.placed.of(slot).key;
-        Some((id, key, inner.flaw(slot, addresses, words)))
+        Some((inner.id(slot), key, inner.flaw(slot, addresses, words)))
     }
 
     /// The same for one unit of a page, another one with each `turn`.
@@ -142,10 +138,30 @@ impl Cache {
         words: impl FnOnce(&Key) -> &'a [u32],
     ) -> Option<Flaw> {
         let inner = self.inner.lock();
-        let starts = inner.pages.get(key)?.starts.entries();
-        let count = starts.all().count().max(1);
-        let slot = starts.all().nth(turn % count)?.slot;
-        inner.flaw(slot, addresses, words)
+        inner.flaw(inner.one_of(key, turn)?, addresses, words)
+    }
+
+    /// A unit's name, by any host address of its code, its stubs or its gates.
+    #[must_use]
+    pub fn unit_at(&self, host: u64) -> Option<UnitId> {
+        let inner = self.inner.lock();
+        let (_, slot) = inner.placed.whose(host)?;
+        Some(inner.id(slot))
+    }
+
+    /// One unit of a page, another one with each `turn`.
+    #[must_use]
+    pub fn unit_of(&self, key: &Key, turn: usize) -> Option<UnitId> {
+        let inner = self.inner.lock();
+        Some(inner.id(inner.one_of(key, turn)?))
+    }
+
+    /// The page of a unit, and what it was placed from.
+    #[must_use]
+    pub fn image(&self, unit: UnitId) -> Option<(Key, Image)> {
+        let inner = self.inner.lock();
+        let placed = inner.placed(unit)?;
+        Some((placed.key, placed.image.clone()))
     }
 
     /// The same for every unit that there is, but for the words, which nobody gives.
@@ -178,6 +194,17 @@ impl Cache {
 }
 
 impl Inner {
+    fn id(&self, slot: u32) -> UnitId {
+        let generation = self.placed.generation(slot);
+        UnitId { slot, generation }
+    }
+
+    fn one_of(&self, key: &Key, turn: usize) -> Option<u32> {
+        let starts = self.pages.get(key)?.starts.entries();
+        let count = starts.all().count().max(1);
+        Some(starts.all().nth(turn % count)?.slot)
+    }
+
     /// Whether a host address is the way for whoever comes from elsewhere to an ARM address, in a page that is awake.
     fn leads_to(&self, ctx: Ctx, pc: u64, host: u64) -> bool {
         let area = &self.code[level(ctx)].area;
