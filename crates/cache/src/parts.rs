@@ -14,8 +14,8 @@ use alloc::sync::Arc;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 
-use crate::Asked;
 use crate::orders::step;
+use crate::{Asked, Says, Walks};
 
 /// The bits of an address inside of one part.
 pub(crate) const PART: u32 = 25;
@@ -62,16 +62,20 @@ impl Parts {
         assert!(before != 0, "more code went than came");
     }
 
-    /// A vCPU's walk to some pages, by `look`. If it finds the first mapping of more than a part, it is done again.
-    pub(crate) fn walk(&self, pages: &mut [Asked], look: &mut dyn FnMut(&mut [Asked])) {
+    /// A vCPU's walk to some pages. If it finds the first mapping of more than a part, it is done again.
+    pub(crate) fn walk<T>(
+        &self,
+        pages: &mut [Asked],
+        mut look: impl FnMut(&mut [Asked]) -> T,
+    ) -> T {
         loop {
             step();
             // Before the walk: whoever sees it set later than a `TLBI` that saw it unset walks by the new tables.
             let was_known = self.0.has_wider.load(Ordering::SeqCst);
-            look(pages);
+            let said = look(pages);
             let mut found = pages.iter().filter_map(|page| page.found);
             if was_known || !found.any(|mapping| mapping.bits > PART) {
-                return;
+                return said;
             }
             step();
             self.0.has_wider.store(true, Ordering::SeqCst);
@@ -88,6 +92,25 @@ impl Parts {
         step();
         !self.0.has_wider.load(Ordering::SeqCst)
             && (first..=last).all(|part| self.of(part).load(Ordering::SeqCst) == 0)
+    }
+}
+
+/// A vCPU's tables, where each [walk](Parts::walk) sees to it that a `TLBI` knows of what it finds.
+pub(crate) struct Counted<'a>(pub(crate) &'a Parts, pub(crate) &'a mut dyn Walks);
+
+impl Walks for Counted<'_> {
+    fn look(&mut self, pages: &mut [Asked]) {
+        self.0.walk(pages, |pages| self.1.look(pages));
+    }
+
+    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
+        self.0.walk(pages, |pages| self.1.read_table(pages))
+    }
+
+    fn is_same(&mut self, says: &Says) -> Option<bool> {
+        // What was found before was no larger mapping.
+        step();
+        self.1.is_same(says)
     }
 }
 

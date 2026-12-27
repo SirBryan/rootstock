@@ -546,8 +546,8 @@ impl LastTable {
         self.at + index as u64 * 8
     }
 
-    /// [`Table::packed`]. `va` and what the registers say aren't in it.
-    pub(crate) const fn packed(&self) -> u64 {
+    /// Which table it is, and what those above it take away, in one word. `va` and what the registers say aren't in it.
+    pub const fn packed(&self) -> u64 {
         self.packed
     }
 

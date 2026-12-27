@@ -1,7 +1,7 @@
 //! What a host gives the runtime: the monitor, or a test host such as `run-user`
 //! (docs/interfaces.md, section 6).
 
-use cache::Asked;
+use cache::{Asked, Says};
 use state::{Cpu, Vcpu};
 use unit::{Ctx, SpaceId, Stub, Unit, Words};
 
@@ -260,6 +260,18 @@ pub trait Host: Memory {
     /// where pages have [marks](cache::Cache::marking).
     fn look(&mut self, pages: &mut [Asked]) {
         let _ = pages;
+    }
+
+    /// As [`Host::look`], for pages that a table of the last level is for. What that says of them, if it says it of all.
+    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
+        self.look(pages);
+        None
+    }
+
+    /// Whether the vCPU's tables say the same now as [`Host::read_table`] has told, or `None` if it is another table.
+    fn is_same(&mut self, says: &Says) -> Option<bool> {
+        let _ = says;
+        None
     }
 
     /// Copies the words of the page that [`Host::code_page`] has just found, with volatile reads. It is

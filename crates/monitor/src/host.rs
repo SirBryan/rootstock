@@ -11,7 +11,7 @@ use core::sync::atomic::{
 
 use a64::{Inst, SysOp};
 use cache::store::Kept;
-use cache::{Asked, Cache, Moment, UnitId};
+use cache::{Asked, Cache, Moment, Says, UnitId};
 use el1::psci::{self, Call};
 use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
@@ -1098,6 +1098,22 @@ impl Host for Monitor {
             here: &self.here,
         };
         self.codes.look(shared(), &self.regime, &mut around, pages);
+    }
+
+    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
+        let mut around = Waits {
+            shadow: &mut self.shadow,
+            here: &self.here,
+        };
+        self.codes.read_table(&self.regime, &mut around, pages)
+    }
+
+    fn is_same(&mut self, says: &Says) -> Option<bool> {
+        let mut around = Waits {
+            shadow: &mut self.shadow,
+            here: &self.here,
+        };
+        self.codes.is_same(&self.regime, &mut around, says)
     }
 
     fn copy_code(

@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::vec::Vec;
 
 use cache::{
-    Addresses, Area, Asked, Cache, Entry, Gates, Image, Key, Level, MARKS, MarkSet, Moment,
+    Addresses, Area, Asked, Cache, Entry, Gates, Image, Key, Level, MARKS, MarkSet, Moment, Says,
 };
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
@@ -570,6 +570,16 @@ impl Host for Own<'_> {
             .look(self.shared, &self.regime, &mut around, pages);
     }
 
+    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
+        let mut around = self.around();
+        self.codes.read_table(&self.regime, &mut around, pages)
+    }
+
+    fn is_same(&mut self, says: &Says) -> Option<bool> {
+        let mut around = self.around();
+        self.codes.is_same(&self.regime, &mut around, says)
+    }
+
     fn copy_code(
         &mut self,
         _: &Vcpu,
@@ -985,4 +995,52 @@ fn what_is_global_is_found_again_where_tables_mean_something_else() {
         codes.follow(&shared, (&regimes[0], &regimes[1]), &mut ready);
         assert_eq!(has(), stays, "{after:x?}");
     }
+}
+
+/// What a table said is said again only by the same table with the same rights above it, and the same word for every page.
+#[test]
+fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
+    const ROOT: u64 = 0x10_0000;
+    const LAST: u64 = 0x20_0000;
+    const FRAME: u64 = 0x30_0000;
+    const NEXT: u64 = FRAME + PAGE;
+    /// Of an entry that leads to a table: EL0 runs nothing there.
+    const NO_EL0: u64 = 1 << 60;
+    let program = (1, ROOT);
+    let regime = Regime::new(&registers(program)).unwrap();
+    let to_last = tlb::table(LAST);
+    let entries = [FRAME, NEXT].map(|frame| tlb::page(frame, true));
+    let words = [(ROOT, to_last), (LAST, entries[0]), (LAST + 8, entries[1])];
+    let guest = Guest {
+        cpus: Mutex::new(Cpus::new(words.into(), &[program])),
+        each: vec![Each::default()],
+        told: AtomicUsize::new(0),
+    };
+    let mut around = Waits {
+        number: 0,
+        guest: &guest,
+    };
+    let mut codes = Codes::new(0);
+    let mut pages = [(0, FRAME), (PAGE, NEXT)].map(|(va_page, frame)| Asked {
+        key: Key {
+            frame: cache::frame(frame, PAGE_WORDS),
+            va_page,
+            ctx: Ctx(0),
+        },
+        found: None,
+    });
+    let says = codes.read_table(&regime, &mut around, &mut pages).unwrap();
+    assert!(pages.iter().all(|page| page.found.is_some()));
+    let mut now = |at, entry| {
+        guest.cpus().write(0, at, entry);
+        codes.is_same(&regime, &mut around, &says)
+    };
+    // The kernel's own bits of an entry say nothing.
+    assert_eq!(now(LAST + 8, entries[1] | 1 << 55), Some(true));
+    assert_eq!(now(LAST + 8, tlb::page(FRAME, true)), Some(false));
+    assert_eq!(now(LAST + 8, 0), Some(false));
+    assert_eq!(now(LAST + 8, entries[1]), Some(true));
+    assert_eq!(now(ROOT, to_last | NO_EL0), None);
+    assert_eq!(now(ROOT, 0), None);
+    assert_eq!(now(ROOT, to_last), Some(true));
 }

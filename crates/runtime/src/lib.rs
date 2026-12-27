@@ -18,7 +18,8 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::{Kept, PageDigest};
 use cache::{
-    Addresses, Cache, ExitId, Found, Image, Key, Middle, Moment, Origin, PlaceError, Table, WayBack,
+    Addresses, Asked, Cache, ExitId, Found, Image, Key, Middle, Moment, Origin, PlaceError, Says,
+    Table, Walks, WayBack,
 };
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
@@ -388,8 +389,7 @@ impl<'a> Runtime<'a> {
             };
             let (cache, number) = (self.cache, self.number);
             let find = |host: &mut _| {
-                let look = |pages: &mut [_]| Host::look(host, pages);
-                let found = cache.find(number, &key, word, since, look)?;
+                let found = cache.find_by(number, &key, word, since, &mut Tables(host))?;
                 Some(Start::Entry(found))
             };
             let times = self.came(vcpu.cpu.pc, key.ctx).map_or(0, |came| came.times);
@@ -399,8 +399,7 @@ impl<'a> Runtime<'a> {
                 if !in_middle {
                     return find(host);
                 }
-                let look = |pages: &mut [_]| Host::look(host, pages);
-                let near = match cache.find_back(number, &key, word, since, look)? {
+                let near = match cache.find_back(number, &key, word, since, &mut Tables(host))? {
                     WayBack::Entry(found) => return Some(Start::Entry(found)),
                     WayBack::Near(near) => near,
                 };
@@ -416,6 +415,9 @@ impl<'a> Runtime<'a> {
                 registers::has_flags(&vcpu.cpu, row.row.flags).then_some(Start::Row(row))
             };
             if let Some(found) = find_first(host) {
+                if !key.ctx.has(Ctx::EL1) {
+                    cache.give_back_taken(number, &mut Tables(host));
+                }
                 return Ok(Ok(found));
             }
             // A change after the walk is one after `since` as well, so `place` refuses what is made of
@@ -954,6 +956,23 @@ impl<'a> Runtime<'a> {
 
     fn load(&mut self, vcpu: &mut Vcpu, moves: &Moves) {
         moves.load(&mut self.frame, &mut vcpu.cpu);
+    }
+}
+
+/// The vCPU's tables, for the cache.
+struct Tables<'a, H>(&'a mut H);
+
+impl<H: Host> Walks for Tables<'_, H> {
+    fn look(&mut self, pages: &mut [Asked]) {
+        self.0.look(pages);
+    }
+
+    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
+        self.0.read_table(pages)
+    }
+
+    fn is_same(&mut self, says: &Says) -> Option<bool> {
+        self.0.is_same(says)
     }
 }
 

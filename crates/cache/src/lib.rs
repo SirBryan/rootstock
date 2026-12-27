@@ -80,11 +80,11 @@ pub use marks::{MARKS, MarkSet};
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use pages::{Code, Gate, Number, Pages, Start, Starts};
-use parts::Parts;
+use parts::{Counted, Parts};
 use placed::{Left, Placed, Units};
 use queue::Queue;
-pub use runs::{Asked, Mapping, Sender};
-use runs::{Asking, Names, Runs};
+pub use runs::{Asked, Mapping, Says, Sender, Walks};
+use runs::{Asking, Looks, Names, Runs};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
 use x86::{
@@ -475,6 +475,9 @@ pub struct Tally {
     /// never had the run in this space; since a `TLBI` of all of the
     /// space; since one by address; since another page came to the run.
     pub asks: [(u64, u64); 4],
+    /// How often a vCPU looked at once at all that a `TLBI` for a range had taken from it alone, how many runs it had again after
+    /// that, and how many not, as its tables led elsewhere.
+    pub given_back: [u64; 3],
     /// How often some pages left a run for one of their own.
     pub split: u64,
     /// How often an exit was linked, and how often not, so that its next jump comes here again: a unit was gone, the page that it
@@ -929,7 +932,21 @@ impl Cache {
         since: Moment,
         look: impl FnMut(&mut [Asked]),
     ) -> Option<Found> {
-        self.find_among((cpu, key, since), look, |_, entries| {
+        self.find_by(cpu, key, word, since, &mut Looks(look))
+    }
+
+    /// The same for a vCPU that can say of a whole table whether it is as it was. Then it need not look at each page that it
+    /// had before.
+    #[must_use]
+    pub fn find_by(
+        &self,
+        cpu: usize,
+        key: &Key,
+        word: u32,
+        since: Moment,
+        walks: &mut dyn Walks,
+    ) -> Option<Found> {
+        self.find_among((cpu, key, since), walks, |_, entries| {
             Some(self.found(key, entries.of(word).next()?))
         })
     }
@@ -942,9 +959,9 @@ impl Cache {
         key: &Key,
         word: u32,
         since: Moment,
-        look: impl FnMut(&mut [Asked]),
+        walks: &mut dyn Walks,
     ) -> Option<WayBack> {
-        self.find_among((cpu, key, since), look, |(number, life), entries| {
+        self.find_among((cpu, key, since), walks, |(number, life), entries| {
             let found = |start: &Start| self.found(key, start);
             Some(match entries.of(word).next() {
                 Some(start) => WayBack::Entry(found(start)),
@@ -1018,10 +1035,10 @@ impl Cache {
     fn find_among<T>(
         &self,
         (cpu, key, since): (usize, &Key, Moment),
-        mut look: impl FnMut(&mut [Asked]),
+        walks: &mut dyn Walks,
         its: impl Fn((Number, u32), pages::Entries<'_>) -> Option<T>,
     ) -> Option<T> {
-        let mut look = |pages: &mut [Asked]| self.parts.walk(pages, &mut look);
+        let mut walks = Counted(&self.parts, walks);
         // Nearly always there is a page, and this is asked very often.
         if let Some((number, life)) = self.records.at_place(key)
             && let Some(code) = self.records.code(number)
@@ -1035,7 +1052,7 @@ impl Cache {
             code.is_used();
             // What goes meanwhile stands until this vCPU is quiet, as if it had gone right after this.
             if let (Some(runs), Some(run)) = (&self.runs, run) {
-                match runs.ask(cpu, run, Some(key), &mut look) {
+                match runs.ask(cpu, run, Some(key), &mut walks) {
                     Asking::In => return Some(found),
                     Asking::Astray => return None,
                     _ => {}
@@ -1051,7 +1068,7 @@ impl Cache {
                 self.put_to_sleep(&mut inner, unused);
             }
         }
-        if !self.let_in(&mut inner, cpu, key, since, &mut look) {
+        if !self.let_in(&mut inner, cpu, key, since, &mut walks) {
             return None;
         }
         let page = inner.pages.get(key)?;
@@ -1937,6 +1954,7 @@ impl Cache {
             slept: inner.slept,
             split: inner.runs.as_ref().map_or(0, |runs| runs.split),
             asks,
+            given_back: runs.map_or_else(Default::default, |runs| runs.given_back()),
             marked,
             unmarked: runs.map_or(0, |runs| runs.unmarked.load(Ordering::Relaxed)),
             looked: runs.map_or_else(Default::default, |runs| runs.looked()),
@@ -2009,6 +2027,14 @@ impl Cache {
     #[must_use]
     pub fn is_behind(&self, cpu: usize, moment: Moment) -> bool {
         self.moments.is_behind(cpu, moment)
+    }
+
+    /// Gives vCPU `cpu` again what a `TLBI` for a range took from it alone, as far as its tables still lead there. For a vCPU
+    /// that goes to code of EL0, and has just found some.
+    pub fn give_back_taken(&self, cpu: usize, walks: &mut dyn Walks) {
+        if let Some(runs) = &self.runs {
+            runs.give_back(cpu, &mut Counted(&self.parts, walks));
+        }
     }
 
     /// The unit and the row that the host address `host` is in, if a unit's code is there. A dropped

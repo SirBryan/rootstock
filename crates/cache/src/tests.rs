@@ -312,7 +312,10 @@ fn with_way_in(word: u32) -> Unit {
 
 /// The row for vCPU 0 to come back to at a word where no unit begins.
 fn way_back(b: &Bench, page: &Key, word: u32) -> Option<(Middle, Origin)> {
-    match b.cache.find_back(0, page, word, b.cache.now(), all)? {
+    match b
+        .cache
+        .find_back(0, page, word, b.cache.now(), &mut Looks(all))?
+    {
         WayBack::Entry(found) => panic!("{found:?}"),
         // SAFETY: no other thread frees units meanwhile.
         WayBack::Near(near) => unsafe { b.cache.row_near(&near, word) },
@@ -336,7 +339,10 @@ fn whoever_comes_back_to_a_word_goes_on_in_a_unit_that_has_it() {
     assert_eq!(row(9), Some((second.host + 3, A + 36, 9)));
     assert_eq!(row(6), Some((last.host + 3, A + 24, 6)));
     // A unit begins there.
-    let back = |word| b.cache.find_back(0, &page, word, b.cache.now(), all);
+    let back = |word| {
+        b.cache
+            .find_back(0, &page, word, b.cache.now(), &mut Looks(all))
+    };
     assert_eq!(back(4), Some(WayBack::Entry(first)));
     assert_eq!(back(5), Some(WayBack::Entry(last)));
     // None has it, or none in a row to enter.
@@ -356,7 +362,7 @@ fn a_row_is_a_way_in_only_where_an_entry_of_its_page_is_one() {
     let page = key(1, A);
     let lost = || {
         let since = b.cache.now();
-        let back = b.cache.find_back(0, &page, 9, since, nowhere);
+        let back = b.cache.find_back(0, &page, 9, since, &mut Looks(nowhere));
         back.is_none()
     };
     ways_in(&b, page);
@@ -1311,6 +1317,161 @@ fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
     assert_eq!([has(0).count(), has(1).count()], [1, 2]);
 }
 
+/// Two programs have other libraries at the same addresses, and a kernel that goes from one to the other has the vCPU forget them.
+/// The tables of a program: a page's frame and entry, by its address. It counts the looks at pages, and those at whole tables.
+#[derive(Default)]
+struct Own {
+    pages: BTreeMap<u64, (u64, u64)>,
+    table: u64,
+    looks: usize,
+    same: usize,
+}
+
+impl Walks for Own {
+    fn look(&mut self, pages: &mut [Asked]) {
+        self.looks += pages.len();
+        for page in pages {
+            let there = self.pages.get(&page.key.va_page);
+            page.found = there
+                .filter(|(frame, _)| *frame == page.key.frame)
+                .map(|_| Mapping {
+                    global: true,
+                    ..Mapping::PAGE
+                });
+        }
+    }
+
+    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
+        self.look(pages);
+        let va = pages[0].key.va_page >> 25 << 25;
+        let entry = |page: &Asked| {
+            let entry = self.pages.get(&page.key.va_page)?.1;
+            Some(((page.key.va_page - va) >> 12, entry)).map(|(at, entry)| (at as u16, entry))
+        };
+        let entries = pages.iter().map(entry).collect::<Option<_>>()?;
+        Some(Says {
+            va,
+            table: self.table,
+            entries,
+        })
+    }
+
+    fn is_same(&mut self, says: &Says) -> Option<bool> {
+        self.same += 1;
+        let entry = |at: u16| self.pages.get(&(says.va + (u64::from(at) << 12)));
+        let is_same = |&(at, says): &(u16, u64)| entry(at).is_some_and(|its| its.1 == says);
+        (says.table == self.table).then(|| says.entries.iter().all(is_same))
+    }
+}
+
+#[test]
+fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
+    // With room for all, or what nobody has a mark for falls asleep.
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    let place = |key| {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(key, now, None, image, &b.at).unwrap();
+    };
+    const RUNS: u64 = 5;
+    const PAGES: u64 = 3;
+    let at = |n: u64| A + (n << 25);
+    let keys = |which: u64| {
+        let pages = (0..RUNS).flat_map(move |n| (0..PAGES).map(move |page| (n, page)));
+        pages.map(move |(n, page)| key(100 * which + PAGES * n + page, at(n) + page * PAGE))
+    };
+    // Two programs with other libraries at the same addresses.
+    let mut programs = [1, 2].map(|which| Own {
+        pages: keys(which)
+            .map(|key| (key.va_page, (key.frame, key.frame)))
+            .collect(),
+        table: which,
+        ..Own::default()
+    });
+    let find = |own: &mut Own, which: u64, key: Key| {
+        b.cache.go_to(1, SpaceId::own(which as u16, 0));
+        let there = b.cache.find_by(1, &key, 0, b.cache.now(), own);
+        b.cache.give_back_taken(1, own);
+        there.is_some()
+    };
+    let forget = || {
+        let range = at(0)..=at(RUNS);
+        let _: Moment = b.cache.forget(Some(1), SpaceId(0)..=SpaceId::GLOBAL, range);
+    };
+    let has = || {
+        let its = marks[1].iter();
+        its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count() as u64
+    };
+    for (own, which) in programs.iter_mut().zip([1, 2]) {
+        forget();
+        for key in keys(which) {
+            place(key);
+            assert!(find(own, which, key));
+        }
+        assert_eq!(has(), RUNS, "of the program that runs alone");
+    }
+    // Back and forth. When the second program came, the first one's pages left for runs of their own, so those are asked for once
+    // more. Then all pages are looked at in one go, and from then on one table for each run.
+    let first = |which| keys(which).next().unwrap();
+    for turn in 0..4 {
+        for (own, which) in programs.iter_mut().zip([1, 2]) {
+            forget();
+            assert_eq!(has(), 0);
+            (own.looks, own.same) = (0, 0);
+            assert!(find(own, which, first(which)));
+            if turn > 0 {
+                assert_eq!(has(), RUNS, "turn {turn}, program {which}");
+            }
+            if turn > 1 {
+                assert_eq!(own.looks, 0, "turn {turn}");
+                assert!(own.same >= RUNS as usize - 1);
+            }
+            assert!(keys(which).all(|key| find(own, which, key)));
+        }
+    }
+    // A page that isn't there any more keeps its run from coming back.
+    let [own, _] = &mut programs;
+    let last = keys(1).next_back().unwrap();
+    let was = own.pages.remove(&last.va_page).unwrap();
+    forget();
+    assert!(find(own, 1, first(1)));
+    assert_eq!(has(), RUNS - 1);
+    // Another entry that is as good is looked at once, and what it says is known from then on.
+    own.pages.insert(last.va_page, (was.0, was.1 + 1));
+    for looks in [PAGES as usize, 0] {
+        forget();
+        own.looks = 0;
+        assert!(find(own, 1, first(1)));
+        assert_eq!((has(), own.looks), (RUNS, looks));
+    }
+    // When it forgets all addresses, its registers may say something else of the same entries.
+    let _: Moment = (b.cache).forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, 0..=u64::MAX);
+    own.looks = 0;
+    assert!(find(own, 1, first(1)));
+    assert_eq!(own.looks, PAGES as usize);
+    assert!(keys(1).all(|key| find(own, 1, key)));
+    // A page that comes to a run by another vCPU's tables is one that this one hasn't found.
+    forget();
+    let new = key(99, at(2) + PAGES * PAGE);
+    place(new);
+    let mut other = Own::default();
+    other.pages.clone_from(&own.pages);
+    other.pages.insert(new.va_page, (new.frame, 7));
+    b.cache.go_to(0, SpaceId::own(3, 0));
+    for key in keys(1).chain([new]) {
+        let look = |pages: &mut [Asked]| other.look(pages);
+        assert!(b.cache.find(0, &key, 0, b.cache.now(), look).is_some());
+    }
+    assert!(find(own, 1, first(1)));
+    assert_eq!(has(), RUNS - 1);
+    // The number of a run without pages is free for another, whatever the tables say of those that it had.
+    forget();
+    for key in keys(1).filter(|key| key.va_page >> 25 == at(1) >> 25) {
+        let _: Moment = b.cache.drop_frames(key.frame..=key.frame);
+    }
+    assert!(find(own, 1, first(1)));
+    assert_eq!(has(), RUNS - 2);
+}
+
 #[test]
 fn a_tlbi_for_addresses_without_code_takes_no_lock() {
     let (b, _) = marking();
@@ -1378,7 +1539,7 @@ fn the_first_mapping_wider_than_a_part_is_walked_to_twice() {
                     key: keys[1],
                     found: None,
                 }],
-                &mut |other| other[0].found = Some(wide),
+                |other: &mut [Asked]| other[0].found = Some(wide),
             );
         }
         // What was there before the `TLBI`, and nothing after it.
