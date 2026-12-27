@@ -300,3 +300,12 @@ pub(crate) fn hot(directory: &str, list: &str, name: &str, units: usize) -> Resu
     let _ = fs::remove_file(&expected);
     right
 }
+
+/// Shows which kinds of branches one of them takes that is translated here, and how the CPU foretells them.
+pub(crate) fn branches(directory: &str, list: &str, name: &str) -> Result<(), String> {
+    let (file, load) = here(directory, list, name)?;
+    let output = env::temp_dir().join(format!("speed-branches-{}", process::id()));
+    let shown = crate::branches::show(&file, &arguments(&file, &load), &ENVIRONMENT, &output);
+    let _ = fs::remove_file(&output);
+    shown
+}

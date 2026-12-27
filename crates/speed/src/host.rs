@@ -41,6 +41,7 @@ pub(crate) fn main() -> ExitCode {
             .parse()
             .map_err(|_| format!("{units} is no number of units"))
             .and_then(|units| loads::hot(directory, list, name, units)),
+        ["--loads", directory, list, "--branches", name] => loads::branches(directory, list, name),
         ["--loads", directory, list, "--cost", names @ ..] => loads::cost(directory, list, names),
         ["--loads", directory, list, "--cost-of", name] => loads::cost_of(directory, list, name),
         ["--loads", directory, list, run_user, names @ ..] => {

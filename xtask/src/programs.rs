@@ -370,7 +370,7 @@ fn speed(root: &Path, directory: &Path, arguments: &[&str]) -> io::Result<bool> 
     let mut command = Command::new(target.join("dist/speed"));
     command.arg("--loads").arg(directory);
     command.arg(root.join("scripts/programs/loads"));
-    if !matches!(how, Some("--hot" | "--cost")) {
+    if !matches!(how, Some("--hot" | "--cost" | "--branches")) {
         command.arg(target.join("dist/run-user"));
     }
     Ok(succeeded("the loads", command.args(arguments).status()))

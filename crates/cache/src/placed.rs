@@ -468,6 +468,16 @@ impl Left {
         Some(placed.key.pc(word))
     }
 
+    /// The first byte of the unit's code.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Left::origin`].
+    pub(crate) unsafe fn front(&self, host: u64) -> Option<u64> {
+        // SAFETY: the caller's word.
+        unsafe { self.0.at(host) }.map(|(_, _, inside)| host - u64::from(inside))
+    }
+
     /// The row behind that of `origin`.
     ///
     /// # Safety

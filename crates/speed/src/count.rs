@@ -136,6 +136,113 @@ impl Counters {
     }
 }
 
+/// A branch that was taken, as the CPU recorded it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Branch {
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+}
+
+/// Has the CPU say, at every so many events of this thread, which branch it took last. It is told of events that
+/// it names exactly, so that is the event's own branch.
+pub(crate) struct Branches {
+    _file: File,
+    /// Ends the thread that takes the records, and gives what it took.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    taker: std::thread::JoinHandle<Vec<Branch>>,
+}
+
+impl Branches {
+    pub(crate) fn new(config: u64, front_end: u64, period: u64) -> io::Result<Branches> {
+        /// `PERF_SAMPLE_BRANCH_STACK`, of this process's own code, any branch.
+        const BRANCH_STACK: u64 = 1 << 11;
+        const ANY_OF_OURS: u64 = 1 | 1 << 3;
+        /// The address is that of the instruction itself.
+        const PRECISE: u64 = 2 << 15;
+        let large = fs::read_to_string("/sys/bus/event_source/devices/cpu_core/type");
+        let kind = large.ok().and_then(|kind| kind.trim().parse().ok());
+        let mut attributes = Attributes {
+            kind: kind.unwrap_or(4),
+            size: size_of::<Attributes>() as u32,
+            config,
+            period,
+            sample: SAMPLE_ADDRESS | BRANCH_STACK,
+            flags: EXCLUDE_KERNEL | PRECISE,
+            ..Attributes::default()
+        };
+        attributes.rest[1] = front_end;
+        attributes.rest[3] = ANY_OF_OURS;
+        let file = open_as(&attributes, THIS)?;
+        let rights = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: at an address of the system's choice, so nothing else is there.
+        let page = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                PAGE + RECORDS,
+                rights,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if page == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let page = page as usize;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = stop.clone();
+        let taker = std::thread::spawn(move || {
+            let mut taken = Vec::new();
+            loop {
+                let last = ended.load(Ordering::SeqCst);
+                take(page, &mut taken);
+                if last {
+                    return taken;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+        });
+        Ok(Branches {
+            _file: file,
+            stop,
+            taker,
+        })
+    }
+
+    pub(crate) fn end(self) -> Vec<Branch> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.taker.join().unwrap_or_default()
+    }
+}
+
+/// Takes the records that are new, of each the last branch.
+fn take(page: usize, to: &mut Vec<Branch>) {
+    /// Where the first page says how many bytes were read.
+    const TAIL: usize = HEAD + 8;
+    let word = |at: usize| {
+        let at = (page + PAGE + at % RECORDS) as *const u64;
+        // SAFETY: in the mapping, aligned, and written before the head went past it.
+        unsafe { at.read_volatile() }
+    };
+    // SAFETY: in the first page, aligned.
+    let head = unsafe { &*((page + HEAD) as *const AtomicU64) }.load(Ordering::Acquire) as usize;
+    // SAFETY: the same.
+    let tail = unsafe { &*((page + TAIL) as *const AtomicU64) };
+    let mut at = tail.load(Ordering::Relaxed) as usize;
+    while at < head {
+        let header = word(at);
+        // An address, how many branches, and three words of each, the last one first.
+        if header as u32 == 9 && word(at + 16) > 0 {
+            to.push(Branch {
+                from: word(at + 24),
+                to: word(at + 32),
+            });
+        }
+        at += ((header >> 48) as usize).max(8);
+    }
+    tail.store(at as u64, Ordering::Release);
+}
+
 /// Bytes of records: with the page before them, what Linux lets any user have.
 const RECORDS: usize = 512 << 10;
 const PAGE: usize = 4096;

@@ -11,6 +11,8 @@
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod branches;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod cost;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod count;

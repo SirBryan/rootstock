@@ -1840,6 +1840,17 @@ impl Cache {
         unsafe { self.left.still(unit, word) }
     }
 
+    /// The first byte of the unit's code that has this one.
+    ///
+    /// # Safety
+    ///
+    /// What was said for [`Cache::origin`] still holds.
+    #[must_use]
+    pub unsafe fn front(&self, host: u64) -> Option<u64> {
+        // SAFETY: as in `origin`.
+        unsafe { self.left.front(host) }
+    }
+
     /// The row behind one, where the code of an instruction ends that does not go elsewhere.
     ///
     /// # Safety

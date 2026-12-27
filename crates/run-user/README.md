@@ -35,7 +35,9 @@ the translator lands. SQLite's larger fuzz files, `fuzzcheck-1` and so on, run o
 
 `cargo xtask programs speed DIR` compares the time of ten loads with that of the same programs made for x86-64, and
 their output too. `--hot NAME` says where the time of one goes, and `--cost [NAME...]` which kinds of ARM instructions cost
-most, as `cargo xtask speed --cost` does for its programs.
+most, as `cargo xtask speed --cost` does for its programs. `--branches NAME` says which of the branches in the translated code
+are taken, which nothing had foretold and which were guessed wrong, by what they are there: links, lookups, returns,
+branches inside of a unit. That needs a large core of an Intel CPU of the 12th to 14th generation.
 
 What a unit costs from the file, and what to translate it:
 

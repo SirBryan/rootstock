@@ -105,7 +105,7 @@ pub(crate) fn show(
 
 /// The instruction at an address of the program, whose memory is this process's. The cache has only those that
 /// may be done by hand.
-fn word_at(pc: u64) -> Option<u32> {
+pub(crate) fn word_at(pc: u64) -> Option<u32> {
     let mut word = [0; 4];
     let memory = File::open("/proc/self/mem").ok()?;
     memory.read_exact_at(&mut word, pc).ok()?;
