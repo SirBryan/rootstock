@@ -284,7 +284,7 @@ const SVC: u32 = 0x15;
 const BRK: u32 = 0x3c;
 
 /// Overwrites what a unit may have had in registers and [`Frame`] has no room for, as another host's way out
-/// may lose it. This one's leaves it alone.
+/// may lose it. This one's leaves it alone. The way in clears the upper halves of the vector registers.
 fn forget() {
     // SAFETY: every host has AVX2, as units use it, and all that changes is named.
     unsafe {

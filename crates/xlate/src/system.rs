@@ -165,11 +165,13 @@ impl Emitter<'_> {
                 }
                 self.asm.alu_imm(Width::B64, Alu::And, RAX, -64);
                 self.asm.vector(VPXOR, zero, zero, zero);
-                let at = |offset| above(Mem::at(RAX, 0), offset);
-                self.asm.vector_store(VMOVUPS_STORE.wide(), at(0), zero);
-                // The upper half may be lost once something is stored.
-                self.asm.vector_store_all(at(32), zero);
-                self.asm.vector_store_all(at(48), zero);
+                // Whoever comes in between the two leaves the upper half zero (docs/interfaces.md, section 9, rule 2),
+                // and gives it back to the second: no state shows a block that is zero in part. Another CPU may see
+                // one, as it may on ARM, where a block is no single access.
+                for half in [0, 32] {
+                    let at = above(Mem::at(RAX, 0), half);
+                    self.asm.vector_store(VMOVUPS_STORE.wide(), at, zero);
+                }
             }
             // Programs may use them where SCTLR_EL1 lets them, which only the host can see for those.
             Inst::Sys { op, rt } if el1 && cleans_address(op) => {

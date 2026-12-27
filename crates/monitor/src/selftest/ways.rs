@@ -481,18 +481,22 @@ fn float(b: &mut Bench) {
 }
 
 /// Code may leave something in a scratch register for an instruction further on, so a stop between the two
-/// has to give it back, whatever runs meanwhile.
+/// has to give it back, whatever runs meanwhile. Only the upper halves are zero after each.
 fn scratch(b: &mut Bench) {
     let spoil = || {
         // SAFETY: the monitor's own code uses no vector registers, and says here that it loses the others.
         unsafe {
-            asm!("vpcmpeqd xmm0, xmm0, xmm0", "vpcmpeqd xmm14, xmm14, xmm14", "vpcmpeqd xmm15, xmm15, xmm15",
+            asm!("vpcmpeqd ymm0, ymm0, ymm0", "vpcmpeqd ymm14, ymm14, ymm14", "vpcmpeqd ymm15, ymm15, ymm15",
                 out("rax") _, out("rcx") _, out("rdx") _, options(nomem, nostack));
         }
     };
     // mov rax, [rdi]; movaps xmm1, xmm14; movaps xmm2, xmm15; movaps xmm3, xmm0; call
     let mut frame = b.frame(
         Bytes::of(&LOAD)
+            // vextracti128 of xmm0, xmm14 and xmm15 to xmm4, xmm5 and xmm6
+            .then(&[0xc4, 0xe3, 0x7d, 0x39, 0xc4, 0x01])
+            .then(&[0xc4, 0x63, 0x7d, 0x39, 0xf5, 0x01])
+            .then(&[0xc4, 0x63, 0x7d, 0x39, 0xfe, 0x01])
             .then(&[0x41, 0x0f, 0x28, 0xce])
             .then(&[0x41, 0x0f, 0x28, 0xd7])
             .then(&[0x0f, 0x28, 0xd8])
@@ -503,10 +507,11 @@ fn scratch(b: &mut Bench) {
     for (to, from) in [(1, 14), (2, 15), (3, 0)] {
         expected[to] = frame.v[from];
     }
+    expected[4..7].fill(Default::default());
     assert_eq!(b.enter(&mut frame), fault(NOWHERE, false));
     spoil();
     frame.gpr[7] = b.ram();
-    for _ in 0..4 {
+    for _ in 0..7 {
         frame.eflags |= Frame::TRAP;
         assert_eq!(b.enter(&mut frame), Left::Interrupted);
         spoil();
