@@ -683,6 +683,14 @@ fn stopped_everywhere(b: &mut Bench, vcpu: &mut Vcpu, pstate: u64, (from, to): (
         );
         again |= on.is_some() && rip != from;
     }
+    // A device's memory is elsewhere now, and the next access may be to it.
+    b.host.plain_changes = !b.host.plain_changes;
+    let on = way::interrupt_goes_on(vcpu, &mut b.host, from);
+    b.host.plain_changes = !b.host.plain_changes;
+    assert_eq!(
+        (on, percpu::me().marks.replace(0)),
+        (None, 1 << (apic::LOOK - 0xe0))
+    );
     b.host.alone = true;
     again
 }
@@ -701,16 +709,27 @@ fn note_fault(f: &mut traps::Frame) -> bool {
 /// asks for the mark, and not the unit.
 fn kept(b: &mut Bench) {
     let el = core::mem::replace(&mut b.el, El::El0);
-    let at = own(b.number);
+    // Each vCPU's has its own place in the lookup table.
+    let at = own(b.number) + u64::from(b.number) * 64;
     load(at, &[ldr(2, 3, 0), svc(WRONG)]);
-    let hook = &percpu::me().hook;
-    hook.set(Some(note_fault));
+    let (pc, hook) = (b.base + at, &percpu::me().hook);
     // More bits than an address has.
     let far = 1 << 54;
-    assert_eq!(b.start(b.base + at, &[(3, far)]), Stopped::Left);
-    hook.set(None);
+    let mut faulted = || {
+        hook.set(Some(note_fault));
+        assert_eq!(b.start(pc, &[(3, far)]), Stopped::Left);
+        hook.set(None);
+        copy(b.vcpu)
+    };
+    // An interrupt that came meanwhile is told of before the program runs on, which may be for long.
+    for noted in [false, true, false] {
+        // The cache leaves the lookup table as it is while another vCPU has the lock.
+        let mut goes = (0..100).map(|_| way::goes_there(&mut faulted(), pc, noted));
+        assert_eq!(goes.any(|goes| goes), !noted);
+        assert_eq!(way::resumes(noted), !noted);
+    }
+    let mut vcpu = faulted();
     let rip = FAULT[b.number as usize].load(Relaxed);
-    let mut vcpu = copy(b.vcpu);
     let deeper = vcpu.private.ready[0].returns - 48;
     b.host.alone = false;
     let short = way::fault_is_short(&mut vcpu, &mut b.host, (rip, deeper), far);

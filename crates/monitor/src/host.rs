@@ -261,7 +261,7 @@ pub(crate) struct Monitor {
     stops: Box<[Option<Stop>]>,
     system: System,
     /// The last of [`abi::Shared::plain_changes`] that this vCPU knows of.
-    plain_changes: u64,
+    pub(crate) plain_changes: u64,
     /// How many of [`EVENTS`] this vCPU knows of. Another number: its event register is set.
     events: u32,
     row: Row,
@@ -686,7 +686,9 @@ impl Monitor {
     /// whether the ARM system may have an interrupt to take now.
     pub(crate) fn attend(&mut self, vcpu: &mut Vcpu) -> Option<bool> {
         let asked = percpu::me().marks.get() >> (apic::REQUEST - 0xe0) & 1 != 0;
-        if asked || system::park().is_some() || self.is_alone() {
+        // The next access of the unit may be to that memory.
+        let moved = log::shared().plain_changes.load(Acquire) != self.plain_changes;
+        if asked || moved || system::park().is_some() || self.is_alone() {
             return None;
         }
         // What a unit has asked in an earlier row and still goes by, as where the address in a base register lies.

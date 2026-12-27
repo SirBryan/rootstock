@@ -807,14 +807,14 @@ unsafe extern "sysv64" fn svc(pushed: &mut Pushed, behind: u64, immediate: u64) 
     })
 }
 
-/// Whether the host has followed the tables. If not, nothing has happened.
+/// Whether the host has followed the tables, and the unit may go on. If not, the long way finds what is left to do.
 unsafe extern "sysv64" fn tables() -> bool {
     let way = &percpu::me().way;
     counts::short(true, What::Operate);
     // SAFETY: as in `eret`.
     let done = unsafe { way.short() }.is_some();
     counts::enter();
-    done
+    done && !way.noted.get()
 }
 
 unsafe extern "sysv64" fn eret(pushed: &mut Pushed) -> Short {
@@ -831,7 +831,11 @@ unsafe extern "sysv64" fn eret(pushed: &mut Pushed) -> Short {
     }
     let short = go_on(way, vcpu, pushed, What::Eret, |vcpu| host.go_back(vcpu));
     let pc = way.to.get();
-    if matches!(short, Short::Lookup) && way.rsp.get() != 0 && host.stopped_at(vcpu, pc) {
+    if matches!(short, Short::Lookup)
+        && !way.noted.get()
+        && way.rsp.get() != 0
+        && host.stopped_at(vcpu, pc)
+    {
         way.left.set(None);
         vcpu.cpu.pc = pc;
         return Short::ToStop;
@@ -920,6 +924,51 @@ pub(crate) fn fault_is_short(
     short
 }
 
+/// Has an `SVC` lead to `pc` of a program's, where the vCPU has just been, and an interrupt be `noted` on the way. Whether it goes
+/// right there.
+#[cfg(feature = "selftest")]
+pub(crate) fn goes_there(vcpu: &mut Vcpu, pc: u64, noted: bool) -> bool {
+    let me = percpu::me();
+    let way = &me.way;
+    vcpu.private.ctx = Ctx(0);
+    let ctx = host::ctx(vcpu);
+    vcpu.private.ready[El::El0 as usize].ctx = ctx;
+    way.rsp.set(vcpus::empty(me.number, El::El0));
+    let Some(table) = host::cache().table(ctx) else {
+        log::crash(format_args!("a program has no lookup table"))
+    };
+    (vcpu.shown.lookup, vcpu.shown.lookup_mask) = (table.at, table.mask);
+    let mut pushed = Pushed {
+        eflags: ALWAYS,
+        r11: vcpu.cpu.sp,
+        others: [0; 5],
+    };
+    let short = go_on(way, vcpu, &mut pushed, What::Svc, |_| {
+        way.noted.set(noted);
+        pc
+    });
+    way.noted.set(false);
+    way.left.set(None);
+    way.inside.set(None);
+    matches!(short, Short::ToEl0)
+}
+
+/// Whether the vCPU goes on in a unit after a fault, with an interrupt `noted` meanwhile.
+#[cfg(feature = "selftest")]
+pub(crate) fn resumes(noted: bool) -> bool {
+    let way = &percpu::me().way;
+    let mut left = Frame::RESET;
+    way.frame.set(&mut left);
+    way.noted.set(noted);
+    let mut f = traps::Frame::EMPTY;
+    let back = resume(way, &mut f, El::El0);
+    way.noted.set(false);
+    way.frame.set(core::ptr::null_mut());
+    let told = way.left.take();
+    assert_eq!(told, noted.then_some(Left::Interrupted));
+    back == Back::El0
+}
+
 /// Has an interrupt that asks for a look at the interrupt controller come at `rip` in a unit of EL1's. Where the vCPU goes on
 /// then. `None`: it goes the long way.
 #[cfg(feature = "selftest")]
@@ -989,7 +1038,10 @@ fn look_up(vcpu: &Vcpu, pc: u64) -> To {
         El::El0 => (vcpu.shown.lookup, vcpu.shown.lookup_mask),
         El::El1 => (vcpu.private.lookup, vcpu.private.lookup_mask),
     };
-    let unit = good.then(|| host::cache().look_up_at(ctx, at, mask, pc));
+    // A wait on the way here may have let an interrupt in, which was only noted. The code there may run for long without leaving,
+    // so it is for `enter` to go there, which tells of the interrupt first.
+    let good_now = good && !percpu::me().way.noted.get();
+    let unit = good_now.then(|| host::cache().look_up_at(ctx, at, mask, pc));
     let returns = if good { ready.returns } else { 0 };
     let unit = unit.flatten();
     To { el, unit, returns }
@@ -1126,6 +1178,10 @@ fn landed(way: &Way, f: &mut traps::Frame) {
 
 /// Goes on in code of `el` where it was interrupted, or where the frame says now.
 fn resume(way: &Way, f: &mut traps::Frame, el: El) -> Back {
+    if way.noted.get() {
+        // As in `look_up`.
+        return leave(way, f, Left::Interrupted);
+    }
     if f.flags & TRAP != 0 {
         return Back::Any;
     }
