@@ -2,7 +2,8 @@
 //!
 //! **A run** is some of the pages that one last-level table leads to, for one context. Every page is of one run, which has
 //! one [mark](crate::marks) for them all, so that a jump from one to another needs no gate. **A vCPU has the mark if, in the
-//! space it is in, it has found every page of the run by walks of its own, since the last `TLBI` for each.**
+//! space it is in, it has found every page of the run by walks of its own, since the last `TLBI` for each.** The kernel's pages
+//! are one run for each half of the addresses, as every vCPU has them all and they hardly ever change.
 //!
 //! So a page that comes to a run takes the marks of the others, and a `TLBI` for one page those of all. A log says which
 //! pages are to be looked at again. A vCPU without the mark reads what is new there, mostly one page, and has the mark
@@ -47,9 +48,14 @@ use crate::{
 /// How many pages back a vCPU can read. One that is further behind looks at the whole run.
 const LOG: usize = 32;
 
-/// A run has no more pages, as each may have to be looked at in one go, in a list that is one piece of memory: 40 KiB for so
-/// many. Pages of 4 KiB would come to 8,192.
+/// A program's run has no more pages, as each may have to be looked at in one go. Pages of 4 KiB would come to 8,192.
 const MOST_PAGES: usize = 1024;
+
+/// The kernel's may have so many: its code goes nowhere, and so all links in it go straight.
+const MOST_OF_KERNEL: usize = 1 << 16;
+
+/// Lists of pages are made in pieces of so many, 40 KiB, as the monitor's heap may have no larger one.
+const PIECE: usize = 1024;
 
 /// How many runs are looked at for one that a page can come to.
 const LOOKED_AT: usize = 8;
@@ -78,8 +84,33 @@ const fn part(va: u64) -> u64 {
 /// How many entries [`Vcpu::forgotten`] has at most: it only tells apart why a vCPU asks.
 const FORGOTTEN: usize = 1 << 14;
 
-/// What a run can have pages of: a context, the addresses of one last-level table, and whether its marks are for every program.
+/// What a run can have pages of: a context, the addresses of one last-level table by their [`part`], or for EL1 a half of all
+/// addresses, and whether its marks are for every program.
 type Whose = (Ctx, u64, bool);
+
+/// The first part of the high half of all addresses. That of the low half is 0.
+const HIGH: u64 = part(1 << 63);
+
+/// Which addresses a run has that has this page.
+fn addresses(key: &Key) -> u64 {
+    let part = part(key.va_page);
+    if key.ctx.has(Ctx::EL1) {
+        part & HIGH
+    } else {
+        part
+    }
+}
+
+/// The halves that have some of these parts, but none that is itself one of them: beside those, where EL1's runs may have pages
+/// there.
+fn halves(parts: &RangeInclusive<u64>) -> impl Iterator<Item = u64> {
+    let has_some = |half: u64| *parts.start() < half + HIGH && half <= *parts.end();
+    let has_some = [0, HIGH].map(|half| has_some(half) && !parts.contains(&half));
+    let halves = [0, HIGH].into_iter().zip(has_some);
+    halves
+        .filter(|(_, has_some)| *has_some)
+        .map(|(half, _)| half)
+}
 
 /// What a vCPU has found in a space.
 type Set = (usize, SpaceId);
@@ -130,8 +161,11 @@ struct Run {
     left: Moment,
 }
 
-/// In the order of their addresses, which is that of the entries in ARM's table.
-struct Pages(Vec<(Key, Mapping)>);
+/// By address and frame, so in the order of the entries in ARM's table. In small pieces of memory.
+struct Pages {
+    ctx: Ctx,
+    all: BTreeMap<(u64, u64), Mapping>,
+}
 
 struct Vcpu {
     /// The space whose marks are where gates read them, beside those that [are always](SpaceId::is_always).
@@ -180,40 +214,57 @@ pub(crate) enum Asking {
 }
 
 impl Pages {
-    fn at(&self, key: &Key) -> Result<usize, usize> {
-        let place = |key: &Key| (key.va_page, key.frame);
-        self.0
-            .binary_search_by_key(&place(key), |(key, _)| place(key))
-    }
-
-    fn get(&self, key: &Key) -> Option<&Mapping> {
-        self.at(key).ok().map(|at| &self.0[at].1)
-    }
-
-    fn get_mut(&mut self, key: &Key) -> Option<&mut Mapping> {
-        self.at(key).ok().map(|at| &mut self.0[at].1)
-    }
-
-    /// Those that a `TLBI` for some addresses is for.
-    fn named(&self, va: &RangeInclusive<u64>) -> Vec<Key> {
-        let is_named = |(key, by): &&(Key, Mapping)| {
-            let bits = by.bits.max(PAGE.ilog2()) as u8;
-            let its = around(&(key.va_page..=key.va_page), bits);
-            its.start() <= va.end() && va.start() <= its.end()
-        };
-        let named = self.0.iter().filter(is_named);
-        named.map(|&(key, _)| key).collect()
-    }
-
-    fn put(&mut self, key: Key, by: Mapping) {
-        match self.at(&key) {
-            Ok(at) => self.0[at].1 = by,
-            Err(at) => self.0.insert(at, (key, by)),
+    const fn new(ctx: Ctx) -> Pages {
+        Pages {
+            ctx,
+            all: BTreeMap::new(),
         }
     }
 
+    fn iter(&self) -> impl Iterator<Item = (Key, Mapping)> {
+        self.all.iter().map(|(&at, &by)| (self.key(at), by))
+    }
+
+    fn key(&self, (va_page, frame): (u64, u64)) -> Key {
+        Key {
+            frame,
+            va_page,
+            ctx: self.ctx,
+        }
+    }
+
+    fn get(&self, key: &Key) -> Option<&Mapping> {
+        self.all.get(&(key.va_page, key.frame))
+    }
+
+    fn get_mut(&mut self, key: &Key) -> Option<&mut Mapping> {
+        self.all.get_mut(&(key.va_page, key.frame))
+    }
+
+    /// Those that a `TLBI` for some addresses is for, or so many of them that [`Run::note_all`] needs no more, and whether some
+    /// space has one by a global mapping. None has an address outside `wide`.
+    fn named(&self, va: &RangeInclusive<u64>, wide: &RangeInclusive<u64>) -> (Vec<Key>, bool) {
+        let first = wide.start() & !(PAGE - 1);
+        let (mut some, mut is_global) = (Vec::new(), false);
+        for (&at, by) in self.all.range((first, 0)..=(*wide.end(), u64::MAX)) {
+            let bits = by.bits.max(PAGE.ilog2()) as u8;
+            let its = around(&(at.0..=at.0), bits);
+            if its.start() <= va.end() && va.start() <= its.end() {
+                is_global |= by.global;
+                if some.len() <= LOG / 2 {
+                    some.push(self.key(at));
+                }
+            }
+        }
+        (some, is_global)
+    }
+
+    fn put(&mut self, key: &Key, by: Mapping) {
+        self.all.insert((key.va_page, key.frame), by);
+    }
+
     fn take(&mut self, key: &Key) -> Option<Mapping> {
-        self.at(key).ok().map(|at| self.0.remove(at).1)
+        self.all.remove(&(key.va_page, key.frame))
     }
 }
 
@@ -221,7 +272,7 @@ impl Run {
     const fn new() -> Run {
         Run {
             whose: (Ctx(0), 0, false),
-            pages: Pages(Vec::new()),
+            pages: Pages::new(Ctx(0)),
             log: VecDeque::new(),
             first: 0,
             read: 0,
@@ -262,24 +313,20 @@ impl Run {
         self.log.clear();
     }
 
-    /// The pages that a set has to look at before it gets the mark, each once, `key` first. And why, as in
-    /// [`Vcpu::asks`].
+    /// The pages that a set has to look at before it gets the mark, each once, in lists of which the first has one page: `key`, if
+    /// there is one. And why, as in [`Vcpu::asks`].
     fn unread(
         &self,
         seen: Option<Seen>,
         has_forgotten: bool,
         key: Option<&Key>,
-    ) -> (Vec<Asked>, usize) {
-        let first = key.into_iter().copied();
+    ) -> (Vec<Vec<Asked>>, usize) {
         let others = |other: &Key| key != Some(other);
-        let asked = |key| Asked { key, found: None };
         let from = seen.and_then(|seen| seen.to.checked_sub(self.first));
         let Some(from) = from else {
-            let mut pages = Vec::with_capacity(self.pages.0.len());
-            pages.extend(first.map(asked));
-            let others = self.pages.0.iter().map(|&(key, _)| key).filter(others);
-            pages.extend(others.map(asked));
-            return (pages, usize::from(has_forgotten));
+            let others = self.pages.iter().map(|(key, _)| key).filter(others);
+            let all = key.into_iter().copied().chain(others);
+            return (in_pieces(all), usize::from(has_forgotten));
         };
         let log = self.log.range(from as usize..);
         let is_tlbi = log.clone().any(|&(_, is_tlbi)| is_tlbi);
@@ -287,8 +334,22 @@ impl Run {
         others.sort_unstable();
         others.dedup();
         others.retain(|key| self.pages.get(key).is_some());
-        let pages = first.chain(others).map(asked).collect();
+        let pages = in_pieces(key.into_iter().copied().chain(others));
         (pages, if is_tlbi { 2 } else { 3 })
+    }
+}
+
+/// The first alone, and then so many as go in a piece.
+fn in_pieces(mut pages: impl Iterator<Item = Key>) -> Vec<Vec<Asked>> {
+    let (mut lists, mut most) = (Vec::new(), 1);
+    loop {
+        let list = pages.by_ref().take(most);
+        let list: Vec<Asked> = list.map(|key| Asked { key, found: None }).collect();
+        if list.is_empty() {
+            return lists;
+        }
+        lists.push(list);
+        most = PIECE;
     }
 }
 
@@ -435,18 +496,16 @@ impl Runs {
         vcpu.marked += 1;
     }
 
-    /// A `TLBI` is for these pages of a run, of these spaces or of all. Whether a vCPU may be in it by a mark that this took. Who
-    /// lost it before may still be there as well: [`Run::left`] is for both.
+    /// A `TLBI` is for these pages of a run, some of them global or not, of these spaces or of all. Whether a vCPU may be in it by
+    /// a mark that this took. Who lost it before may still be there as well: [`Run::left`] is for both.
     fn unmark(
         &self,
         number: u32,
         run: &mut Run,
-        pages: &[Key],
+        (pages, is_global): (&[Key], bool),
         spaces: Option<&RangeInclusive<SpaceId>>,
         moments: &Moments,
     ) -> bool {
-        let is_global = |key: &Key| run.pages.get(key).is_some_and(|by| by.global);
-        let is_global = pages.iter().any(is_global);
         let any = self.take(number, run, |(_, space)| {
             let is_named = spaces.is_none_or(|spaces| spaces.contains(&space));
             is_named || is_global || space.is_always()
@@ -494,7 +553,7 @@ impl Runs {
             let Some(mut run) = self.run(number) else {
                 return Asking::Gone;
             };
-            if key.is_some_and(|key| run.pages.get(key).is_none()) || run.pages.0.is_empty() {
+            if key.is_some_and(|key| run.pages.get(key).is_none()) || run.pages.all.is_empty() {
                 return Asking::Gone;
             }
             if run.held.len() >= run.many {
@@ -514,20 +573,17 @@ impl Runs {
             run.read = end;
             // The last time nobody gets in between.
             let kept = (tries > TRIES).then_some((run, vcpu));
-            // The one that is asked for, or any: one will do to say no.
             let is_own = |by: Mapping| is_common && !by.global;
-            let few = pages.len().min(1);
-            let (first, others) = pages.split_at_mut(few);
-            if !first.is_empty() {
-                look(first);
-            }
             let stands = |page: &Asked| page.found.is_some_and(|by| !is_own(by));
-            let walked = if first.iter().all(stands) && !others.is_empty() {
-                look(others);
-                pages.len()
-            } else {
-                few
-            };
+            let mut walked = 0;
+            for (at, pages) in pages.iter_mut().enumerate() {
+                look(pages);
+                walked += pages.len();
+                // The one that is asked for, or any: one will do to say no.
+                if at == 0 && !pages.iter().all(stands) {
+                    break;
+                }
+            }
             let (mut run, mut vcpu) = match kept {
                 Some(kept) => kept,
                 None => match self.run(number) {
@@ -536,12 +592,16 @@ impl Runs {
                 },
             };
             vcpu.asks[why].1 += walked as u64;
-            let first = pages.first().filter(|_| key.is_some());
+            let first = pages.iter().flatten().next().filter(|_| key.is_some());
             if first.is_some_and(|page| page.found.is_some_and(is_own)) {
                 return Asking::Own;
             }
             let (mut wrong, mut wider) = (Vec::new(), Vec::new());
-            for Asked { key, found } in pages.drain(..walked) {
+            for Asked { key, found } in pages.into_iter().flatten().take(walked) {
+                // The others are for the next time.
+                if wrong.len().max(wider.len()) == PIECE {
+                    break;
+                }
                 let Some(by) = found.filter(|&by| !is_own(by)) else {
                     wrong.push(key);
                     continue;
@@ -565,7 +625,7 @@ impl Runs {
             if !wider.is_empty() {
                 return Asking::Wider(wider);
             }
-            if key.is_some_and(|key| run.pages.get(key).is_none()) || run.pages.0.is_empty() {
+            if key.is_some_and(|key| run.pages.get(key).is_none()) || run.pages.all.is_empty() {
                 return Asking::Gone;
             }
             if vcpu.times != times {
@@ -596,6 +656,8 @@ impl Runs {
         moments: &Moments,
     ) -> Option<Moment> {
         let parts = part(*va.start())..=part(*va.end());
+        let mut halves = halves(&parts);
+        let halves = [halves.next(), halves.next()];
         let cpus = cpu.map_or(0..self.vcpus.len(), |cpu| cpu..cpu + 1);
         let mut any = false;
         for cpu in cpus {
@@ -624,14 +686,14 @@ impl Runs {
             for (&space, runs) in sets.range_mut(spaces.clone()) {
                 let is_in_use = space.is_always() || *now == space;
                 runs.retain(|&number, seen| {
-                    if !parts.contains(&seen.part) {
+                    if !parts.contains(&seen.part) && !halves.contains(&Some(seen.part)) {
                         return true;
                     }
                     if seen.has && is_in_use {
                         self.marks.take(cpu, number);
                         gone.push(number);
                         // In small pieces of memory, as a space may have many.
-                        if gone.len() == MOST_PAGES {
+                        if gone.len() == PIECE {
                             lose(&mut gone);
                         }
                     }
@@ -701,6 +763,7 @@ impl Names {
         let first = run.end() + 1;
         *run = Run {
             whose,
+            pages: Pages::new(whose.0),
             first,
             ..Run::new()
         };
@@ -721,7 +784,7 @@ impl Names {
             return false;
         };
         run.pages.take(key);
-        if !run.pages.0.is_empty() {
+        if !run.pages.all.is_empty() {
             return false;
         }
         self.runs.take(number, &mut run, |_| true);
@@ -814,7 +877,7 @@ impl Cache {
             return false;
         };
         let is_common = by.global && !key.ctx.has(Ctx::EL1);
-        let whose = (key.ctx, part(key.va_page), is_common);
+        let whose = (key.ctx, addresses(key), is_common);
         let Some(number) = inner.run_for(runs, cpu, whose, look) else {
             return false;
         };
@@ -829,7 +892,7 @@ impl Cache {
             return false;
         };
         page.number = Some(number);
-        let is_first = run.pages.0.is_empty();
+        let is_first = run.pages.all.is_empty();
         // If it was made to forget since the walk, it has to walk again as all others.
         let space = {
             let vcpu = runs.vcpu(cpu);
@@ -840,7 +903,7 @@ impl Cache {
             Some(other) != space.map(|space| (cpu, space))
         });
         run.note(key, false);
-        run.pages.put(*key, by);
+        run.pages.put(key, by);
         if any || !self.moments.passed(run.left) {
             run.left = self.moments.next();
         }
@@ -902,10 +965,10 @@ impl Cache {
         };
         for key in pages {
             if let Some(by) = run.pages.take(key) {
-                to.pages.put(*key, by);
+                to.pages.put(key, by);
             }
         }
-        if to.pages.0.iter().any(|(_, by)| by.global)
+        if to.pages.all.values().any(|by| by.global)
             && let Some(names) = &mut inner.runs
         {
             names.for_all.insert((whose.1, new));
@@ -950,7 +1013,10 @@ impl Cache {
                     continue;
                 };
                 let pages: Vec<Key> = pages.iter().map(|&(_, key)| key).collect();
-                let any = runs.unmark(number, &mut run, &pages, spaces, &self.moments);
+                let is_global = |key: &Key| run.pages.get(key).is_some_and(|by| by.global);
+                let is_global = pages.iter().any(is_global);
+                let pages = (&pages[..], is_global);
+                let any = runs.unmark(number, &mut run, pages, spaces, &self.moments);
                 unmarked += u64::from(any);
                 last = last.max(run.left);
             }
@@ -968,7 +1034,7 @@ impl Cache {
                 pages.push((number, key));
             }
             // In one small piece of memory.
-            if pages.len() == MOST_PAGES {
+            if pages.len() == PIECE {
                 unmark(&mut pages);
             }
         }
@@ -1005,8 +1071,15 @@ impl Cache {
                 return last;
             };
             names.unmarked += core::mem::take(&mut unmarked);
-            let parts = (part(*wide.start()), 0)..=(part(*wide.end()), u32::MAX);
-            let its = names.for_all.range(parts).map(|&(_, number)| number);
+            let parts = part(*wide.start())..=part(*wide.end());
+            let halves = halves(&parts).map(|half| half..=half);
+            let its = halves.chain([parts.clone()]);
+            let its = its.flat_map(|at| {
+                names
+                    .for_all
+                    .range((*at.start(), 0)..=(*at.end(), u32::MAX))
+            });
+            let its = its.map(|&(_, number)| number);
             let new: Vec<u32> = its.filter(|number| !done.contains(number)).collect();
             if new.is_empty() && forgotten.as_ref() == Some(&wide) {
                 // A page that fell asleep meanwhile is in no run, and somebody may be on the way into it.
@@ -1017,15 +1090,16 @@ impl Cache {
                 // First, so that a walk from before counts for nothing by the time that this has the cache's lock again.
                 let own = runs.forget(None, spaces.unwrap_or(&programs), &wide, &self.moments);
                 last = last.max(own.unwrap_or(Moment::PAST));
-                forgotten = Some(wide);
+                forgotten = Some(wide.clone());
             }
             for &number in &new {
                 let Some(mut run) = runs.run(number) else {
                     continue;
                 };
-                let pages = run.pages.named(va);
+                let (pages, is_global) = run.pages.named(va, &wide);
                 if !pages.is_empty() {
-                    let any = runs.unmark(number, &mut run, &pages, spaces, &self.moments);
+                    let pages = (&pages[..], is_global);
+                    let any = runs.unmark(number, &mut run, pages, spaces, &self.moments);
                     unmarked += u64::from(any);
                     last = last.max(run.left);
                 }
@@ -1046,10 +1120,13 @@ impl Cache {
             let unused = |number: &&u32| runs.is_unused(**number, &self.moments);
             let unused: Vec<u32> = numbers.iter().filter(unused).copied().collect();
             for number in unused {
-                let run = runs.run(number);
-                let pages = run.map(|run| run.pages.0.iter().map(|&(key, _)| key).collect());
-                let pages: Vec<Key> = pages.unwrap_or_default();
-                for key in pages {
+                // Each that sleeps is of no run any more.
+                let next = || {
+                    let run = runs.run(number)?;
+                    let first = run.pages.iter().next();
+                    first.map(|(key, _)| key)
+                };
+                while let Some(key) = next() {
                     self.put_to_sleep(&mut inner, key);
                 }
             }
@@ -1157,9 +1234,15 @@ impl Inner {
     ) -> Option<u32> {
         let names = self.runs.as_ref()?;
         let numbers = names.at.get(&whose).map_or(&[][..], Vec::as_slice);
+        let is_kernels = whose.0.has(Ctx::EL1);
+        let most = if is_kernels {
+            MOST_OF_KERNEL
+        } else {
+            MOST_PAGES
+        };
         let has_room = |number: &u32| {
             runs.run(*number)
-                .is_some_and(|run| run.whose == whose && run.pages.0.len() < MOST_PAGES)
+                .is_some_and(|run| run.whose == whose && run.pages.all.len() < most)
         };
         let marked: Vec<u32> = {
             let vcpu = runs.vcpu(cpu);

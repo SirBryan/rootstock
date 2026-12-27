@@ -182,8 +182,8 @@ pub(super) fn run(number: u32) -> ! {
             ("registers", registers as fn(&mut Bench)),
             ("end of the return stack", unreturned),
             ("jump by register", jump_by_register),
-            ("gates", gates),
-            ("shut gates", shut_gates),
+            ("gates", |b| in_turn(b, gates)),
+            ("shut gates", |b| in_turn(b, shut_gates)),
             ("stubs", stubs),
             ("faults", faults),
             ("floating point", float),
@@ -332,6 +332,16 @@ fn forget(b: &Bench) {
     );
 }
 
+/// One vCPU after the other. EL1's pages are of one run, so each that one of them places takes the others' marks.
+fn in_turn(b: &mut Bench, test: fn(&mut Bench)) {
+    for turn in 0..start::boot().cpus {
+        meet();
+        if turn == b.number() {
+            test(b);
+        }
+    }
+}
+
 /// The gate of a unit lets the vCPU in that has walked to its page, and has it walk otherwise.
 fn gates(b: &mut Bench) {
     let at = b.next;
@@ -364,8 +374,8 @@ fn gates(b: &mut Bench) {
 /// another page there than the one that a link was made for.
 fn shut_gates(b: &mut Bench) {
     let at = b.next;
-    // So far away that no mark is for both.
-    let other = at + (1 << 30);
+    // In the other half of all addresses, so that no mark is for both.
+    let other = at + (1 << 63);
     let not_ours = place(b.el, at, Bytes::default().call(Stub::Brk));
     let ours = place(b.el, other, Bytes::default().call(Stub::Yield));
     b.next = at + ARM_PAGE;

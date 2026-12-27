@@ -144,14 +144,14 @@ fn marking_in(mut b: Bench) -> (Bench, [&'static MarkSet; 3]) {
     (b, sets)
 }
 
-/// With `code` bytes for EL0's units.
+/// With `code` bytes for the units of each level.
 pub(crate) fn bench_of(code: usize) -> Bench {
     let user = Level {
         code: area(code),
         tables: area(4096),
     };
     let kernel = Level {
-        code: area(CODE),
+        code: area(code),
         tables: area(4096),
     };
     let at = At(user.code.run(0));
@@ -1502,6 +1502,65 @@ fn a_run_has_no_more_pages_than_a_vcpu_looks_at_in_one_go() {
         [0, 1023, 1024, 2047, 2048].map(number),
         [Some(0), Some(0), Some(1), Some(1), Some(2)]
     );
+}
+
+#[test]
+fn all_of_the_kernels_code_is_one_run_and_a_tlbi_for_any_of_it_is_heard() {
+    let (b, marks) = marking_in(bench_of(1 << 18));
+    // Each at the addresses of another table.
+    let key = |n| Key {
+        frame: n,
+        va_page: u64::MAX << 47 | n << 26,
+        ctx: EL1,
+    };
+    let walked = |page: Key| {
+        let (mut walked, mut most) = (0, 0);
+        let found = b.cache.find(0, &page, 0, b.cache.now(), |pages| {
+            (walked, most) = (walked + pages.len(), most.max(pages.len()));
+            (pages.iter_mut()).for_each(|page| page.found = Some(Mapping::PAGE));
+        });
+        assert!(found.is_some() && most <= 1024, "{most}");
+        walked
+    };
+    for n in 0..2100 {
+        let unit = image(&piece(0, 0));
+        let placed = b.cache.place(key(n), b.cache.now(), None, &unit, &b.at);
+        placed.unwrap();
+        walked(key(n));
+        assert_eq!(b.cache.inner.lock().number(&key(n)), Some(0));
+    }
+    let has = || marks[0][0].load(Ordering::SeqCst) == 1;
+    let at = |n: u64| key(n).va_page;
+    let program = SpaceId::own(5, 0)..=SpaceId::own(5, u8::MAX);
+    // The addresses, and how many pages the vCPU looks at again.
+    for (va, walks) in [
+        (at(7)..=at(7), 1),
+        (at(7)..=at(9), 3),
+        (at(7)..=at(107), 2100),
+        (at(0) - (1 << 30)..=at(2099), 2100),
+        (at(1) + PAGE..=at(2) - 1, 0),
+        (at(2099) + PAGE..=u64::MAX, 0),
+        (0..=1 << 47, 0),
+    ] {
+        assert!(has());
+        b.cache.unmark(Some(&program), va.clone());
+        assert_eq!(has(), walks == 0, "{va:#x?}");
+        // One more, if that was not named.
+        let again = walked(key(8));
+        assert!([walks, walks + 1].contains(&again), "{va:#x?}: {again}");
+    }
+    b.cache.forget(Some(0), program, 0..=u64::MAX);
+    assert!(has(), "that is for a program");
+    b.cache.forget(
+        Some(0),
+        SpaceId::GLOBAL..=SpaceId::GLOBAL,
+        1 << 63..=u64::MAX,
+    );
+    assert!(!has());
+    assert_eq!(walked(key(8)), 2100);
+    b.cache
+        .forget(Some(0), SpaceId::GLOBAL..=SpaceId::GLOBAL, at(50)..=at(51));
+    assert!(!has(), "a part of it is enough");
 }
 
 #[test]
