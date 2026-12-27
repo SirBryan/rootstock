@@ -57,9 +57,9 @@ impl Cache {
     /// Places a unit that has words of all these pages, and is entered in the first one. `since`: a time before the first word of
     /// any of them was read, to be compared with what it was made from.
     ///
-    /// Each of the pages has to be awake, and there has to be a unit for the word where it is entered. If not, or if there
-    /// are no marks, it is [refused](PlaceError::Alone), and may be placed another time. It takes the place of a region that is entered at
-    /// the same word.
+    /// Each of the pages has to be awake, of the same context and at an address of its own, and there has to be a unit for the word
+    /// where it is entered. If not, or if there are no marks, it is [refused](PlaceError::Alone), and may be placed another time. It
+    /// takes the place of a region that is entered at the same word.
     ///
     /// No vCPU gets a mark. The one that places it need not have walked to any of these pages.
     pub fn place_region(
@@ -132,6 +132,12 @@ impl Cache {
     #[must_use]
     pub fn has_region(&self, key: &Key, word: u32) -> bool {
         self.inner.lock().region_at(key, key.pc(word)).is_some()
+    }
+
+    /// Whether a unit starts at a word of a page: a region can be entered there.
+    #[must_use]
+    pub fn is_start(&self, key: &Key, word: u32) -> bool {
+        self.inner.lock().start(key, word).is_some()
     }
 
     /// Has the memory of regions that were cut wait until no vCPU is in them, and has whoever drops one of their pages
@@ -210,6 +216,7 @@ impl Inner {
         self.gates[level] = gates;
         self.units += 1;
         self.notes += kept;
+        self.count_parts(&notes);
         let state = Slot {
             live: true,
             page: record,

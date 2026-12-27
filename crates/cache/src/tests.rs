@@ -4858,6 +4858,21 @@ fn only_a_units_own_code_has_rows() {
 }
 
 #[test]
+fn a_pair_of_a_return_stack_names_the_call_in_front_of_it() {
+    let b = bench();
+    let key = key(1, A);
+    let found = b.place(key, &piece(0, 0)).unwrap();
+    let call = |at: u64, word: u32| b.cache.call([found.host + at, key.pc(word)]);
+    // The host's call ends where the first row does.
+    assert_eq!(call(3, 1), Some((key, 0)));
+    assert_eq!(call(8, 2), Some((key, 1)));
+    // Another unit has the memory by now, or it never was a pair.
+    assert_eq!(call(3, 2), None);
+    assert_eq!(call(0, 1), None);
+    assert_eq!(b.cache.call([0, 1]), None);
+}
+
+#[test]
 fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
     let b = bench();
     let mut unit = piece(6, 0);

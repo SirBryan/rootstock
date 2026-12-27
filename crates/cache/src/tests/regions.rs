@@ -356,6 +356,15 @@ fn nobody_goes_on_in_the_middle_of_a_region() {
     let (_, open, _) = gate_of(two.way());
     let stop = b.origin(open + 3).unwrap();
     assert_eq!((stop.unit, stop.pc), (placed.unwrap(), B));
+    // An interrupt's handler asks for this alone, as it may not take memory for the row.
+    for (from, is_region) in [(open, true), (two.quick.host, false)] {
+        for host in from..from + 6 {
+            let origin = b.origin(host).unwrap();
+            // SAFETY: nobody else uses the cache.
+            assert_eq!(unsafe { b.cache.is_region(host) }, is_region);
+            assert_eq!(origin.region.is_some(), is_region);
+        }
+    }
     assert_eq!(stop.region, Some(InRegion { first: A, made }));
     // SAFETY: nobody frees units meanwhile.
     assert_eq!(unsafe { b.cache.left_at(&stop) }, None);

@@ -28,6 +28,7 @@ mod chunks;
 mod extents;
 mod frames;
 mod guesses;
+mod leads;
 mod lines;
 mod links;
 mod lock;
@@ -75,6 +76,7 @@ use guesses::Sites;
 pub use image::maps::Homes;
 use image::{GRAIN, View, block};
 pub use image::{Image, PAGE, REGION_PAGES};
+pub use leads::Lead;
 pub use lines::{LINE, Lines};
 use links::{Link, Links, displacement_of};
 pub use lock::Waits;
@@ -2420,6 +2422,17 @@ impl Cache {
     pub unsafe fn origin(&self, host: u64) -> Option<Origin> {
         // SAFETY: a unit is freed once every vCPU has been quiet since its drop, by whoever uses the cache.
         unsafe { self.left.origin(host) }
+    }
+
+    /// Whether the code there is a [region](unit::Unit::is_region)'s: for whoever may not ask for its [origin](Cache::origin).
+    ///
+    /// # Safety
+    ///
+    /// That of [`Cache::origin`].
+    #[must_use]
+    pub unsafe fn is_region(&self, host: u64) -> bool {
+        // SAFETY: as in `origin`.
+        unsafe { self.left.is_region(host) }
     }
 
     /// The page now of a row's word of a unit that [`Cache::origin`] once named for a host address, and the ARM address: it may have

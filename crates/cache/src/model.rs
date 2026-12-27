@@ -16,7 +16,7 @@ use crate::area::load_16;
 use crate::chunks::CHUNK;
 use crate::queue::BLOCK;
 use crate::tests::{At, MARKED, area, marks};
-use crate::x86::INT3;
+use crate::x86::{INT3, REGION_OPCODE};
 
 const VCPUS: usize = 4;
 /// Turns of all vCPUs together. The test ends by them and by nothing that is chance, so it is as long wherever it runs.
@@ -38,6 +38,8 @@ const FRAMES: u64 = 12;
 const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
 const CODE: usize = 64 * 60;
+/// So much more where there are regions, each of which takes three or four times as much as a unit.
+const REGIONS: usize = 64 * 40;
 /// Now this runs out first, now the code area. Runs take one more [`CHUNK`]. Five are the counts of these pages.
 const NOTES: usize = (6 + 5) * CHUNK + 2 * BLOCK + 512 + 20 * 700;
 
@@ -115,11 +117,29 @@ fn loses_its_cpu(turns: u64) {
 
 /// 8 bytes ARM address, 8 bytes frame, 4 bytes of the frame's version, 4 bytes for how far the exit goes from the page's
 /// start, `nop`s, `jmp`.
+///
+/// A region has, in place of the frame, [`REGION`] and how many pages it is of, and behind the `jmp` 8 bytes for each of them: which one it
+/// is, its frame, and the version of that.
 const STAMP: u32 = 27;
+const REGION: u64 = 1 << 32;
+/// Where the region's list begins.
+const LIST: u32 = STAMP + 5;
 /// Where the unit's word begins, for whoever asks: one of the `nop`s.
 const NOPS: u32 = STAMP - 3;
 /// What a word is said to be when somebody asks which ways are taken: `cbz x0` to itself.
 const BRANCH: u32 = 0xb400_0000;
+
+fn row(host: u32, word: u32) -> Row {
+    Row {
+        host,
+        word,
+        len: 1,
+        flags: FlagsAt::Saved,
+        map: MapId::PLAN,
+        commit: 0,
+        enter: false,
+    }
+}
 
 fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
     let mut code = vec![0; 8];
@@ -132,15 +152,7 @@ fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
         code,
         used: core::iter::once(word..word + 1).collect(),
         entries: vec![EntryPoint { word, host: 0 }],
-        side: vec![Row {
-            host: NOPS,
-            word,
-            len: 1,
-            flags: FlagsAt::Saved,
-            map: MapId::PLAN,
-            commit: 0,
-            enter: false,
-        }],
+        side: vec![row(NOPS, word)],
         exits: vec![Exit {
             host: STAMP,
             target,
@@ -153,25 +165,80 @@ fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
     }
 }
 
+/// A unit of the same word in all these pages, each of which is given with its frame and the version of that.
+fn region(word: u32, target: i64, pages: &[(u64, u64, u32)]) -> Image {
+    const IN_PAGE: usize = PAGE as usize / 4;
+    let mut unit = translate(word, target, REGION | pages.len() as u64, 0);
+    let mut words = vec![0; pages.len() * IN_PAGE];
+    for (n, &(page, frame, version)) in pages.iter().enumerate() {
+        words[n * IN_PAGE..][..WORDS as usize].fill(version);
+        let its = (n * IN_PAGE) as u32 + word;
+        if n > 0 {
+            unit.used.push(its..its + 1);
+        }
+        unit.side.push(row(unit.code.len() as u32, its));
+        unit.code.extend([page as u8, frame as u8, 0, 0]);
+        unit.code.extend(version.to_le_bytes());
+    }
+    Image::new(&unit, &words).unwrap()
+}
+
+/// How the pages are used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// By one program.
+    Bare,
+    /// By several.
+    Marked,
+    /// By several, and there are regions.
+    Regions,
+}
+
+/// How often the vCPUs did what.
+#[derive(Clone, Copy, Debug, Default)]
+struct Did {
+    linked: u64,
+    /// An exit.
+    followed: u64,
+    looked_up: u64,
+    /// What a comparison found the same.
+    kept: u64,
+    /// A region, by what became of it: placed, refused as a page wasn't there or slept, and refused as one had changed.
+    made: [u64; 3],
+    /// Were in a region.
+    ran: u64,
+}
+
+impl Did {
+    fn add(&mut self, more: &Did) {
+        self.linked += more.linked;
+        self.followed += more.followed;
+        self.looked_up += more.looked_up;
+        self.kept += more.kept;
+        self.made = core::array::from_fn(|what| self.made[what] + more.made[what]);
+        self.ran += more.ran;
+    }
+}
+
 struct Vcpu<'a> {
     cache: &'a Cache,
     guest: &'a Guest,
     marks: &'static MarkSet,
     at: At,
     number: usize,
-    /// Whether there are several programs.
-    is_marking: bool,
+    kind: Kind,
     space: usize,
     /// The frames that a walk of its own has led to, by the page, in each space.
     found: [[u64; PAGES as usize]; SPACES],
     random: Random,
-    linked: u64,
-    followed: u64,
-    looked_up: u64,
-    kept: u64,
+    did: Did,
 }
 
 impl Vcpu<'_> {
+    fn is_marking(&self) -> bool {
+        self.kind != Kind::Bare
+    }
+
     fn quiet(&self) {
         self.cache.quiet(self.number);
     }
@@ -227,7 +294,7 @@ impl Vcpu<'_> {
             self.cache
                 .compare(key.frame, since, &[version; WORDS as usize]);
             if let Some(found) = self.find(&key, word, since) {
-                self.kept += 1;
+                self.did.kept += 1;
                 return found;
             }
             if self.random.below(4) == 0 {
@@ -250,6 +317,71 @@ impl Vcpu<'_> {
         }
     }
 
+    /// Makes a region that is entered at `pc`, of that page and some others. One of them may have no unit, sleep, or change meanwhile.
+    fn make_region(&mut self, pc: u64) {
+        let first = page_of(pc);
+        let step = 1 + self.random.below(PAGES - 1);
+        let count = 2 + self.random.below(PAGES - 1);
+        let since = self.cache.now();
+        let mut pages: Vec<(u64, u64, u32)> = Vec::new();
+        for page in (0..count).map(|n| (first + n * step) % PAGES) {
+            if pages.iter().all(|&(other, ..)| other != page) {
+                let frame = self.walk(page);
+                let version = self.guest.bytes[frame as usize].load(Ordering::SeqCst);
+                pages.push((page, frame, version));
+            }
+        }
+        if self.random.below(4) == 0 {
+            std::thread::yield_now();
+        }
+        let next = self.random_pc();
+        let target = next.wrapping_sub(va(first)).cast_signed();
+        let image = region((pc % PAGE / 4) as u32, target, &pages);
+        let key = |&(page, frame, _): &_| Key {
+            frame,
+            va_page: va(page),
+            ctx: Ctx(0),
+        };
+        let keys: Vec<Key> = pages.iter().map(key).collect();
+        for tries in 0..4 {
+            let became = match self.cache.place_region(&keys, since, &image, &self.at) {
+                Ok(_) => 0,
+                Err(PlaceError::Alone) => 1,
+                Err(PlaceError::Overtaken) => 2,
+                Err(PlaceError::Full) => {
+                    self.cache.make_room(Ctx(0), tries);
+                    self.quiet();
+                    continue;
+                }
+                Err(error) => panic!("{error:?}"),
+            };
+            self.did.made[became] += 1;
+            return;
+        }
+    }
+
+    /// Whether this vCPU, which is in the unit, may run what was made of a page: `floor` and `least` were certain before it looked.
+    fn assert_may_run(&self, page: u64, frame: u64, version: u32, [floor, least]: [u64; 2]) {
+        // Without the lock where it fails, or all others would fail at that.
+        let is_now = {
+            let frames = self.guest.frames[self.space][page as usize].lock();
+            frames.unwrap()[floor as usize..].contains(&frame)
+        };
+        assert!(is_now, "an old mapping's code");
+        let has_found = self.found[self.space][page as usize] >> frame & 1 != 0;
+        assert!(has_found || !self.is_marking(), "what others have found");
+        assert!(u64::from(version) >= least, "old bytes' code");
+    }
+
+    /// The cache knows, without its lock, of what page and word the code is where this vCPU is.
+    fn assert_origin(&self, host: u64, page: u64, frame: u64, word: u32) {
+        // SAFETY: this vCPU is in the unit, and is quiet only later.
+        let origin = unsafe { self.cache.origin(host) };
+        let its = origin.map(|origin| (origin.key.frame, origin.pc));
+        let pc = va(page) + u64::from(word) * 4;
+        assert_eq!(its, Some((frame, pc)), "at {host:x}");
+    }
+
     /// Runs the unit at `host`, which must be the code of `pc`. Returns where its jump goes, by ARM
     /// address if that is known, and host address.
     fn run(&mut self, host: u64, pc: u64) -> u64 {
@@ -257,26 +389,32 @@ impl Vcpu<'_> {
             // The host takes the CPU away for a while, with the unit's address in its hands.
             loses_its_cpu(8);
         }
-        let page = page_of(pc) as usize;
-        let settled = &self.guest.maps_settled[self.space][page];
-        let floor = settled.load(Ordering::SeqCst);
-        let versions = self
-            .guest
-            .bytes_settled
-            .each_ref()
-            .map(|v| v.load(Ordering::SeqCst));
+        let settled = &self.guest.maps_settled[self.space];
+        let floors = settled.each_ref().map(|v| v.load(Ordering::SeqCst));
+        let settled = self.guest.bytes_settled.each_ref();
+        let versions = settled.map(|v| u64::from(v.load(Ordering::SeqCst)));
+        let settled = |page: u64, frame: u64| [floors[page as usize], versions[frame as usize]];
         // SAFETY: a unit's stamp. If the cache is right nobody writes it while this vCPU is here.
         let (at, frame, version) = unsafe { (host as *const (u64, u64, u32)).read_volatile() };
         assert_eq!(at, pc, "another unit's code");
-        // Without the lock where it fails, or all others would fail at that.
-        let is_now = {
-            let frames = self.guest.frames[self.space][page].lock().unwrap();
-            frames[floor as usize..].contains(&frame)
-        };
-        assert!(is_now, "an old mapping's code");
-        let has_found = self.found[self.space][page] >> frame & 1 != 0;
-        assert!(has_found || !self.is_marking, "what others have found");
-        assert!(version >= versions[frame as usize], "old bytes' code");
+        let (page, word) = (page_of(pc), (pc % PAGE / 4) as u32);
+        let is_region = frame & REGION != 0;
+        if is_region {
+            self.did.ran += 1;
+        } else {
+            self.assert_may_run(page, frame, version, settled(page, frame));
+            self.assert_origin(host + u64::from(NOPS), page, frame, word);
+        }
+        for n in 0..if is_region { frame & 0xff } else { 0 } {
+            let at = host + u64::from(LIST) + n * 8;
+            // SAFETY: as the stamp, which says how many there are.
+            let its = unsafe { (at as *const ([u8; 4], u32)).read_volatile() };
+            let ([other, frame, ..], version) = its;
+            let (other, frame) = (u64::from(other), u64::from(frame));
+            assert_eq!(n == 0, other == page, "another region's pages");
+            self.assert_may_run(other, frame, version, settled(other, frame));
+            self.assert_origin(at, other, frame, word);
+        }
         #[cfg(feature = "checks")]
         if self.random.below(4) == 0 {
             let words = [version; WORDS as usize];
@@ -300,6 +438,10 @@ impl Vcpu<'_> {
 
     /// The unit behind what is at `at`, if that is a gate in front of the code of `pc`. `None` if it is shut.
     fn pass(&self, at: u64, pc: u64) -> Option<u64> {
+        // SAFETY: as below.
+        if unsafe { (at as *const [u8; 3]).read_volatile() } == REGION_OPCODE {
+            return self.pass_region(at, pc);
+        }
         // SAFETY: a gate's bytes, or a unit's, all written before anything led here.
         let bytes = unsafe { (at as *const [u8; 13]).read_volatile() };
         let [
@@ -325,17 +467,51 @@ impl Vcpu<'_> {
         } else {
             (to, behind)
         };
+        let is_open = self.has_mark([f0, f1, f2, f3]);
+        // SAFETY: the same.
+        if unsafe { (shut as *const u8).read_volatile() } == 0x80 {
+            // It is a region's, whose pages are all of one run, and leads to that of the page's own unit.
+            return if is_open {
+                Some(open)
+            } else {
+                self.pass(shut, pc)
+            };
+        }
         // SAFETY: the same.
         let its = unsafe { ((shut + 2) as *const u64).read_unaligned() };
         assert_eq!(its, pc, "a gate to elsewhere");
-        let byte = u32::from_le_bytes([f0, f1, f2, f3]);
-        let number = byte - MARKED;
-        let is_open = self.marks[number as usize].load(Ordering::SeqCst) != 0;
         is_open.then_some(open)
     }
 
-    /// Returns how often it linked, followed an exit, looked up, and kept what a comparison found the same.
-    fn go(&mut self) -> [u64; 4] {
+    fn has_mark(&self, flag: [u8; 4]) -> bool {
+        let number = u32::from_le_bytes(flag) - MARKED;
+        self.marks[number as usize].load(Ordering::SeqCst) != 0
+    }
+
+    /// The same at a region's gate that asks for the marks of several runs.
+    fn pass_region(&self, at: u64, pc: u64) -> Option<u64> {
+        let (mut at, mut is_open) = (at + 1, true);
+        loop {
+            // SAFETY: the gate's bytes, all written before anything led here.
+            let [_, _, flag @ ..] = unsafe { (at as *const [u8; 6]).read_volatile() };
+            is_open &= self.has_mark(flag);
+            at += 6;
+            // SAFETY: the same.
+            let [0x0f, 0x84, to @ ..] = (unsafe { (at as *const [u8; 6]).read_volatile() }) else {
+                continue;
+            };
+            let behind = at + 6;
+            if is_open {
+                return Some(behind);
+            }
+            return self.pass(
+                behind.wrapping_add_signed(i32::from_le_bytes(to).into()),
+                pc,
+            );
+        }
+    }
+
+    fn go(&mut self) -> Did {
         let mut last = va(0);
         while !self.guest.is_over() {
             if self.guest.is_ahead() {
@@ -348,7 +524,7 @@ impl Vcpu<'_> {
             // Every other turn goes on where the last one began, as what a vCPU has found is mostly gone by the time that it comes
             // to the same place by chance.
             let goes_on = self.random.below(2) == 0;
-            if self.is_marking && !goes_on {
+            if self.is_marking() && !goes_on {
                 self.space = self.random.below(SPACES as u64) as usize;
             }
             self.cache.go_to(self.number, id(self.space));
@@ -365,6 +541,12 @@ impl Vcpu<'_> {
             }
             if self.random.below(64) == 0 {
                 self.cache.drop_table(Ctx(0));
+                self.quiet();
+            }
+            if self.kind == Kind::Regions && self.random.below(8) == 0 {
+                // Mostly one that is entered where this vCPU goes next.
+                let pc = if goes_on { last } else { self.random_pc() };
+                self.make_region(pc);
                 self.quiet();
             }
             let Some(table) = self.cache.table(Ctx(0)) else {
@@ -393,7 +575,7 @@ impl Vcpu<'_> {
             };
             let mut host = match known.and_then(|at| self.pass(at, pc)) {
                 Some(host) => {
-                    self.looked_up += 1;
+                    self.did.looked_up += 1;
                     host
                 }
                 None => {
@@ -424,13 +606,13 @@ impl Vcpu<'_> {
                 if stub == CALL {
                     self.come_out();
                     inside = false;
-                    assert!(next - host < 64, "another unit's stub");
+                    assert!(next - host < 160, "another unit's stub");
                     let exit = ExitId(next + 5);
                     // SAFETY: it read the exit from the unit it is in.
                     let (to, awake) = unsafe { self.cache.follow(self.number, exit) }.unwrap();
                     pc = to;
                     if let Some(to) = awake {
-                        self.followed += 1;
+                        self.did.followed += 1;
                         host = to.host;
                         continue;
                     }
@@ -451,7 +633,7 @@ impl Vcpu<'_> {
                     // Making it might be quiet, after which the exit has no meaning.
                     match self.find(&key, (pc % PAGE / 4) as u32, since) {
                         Some(to) => {
-                            self.linked += u64::from(self.cache.link(exit, to));
+                            self.did.linked += u64::from(self.cache.link(exit, to));
                             host = to.host;
                         }
                         None => host = self.get(pc).host,
@@ -477,7 +659,7 @@ impl Vcpu<'_> {
             self.come_out();
         }
         self.cache.away(self.number);
-        [self.linked, self.followed, self.looked_up, self.kept]
+        self.did
     }
 }
 
@@ -540,33 +722,38 @@ fn change(cache: &Cache, guest: &Guest) {
 
 #[test]
 fn no_vcpu_runs_what_was_dropped() {
-    run(false);
+    run(Kind::Bare);
 }
 
 #[test]
 fn no_vcpu_runs_what_was_dropped_where_each_has_marks() {
-    run(true);
+    run(Kind::Marked);
+}
+
+#[test]
+fn no_vcpu_runs_a_region_one_of_whose_pages_was_dropped() {
+    run(Kind::Regions);
 }
 
 /// Rounds until enough has happened that a fault would have shown. One is mostly enough. Where other work has the host's CPUs, the threads
 /// take turns in long pieces, and less of one's work falls into another's.
-fn run(is_marking: bool) {
+fn run(kind: Kind) {
     const ROUNDS: u64 = 10;
-    let (mut did, mut taken_over, mut passed) = ([0; 4], 0, 0);
+    let (mut did, mut taken_over, mut passed) = (Did::default(), 0, 0);
     for number in 0..ROUNDS {
-        let (more, [taken, stops]) = round(is_marking, number);
-        did = core::array::from_fn(|what| did[what] + more[what]);
+        let (more, [taken, stops]) = round(kind, number);
+        did.add(&more);
         taken_over += taken;
         passed += stops;
-        let [linked, followed, looked_up, kept] = did;
         // Each is a third of what it usually is, or less. Without marks a page is taken over only in the short time that it is
         // asleep, which is chance.
-        if linked > 2_000
-            && followed > 4_000
-            && looked_up > 30
-            && kept > 100
+        if did.linked > 2_000
+            && did.followed > 4_000
+            && did.looked_up > 30
+            && did.kept > 100
             && passed > 200
-            && (!is_marking || taken_over > 200)
+            && (kind == Kind::Bare || taken_over > 200)
+            && (kind != Kind::Regions || did.ran > 150)
         {
             return;
         }
@@ -576,17 +763,18 @@ fn run(is_marking: bool) {
     );
 }
 
-/// How often the vCPUs linked, followed an exit, looked up, and kept what a comparison found the same, the pages taken over
-/// and the stops that they came to.
-fn round(is_marking: bool, number: u64) -> ([u64; 4], [u64; 2]) {
+/// What the vCPUs did, the pages taken over, and the stops that they came to.
+fn round(kind: Kind, number: u64) -> (Did, [u64; 2]) {
+    let is_marking = kind != Kind::Bare;
+    let more = if kind == Kind::Regions { REGIONS } else { 0 };
     let seeds = number << 16;
     let level = || Level {
-        code: area(CODE),
+        code: area(CODE + more),
         tables: area(TABLES * ENTRIES as usize * size_of::<Entry>()),
     };
     let (user, kernel) = (level(), level());
     let link = user.code.run(0);
-    let notes = NOTES + if is_marking { CHUNK } else { 0 };
+    let notes = NOTES + more / 2 + if is_marking { CHUNK } else { 0 };
     // There may be fewer CPUs than threads. One that only spins keeps the CPU from whoever has the lock.
     let cache = Cache::new(user, kernel, VCPUS, ENTRIES).waiting_by(Waits {
         name: || 1,
@@ -615,7 +803,6 @@ fn round(is_marking: bool, number: u64) -> ([u64; 4], [u64; 2]) {
             let (cache, guest) = (&cache, &guest);
             scope.spawn(move || {
                 let random = Random(seeds + number as u64 + 1);
-                let (linked, followed, looked_up) = (0, 0, 0);
                 let at = At(link);
                 let mut vcpu = Vcpu {
                     cache,
@@ -623,14 +810,11 @@ fn round(is_marking: bool, number: u64) -> ([u64; 4], [u64; 2]) {
                     marks: marks[number],
                     at,
                     number,
-                    is_marking,
+                    kind,
                     space: 0,
                     found: Default::default(),
                     random,
-                    linked,
-                    followed,
-                    looked_up,
-                    kept: 0,
+                    did: Did::default(),
                 };
                 // A failed vCPU must not leave the others waiting for its `quiet`.
                 let went = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| vcpu.go()));
@@ -682,8 +866,10 @@ fn round(is_marking: bool, number: u64) -> ([u64; 4], [u64; 2]) {
             }
         });
         change(&cache, &guest);
-        let did = vcpus.map(|vcpu| vcpu.join().unwrap().unwrap());
-        let all = core::array::from_fn(|what| did.iter().map(|did| did[what]).sum());
+        let mut all = Did::default();
+        for vcpu in vcpus {
+            all.add(&vcpu.join().unwrap().unwrap());
+        }
         (all, [cache.tally().taken_over, cache.stops_passed() as u64])
     })
 }

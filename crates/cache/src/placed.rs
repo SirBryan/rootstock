@@ -502,6 +502,14 @@ impl Units {
         };
         Some((id, unit.notes().row(inside)?.row))
     }
+
+    /// The page and the address of the word that the code at a host address is of: the last one, if it is of several.
+    pub(crate) fn last_word_at(&self, host: u64) -> Option<(Key, u64)> {
+        // SAFETY: only this `Units` takes units out, and it is borrowed.
+        let (_, unit, inside) = unsafe { self.shared.at(host) }?;
+        let row = unit.notes().row(inside)?.row;
+        Some(unit.place_of(row.word + u32::from(row.len) - 1))
+    }
 }
 
 /// The units, for a vCPU that is in one.
@@ -525,6 +533,17 @@ impl Left {
         let (slot, unit, inside) = unsafe { self.0.at(host) }?;
         let notes = unit.notes();
         self.0.origin(slot, unit, &notes, notes.row(inside)?)
+    }
+
+    /// Whether the code there is a region's.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Left::origin`].
+    pub(crate) unsafe fn is_region(&self, host: u64) -> bool {
+        // SAFETY: the caller's word.
+        let at = unsafe { self.0.at(host) };
+        at.is_some_and(|(_, unit, _)| unit.notes().trail.is_region())
     }
 
     /// The unit that a host address is in: its slot, the level, where in the area it begins, and how far into it that is.
