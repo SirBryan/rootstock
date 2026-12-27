@@ -24,8 +24,17 @@
 //! - The machine code of `way`, of stubs and of real units: [`guest`] does their steps in Rust.
 //! - The shadow tables, which only `mmu`'s race model has, and pages of 4 KiB. Random histories have no blocks.
 //! - What takes more than three vCPUs, or more than two stops at just the right steps that no history sets by hand.
+//!
+//! [`pages`] is a model by itself, of the design in docs/interfaces.md, section 12, which has no code yet. It does have
+//! stores that others see late. Each of the design's steps can be left out there, to see what goes wrong without it:
+//!
+//! ```sh
+//! ORDERS_SECONDS=600 ORDERS_FIRST=1 cargo test --release -p monitor random_histories_of_pages -- --nocapture
+//! cargo test --release -p monitor each_step_of -- --ignored --nocapture
+//! ```
 mod guest;
 mod histories;
+mod pages;
 mod tlb;
 mod turns;
 

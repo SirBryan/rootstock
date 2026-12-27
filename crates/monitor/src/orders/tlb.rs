@@ -382,6 +382,18 @@ impl Cpus {
         is_code && self.frames(cpu, at).contains(&frame)
     }
 
+    /// The frames that this CPU's own TLB could have at an address of the page `at`, each with what its code may be: how
+    /// often it was written.
+    pub(crate) fn finds(&self, cpu: usize, at: u64) -> Vec<(u64, u16)> {
+        let (asid, own) = (self.now[cpu].0, &self.tlbs[&Whose::Cpu(cpu)]);
+        let frames = own.pages.iter().filter_map(|page| page.find(asid, at));
+        let codes = |frame| {
+            let old = own.codes.range((frame, 0)..=(frame, u16::MAX)).copied();
+            old.chain([(frame, self.code(frame))])
+        };
+        frames.flat_map(codes).collect()
+    }
+
     /// The frames that it could.
     pub(crate) fn frames(&self, cpu: usize, at: u64) -> Vec<u64> {
         let now = self.now[cpu];
