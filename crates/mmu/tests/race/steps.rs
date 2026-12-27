@@ -864,7 +864,7 @@ fn a_set_catches_up_on_the_tlbis_that_concern_it() {
         // With both, and each alone, as a set without global pages passes more by.
         for has in [[true, true], [true, false], [false, true]] {
             // Others may come after it, and more than the log holds.
-            for others_after in [0, 1, 2, 70] {
+            for others_after in [0, 1, 2, 518] {
                 let (machine, shape) = machine(true, 40);
                 let mut one = One::new(&machine, shape);
                 let entries = [MEMORY | OPEN | NOT_GLOBAL, (MEMORY + PAGE) | OPEN];
@@ -897,7 +897,7 @@ fn a_set_catches_up_on_the_tlbis_that_concern_it() {
 #[test]
 fn a_set_that_missed_many_tlbis_for_all_spaces_starts_empty() {
     let (machine, shape) = machine(true, 40);
-    for missed in 60..70 {
+    for missed in 508..518 {
         let mut one = One::new(&machine, shape);
         one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
         one.touch(NEAR);
@@ -908,6 +908,38 @@ fn a_set_that_missed_many_tlbis_for_all_spaces_starts_empty() {
         for _ in 0..missed {
             one.invalidate(None, FAR, PAGE);
         }
+        one.enter(0);
+        assert_eq!(one.reach(NEAR), None, "after {missed}");
+        one.shadow.drop_all(&one.on);
+    }
+}
+
+#[test]
+fn no_set_keeps_anything_when_the_log_has_gone_on_too_far() {
+    let (machine, shape) = machine_of(1, true, 40, 2);
+    for missed in [shape.log - 1, shape.log, 5 * shape.log] {
+        let mut one = One::new(&machine, shape);
+        // As many as sets follow, which say nothing of what comes.
+        for _ in 0..600 {
+            one.invalidate(None, FAR, PAGE);
+        }
+        one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
+        one.touch(NEAR);
+        one.enter(1);
+        // Another vCPU does it, and many more, while this one runs nothing.
+        one.shadow.sleep(&one.on);
+        one.space = 0;
+        one.set(NEAR, 0);
+        let on = On { cpu: 1, ..one.on };
+        let mut other = Shadow::new(&on, shape, 1, Some(RESERVED));
+        let space = machine.world().guest.spaces[1];
+        assert_eq!(other.enter(&on, &space.regime, space.key), Ok(()));
+        for va in core::iter::once(NEAR).chain((0..missed).map(|_| FAR)) {
+            let (asid, len) = (Some(1), PAGE);
+            other.invalidate(&on, Op::Range { asid, va, len });
+            other.finish(&on, 0);
+        }
+        one.shadow.wake(&one.on);
         one.enter(0);
         assert_eq!(one.reach(NEAR), None, "after {missed}");
         one.shadow.drop_all(&one.on);

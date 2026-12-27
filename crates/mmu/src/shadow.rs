@@ -131,8 +131,10 @@ pub struct Shape {
 pub const SETS: usize = 64;
 /// Sets are looked up by the lowest bits of their ASID.
 const GROUPS: usize = 64;
-/// A set that missed more `TLBI`s that may concern any set starts empty.
-const RECENT: usize = 64;
+/// A set that missed more `TLBI`s that may concern any set starts empty. To look for the page of each takes some 50 ns, and it
+/// mostly isn't there. An empty set takes a fault for each page that is used again, of 1 to 2 µs, so this many cost no more
+/// than some 20 pages do.
+const RECENT: usize = 512;
 /// The first and the last address of each half.
 const LOW: (u64, u64) = (0, (1 << HALF_BITS) - 1);
 const HIGH: (u64, u64) = (!0 << HALF_BITS, !0);
