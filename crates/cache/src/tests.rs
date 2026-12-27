@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use unit::{Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId, Unit};
 
@@ -66,6 +66,38 @@ fn lookup(table: Table, pc: u64) -> Entry {
     let at = (table.at + (pc << 2 & table.mask)) as *mut Entry;
     // SAFETY: inside the table by its mask.
     unsafe { load_16(NonNull::new(at).unwrap()) }
+}
+
+/// Two threads that are to do something at about the same time. Each writes its own.
+pub(crate) struct Come([Line<AtomicU64>; 2]);
+
+impl Default for Come {
+    fn default() -> Come {
+        Come([const { Line(AtomicU64::new(0)) }; 2])
+    }
+}
+
+impl Come {
+    /// Waits until the other has come as often. Whoever waits for long leaves its CPU to that one.
+    pub(crate) fn meet(&self, me: usize) {
+        let n = self.0[me].0.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut turns = 0u32;
+        while self.0[1 - me].0.load(Ordering::SeqCst) < n {
+            turns += 1;
+            if turns.is_multiple_of(10_000) {
+                std::thread::yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Some cycles, others in each round: the two are never at the start at the same time.
+pub(crate) fn delay(round: u64) {
+    (0..round % 16 * 16).for_each(|n| {
+        core::hint::black_box(n);
+    });
 }
 
 pub(crate) fn only(space: u32) -> RangeInclusive<SpaceId> {

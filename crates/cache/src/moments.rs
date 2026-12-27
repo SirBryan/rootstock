@@ -201,3 +201,72 @@ impl Recent {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::tests::{Come, delay};
+
+    /// On two real CPUs, as it is their store buffers that this is about. One writes and asks for the coming moment, and the other
+    /// makes that and is quiet. Without the fence in `coming`, x86 lets the look at the moment go before the write.
+    #[test]
+    fn who_is_quiet_since_a_coming_moment_has_seen_what_was_written_before_it() {
+        let moments = Moments::new(1);
+        // A list, and what leads to the last one. The other CPU has the lines, so that the writes take long.
+        let list = [const { Line(AtomicU64::new(0)) }; 16];
+        let last = Line([const { AtomicU64::new(0) }; 2]);
+        let come = Come::default();
+        let (coming, is_last) = (AtomicU64::new(0), AtomicBool::new(false));
+        let (mut rounds, mut missed) = (0, 0);
+        let end = Instant::now() + Duration::from_secs(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1.. {
+                    come.meet(0);
+                    // It has the moment at hand.
+                    core::hint::black_box(moments.now());
+                    come.meet(0);
+                    delay(round);
+                    for Line(entry) in &list {
+                        entry.store(round, Ordering::Relaxed);
+                    }
+                    last.0[0].store(round, Ordering::Release);
+                    let moment = moments.coming();
+                    coming.store(moment.0, Ordering::Relaxed);
+                    come.meet(0);
+                    if is_last.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+            for round in 1.. {
+                for Line(entry) in &list {
+                    entry.store(0, Ordering::Relaxed);
+                }
+                last.0[1].store(round, Ordering::SeqCst);
+                come.meet(1);
+                is_last.store(Instant::now() > end, Ordering::Relaxed);
+                come.meet(1);
+                delay(round / 16);
+                moments.next();
+                moments.quiet(0);
+                let found = last.0[0].load(Ordering::Acquire);
+                come.meet(1);
+                let has_passed = moments.passed(Moment(coming.load(Ordering::Relaxed)));
+                missed += u64::from(has_passed && found != round);
+                rounds = round;
+                if is_last.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        assert_eq!(
+            missed, 0,
+            "of {rounds} times it was quiet and had not seen the write"
+        );
+    }
+}

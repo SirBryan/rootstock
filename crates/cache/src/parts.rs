@@ -100,32 +100,7 @@ mod tests {
 
     use super::*;
     use crate::lock::Line;
-
-    /// Each of the two writes its own.
-    struct Come([Line<AtomicU64>; 2]);
-
-    impl Come {
-        /// Waits until the other has come as often. Whoever waits for long leaves its CPU to that one.
-        fn meet(&self, me: usize) {
-            let n = self.0[me].0.fetch_add(1, Ordering::SeqCst) + 1;
-            let mut turns = 0u32;
-            while self.0[1 - me].0.load(Ordering::SeqCst) < n {
-                turns += 1;
-                if turns.is_multiple_of(10_000) {
-                    std::thread::yield_now();
-                } else {
-                    core::hint::spin_loop();
-                }
-            }
-        }
-    }
-
-    /// Some cycles, others in each round: the two are never at the start at the same time.
-    fn delay(round: u64) {
-        (0..round % 16 * 16).for_each(|n| {
-            core::hint::black_box(n);
-        });
-    }
+    use crate::tests::{Come, delay};
 
     /// On two real CPUs, as it is their store buffers that this is about. One writes an entry and then looks for code, and the
     /// other brings the first code there and then walks. Without the fence in `have_none`, x86 lets the look go before the write.
@@ -135,7 +110,7 @@ mod tests {
         let parts = Parts::default();
         // The entry, and another one beside it.
         let entries = Line([const { AtomicU64::new(0) }; 2]);
-        let come = Come([const { Line(AtomicU64::new(0)) }; 2]);
+        let come = Come::default();
         let (had_none, is_last) = (AtomicBool::new(false), AtomicBool::new(false));
         let (mut rounds, mut missed) = (0, 0);
         let end = Instant::now() + Duration::from_secs(1);
