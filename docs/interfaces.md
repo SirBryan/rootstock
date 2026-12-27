@@ -676,6 +676,8 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
   A fall is told in the same way, or the guest takes an interrupt again and again that is over. It needs no interrupt of its own while `raised` still has a bit in that word, as the monitor then has yet to look.
 - The guest's memory is one span, `Boot.ram`, and from version 3 on a second one for firmware that has memory of its own, `Boot.firmware`. Only there does the monitor fetch code and read page
   tables, and with the MMU off all else counts as devices.
+- Before the VMM makes a vCPU it asks KVM not to end `mwait` in the guest, if KVM offers that (`KVM_CAP_X86_DISABLE_EXITS`, bit 0 alone). A vCPU without work first watches a word for some microseconds, on AMD's CPUs by
+  `mwaitx`, which KVM otherwise ends at once, with an exit each time. The monitor looks at the start whether the CPU waits, and says it in the log. `hlt` (bit 1) goes on leaving the guest: a vCPU that sleeps is to have no CPU.
 - `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, and from version 2 on, save.
 - **The translation file** (section 7), version 2: the VMM maps it read-only behind the ARM machine's first 4 GiB, as it is at the start: `Boot.store`. Length 0 is a new file, address 0 is none.
   To save, the monitor fills a buffer of its own, puts its place and length in `Shared` and calls save. The VMM appends it on a thread of its own, at the next multiple of 4096, and counts
