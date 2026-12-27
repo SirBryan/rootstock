@@ -12,7 +12,8 @@
 //! 2. **A table of ours remembers** which of ARM's it was compared with, and that word as it was before the first
 //!    entry was read, if all vCPUs kept the page. While the word is the same, nobody has written there. An
 //!    entry that is made later is read from the same table, or the table of ours forgets what it remembers.
-//!    ARM's tables above the last level aren't kept: they are walked each time, and there are few.
+//!    ARM's tables above the last level are kept too where the high half goes by them ([`places`](super::places)). A program's are
+//!    walked each time, and there are few.
 //! 3. **A vCPU keeps a page** only when it has no mapping in the tables in use that writes there, nor its TLB.
 //!    The mappings that are [`WITHHELD`] stand for one that ARM lets write. Those that write to a page which the vCPU
 //!    is [to keep](Watch::is_wanted) are listed, and at its next `TLBI` of all they are withheld again. The tables that
@@ -107,6 +108,57 @@ impl Watch {
             left: 0,
             looks: 0,
         }
+    }
+
+    /// The page that has the entry for `va` of ARM's table `of`.
+    pub(super) fn page_of<H: Hardware>(&self, h: &H, of: &LastTable, va: u64) -> Option<usize> {
+        h.page(h.guest_physical(of.place(of.index(va))))
+    }
+
+    /// A page's word, 0 for `usize::MAX`.
+    pub(super) fn state<H: Hardware>(&self, h: &H, page: usize) -> u64 {
+        if page == usize::MAX {
+            0
+        } else {
+            h.load(self.states + page)
+        }
+    }
+
+    /// Whether nobody has written to a page since its word was `state`.
+    pub(super) fn is_unwritten<H: Hardware>(&self, h: &H, page: usize, state: u64) -> bool {
+        state & KEEPERS == self.cpus && self.state(h, page) == state
+    }
+
+    /// What to remember of a page whose word was `state` before all that was made from it was compared, and that was `same`.
+    /// `old` is what was remembered. If not all keep it, that is how often it was the same.
+    pub(super) fn found<H: Hardware>(
+        &self,
+        h: &H,
+        page: usize,
+        (state, old): (u64, u64),
+        same: bool,
+    ) -> u64 {
+        /// No page has as many keepers.
+        const TIMES: u64 = KEEPERS;
+        if page == usize::MAX {
+            return 0;
+        }
+        if state & KEEPERS == self.cpus {
+            return state;
+        }
+        if !same {
+            return 0;
+        }
+        let times = if old & KEEPERS == TIMES {
+            (old >> 8) + 1
+        } else {
+            1
+        };
+        if times < u64::from(self.settled) {
+            return times << 8 | TIMES;
+        }
+        self.ask(h, page);
+        0
     }
 
     fn wanted(&self, page: usize) -> (usize, u64) {
@@ -241,15 +293,8 @@ impl Compared {
         of: &LastTable,
     ) -> Option<Compared> {
         let at = view.about + ABOUT * table;
-        let page = h
-            .page(h.guest_physical(of.place(of.index(va))))
-            .unwrap_or(usize::MAX);
-        let says = of.packed();
-        let state = if page == usize::MAX {
-            0
-        } else {
-            h.load(watch.states + page)
-        };
+        let page = watch.page_of(h, of, va).unwrap_or(usize::MAX);
+        let (says, state) = (of.packed(), watch.state(h, page));
         let known = h.load(at + SEEN) == says && h.load(at + STATE) == state;
         (!known || state & KEEPERS != watch.cpus).then_some(Compared {
             at,
@@ -261,22 +306,12 @@ impl Compared {
 
     /// All its entries are `same` as ARM's.
     pub(super) fn end<H: Hardware>(self, h: &H, watch: &Watch, same: bool) {
-        /// No page has as many keepers: how often in a row the table was found the same while not all kept the page.
-        const TIMES: u64 = KEEPERS;
-        let state = if !same || self.page == usize::MAX {
-            0
-        } else if self.state & KEEPERS == watch.cpus {
-            self.state
+        let is_other = h.load(self.at + SEEN) != self.says;
+        let old = if is_other { 0 } else { h.load(self.at + STATE) };
+        let state = if same {
+            watch.found(h, self.page, (self.state, old), true)
         } else {
-            let old = h.load(self.at + STATE);
-            let again = h.load(self.at + SEEN) == self.says && old & KEEPERS == TIMES;
-            let times = if again { (old >> 8) + 1 } else { 1 };
-            if times >= u64::from(watch.settled) {
-                watch.ask(h, self.page);
-                0
-            } else {
-                times << 8 | TIMES
-            }
+            0
         };
         h.store(self.at + STATE, state);
         h.store(self.at + SEEN, if state == 0 { 0 } else { self.says });

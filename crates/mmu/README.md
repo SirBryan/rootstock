@@ -29,6 +29,8 @@ traits `Tables` and `Hardware`, so the tests run in an ordinary process on any h
 - `src/shadow.rs`: the x86 tables. `tests/race/` runs them on a simulated machine with store buffers, a TLB that fills
   by itself and late interrupts, below an ARM system that changes its mappings, and checks every access.
 - `src/shadow/watch.rs`: which of ARM's tables somebody has written, so that a `TLBI` for one vCPU compares no others.
+- `src/shadow/places.rs`: which pieces of them the kernel's x86 tables are made from, so that such a `TLBI` finds in one list that
+  nothing was written. `cargo bench -p mmu --bench all --profile dist` times it, with tables like macOS's.
 - `src/tlbi.rs`: the `TLBI` instructions. `tests/tlbi.rs` puts each together as the manual writes it.
 
 `RACE_SEEDS` sets how many random runs `tests/race` makes, as more find more.

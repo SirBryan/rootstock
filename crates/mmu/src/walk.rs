@@ -37,6 +37,12 @@ impl<'a, T: Tables> Noted<'a, T> {
         }
     }
 
+    /// Where all is that was read.
+    pub(crate) fn places(&self) -> impl Iterator<Item = u64> {
+        let read = self.words.iter().take(self.count.get());
+        read.map(|word| word.get().0)
+    }
+
     /// Whether all that was read is still so.
     pub(crate) fn is_same(&self) -> bool {
         let mut read = self.words.iter().take(self.count.get()).map(Cell::get);

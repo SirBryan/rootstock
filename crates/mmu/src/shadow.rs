@@ -43,7 +43,7 @@
 //! exists: such pages go, none comes, and units do the rest. All of it is this vCPU's own.
 //!
 //! 8. **What nobody has written isn't compared again.** Which of ARM's tables are written is known as the pages
-//!    that they lie on are read-only here: [`watch`].
+//!    that they lie on are read-only here: [`watch`]. What the high half is made from is in one list: [`places`].
 //!
 //! `tests/race` runs all of this on a simulated machine.
 use alloc::boxed::Box;
@@ -52,8 +52,10 @@ use alloc::vec;
 use crate::regime::Regime;
 use crate::walk::{Access, Fault, LastTable, Leaf, Noted, Path, Tables, Walker};
 
+mod places;
 mod watch;
 
+use places::Places;
 use watch::{Compared, Watch};
 
 /// The machine around the tables: words of memory that all vCPUs see, and this vCPU's TLB. The
@@ -459,6 +461,7 @@ pub struct Shadow {
     asleep: bool,
     waiting_for: u64,
     watch: Watch,
+    places: Places,
     /// How the last walk for a fault in the low and in the high half got to its last table. The next one mostly gets to the same.
     paths: [Option<Path>; 2],
 }
@@ -474,6 +477,14 @@ fn many<T: Clone, const N: usize>(value: T) -> Box<[T; N]> {
 }
 
 struct NoFrame;
+
+/// What is compared with ARM's tables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum What {
+    All,
+    /// Of what ARM's tables of the last level say, nothing.
+    Blocks,
+}
 
 /// What a walk leads to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -532,6 +543,7 @@ impl Shadow {
             asleep: false,
             waiting_for: 0,
             watch: Watch::new(&shape, cpu),
+            places: Places::new(),
             paths: [None; 2],
         };
         for frame in (1..shape.frames).rev() {
@@ -654,6 +666,7 @@ impl Shadow {
         self.reserve(h);
         self.high_time += 1;
         self.high_private = None;
+        self.places.clear();
         if self.sets[self.now].key.is_some() {
             self.renew_high(h, self.now);
         }
@@ -730,6 +743,7 @@ impl Shadow {
     /// There are too few frames.
     pub fn enter<H: Hardware>(&mut self, h: &H, regime: &Regime, key: Key) -> Result<(), Failed> {
         let old = self.now;
+        self.places.follow(regime);
         if self.sets[old].key == Some(key) {
             return Ok(());
         }
@@ -793,7 +807,8 @@ impl Shadow {
             }
         }
         if let Some((va, last)) = self.sets[set].doubtful.take() {
-            keep &= !self.compare(h, regime, self.sets[set].root, (va, last), false);
+            let what = (false, What::All);
+            keep &= !self.compare(h, regime, self.sets[set].root, (va, last), what);
         }
         self.withhold_low(h, set);
         if self.sets[set].high != self.high_time {
@@ -904,14 +919,19 @@ impl Shadow {
             }
             let now = self.sets[self.now];
             if now.key.is_some_and(about) {
-                self.compare(h, regime, now.root, (va, last), true);
+                let what = (true, What::All);
+                self.compare(h, regime, now.root, (va, last), what);
             }
         }
         // All sets share it. Its pages of one space are those of the set in use.
         if let Some(part) = high
             && !matches!(op, Op::Space(asid) if self.high_private != Some(asid))
         {
-            self.compare(h, regime, self.high_root, part, true);
+            if op == Op::All {
+                self.compare_high(h, regime);
+            } else {
+                self.compare(h, regime, self.high_root, part, (true, What::All));
+            }
         }
     }
 
@@ -924,7 +944,7 @@ impl Shadow {
         regime: &Regime,
         root: usize,
         part: (u64, u64),
-        loaded: bool,
+        (loaded, what): (bool, What),
     ) -> bool {
         let (view, mut walker, mut gone) = (self.view(h), Walker::new(h, regime), false);
         // ARM's table of the last level that was looked at last: it is for more than one of ours.
@@ -941,6 +961,9 @@ impl Shadow {
                     let table = ((word - view.pool) / WORDS, 2);
                     gone |= view.drop_where(h, table, here, loaded, |_, _| true);
                 }
+                return;
+            }
+            if what == What::Blocks {
                 return;
             }
             let table = view.next(entry);
@@ -1397,7 +1420,12 @@ impl Shadow {
             let seen = self.about(table, SEEN);
             if h.load(seen) != of {
                 h.store(seen, 0);
+                if high {
+                    self.places.doubt(leaf.va);
+                }
             }
+        } else if high && old & PRESENT == 0 {
+            self.places.add_block();
         }
         if !self.watch.has_room(1) {
             self.keep_again(h, false);
@@ -1487,6 +1515,9 @@ impl Shadow {
                 self.drop_range(h, root, page, 1 << LARGE_BITS, true, true);
             }
             let new = self.take_for(h, high)?;
+            if high && at == 2 {
+                self.places.add_table(va);
+            }
             let value = self.physical(h, new) | PRESENT | WRITE | USER | USED;
             self.put(h, table, index, value);
             if high && at == TOP {

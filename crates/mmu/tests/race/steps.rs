@@ -105,6 +105,11 @@ impl<'a> One<'a> {
     /// The kernel writes ARM's entry for the page at `va` through a window, or by hand. How often that faulted.
     fn write(&mut self, window: Option<u64>, va: u64, value: u64) -> usize {
         let at = self.on.machine.world().guest.entry_of(self.space, va);
+        self.write_at(window, at, value)
+    }
+
+    /// The same for the entry at `at`, of any level.
+    fn write_at(&mut self, window: Option<u64>, at: u64, value: u64) -> usize {
         let Some(window) = window else {
             let shadow = &mut self.shadow;
             shadow.by_hand_with(&self.on, |shadow, h| shadow.writes(h, at));
@@ -979,6 +984,131 @@ fn tables_that_nobody_writes_are_not_read_again_and_others_are() {
     }
 }
 
+/// The kernel moves a table of the last level, or a block, by the entry above it.
+#[test]
+fn what_is_written_above_the_last_level_is_found_too() {
+    let link = |machine: &Machine, va: u64| {
+        let beside = if va == WINDOWS[0] { KERNEL } else { va };
+        machine.world().guest.table_above(0, beside) + (va >> 25 & 0x7ff) * 8
+    };
+    let own = PRIVATE + 3 * PAGE;
+    for way in ways() {
+        // The last one is below other tables from the first on than what is there before it.
+        for (before, va) in [(None, KERNEL), (None, WINDOWS[0]), (Some(KERNEL), own)] {
+            let (machine, shape) = machine(true, 60);
+            let mut one = One::new(&machine, shape);
+            one.set(KERNEL, MEMORY | OPEN);
+            one.set(own, MEMORY | OPEN | NOT_GLOBAL);
+            before.into_iter().for_each(|va| one.touch(va));
+            // As nothing is there yet, nothing is known of the tables that what comes goes by.
+            one.look();
+            one.touch(va);
+            // Writing by a window before they are kept leaves a mapping that writes.
+            one.write(way, KERNEL, MEMORY | OPEN);
+            one.settle();
+            if way.is_none_or(|window| window == WINDOWS[0]) {
+                assert_eq!(one.look(), 0, "{way:x?}, {va:#x}");
+            }
+            for round in 0..3 {
+                let (at, before) = (link(&machine, va), one.reach(va));
+                assert!(before.is_some(), "{way:x?}, {va:#x}, round {round}");
+                let old = machine.world().tables[&at];
+                let new = if va != WINDOWS[0] {
+                    SPARE_TABLE | 3
+                } else {
+                    0x3_0000_0401
+                };
+                one.write_at(way, at, new);
+                one.look();
+                assert_eq!(one.reach(va), None, "{way:x?}, {va:#x}, round {round}");
+                one.write_at(way, at, old);
+                one.look();
+                one.touch(va);
+                assert_eq!(one.reach(va), before);
+                one.settle();
+            }
+        }
+    }
+}
+
+/// One table of ARM's is for 16 x86 ones, and each 4 KiB of it for four of them.
+#[test]
+fn a_store_is_found_in_each_part_of_a_table() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    let all = [0, 3, 4, 7, 8, 11, 12, 15].map(|n| KERNEL + n * (2 << 20));
+    for va in all {
+        one.set(va, MEMORY | OPEN);
+        one.touch(va);
+    }
+    one.settle();
+    assert_eq!(one.look(), 0);
+    for (n, &va) in all.iter().enumerate() {
+        one.write(None, va, 0);
+        one.look();
+        let there = all.map(|va| one.reach(va).is_some());
+        assert_eq!(there, core::array::from_fn(|other| other > n));
+        one.settle();
+    }
+}
+
+/// The kernel has a table of the last level in place of another, and nobody has written to either for long.
+#[test]
+fn a_table_in_place_of_another_is_compared_though_nobody_wrote_to_it() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    let at = |va: u64| machine.world().guest.table_above(0, KERNEL) + (va >> 25 & 0x7ff) * 8;
+    let other = KERNEL + (5 << 25);
+    one.set(KERNEL, MEMORY | OPEN);
+    let link = (at(other), SPARE_TABLE | 3);
+    let page = (SPARE_TABLE, (MEMORY + 5 * PAGE) | OPEN);
+    machine.world().tables.extend([link, page]);
+    one.touch(KERNEL);
+    one.touch(other);
+    one.settle();
+    one.write_at(None, at(KERNEL), SPARE_TABLE | 3);
+    one.look();
+    assert_eq!(one.reach(KERNEL), None);
+    assert_eq!(one.reach(other), Some(MEMORY + 5 * PAGE));
+}
+
+/// The tables that a register leads to are other ones for a while, and what comes then is made from those.
+#[test]
+fn what_other_tables_of_the_high_half_have_led_to_is_found() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.set(KERNEL, MEMORY | OPEN);
+    one.touch(KERNEL);
+    one.touch(WINDOWS[0]);
+    one.settle();
+    let Space { key, regime } = machine.world().guest.spaces[0];
+    // One page that is all of their tables, as each uses other entries.
+    let mut others = regime;
+    others.high.as_mut().unwrap().table = SPARE_TABLE;
+    let index = |va: u64, bits: u32| SPARE_TABLE + (va >> bits & 0x7ff) * 8;
+    let page = KERNEL + 20 * PAGE;
+    machine.world().tables.extend([
+        (index(KERNEL, 36), SPARE_TABLE | 3),
+        (index(KERNEL, 25), SPARE_TABLE | 3),
+        (index(page, 14), (MEMORY + 5 * PAGE) | OPEN),
+        (index(WINDOWS[0], 25), 0x3_0000_0401),
+    ]);
+    let second = WINDOWS[0] + (3 << 21);
+    assert_eq!(one.shadow.enter(&one.on, &others, key), Ok(()));
+    for va in [page, second] {
+        let filled = one
+            .shadow
+            .fill(&one.on, &others, va, Access::Read, false, false);
+        assert_eq!(filled, Ok(Filled::Mapped));
+        assert!(one.reach(va).is_some());
+    }
+    assert_eq!(one.shadow.enter(&one.on, &regime, key), Ok(()));
+    one.look();
+    for va in [page, second] {
+        assert_eq!(one.reach(va), None, "{va:#x}");
+    }
+}
+
 #[test]
 fn a_page_that_is_written_all_the_time_costs_no_faults() {
     let (machine, shape) = machine(true, 60);
@@ -1114,12 +1244,13 @@ fn a_split_block_goes_as_a_whole_too() {
             // What ARM still says stays.
             one.invalidate_here(op);
             assert_eq!(one.reach(window), Some(TABLES_AT));
-            let block = machine.world().tables.insert(link, 0x3_0000_0401);
+            let block = machine.world().tables[&link];
+            one.write_at(None, link, 0x3_0000_0401);
             one.invalidate_here(op);
             for va in everywhere() {
                 assert_eq!(one.reach(va), None, "{op:?}, {va:#x}");
             }
-            machine.world().tables.extend(block.map(|b| (link, b)));
+            one.write_at(None, link, block);
         });
         with_a_split_block(|one, _, _| {
             one.shadow.invalidate(&one.on, op);

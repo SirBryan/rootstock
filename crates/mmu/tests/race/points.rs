@@ -498,8 +498,12 @@ fn waits_for_window(
 fn while_a_block_that_has_it_is_split_or_was(frames: usize) {
     let mut waited = waits_for_window(frames, keep_a_table, |v| store_to_table_of(v, KERNEL));
     waited += waits_for_window(frames, split, |v| store_to_table_of(v, NEAR));
-    // Each needs a table of its own.
-    waited += waits_for_window(frames, split, |v| {
+    assert!(waited > 0);
+}
+
+/// The same with a table of its own for each of some more, which takes many more steps.
+fn while_a_block_that_has_it_is_split_and_much_is_filled(frames: usize) {
+    let waited = waits_for_window(frames, split, |v| {
         for n in 1..8 {
             let va = NEAR + n * (2 << 20);
             map(v.h.on.machine, 0, va, MEMORY | OPEN);
@@ -511,14 +515,27 @@ fn while_a_block_that_has_it_is_split_or_was(frames: usize) {
 }
 
 /// As few frames as there may be.
+const SHORT: usize = 16;
+const ROOM: usize = 40;
+
 #[test]
 fn while_a_block_that_has_it_is_split_or_was_and_room_is_short() {
-    while_a_block_that_has_it_is_split_or_was(16);
+    while_a_block_that_has_it_is_split_or_was(SHORT);
 }
 
 #[test]
 fn while_a_block_that_has_it_is_split_or_was_and_there_is_room() {
-    while_a_block_that_has_it_is_split_or_was(40);
+    while_a_block_that_has_it_is_split_or_was(ROOM);
+}
+
+#[test]
+fn while_much_is_filled_and_room_is_short() {
+    while_a_block_that_has_it_is_split_and_much_is_filled(SHORT);
+}
+
+#[test]
+fn while_much_is_filled_and_there_is_room() {
+    while_a_block_that_has_it_is_split_and_much_is_filled(ROOM);
 }
 
 #[test]
@@ -567,18 +584,40 @@ fn while_a_split_block_that_has_it_goes_or_becomes_something_else() {
     assert!(waited > 0);
 }
 
-/// One vCPU moves a page of the kernel's, and another does a `TLBI` of all for itself, each time that one of them has gone a step further. Once
-/// the store is there to see, the next `TLBI` of the other has to find it.
+/// One vCPU moves a page of the kernel's, or a table with it by an entry of the first or the second level, and another does a `TLBI`
+/// of all for itself, each time that one of them has gone a step further. Once the store is there to see, the next `TLBI` of the
+/// other has to find it.
 #[test]
 fn a_store_to_a_table_is_found_by_the_next_tlbi_of_all() {
-    let new = (MEMORY + 5 * PAGE) | OPEN;
+    finds_a_store(3);
+}
+
+#[test]
+fn a_store_above_the_last_level_is_found_by_the_next_tlbi_of_all() {
+    finds_a_store(2);
+}
+
+/// Then the new table of the second level has to be watched as the old one was.
+#[test]
+fn a_store_to_the_first_table_is_found_by_the_next_tlbi_of_all() {
+    finds_a_store(1);
+}
+
+fn finds_a_store(level: u32) {
+    let new = if level < 3 {
+        SPARE_TABLE | 3
+    } else {
+        (MEMORY + 5 * PAGE) | OPEN
+    };
     // Looks in the middle of a write that found what was there to see, and stores in the middle of a look.
     let found = [Cell::new(0), Cell::new(0)];
     let ways = WINDOWS.into_iter().map(Some).chain([None]);
     let ways = ways.flat_map(|way| [(way, false, None), (way, true, None)]);
     // The writer has few frames, and as many tables of the low half: with some number of them there is none for the split.
     let full = (4..12).map(|tables| (Some(WINDOWS[0]), true, Some(tables)));
-    for (window, forwards, tables) in ways.chain(full) {
+    // The kernel's windows are below the entry of the first level too.
+    let stays = |way: &(Option<u64>, _, _)| level > 1 || way.0.is_none_or(|va| va == WINDOWS[2]);
+    for (window, forwards, tables) in ways.chain(full).filter(stays) {
         // Which of the two goes on at each step of the other's.
         // `new_table`: the looker has forgotten what it has compared, and the writer does a `TLBI` of its own behind the store.
         for (looker_stops, new_table) in
@@ -588,8 +627,21 @@ fn a_store_to_a_table_is_found_by_the_next_tlbi_of_all() {
                 let frames = if tables.is_some() { 16 } else { 60 };
                 let (machine, shape) = machine_of(1, true, frames, 2);
                 machine.world().forwards = forwards;
-                let entry = machine.world().guest.entry_of(0, KERNEL);
                 map(&machine, 0, KERNEL, MEMORY | OPEN);
+                // The spare page as a table of the second level leads to a table of the last one that has nothing for this
+                // address yet. Were it that table too, a store to the one would show by the other.
+                let second = SPARE_TABLE + (KERNEL >> 25 & 0x7ff) * 8;
+                let last = machine.world().guest.entry_of(0, NEAR);
+                assert_eq!(last % PAGE, 0);
+                if level == 1 {
+                    machine.world().tables.insert(second, last | 3);
+                }
+                let high = machine.world().guest.spaces[0].regime.high.unwrap();
+                let entry = match level {
+                    1 => high.table + (KERNEL >> 36 & 0x7ff) * 8,
+                    2 => machine.world().guest.table_above(0, KERNEL) + (KERNEL >> 25 & 0x7ff) * 8,
+                    _ => machine.world().guest.entry_of(0, KERNEL),
+                };
                 let on = |cpu| On {
                     machine: &machine,
                     cpu,
@@ -641,15 +693,27 @@ fn a_store_to_a_table_is_found_by_the_next_tlbi_of_all() {
                     );
                     assert_eq!(filled, Ok(Filled::Mapped));
                 };
-                // Both have mappings, the writer one that writes, until nobody can write unseen.
+                // Until nobody can write to them unseen.
+                let keep = |all: &[u64]| {
+                    let are_kept = || all.iter().all(|&at| machine.world().keepers(at) == 2);
+                    let mut left = 100;
+                    while !are_kept() {
+                        left -= 1;
+                        assert!(
+                            left > 0,
+                            "level {level}, {window:x?}: a table is never kept"
+                        );
+                        look(&plain(0));
+                        // What it asks for is there for the other one to see.
+                        machine.world().drain(0, usize::MAX);
+                        let mut writer = writer.borrow_mut();
+                        writer.invalidate_here(&plain(1), &regime, Op::All);
+                    }
+                };
+                // Both have mappings, the writer one that writes.
                 reach();
                 write(&plain(1), entry + 8, 0);
-                for _ in 0..8 {
-                    look(&plain(0));
-                    writer
-                        .borrow_mut()
-                        .invalidate_here(&plain(1), &regime, Op::All);
-                }
+                keep(&[entry]);
                 for n in 0..tables.unwrap_or(0) {
                     let va = NEAR + (n + 1) * (2 << 20);
                     map(&machine, 0, va, MEMORY | OPEN);
@@ -663,7 +727,7 @@ fn a_store_to_a_table_is_found_by_the_next_tlbi_of_all() {
                 }
                 machine.world().drain(0, usize::MAX);
                 machine.world().drain(1, usize::MAX);
-                assert!(machine.world().kept()[0] > 0);
+                keep(&[entry]);
                 assert!(
                     machine
                         .world()
@@ -718,6 +782,17 @@ fn a_store_to_a_table_is_found_by_the_next_tlbi_of_all() {
                 look(&plain(0));
                 check(&machine, true);
                 found[1].set(found[1].get() + usize::from(looker_stops));
+                if level == 1 {
+                    write(&plain(1), last, MEMORY | OPEN);
+                    machine.world().drain(1, usize::MAX);
+                    look(&plain(0));
+                    reach();
+                    keep(&[second, last]);
+                    write(&plain(1), second, 0);
+                    machine.world().drain(1, usize::MAX);
+                    look(&plain(0));
+                    check(&machine, true);
+                }
             }
         }
     }

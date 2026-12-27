@@ -627,7 +627,8 @@ Each vCPU has x86 tables of its own, a set for each address space (`Key`: the AS
 - **Only what was written is compared again.** One of ARM's tables of the last level that was found unchanged a few times is read-only in every vCPU's x86 tables, although ARM lets it be written. The first store there faults:
   the vCPU adds to the word of that 4 KiB, which all share, and may write from then on until its own next `TLBI` of all. Each x86 table remembers which of ARM's it was compared with, and that word: while both are the
   same nothing of it is read. **So whatever of the monitor's writes to the ARM system's memory by hand says so first**: `Shadow::writes`, inside `by_hand_with`. **What a device or the VMM writes is not seen.** A table that is in use is written by
-  a CPU alone; what was written before it came into use is no matter. ARM's tables above the last level are walked each time.
+  a CPU alone; what was written before it came into use is no matter. Of ARM's tables above the last level
+  the kernel's are read-only in the same way, and a program's are walked each time.
 
 ```rust
 pub trait Tables { fn read(&self, pa: u64) -> Option<u64>; }                     // ARM page-table words
