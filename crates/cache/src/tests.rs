@@ -1528,8 +1528,7 @@ fn a_vcpu_has_the_runs_again_of_a_program_whose_libraries_lie_beside_the_last_on
 #[test]
 fn what_the_end_of_a_program_takes_from_all_vcpus_they_have_again_at_the_first_page() {
     let (b, marks) = marking_in(bench_of(1 << 16));
-    // Where a TLBI names few pages, the vCPUs are asked to look at those again.
-    const RUNS: u64 = 40;
+    const RUNS: u64 = 10;
     let at = |n: u64| A + (n << 25);
     let keys: Vec<Key> = (0..2 * RUNS)
         .map(|n| key(n + 1, at(n / 2) + n % 2 * PAGE))
@@ -1554,9 +1553,12 @@ fn what_the_end_of_a_program_takes_from_all_vcpus_they_have_again_at_the_first_p
             its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count() as u64
         })
     };
+    // One TLBI is for a large library, and each of the others for a MiB in a table.
     let ends = || {
-        let range = 0..=(RUNS << 25) - 1;
-        b.cache.unmark(Some(&SpaceId::all_of(9)), range)
+        let small = (RUNS / 2..RUNS).map(|n| at(n)..=at(n) + (1 << 20) - 1);
+        let ranges = std::iter::once(0..=at(RUNS / 2) - 1).chain(small);
+        let end = |range| b.cache.unmark(Some(&SpaceId::all_of(9)), range);
+        ranges.map(end).last().unwrap()
     };
     for cpu in [0, 1] {
         b.cache.go_to(cpu, SpaceId::own(cpu as u16 + 1, 0));
@@ -2380,7 +2382,7 @@ fn a_tlbi_for_whole_tables_costs_the_same_however_many_runs_all_programs_have_th
     let mut costs = Vec::new();
     for tables in [100, 1000] {
         let (b, marks) = marking_in(bench_of(1 << 20));
-        // A run at each table. The first and the last are only named in part, at their one page or beside it.
+        // A run at each table. The first one's page is beside the range, but in a table with some of it.
         let page = |n: u64| key(1 + n, (1 + n) * TABLE + 8 * PAGE);
         let walk = |pages: &mut [Asked]| {
             for page in pages {
@@ -2415,12 +2417,12 @@ fn a_tlbi_for_whole_tables_costs_the_same_however_many_runs_all_programs_have_th
         let range = page(0).va_page + PAGE..=page(tables - 1).va_page;
         let moment = b.cache.unmark(Some(&SpaceId::all_of(9)), range.clone());
         costs.push(LOCKED.get() - before);
-        assert_eq!([has(0), has(1)], [1, 0]);
+        assert_eq!([has(0), has(1)], [0, 0]);
         assert!(!b.cache.passed(moment), "somebody may be there");
         (0..3).for_each(|cpu| b.cache.quiet(cpu));
         assert!(b.cache.passed(moment));
         find(1, tables / 2);
-        assert_eq!([has(0), has(1)], [1, 1]);
+        assert_eq!([has(0), has(1)], [0, 1]);
         // Another TLBI has just taken that mark. Whoever does the next one waits for the vCPU as well.
         let one = page(tables / 2).va_page;
         let first = b.cache.unmark(None, one..=one);

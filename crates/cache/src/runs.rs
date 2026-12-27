@@ -78,6 +78,11 @@ const WIDEST: u8 = 48;
 /// the runs that its programs have found.
 const FEW_PAGES: usize = 64;
 
+/// A `TLBI` for so many bytes is mostly one of those by which a program that ends gives its addresses back, or that has a vCPU go to
+/// other libraries. macOS sends 36 for an end, 20 of them for as much of the libraries. What all programs have in common is as
+/// it was then, but each vCPU has to look, and it looks at much [at once](Runs::give_back) once it has forgotten it.
+const MUCH: u64 = 1 << 20;
+
 /// How many sets a run has at least before those are left out that have forgotten its mark. The order model's guests are few.
 const MANY: usize = if cfg!(feature = "orders") { 1 } else { 64 };
 
@@ -123,10 +128,20 @@ fn halves(parts: &RangeInclusive<u64>) -> impl Iterator<Item = u64> + Clone {
         .map(|(half, _)| half)
 }
 
-/// The tables of the last level all of whose addresses are among these, by their [`part`].
-fn whole_parts(va: &RangeInclusive<u64>) -> Range<u64> {
-    let end = va.end().checked_add(1).map_or(part(u64::MAX) + 1, part);
-    va.start().div_ceil(1 << TABLE)..end
+/// Whether they are [`MUCH`].
+fn are_many(va: &RangeInclusive<u64>) -> bool {
+    va.end() - va.start() >= orders::few(MUCH as usize) as u64 - 1
+}
+
+/// The tables of the last level whose runs are forgotten at a `TLBI` for these addresses, if those are the runs that all programs have in
+/// common, by their [`part`]: all that have one of the addresses if these are many.
+fn forgotten_parts(va: &RangeInclusive<u64>) -> Range<u64> {
+    let first = part(*va.start());
+    first..if are_many(va) {
+        part(*va.end()) + 1
+    } else {
+        first
+    }
 }
 
 /// What a vCPU has found in a space.
@@ -1740,7 +1755,8 @@ impl Cache {
             self.reclaim(&mut inner);
             last = last.max(inner.last_retired(&dropped, &self.moments));
             let named = || inner.places.at(&va).chain(inner.places.within_wide(&va));
-            if named().nth(few).is_some() {
+            let at_least = if are_many(&va) { 0 } else { few };
+            if named().nth(at_least).is_some() {
                 return last.max(self.unmark_runs(inner, runs, spaces, &va));
             }
             let has_code = named().next().is_some();
@@ -1796,11 +1812,11 @@ impl Cache {
         }
     }
 
-    /// The same for addresses with many pages of code, most of them other programs' than the `TLBI` is for. A kernel names all of a
-    /// program's addresses at once when that ends, and all programs are at much the same ones. So what each vCPU has found in
+    /// The same for [many](are_many) addresses, or for those with many pages of code, most of them other programs' than the `TLBI` is for.
+    /// A kernel names all of a program's addresses when that ends, and all programs are at much the same ones. So what each vCPU has found in
     /// these spaces is forgotten, for all pages of a run if one of them may be named, and pages are only looked at where any ASID's
-    /// `TLBI` counts. Nor there, where it names all addresses of a table: every page of the runs that all programs have in common is
-    /// named then. So those are forgotten as well, and it doesn't matter how many there are: macOS has thousands.
+    /// `TLBI` counts. Nor there, where the addresses are many: then the runs that all programs have in common are forgotten as well,
+    /// of each table that has some of the addresses. It doesn't matter how many there are: macOS has thousands.
     ///
     /// That is work for many microseconds, so others have the cache's lock meanwhile. Then a page may be found by a mapping that is
     /// larger than those before, some pages may get a run of their own, with the marks of the old one, or a page falls asleep.
@@ -1826,17 +1842,17 @@ impl Cache {
             let mixed = halves.chain([parts.clone()]);
             let mixed =
                 mixed.flat_map(|at| names.mixed.range((*at.start(), 0)..=(*at.end(), u32::MAX)));
-            let whole = whole_parts(va);
-            let has_whole = !whole.is_empty()
+            let forgets = forgotten_parts(va);
+            let has_some = !forgets.is_empty()
                 && names
                     .common
-                    .range((whole.start, 0)..(whole.end, 0))
+                    .range((forgets.start, 0)..(forgets.end, 0))
                     .next()
                     .is_some();
-            // Those before the whole ones and those behind, or all if there are none.
+            // Those before them and behind, that some page is found in by a large mapping, or all if none are forgotten.
             let beside = [
-                (*parts.start(), 0)..(whole.start.min(parts.end() + 1), 0),
-                (whole.end.max(whole.start), 0)..(parts.end() + 1, 0),
+                (*parts.start(), 0)..(forgets.start, 0),
+                (forgets.end, 0)..(parts.end() + 1, 0),
             ];
             let common = beside.into_iter().filter(|at| at.start < at.end);
             let common = common.flat_map(|at| names.common.range(at));
@@ -1851,8 +1867,8 @@ impl Cache {
                 // First, so that a walk from before counts for nothing by the time that this has the cache's lock again.
                 let own = runs.forget(None, spaces.unwrap_or(&programs), &wide, &self.moments);
                 last = last.max(own.unwrap_or(Moment::PAST));
-                if has_whole {
-                    let va = whole.start << TABLE..=(whole.end << TABLE).wrapping_sub(1);
+                if has_some {
+                    let va = forgets.start << TABLE..=(forgets.end << TABLE).wrapping_sub(1);
                     let common = SpaceId::COMMON..=SpaceId::COMMON;
                     let common = runs.forget(None, &common, &va, &self.moments);
                     last = last.max(common.unwrap_or(Moment::PAST));
