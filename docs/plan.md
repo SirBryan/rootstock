@@ -45,17 +45,21 @@ The hashes and `gzip` lose, as their loops want more registers than there are an
 that says which registers it leaves alone (0.3 to 0.6 % of the instructions), and taking temporaries for dead that the ABI calls so (0.5 to 1.2 %). What is left is mostly ARM code that saves registers for its caller, so the
 unit gains there only where it has the call's other side too.
 
-Three more were tried on paper, the first two over the same units and exact counts, and are not in:
+Four more were tried on paper, the first two over the same units and exact counts, and are not in:
 - **Giving registers out anew at each instruction, by which is used next**, and not once for each loop. By a model of it with the same 3 registers, SQLite would execute 3.8 % fewer x86 instructions than with the maps, and awk 1.5 %,
   Python 1.4 %, the C compiler 0.8 %, sort 0.4 % and Lua none. Moves between registers, which it needs where ways meet, are not in that. Not worth a second allocator.
 - **Joining a small function with its caller when both are on one page.** Of all calls, 5 % in Lua and at most 0.5 % in awk, the C compiler, Python, sort and SQLite go to a function that is on the caller's page, calls nothing and runs
   10 instructions or fewer. On whatever page, it is 21, 27, 11, 19, 19 and 6 %. So it needs units that span pages.
 - **Testing once, in front of a loop, whether its LDPs and STPs have aligned addresses**, and not in each turn. In the loop that would gain most, that is 2 of some 23 micro-operations a turn. The way for an address that isn't aligned
   comes back into the loop, so there would have to be two versions of it. All such loops are 1.4 % of the time in macOS's kernel, so it would gain at most 0.3 % of its translated cycles.
+- **Not saving the flags in front of a branch or a call whose target writes them before it reads any.** The saves that stand right at a direct way out to such code are 0.25 % of the x86 instructions that Lua executes, 0.16 % of the
+  C compiler's, and 0.04 % of Python's and SQLite's. A unit would have to go when another one that it leads to changes.
 
-One was built, measured and left out:
+Two were built, measured and left out:
 - **Moving a pair of registers with one move of 16 bytes**, through a vector register, for LDP and STP of two X registers. The programs execute 1.0 to 3.3 % fewer x86 instructions, and take no fewer cycles: the C compiler +0.2 %,
   Python 0.0, Lua +5.6 %, awk −0.7 %, sort −0.6 % (Intel, `dist`, 26 December 2026). A pair is mostly saved with its higher register first, which needs a shuffle: 3 instructions and 16 bytes instead of 4 and 18.
+- **BMI, LZCNT and POPCNT for the monitor's own code.** The translator executes 3.0 % fewer instructions in 1 to 2 % fewer cycles (Core Ultra 9), and page faults, `fork`, `exec` and `mmap` take as long as before (Zen 4, `dist`,
+  26 December 2026). It would take a check before any Rust runs, as an old CPU would stop at such an instruction without a word.
 
 **A second round for hot code**, not begun. What could it gain? C: user cycles, measured on a quiet Core Ultra 9 with the change made in the ARM programs, or in a trial. I: x86 instructions executed, by exact counts or a
 model, which are upper bounds (2026-12-26).
