@@ -47,6 +47,16 @@ impl Bytes {
     }
 }
 
+impl Bytes {
+    /// The unit is of all [`WORDS`], and these bytes are where the second and the third begin.
+    pub(super) fn begins(mut self, [on, to]: [u32; 2]) -> Bytes {
+        self.0.entries.push(EntryPoint { word: 0, host: 0 });
+        self.0.used.push(0..3);
+        self.0.side.extend([row(0, 0), row(on, 1), row(to, 2)]);
+        self
+    }
+}
+
 /// The cache of the machine, for whichever test runs. The first vCPU makes it.
 static CACHE: Once<Cache> = Once::new();
 
@@ -75,13 +85,29 @@ pub(super) fn find(el: El, frame: u64) -> Option<Found> {
     cache().find(cpu, &key(el, frame), 0, since, all)
 }
 
-fn key(el: El, frame: u64) -> Key {
+pub(super) fn key(el: El, frame: u64) -> Key {
     Key {
         frame,
         va_page: frame,
         ctx: if el == El::El1 { Ctx::EL1 } else { Ctx(0) },
     }
 }
+
+/// Of one word, from this byte of the code on.
+const fn row(host: u32, word: u32) -> Row {
+    Row {
+        host,
+        word,
+        len: 1,
+        flags: FlagsAt::Saved,
+        map: MapId::PLAN,
+        commit: 0,
+        enter: false,
+    }
+}
+
+/// What the pages have that the units are said to be of: `cbz x0` to the third word, and two times `nop`.
+pub(super) const WORDS: [u32; 3] = [0xb400_0040, 0xd503_201f, 0xd503_201f];
 
 /// Places `bytes` as that unit.
 pub(super) fn place(el: El, frame: u64, bytes: Bytes) -> Found {
@@ -90,18 +116,10 @@ pub(super) fn place(el: El, frame: u64, bytes: Bytes) -> Found {
     if unit.entries.is_empty() {
         unit.entries.push(EntryPoint { word: 0, host: 0 });
         unit.used.push(0..1);
-        unit.side.push(Row {
-            host: 0,
-            word: 0,
-            len: 1,
-            flags: FlagsAt::Saved,
-            map: MapId::PLAN,
-            commit: 0,
-            enter: false,
-        });
+        unit.side.push(row(0, 0));
     }
     let (key, since) = (key(el, frame), cache().now());
-    let Ok(unit) = Image::new(&unit, &[0]) else {
+    let Ok(unit) = Image::new(&unit, &WORDS) else {
         log::crash(format_args!("the test's unit is none"));
     };
     let placed = cache().place(key, since, None, &unit, code::get());

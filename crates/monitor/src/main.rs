@@ -69,12 +69,16 @@ mod guest;
 mod heap;
 #[cfg(target_os = "none")]
 mod host;
+#[cfg(target_os = "none")]
+mod idle;
 #[cfg(all(target_os = "none", feature = "counts"))]
 mod late;
 #[cfg(target_os = "none")]
 mod layout;
 #[cfg(target_os = "none")]
 mod log;
+#[cfg(target_os = "none")]
+mod noted;
 #[cfg(test)]
 #[cfg(not(target_os = "none"))]
 mod orders;

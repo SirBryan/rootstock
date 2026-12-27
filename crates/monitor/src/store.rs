@@ -16,7 +16,7 @@ use crate::layout::{self, Layout, PAGE, STORE_MAX};
 use crate::lock::Lock;
 use crate::paging::{CONSTANTS, Error, map};
 use crate::shares::Shares;
-use crate::{heap, log, start, x86};
+use crate::{heap, log, noted, start, x86};
 
 struct Disk;
 
@@ -40,7 +40,9 @@ pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
     WORK.store(shares.work, Relaxed);
     let file = start::boot().store.at != 0;
     let mut room = Room::of(shares.kept as usize);
-    if !file {
+    if file {
+        noted::begin();
+    } else {
         (room.at_hand, room.waiting) = (shares.kept as usize - room.profiles, 0);
     }
     let MadeBy {

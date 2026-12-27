@@ -37,7 +37,8 @@ use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
-    aes, apic, code, codes, counts, guest, heap, log, patience, percpu, start, store, way, x86,
+    aes, apic, code, codes, counts, guest, heap, idle, log, patience, percpu, start, store, way,
+    x86,
 };
 
 /// What all vCPUs share.
@@ -53,7 +54,6 @@ struct Machine {
 static MACHINE: Once<Machine> = Once::new();
 
 /// The units at hand, and those of earlier starts.
-#[cfg(feature = "counts")]
 pub(crate) fn kept() -> &'static Kept<'static> {
     &MACHINE.get().kept
 }
@@ -175,6 +175,7 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     }
     #[cfg(feature = "counts")]
     let translator = &mut counts::Timed(translator);
+    let translator = &mut idle::Hurried(translator);
     #[cfg(feature = "checks")]
     let translator = &mut crate::checks::again::Twice(translator);
     runtime.run(vcpu, host, translator)
@@ -922,7 +923,7 @@ impl Monitor {
             return;
         };
         let mut words = vec::Vec::new();
-        let words = crate::checks::read(&key, &mut words);
+        let words = guest::words(&key, &mut words);
         // A region has a path too, which nobody has kept.
         if !image.is_of(words) || image.unit().is_region {
             return;

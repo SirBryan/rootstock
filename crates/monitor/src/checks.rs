@@ -27,7 +27,6 @@ use alloc::vec::Vec;
 
 use cache::{Flaw, Key, Place, UnitId};
 use mmu::{Access, Regime, Tables, Walker};
-use runtime::PAGE_WORDS;
 use unit::Ctx;
 
 use crate::codes::{Around, Codes, Shared, words};
@@ -202,7 +201,8 @@ impl Checks {
         for key in pages.skip(from).take(UNITS) {
             self.compared[3] += 1;
             let words = &mut self.words;
-            let flaw = cache.look_over_one_of(key, self.turn, code::get(), |key| read(key, words));
+            let flaw =
+                cache.look_over_one_of(key, self.turn, code::get(), |key| guest::words(key, words));
             if let Some(flaw) = flaw.filter(|&flaw| flaw != Flaw::Words) {
                 self.say(cpu, format_args!("a unit of {key:x?} has {flaw:x?}"));
             }
@@ -335,7 +335,7 @@ impl Checks {
     /// The unit that has a host address, where the vCPU is about to be.
     fn look_at_unit(&mut self, (cpu, shared): (usize, &Shared), at: u64) {
         let words = &mut self.words;
-        let looked = (shared.cache).look_over(at, code::get(), |key| read(key, words));
+        let looked = (shared.cache).look_over(at, code::get(), |key| guest::words(key, words));
         let Some((unit, key, flaw)) = looked else {
             return;
         };
@@ -365,21 +365,4 @@ impl Checks {
             }
         }
     }
-}
-
-/// The words that a page has now. None, if it is not in the RAM.
-pub(crate) fn read<'a>(key: &Key, to: &'a mut Vec<u32>) -> &'a [u32] {
-    let words = if key.frame & 1 == 0 {
-        PAGE_WORDS
-    } else {
-        PAGE_WORDS / 4
-    };
-    to.resize(words, 0);
-    let ends = [key.at(0), key.at(words as u32 - 1)].map(guest::ram);
-    let [Some(from), Some(_)] = ends else {
-        return &[];
-    };
-    // SAFETY: the RAM is mapped for good, `to` is as long, and a page and words are aligned.
-    unsafe { x86::copy_words(from.cast(), to.as_mut_ptr(), words) };
-    to
 }

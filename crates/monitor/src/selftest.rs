@@ -1,6 +1,7 @@
 //! Tests of the monitor's own machinery, on the machine itself. `run-vm`'s tests start the monitor
 //! with [`ENTRY`] as the ARM entry and a test's number as X0, and read the log.
 mod arm;
+pub(crate) mod beside;
 mod cases;
 mod pages;
 mod programs;
@@ -97,6 +98,8 @@ fn machinery(number: u32) -> ! {
     meet();
     timer();
     naps();
+    meet();
+    beside::beside(number);
     meet();
     from_the_vmm(number);
     end(number)

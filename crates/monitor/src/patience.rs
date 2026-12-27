@@ -16,13 +16,13 @@ use core::sync::atomic::{
     fence,
 };
 
-use crate::apic;
 use crate::counts::{self, What};
 use crate::percpu::{me, taken, taken_all};
 use crate::rest::{self, Cpu, Word, nap};
 use crate::start::{boot, physical};
 use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
+use crate::{apic, idle};
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
 const TURNS: u32 = 16;
@@ -285,11 +285,13 @@ pub(crate) fn lacks_a_cpu() -> bool {
 /// Waits until `look` has found something: [`rest::rest`]. `spare` does a little of what can wait, and says whether there was any.
 pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>, mut spare: impl FnMut() -> bool) -> T {
     rest::rest(&Own, &own().word, look, || {
-        let did = spare();
-        if did {
+        if spare() {
             x86::interrupts_for_a_moment();
+            return true;
         }
-        did
+        let mut worked = false;
+        without_work(|| worked = idle::go_on());
+        worked
     })
 }
 

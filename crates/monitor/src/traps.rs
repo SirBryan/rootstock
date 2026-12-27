@@ -172,11 +172,12 @@ pub(crate) unsafe fn init() {
             0..32 => percpu::IST_MAIN,
             _ => percpu::IST_INTERRUPT,
         };
-        // An interrupt gate, present, for ring 0: ring 3 has no `int` of its own to give.
+        // An interrupt gate, present, for ring 0: ring 3 has no `int` of its own to give, but for the `int3` in units.
+        let whose = if n as u64 == way::BREAK { 0xee } else { 0x8e };
         let low = at & 0xffff
             | u64::from(KERNEL_CODE) << 16
             | u64::from(stack) << 32
-            | 0x8e << 40
+            | whose << 40
             | (at >> 16 & 0xffff) << 48;
         *gate = [low, at >> 32];
     }

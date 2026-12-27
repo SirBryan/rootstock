@@ -3,7 +3,9 @@
 #[cfg(test)]
 mod tests {
     use abi::Span;
-    use bare::{CASES, COMPARED, ENGINE, LOAD, PROGRAMS, Program, RAM, RAM_LEN, differences};
+    use bare::{
+        CASES, COMPARED, ENGINE, LOAD, PROGRAMS, Program, RAM, RAM_LEN, RESTS_AT, differences,
+    };
     use run_vm::{Control, End, Linux, Machine, Outcome, Saved, flat};
     use std::fmt::Write;
     use std::iter::repeat;
@@ -405,6 +407,43 @@ mod tests {
         let [once, again] = [written(), written()];
         assert!((first.len() as u64..1 << 20).contains(&once), "{once}");
         assert!(again - once < once / 4, "{again} after {once}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// While a program has nothing to do, somebody asks which ways its branches take. The case runs its code again after a rest, and rests
+    /// once more. At its next start it is known already, and only what goes another way then adds to it.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn the_ways_that_branches_take_are_known_at_the_next_start() {
+        let path = new_path("ways");
+        let number = CASES.iter().position(|of| of.name == "ways").unwrap();
+        for start in 0..2 {
+            let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+            machine.ram = Span {
+                at: RAM,
+                len: RAM_LEN,
+            };
+            machine.load.push((LOAD, file("ROOTSTOCK_BARE")));
+            machine.arm_entry = LOAD;
+            machine.arm_x0 = (PROGRAMS.len() + number) as u64 | 5 << RESTS_AT;
+            machine.store = Some(path.clone());
+            machine.limit = Duration::from_secs(120);
+            let outcome = machine.run().unwrap();
+            assert_eq!(
+                outcome.end,
+                End::Off,
+                "{}\n{}",
+                outcome.console,
+                outcome.log
+            );
+            let told = outcome.log.lines().filter_map(|line| {
+                let (_, told) = line.split_once("more is known of how ")?;
+                told.split_once(' ')?.0.parse::<u64>().ok()
+            });
+            let new: u64 = told.sum();
+            println!("more is known of {new} pages");
+            assert_eq!(new >= 512, start == 0, "{new}: {}", outcome.log);
+        }
         std::fs::remove_file(path).unwrap();
     }
 

@@ -1,0 +1,175 @@
+//! Work that can wait, done by a vCPU while the ARM system has it asleep.
+//!
+//! It has a [stack](Stack) of its own, and asks by [`breathe`] whether an interrupt has come. If so, the vCPU goes back to its own
+//! stack and looks what that was, and whichever vCPU is without work next goes on with the work where it was. One does it at a
+//! time. So whoever calls a vCPU that works waits for the time between two breaths, and not for a CPU to wake up.
+use core::arch::naked_asm;
+use core::cell::{Cell, UnsafeCell};
+use core::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
+use state::{Cpu, Vcpu};
+use unit::{Ctx, Unit};
+
+#[cfg(feature = "selftest")]
+use crate::selftest::beside;
+use crate::{noted, patience, percpu, x86};
+
+/// Without self-tests there is none of their work.
+#[cfg(not(feature = "selftest"))]
+mod beside {
+    pub(super) fn has_work() -> bool {
+        false
+    }
+
+    pub(super) fn work() {}
+}
+
+const WORDS: usize = 8192;
+/// What [`switch`] leaves on a stack: six registers, and where it goes on.
+const LEFT: usize = 7;
+
+#[repr(C, align(16))]
+struct Stack([u64; WORDS]);
+
+struct Idle {
+    stack: UnsafeCell<Stack>,
+    /// Where the stack ends of the work while no vCPU does it, and of the vCPU that does; 0 before the first time.
+    work: Cell<u64>,
+    vcpu: Cell<u64>,
+    /// Some vCPU does it.
+    taken: AtomicBool,
+}
+// SAFETY: whoever has set `taken` has the rest to itself until it clears it.
+unsafe impl Sync for Idle {}
+static IDLE: Idle = Idle {
+    stack: UnsafeCell::new(Stack([0; WORDS])),
+    work: Cell::new(0),
+    vcpu: Cell::new(0),
+    taken: AtomicBool::new(false),
+};
+
+/// How many vCPUs [make a unit](Hurried) now.
+static HURRIED: AtomicU32 = AtomicU32::new(0);
+
+/// A translator that a vCPU waits for: the work rests meanwhile, as both want the memory and the cache that the CPUs share.
+pub(crate) struct Hurried<'a, T>(pub(crate) &'a mut T);
+
+impl<T: Translate> Translate for Hurried<'_, T> {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        hints: &Hints<'_>,
+        peek: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        HURRIED.fetch_add(1, Relaxed);
+        let made = self.0.translate(words, entry, ctx, hints, peek, out);
+        HURRIED.fetch_sub(1, Relaxed);
+        made
+    }
+
+    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+        self.0.goes_on(word, ctx)
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.0.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.0.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.0.reach(vcpu, word)
+    }
+}
+
+/// Whether nobody else has a better use for this CPU.
+fn is_time() -> bool {
+    HURRIED.load(Relaxed) == 0 && !patience::lacks_a_cpu()
+}
+
+/// Does what can wait until an interrupt has come, others need the CPU or nothing is left. Whether the vCPU has something to look at.
+/// For one without work, with interrupts off, as they are again behind it.
+pub(crate) fn go_on() -> bool {
+    let has_work = noted::is_due() || beside::has_work();
+    if !has_work || !is_time() || IDLE.taken.load(Relaxed) || IDLE.taken.swap(true, Acquire) {
+        return false;
+    }
+    if IDLE.work.get() == 0 {
+        // SAFETY: this vCPU has set `taken`, and nothing has run on the stack yet.
+        let words = unsafe { &mut (*IDLE.stack.get()).0 };
+        // As `switch` leaves one, to go on with `work`. A word below stays 0, as if somebody had called that: it wants the stack so.
+        words[WORDS - 2] = work as *const () as u64;
+        IDLE.work.set((&raw const words[WORDS - 1 - LEFT]) as u64);
+    }
+    // SAFETY: interrupts are off, and this vCPU alone has the stack, which is as `switch` left it or as if.
+    unsafe { switch(IDLE.vcpu.as_ptr(), IDLE.work.get()) };
+    IDLE.taken.store(false, Release);
+    percpu::me().way.is_noted()
+}
+
+/// The work, on its own stack, for good.
+extern "C" fn work() -> ! {
+    loop {
+        x86::interrupts_on();
+        if noted::is_due() {
+            noted::go_over();
+        }
+        beside::work();
+        leave();
+    }
+}
+
+/// For the work: whether something else is to be done first is asked here, so at the head of whatever takes long, and with no lock held.
+/// It may be another vCPU that goes on.
+pub(crate) fn breathe() {
+    if percpu::me().way.is_noted() || !is_time() {
+        leave();
+        x86::interrupts_on();
+    }
+}
+
+fn leave() {
+    x86::interrupts_off();
+    // SAFETY: this runs on the work's stack, so by a vCPU that has set `taken` and left its own as `switch` does.
+    unsafe { switch(IDLE.work.as_ptr(), IDLE.vcpu.get()) };
+}
+
+/// Leaves the stack, with what a function keeps for its caller, notes at `from` where it ends, and goes on with the one that ends at `to`.
+///
+/// # Safety
+/// Interrupts are off, `to` was noted by this, or made as if, and nobody else goes on with it.
+#[unsafe(naked)]
+unsafe extern "C" fn switch(from: *mut u64, to: u64) {
+    naked_asm!(
+        "push rbx",
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov [rdi], rsp",
+        "mov rsp, rsi",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "ret",
+    )
+}

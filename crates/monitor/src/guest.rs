@@ -2,6 +2,11 @@
 //! VMM's. ARM code has both through its own page tables ([`tables`](crate::tables)).
 use core::sync::atomic::Ordering::Relaxed;
 
+use alloc::vec::Vec;
+
+use cache::Key;
+use runtime::PAGE_WORDS;
+
 use crate::counts::{self, Exit};
 use crate::layout::{self, GIB, Layout};
 use crate::paging::{DATA, Error, map};
@@ -141,4 +146,21 @@ pub(crate) fn device(pa: u64, bytes: usize, value: Option<u64>) -> u64 {
 /// Where this vCPU has the page of an ARM-physical address, until it asks for another.
 fn window(pa: u64) -> *mut u8 {
     percpu::window(start::boot().guest_physical(pa))
+}
+
+/// The words that a page has now. None, if it is not in the RAM.
+pub(crate) fn words<'a>(key: &Key, to: &'a mut Vec<u32>) -> &'a [u32] {
+    let words = if key.frame & 1 == 0 {
+        PAGE_WORDS
+    } else {
+        PAGE_WORDS / 4
+    };
+    to.resize(words, 0);
+    let ends = [key.at(0), key.at(words as u32 - 1)].map(ram);
+    let [Some(from), Some(_)] = ends else {
+        return &[];
+    };
+    // SAFETY: the RAM is mapped for good, `to` is as long, and a page and words are aligned.
+    unsafe { x86::copy_words(from.cast(), to.as_mut_ptr(), words) };
+    to
 }

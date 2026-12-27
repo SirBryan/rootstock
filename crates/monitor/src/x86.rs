@@ -252,6 +252,18 @@ pub(crate) fn interrupts_for_a_moment() {
     unsafe { asm!("sti", "nop", "nop", "cli") };
 }
 
+/// Lets interrupts in from the instruction behind the next one on.
+pub(crate) fn interrupts_on() {
+    // SAFETY: as in `sleep`.
+    unsafe { asm!("sti") };
+}
+
+/// Keeps them out again.
+pub(crate) fn interrupts_off() {
+    // SAFETY: with interrupts off everything runs as before.
+    unsafe { asm!("cli") };
+}
+
 /// This vCPU does nothing any more.
 pub(crate) fn halt() -> ! {
     loop {

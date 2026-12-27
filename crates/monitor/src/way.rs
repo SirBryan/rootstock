@@ -211,7 +211,12 @@ impl Way {
         self.noted.set(true);
     }
 
-    /// Whether an interrupt came that [`enter`] has not told of. Now it need not.
+    /// Whether an interrupt came that [`enter`] has not told of.
+    pub(crate) fn is_noted(&self) -> bool {
+        self.noted.get()
+    }
+
+    /// The same. Now it need not.
     pub(crate) fn take_noted(&self) -> bool {
         self.noted.replace(false)
     }
@@ -1275,6 +1280,9 @@ fn resume(way: &Way, f: &mut traps::Frame, el: El) -> Back {
     }
 }
 
+/// The vector of `int3`, which stands in units at [`cache::Cache::stop_at_ways`].
+pub(crate) const BREAK: u64 = 3;
+
 /// Deals with an exception, if it was translated code's or came on a way out of it.
 pub(crate) fn exception(f: &mut traps::Frame) -> Option<Back> {
     const DEBUG: u64 = 1;
@@ -1290,6 +1298,15 @@ pub(crate) fn exception(f: &mut traps::Frame) -> Option<Back> {
         (DEBUG, None) if way.trap.get() && f.flags & TRAP != 0 => {
             f.flags &= !TRAP;
             Back::Any
+        }
+        (BREAK, Some(el)) => {
+            let at = f.rip - 1;
+            // SAFETY: the vCPU was in the unit, and has let go of nothing since.
+            if !unsafe { host::cache().pass(at) } {
+                return None;
+            }
+            f.rip = at;
+            resume(way, f, el)
         }
         (PROTECTION, Some(_)) => leave(way, f, Left::Fault(None)),
         (FLOAT, Some(_)) => leave(way, f, Left::Float),
