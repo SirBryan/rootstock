@@ -9,6 +9,8 @@
 //! With what is new of a page its quick units in the file are made [once more](runtime::renew), so that what never runs is out of the way
 //! at the next start. Those of this run stay as they are.
 //!
+//! None of it is needed, so it stands back where the heap is nearly full. An allocation that fails ends the monitor.
+//!
 //! It is all on the stack of [`idle`], which [breathes](idle::breathe) in front of whatever takes long, with no lock held.
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -22,7 +24,7 @@ use cache::{Key, Round};
 use runtime::renew::{Page, Renewed, renew};
 use unit::notes::Notes;
 
-use crate::{guest, host, idle, log, start, x86};
+use crate::{guest, host, idle, log, start, store, x86};
 
 /// So many seconds after the start the first pages get stops, and so long they have them at least.
 const FIRST: u64 = 2;
@@ -130,10 +132,13 @@ pub(crate) fn tell() {
 }
 
 impl Own {
-    /// Pages get stops until there are enough of them. True if that was the last page.
+    /// Pages get stops until there are enough of them. True if that was the last page, or the heap has no room for this.
     fn stop_at_others(&mut self) -> bool {
         while host::cache().stops() < STOPS {
             idle::breathe();
+            if !store::has_room_to_spare() {
+                return true;
+            }
             let Some(key) = host::cache().next_in_turn(&mut self.turn, x86::rdtsc()) else {
                 return true;
             };
@@ -143,6 +148,10 @@ impl Own {
     }
 
     fn stop(&mut self, key: &Key) {
+        // One that isn't in the list would have its stops for good.
+        if self.stopped.try_reserve(1).is_err() {
+            return;
+        }
         let words = guest::words(key, &mut self.words);
         let Some((_, known)) = known(key, words) else {
             return;
@@ -153,8 +162,11 @@ impl Own {
         }
     }
 
-    /// Makes the units of a page anew by what they say, and keeps that. `None`: nothing of it is new.
+    /// Makes the units of a page anew by what they say, and keeps that. `None`: nothing of it is new, or the heap has no room for this.
     fn look_at(&mut self, key: &Key) -> Option<Renewed> {
+        if !store::has_room_to_spare() {
+            return None;
+        }
         let words = guest::words(key, &mut self.words);
         let (digest, mut notes) = known(key, words)?;
         let (cache, kept) = (host::cache(), host::kept());

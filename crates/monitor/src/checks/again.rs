@@ -309,7 +309,7 @@ impl<T: Translate> Translate for Twice<'_, T> {
         out: &mut Unit,
     ) -> bool {
         // A page with a unit at each word has long lists.
-        if !store::has_room_for_checks() {
+        if !store::has_room_to_spare() {
             MADE.lock().clear();
             return self.0.translate(words, entry, ctx, hints, peek, out);
         }

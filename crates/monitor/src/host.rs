@@ -949,7 +949,7 @@ impl Monitor {
             }
         }
 
-        if !store::has_room_for_checks() {
+        if !store::has_room_to_spare() {
             return;
         }
         let Some((key, image)) = self.checks.next(shared(), rip) else {

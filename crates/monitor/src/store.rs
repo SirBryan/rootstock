@@ -159,9 +159,8 @@ impl Sink for Disk {
     }
 }
 
-/// Whether the heap has twice as much as is for what is made for a moment. The checks make every unit once more, on each vCPU, and stand back
-/// where the units need the memory.
-#[cfg(feature = "checks")]
-pub(crate) fn has_room_for_checks() -> bool {
+/// Whether the heap has twice as much as is for what is made for a moment: for whoever can do without, and stands back where vCPUs need the
+/// memory. The checks do, which make every unit once more on each vCPU, and what is done in idle time.
+pub(crate) fn has_room_to_spare() -> bool {
     heap::left() * PAGE > 2 * WORK.load(Relaxed)
 }
