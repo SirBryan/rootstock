@@ -5,7 +5,7 @@
 //!
 //! | Part | Contents |
 //! |---|---|
-//! | Header | [`MAGIC`], the [`Identity`], the batch's length and number of records, a sum of these and the index |
+//! | Header | [`MAGIC`], the [`Identity`], the batch's length and number of records, whether the file [begins anew](Store) with it, a sum of these and the index |
 //! | Index | For each record: the [`PageDigest`] of its ARM page, its context, its length, a sum of itself |
 //! | Records | One after the other: the units made from a page in a context, each as [`Image`] has it |
 //!
@@ -46,7 +46,7 @@ pub use sums::PageDigest;
 use sums::sum;
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x0a";
+pub const MAGIC: [u8; 8] = *b"rootstk\x0c";
 
 /// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
 /// may leave it, goes to the next multiple first.
@@ -74,8 +74,8 @@ pub struct Identity {
     pub guest_features: u64,
 }
 
-/// Magic, identity, length, count.
-const FIXED: usize = 8 + IDENTITY + 8 + 4;
+/// Magic, identity, length, count, whether it begins anew.
+const FIXED: usize = 8 + IDENTITY + 8 + 4 + 4;
 const IDENTITY: usize = 24;
 const HEADER: usize = FIXED + 8;
 const INDEX_ROW: usize = 8 + 4 + 4 + 8;
@@ -147,9 +147,9 @@ impl Batch {
         (HEADER + self.records.len() * INDEX_ROW + self.len).next_multiple_of(ALIGN)
     }
 
-    /// The bytes to append. None: there is no memory for them.
+    /// The bytes to append. None: there is no memory for them. `begins`: nothing before it in the file counts any more.
     #[must_use]
-    pub fn bytes(&self, identity: &Identity) -> Option<Vec<u8>> {
+    pub fn bytes(&self, identity: &Identity, begins: bool) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(self.size()).ok()?;
         let first = HEADER + self.records.len() * INDEX_ROW;
@@ -171,6 +171,7 @@ impl Batch {
         bytes.resize(bytes.len().next_multiple_of(ALIGN), 0);
         head.extend((bytes.len() as u64).to_le_bytes());
         head.extend((self.records.len() as u32).to_le_bytes());
+        head.extend(u32::from(begins).to_le_bytes());
         bytes[..FIXED].copy_from_slice(&head);
         head.extend(&rows);
         bytes[FIXED..HEADER].copy_from_slice(&sum(0, &head).to_le_bytes());
@@ -180,6 +181,9 @@ impl Batch {
 }
 
 /// What the file had at the start.
+///
+/// The file only grows, and with it the index, by code that nobody runs any more too. Once that has no room in memory, a run
+/// begins the file anew: with a batch that says so, and behind it what this run uses of the old.
 pub struct Store {
     records: BTreeMap<(PageDigest, Ctx), Vec<Record>>,
     /// It has all that the file has for this identity.
@@ -209,8 +213,12 @@ impl Store {
         while at < file.size() {
             let len = match Index::read(file, at) {
                 Ok(index) => {
-                    if index.identity == *wanted && store.whole {
-                        store.whole = store.add(at, &index, &mut left);
+                    if index.identity == *wanted {
+                        if index.begins {
+                            (store.whole, left) = (true, most);
+                            store.records.clear();
+                        }
+                        store.whole = store.whole && store.add(at, &index, &mut left);
                     }
                     index.len
                 }
@@ -285,6 +293,8 @@ struct Index {
     identity: [u8; IDENTITY],
     /// The whole batch's.
     len: usize,
+    /// Nothing before it counts any more.
+    begins: bool,
     rows: Vec<[u8; INDEX_ROW]>,
 }
 
@@ -303,6 +313,7 @@ impl Index {
         let identity = read.array()?;
         let len = usize::try_from(u64::from_le_bytes(read.array()?)).map_err(|_| Short)?;
         let count = read.u32()? as usize;
+        let begins = read.u32()? != 0;
         let written = read.array()?;
         if count > MOST_ROWS || count * INDEX_ROW > left - HEADER {
             return Err(Short);
@@ -322,6 +333,7 @@ impl Index {
         Ok(Index {
             identity,
             len,
+            begins,
             rows,
         })
     }
@@ -462,7 +474,7 @@ mod tests {
                 .all(|&(page, ctx, unit)| batch.add(page, ctx, &image(unit)))
         );
         let size = batch.size();
-        let bytes = batch.bytes(&IDENTITY).unwrap();
+        let bytes = batch.bytes(&IDENTITY, false).unwrap();
         assert!(bytes.len() <= size && bytes.len().is_multiple_of(ALIGN));
         bytes
     }
@@ -520,7 +532,7 @@ mod tests {
         for other in others {
             let mut batch = Batch::default();
             batch.add(ONE, Ctx(0), &image(&full(8)));
-            let mut mixed = batch.bytes(&other).unwrap();
+            let mut mixed = batch.bytes(&other, false).unwrap();
             mixed.extend(&bytes);
             assert_eq!(get(&mixed, ONE, Ctx(0)), [a.clone(), b.clone()]);
             assert_eq!(
@@ -530,6 +542,38 @@ mod tests {
                 1
             );
         }
+    }
+
+    /// For its own identity, and if it is whole.
+    #[test]
+    fn a_batch_that_the_file_begins_anew_with_has_those_before_it_count_no_more() {
+        let (a, b, c) = (full(0), full(4), full(8));
+        let others = Identity {
+            plan: 9,
+            ..IDENTITY
+        };
+        let batch = |unit, identity: &Identity, begins| {
+            let mut batch = Batch::default();
+            assert!(batch.add(ONE, Ctx(0), &image(unit)));
+            batch.bytes(identity, begins).unwrap()
+        };
+        let (old, new) = (batch(&a, &IDENTITY, false), batch(&b, &IDENTITY, true));
+        let last = batch(&c, &IDENTITY, false);
+        let with = |parts: &[&[u8]]| get(&parts.concat(), ONE, Ctx(0));
+        assert_eq!(with(&[&old, &new, &last]), [b.clone(), c.clone()]);
+        assert_eq!(
+            with(&[&old, &batch(&b, &others, true), &last]),
+            [a.clone(), c.clone()]
+        );
+        let mut torn = new.clone();
+        torn[FIXED - 4] ^= 1;
+        assert_eq!(with(&[&old, &torn, &last]), [a, c]);
+        // What did not fit does behind it.
+        let file = [&old[..], &old, &new, &last].concat();
+        let store = |most| Store::open(&Bytes(&file), &IDENTITY, most);
+        assert!(!store(200).is_whole());
+        assert!(store(400).is_whole());
+        assert!(!Store::open(&Bytes(&[&old[..], &old].concat()), &IDENTITY, 200).is_whole());
     }
 
     /// As a host that crashed while it appended leaves it, and went on at the next multiple.
@@ -587,7 +631,7 @@ mod tests {
                 assert!(batch.add(page, ctx, &image(unit)));
             }
             let plan = IDENTITY.plan + 1;
-            batch.bytes(&Identity { plan, ..IDENTITY }).unwrap()
+            batch.bytes(&Identity { plan, ..IDENTITY }, false).unwrap()
         };
         let len = |unit| {
             let mut bytes = Vec::new();
@@ -696,7 +740,7 @@ mod tests {
         let mut batch = Batch::default();
         batch.add(ONE, Ctx(0), &image(&full(0)));
         let used = HEADER + INDEX_ROW + batch.len;
-        let bytes = batch.bytes(&IDENTITY).unwrap();
+        let bytes = batch.bytes(&IDENTITY, false).unwrap();
         let b = bench_of(1 << 22);
         for at in 0..used {
             for value in [0, 1, 0x7f, 0x80, 0xff] {

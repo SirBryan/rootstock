@@ -535,7 +535,7 @@ multiple of 4096:
 
 | Part | Contents |
 |---|---|
-| Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, a 64-bit sum of these and the index |
+| Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, whether the file begins anew with it, a 64-bit sum of these and the index |
 | Index | For each record: a 64-bit hash of the 16 KiB ARM page, its context, its length, a sum of itself, its place in the batch and the identity |
 | Records | One after the other: the units made from a page in a context, each as an `Image` without its words |
 
@@ -563,7 +563,9 @@ multiple of 4096:
   most. If memory is short, the units at hand go, and then an eighth of what the cache notes (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
 - **A unit may be in the file more than once.** Which ones a run has added is forgotten for the pages asked for longest ago, once that is too much. One of them that is made again is added again: so the file grows by
   no more than what is made again, and it has its limit. A start takes one of those that are the same.
-- **A file whose index does not fit in memory serves as far as that goes, and gets nothing more**, or the rest would be added at every start.
+- **A file whose index does not fit in memory begins anew.** It serves that start as far as the index goes. The first batch that the start adds says that what lies before it counts no more, and
+  behind it comes what the start makes, and once more what it uses of the old. So code that nobody runs any more goes, and no start has to make all again. The VMM knows nothing of it: the bytes stay
+  in the file until it has its limit.
 - **Without a file the units at hand are all there is.** The monitor has them always: a program that starts again, mostly at another address, takes its code from there.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
