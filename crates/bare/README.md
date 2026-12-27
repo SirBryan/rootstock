@@ -49,6 +49,7 @@ The table has the middle time of the 5, and the least and the most.
 | Case | Shape |
 |---|---|
 | `calls` | A program calls its kernel by `svc`, again and again |
+| `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |
 
 A new case is a file in `src/cases/`, two lines in `src/cases.rs`, a line in `CASES` and one here. It does what it
 measures some times before, as it is translated then, writes `begin NAME` where a measured part begins and a line with the

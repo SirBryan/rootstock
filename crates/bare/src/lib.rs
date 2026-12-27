@@ -97,6 +97,7 @@ macro_rules! cases {
 /// All cases. Their places for `x0` are behind those of [`PROGRAMS`].
 pub const CASES: &[Case] = cases! {
     "calls" 1
+    "kernel-calls" 1
 };
 
 /// The first line in which two answers differ.

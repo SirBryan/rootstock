@@ -5,6 +5,7 @@
 //! MOST, of COUNT` behind it, both by [`Samples`]. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod calls;
+mod kernel_calls;
 
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -15,6 +16,7 @@ pub(crate) fn run(number: usize, name: &str) {
     RUNNING.store(number, SeqCst);
     match name {
         "calls" => calls::run(),
+        "kernel-calls" => kernel_calls::run(),
         _ => say!("{name} is listed and not there"),
     }
 }
