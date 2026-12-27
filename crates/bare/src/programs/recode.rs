@@ -229,6 +229,8 @@ extern "C" fn main() {
         KIND.set(kind);
         begin(SWITCH, 0);
         switch(0, kind);
+        // One that had no CPU all the while has yet to see that it was to do the same.
+        wait_for_others();
         end(&format_args!("{name}"));
     }
     change_global_page(&lows, frames);
@@ -384,12 +386,17 @@ fn tell(n: u64, number: u64) {
     }
 }
 
-fn end(what: &core::fmt::Arguments<'_>) {
-    let took = each_took(START.get(), rounds());
-    next(NOTHING);
+/// Until all are done with this step.
+fn wait_for_others() {
     while LEFT.get() != CPUS as u64 - 1 {
         spin_loop();
     }
+}
+
+fn end(what: &core::fmt::Arguments<'_>) {
+    let took = each_took(START.get(), rounds());
+    next(NOTHING);
+    wait_for_others();
     say!(
         "{what}: {} calls gave another number, {} faulted",
         OLD.get(),
