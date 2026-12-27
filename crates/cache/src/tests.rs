@@ -1998,6 +1998,31 @@ fn memory_is_used_again_only_after_every_vcpu_was_quiet() {
     assert_eq!(b.cache.key(first.unit), None);
 }
 
+/// A page goes and comes again before every vCPU has been quiet. Its first record is another page's then, not still its own.
+#[test]
+fn a_page_that_comes_again_at_once_has_a_record_of_its_own() {
+    let (b, _) = marking();
+    let all_quiet = || (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    let (one, other) = (key(1, A), key(2, B));
+    all_quiet();
+    b.place(one, &piece(0, 0)).unwrap();
+    b.change(1);
+    let again = b.place(one, &piece(0, 0)).unwrap();
+    all_quiet();
+    let its = b.place(other, &piece(0, 0)).unwrap();
+    let record = |key| b.cache.inner.lock().pages[key].code;
+    assert_ne!(record(&one), record(&other));
+    assert_eq!(
+        (b.find(&one, 0), b.find(&other, 0)),
+        (Some(again), Some(its))
+    );
+    b.change(1);
+    all_quiet();
+    assert_eq!((b.find(&one, 0), b.find(&other, 0)), (None, Some(its)));
+    b.change(2);
+    assert_eq!(b.find(&other, 0), None);
+}
+
 #[test]
 fn the_pages_that_came_first_make_room() {
     let b = bench();
