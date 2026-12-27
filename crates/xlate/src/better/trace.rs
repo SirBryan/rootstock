@@ -376,6 +376,7 @@ pub(super) fn follow(
 /// Whoever leaves the way there comes to the same instructions.
 fn forget_unread(words: &[u32], met: &[u32], ops: &mut [Op]) {
     let mut live = quick::NZCV;
+    // The last one first.
     let mut unread = Vec::new();
     for (at, &word) in met.iter().enumerate().rev() {
         let inst = decode(words.get(word as usize).copied().unwrap_or(0));
@@ -392,7 +393,7 @@ fn forget_unread(words: &[u32], met: &[u32], ops: &mut [Op]) {
     }
     for op in ops {
         if let Do::Flags(flags) = &mut op.what
-            && unread.contains(&op.turn)
+            && unread.binary_search_by(|turn| op.turn.cmp(turn)).is_ok()
         {
             *flags = Flags::Saved;
         }
@@ -1315,6 +1316,7 @@ impl<'a> Trace<'a> {
             if self.done == 0 {
                 before = state(self);
             }
+            (self.place.breathe)();
             self.met.push(self.word);
             let Ok(next) = self.step() else {
                 // Nothing of this one is done.

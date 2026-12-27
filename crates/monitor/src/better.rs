@@ -373,6 +373,7 @@ fn improve(words: &[u32], pages: &[Key], path: &[u16]) -> Result<Image, Fate> {
         path,
         // The tests are to run in all that can be made.
         must_pay: !IS_FORCED,
+        breathe: &idle::breathe,
     };
     if !has_room() {
         return Err(Fate::NoRoom);

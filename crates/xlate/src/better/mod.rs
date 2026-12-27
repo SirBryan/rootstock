@@ -28,10 +28,10 @@ use unit::{Ctx, EntryPoint, Malformed, Unit};
 
 use crate::asm::{self, Asm};
 use code::{Code, END, Head, Side, numbers, operands};
-use trace::{Do, Flags, State, Sum, V, Values, Way, follow};
+use trace::{Do, Flags, Op, State, Sum, V, Values, Way, follow};
 
 /// What to make a second version of.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Improve<'a> {
     /// Those of all its pages, one after the other. That of `entry` is the first.
     pub words: &'a [u32],
@@ -47,6 +47,9 @@ pub struct Improve<'a> {
     pub path: &'a [u16],
     /// Whether to refuse a loop whose second version is not likely to be faster.
     pub must_pay: bool,
+    /// Called again and again, a third of a microsecond apart mostly, and once for each quick unit that is made to compare with: whoever
+    /// works here may have something else to do first. It may come back on another CPU.
+    pub breathe: &'a dyn Fn(),
 }
 
 impl Improve<'_> {
@@ -55,6 +58,7 @@ impl Improve<'_> {
             plan: self.plan,
             ctx: self.ctx,
             pages: self.pages,
+            breathe: self.breathe,
         }
     }
 }
@@ -484,7 +488,7 @@ impl Region {
         let mut buffers = asm::Buffers::default();
         let asm = Asm::new(asked.plan.vector_scratch(), Vec::new(), &mut buffers);
         let mut code = Code::new(asm, asked.place(), values, &self.start);
-        let uses = self.uses();
+        let uses = self.uses(asked.breathe);
         let mut ops = self.all().skip(1).flat_map(|way| &way.ops);
         if ops.any(|op| matches!(op.what, Do::FetchAdd { .. } | Do::Exchange { .. })) {
             // An atomic instruction waits until all stores in front of it are over.
@@ -547,6 +551,7 @@ impl Region {
         }
         code.forget_uses();
         for side in out {
+            (asked.breathe)();
             words.push(side.word);
             code.begin(&side);
             code.leave(side.word, side.target);
@@ -649,13 +654,7 @@ impl Region {
                 all.extend(self.needs(other));
             }
         }
-        let made: Vec<V> = one
-            .way
-            .ops
-            .iter()
-            .flat_map(|op| results(&op.what))
-            .collect();
-        all.retain(|value| !made.contains(value));
+        without_results(&mut all, one.way.ops.iter());
         all
     }
 
@@ -666,13 +665,15 @@ impl Region {
     }
 
     /// The values that the loop's code uses and has not made.
-    fn uses(&self) -> Vec<V> {
-        let ops = || self.all().skip(1).flat_map(|way| &way.ops);
+    fn uses(&self, breathe: &dyn Fn()) -> Vec<V> {
+        let ops = || {
+            let ops = self.all().skip(1).flat_map(|way| &way.ops);
+            ops.inspect(|_| breathe())
+        };
         let code = ops().filter(|op| !matches!(op.what, Do::Set { .. }));
         let mut all: Vec<V> = code.flat_map(|op| operands(&op.what)).collect();
         all.extend(self.flags.sums().filter_map(|sum| sum.of));
-        let made: Vec<V> = ops().flat_map(|op| results(&op.what)).collect();
-        all.retain(|value| !made.contains(value));
+        without_results(&mut all, ops());
         all.sort_unstable();
         all.dedup();
         all
@@ -739,6 +740,13 @@ fn besides(
         besides(&way, index + 2, loops, all, go);
         all[index].way.ops = way.ops;
     }
+}
+
+/// Takes out what some operations make.
+fn without_results<'a>(all: &mut Vec<V>, ops: impl Iterator<Item = &'a Op>) {
+    let mut made: Vec<V> = ops.flat_map(|op| results(&op.what)).collect();
+    made.sort_unstable();
+    all.retain(|value| made.binary_search(value).is_err());
 }
 
 /// The values that an operation makes.
@@ -899,6 +907,7 @@ mod tests {
                 plan: &plan,
                 path: &path,
                 must_pay: true,
+                breathe: &|| (),
             };
             let mut unit = Unit::default();
             assert_eq!(improve(&asked, &mut unit), Ok(()));
@@ -962,6 +971,7 @@ mod tests {
                 plan: &plan,
                 path: &path.repeat(4),
                 must_pay: true,
+                breathe: &|| (),
             };
             let mut unit = Unit::default();
             let made = improve(&asked, &mut unit);
@@ -999,6 +1009,7 @@ mod tests {
                 plan: &plan,
                 path: &turn.repeat(4),
                 must_pay: true,
+                breathe: &|| (),
             };
             let mut unit = Unit::default();
             assert_eq!(improve(&asked, &mut unit), Ok(()), "{distance}");
@@ -1036,6 +1047,7 @@ mod tests {
             plan: &plan,
             path: &[4, 5, 6, 4, 5, 6, 4, 5, 6, 4],
             must_pay: false,
+            breathe: &|| (),
         };
         made_from(&asked, true).is_ok()
     }
@@ -1055,6 +1067,7 @@ mod tests {
             plan: &plan,
             path: &[0, 1, 2, 3].repeat(8),
             must_pay: true,
+            breathe: &|| (),
         };
         let mut unit = Unit::default();
         assert_eq!(improve(&asked, &mut unit), Err(No::Slower));

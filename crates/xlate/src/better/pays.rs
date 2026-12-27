@@ -75,6 +75,7 @@ impl Quick<'_> {
 
     /// The unit that is entered there.
     fn enter(&mut self, page: u32, at: u32) -> usize {
+        (self.asked.breathe)();
         let has = |unit: &(u32, Unit, Vec<u16>)| {
             unit.0 == page && unit.1.entries.iter().any(|entry| entry.word == at)
         };
@@ -136,6 +137,7 @@ impl Region {
             let ran = 1 + turn.len().min(self.first.met.len() - 1);
             let of_turn = &turn[..if self.loops { turn.len() } else { ran - 1 }];
             let words = of_turn.iter().map(|&word| u32::from(word));
+            (asked.breathe)();
             for word in core::iter::once(turns.head).chain(words) {
                 was += quick.bytes(before, word);
                 before = Some(word);

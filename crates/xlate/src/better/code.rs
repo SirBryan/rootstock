@@ -297,6 +297,7 @@ impl<'a> Code<'a> {
     pub(super) fn number(&mut self, ops: &[Op], start: u32) -> u32 {
         let mut at = start;
         for op in ops {
+            (self.place.breathe)();
             at += 2;
             for value in operands(&op.what) {
                 self.used(value, at);
@@ -1011,6 +1012,7 @@ impl<'a> Code<'a> {
         let mut at = start;
         self.readied = None;
         for (index, op) in ops.iter().enumerate() {
+            (self.place.breathe)();
             at += 2;
             self.at = at;
             if index == 0 || op.turn != ops[index - 1].turn {

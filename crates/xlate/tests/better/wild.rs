@@ -985,6 +985,7 @@ fn an_address_keeps_its_tag_where_arm_does_not_take_it_out() {
             plan: &plan,
             path: &path,
             must_pay: false,
+            breathe: &|| (),
         };
         let mut unit = Unit::default();
         assert_eq!(improve(&asked, &mut unit), Ok(()));

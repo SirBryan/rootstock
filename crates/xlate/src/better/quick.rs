@@ -38,12 +38,14 @@ pub(super) struct Quick {
 }
 
 /// Where the code is to run.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(super) struct Place<'a> {
     pub(super) plan: &'a Plan,
     pub(super) ctx: Ctx,
     /// [`super::Improve::pages`].
     pub(super) pages: &'a [i64],
+    /// [`super::Improve::breathe`].
+    pub(super) breathe: &'a dyn Fn(),
 }
 
 impl Place<'_> {

@@ -141,6 +141,7 @@ impl Translate for Twice {
                     plan: &self.plan,
                     path: &wish.path,
                     must_pay: false,
+                    breathe: &|| (),
                 };
                 wish.last = Unit::default();
                 let start = Instant::now();
