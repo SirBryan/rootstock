@@ -16,7 +16,7 @@ use std::vec::Vec;
 
 use cache::{
     Addresses, Area, Asked, Cache, Entry, Found, Gates, Image, Key, Level, Look, MARKS, MarkSet,
-    Moment, OfTable, Says, SiteId, Walks,
+    Moment, OfTable, PlaceError, Says, SiteId, Walks,
 };
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
@@ -75,6 +75,8 @@ pub(crate) enum Do {
     Met,
     /// Has all units of EL0 go by [where they stopped](Cache::go_by), and stop where any way on begins.
     Stops,
+    /// Has the units of a page [end](Cache::split_at) in front of its second instruction, by its frame and address.
+    Split(u64, u64),
     /// Goes on once this has been said so often.
     Await(usize),
     /// The same, but it sleeps in the monitor until then.
@@ -89,6 +91,10 @@ pub(crate) enum All {
     Cpus,
     Here,
 }
+
+/// In place of a program: this is no vCPU of the cache's, but the monitor's own, which nobody waits for. It places regions, splits units and
+/// has them stop while all others run. Such ones are the last of a history.
+pub(crate) const HELPS: Program = (0, 1);
 
 /// What a history starts with.
 #[derive(Clone, Debug)]
@@ -161,10 +167,12 @@ pub(crate) enum Event {
     Stopped,
     /// A unit goes by [`Do::Met`].
     Met,
+    /// A drop overtakes who [`HELPS`] with a region.
+    Refused,
 }
 
 /// How many kinds there are.
-pub(crate) const EVENTS: usize = 6;
+pub(crate) const EVENTS: usize = 7;
 
 struct Guest {
     cpus: Mutex<Cpus>,
@@ -208,6 +216,14 @@ impl Guest {
         } else {
             SVC | code
         });
+    }
+
+    /// [`Do::Tell`], or [`Do::Start`].
+    fn tell(&self, tells: &Do) {
+        if matches!(tells, Do::Start) {
+            turns::start();
+        }
+        self.told.fetch_add(1, SeqCst);
     }
 
     fn has(&self, event: Event) {
@@ -763,10 +779,7 @@ impl<'a> Own<'a> {
                 }
                 Some(tells @ (Do::Tell | Do::Start)) => {
                     self.list.pop_front();
-                    if matches!(tells, Do::Start) {
-                        turns::start();
-                    }
-                    self.guest.told.fetch_add(1, SeqCst);
+                    self.guest.tell(&tells);
                     continue;
                 }
                 Some(Do::Bl(to) | Do::Ret(to) | Do::Call(to)) => to,
@@ -781,7 +794,7 @@ impl<'a> Own<'a> {
                 Some(Do::Program(_) | Do::Switch(_)) => return asks(frame, Stub::SysWrite),
                 Some(Do::Tlbi(..)) => return asks(frame, Stub::Tlbi),
                 Some(Do::Dsb) => return asks(frame, Stub::DsbIsh),
-                Some(Do::Sleep(_) | Do::Region(_) | Do::Wide(_) | Do::Stops) => {
+                Some(Do::Sleep(_) | Do::Region(_) | Do::Wide(_) | Do::Stops | Do::Split(..)) => {
                     return asks(frame, Stub::Wfi);
                 }
             };
@@ -854,8 +867,68 @@ impl<'a> Own<'a> {
         }
     }
 
+    fn el1(vcpu: &mut Vcpu) -> Next {
+        vcpu.private.ctx = Ctx::EL1;
+        Next::Goto(KERNEL)
+    }
+}
+
+/// The work that any vCPU may do for the others, or one that [`HELPS`].
+struct Helper<'a> {
+    guest: &'a Guest,
+    shared: &'a Shared,
+    /// That of [`At`].
+    stubs: u64,
+}
+
+fn key_of(&(frame, va_page): &(u64, u64)) -> Key {
+    Key {
+        frame: cache::frame(frame, PAGE_WORDS),
+        va_page,
+        ctx: Ctx(0),
+    }
+}
+
+impl Helper<'_> {
+    /// Whether it was such work, and how that went.
+    fn does(&self, does: &Do) -> Option<Result<(), PlaceError>> {
+        match does {
+            Do::Region(pages) => Some(self.place_region(pages)),
+            Do::Wide(pages) => Some(self.place_region(pages)),
+            Do::Stops => {
+                self.put_stops();
+                Some(Ok(()))
+            }
+            &Do::Split(frame, va_page) => {
+                let _: bool = self.shared.cache.split_at(&key_of(&(frame, va_page)), 1);
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+
+    /// All that one does who does nothing else. The cache doesn't know of it.
+    fn goes_through(&self, list: &[Do]) {
+        for does in list {
+            step();
+            match does {
+                &Do::Await(times) => {
+                    while self.guest.told.load(SeqCst) < times {
+                        wait();
+                    }
+                }
+                Do::Tell | Do::Start => self.guest.tell(does),
+                _ => match self.does(does) {
+                    Some(Err(PlaceError::Overtaken)) => self.guest.has(Event::Refused),
+                    Some(_) => {}
+                    None => unreachable!("{does:?} is a vCPU's to do"),
+                },
+            }
+        }
+    }
+
     /// As the monitor does with one from the file, or that it has just made: it may be refused.
-    fn place_region(&self, pages: &[(u64, u64)]) {
+    fn place_region(&self, pages: &[(u64, u64)]) -> Result<(), PlaceError> {
         let cache = &self.shared.cache;
         let since = cache.now();
         let mut words = Vec::new();
@@ -870,13 +943,9 @@ impl<'a> Own<'a> {
         let mut unit = Unit::default();
         One::region(&distances, &mut unit);
         let image = Image::new(&unit, &words).expect("a region");
-        let key = |&(frame, va_page): &(u64, u64)| Key {
-            frame: cache::frame(frame, PAGE_WORDS),
-            va_page,
-            ctx: Ctx(0),
-        };
-        let keys: Vec<Key> = pages.iter().map(key).collect();
-        let _: Result<_, _> = cache.place_region(&keys, since, &image, &At(self.stubs));
+        let keys: Vec<Key> = pages.iter().map(key_of).collect();
+        let placed = cache.place_region(&keys, since, &image, &At(self.stubs));
+        placed.map(|_| ())
     }
 
     /// As a vCPU without work does it, a page at a time. Each word is said to be a branch to itself.
@@ -894,11 +963,6 @@ impl<'a> Own<'a> {
             }
             last = Some(key);
         }
-    }
-
-    fn el1(vcpu: &mut Vcpu) -> Next {
-        vcpu.private.ctx = Ctx::EL1;
-        Next::Goto(KERNEL)
     }
 }
 
@@ -1066,21 +1130,16 @@ impl Host for Own<'_> {
     }
 
     fn wait(&mut self, _: &mut Vcpu, _: u32) -> Next {
-        let times = match self.list.pop_front() {
-            Some(Do::Sleep(times)) => times,
-            Some(Do::Region(pages)) => {
-                self.place_region(&pages);
-                return Next::Resume;
-            }
-            Some(Do::Wide(pages)) => {
-                self.place_region(&pages);
-                return Next::Resume;
-            }
-            Some(Do::Stops) => {
-                self.put_stops();
-                return Next::Resume;
-            }
-            _ => unreachable!("another list"),
+        let does = self.list.pop_front();
+        let Some(Do::Sleep(times)) = does else {
+            let helper = Helper {
+                guest: self.guest,
+                shared: self.shared,
+                stubs: self.stubs,
+            };
+            let done = does.and_then(|does| helper.does(&does));
+            assert!(done.is_some(), "another list");
+            return Next::Resume;
         };
         self.shared.cache.away(self.number);
         while self.guest.told.load(SeqCst) < times {
@@ -1316,11 +1375,14 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went 
     words.insert(KERNEL_ROOT, tlb::table(KERNEL_TABLE));
     // Global, and EL1's alone to run.
     words.insert(KERNEL_TABLE, KERNEL_FRAME | 1 << 54 | 1 << 10 | 3);
-    let count = history.cpus.len();
+    let all = history.cpus.len();
     let programs: Vec<Program> = history.cpus.iter().map(|cpu| cpu.0).collect();
+    let count = programs.iter().take_while(|&&its| its != HELPS).count();
+    let (programs, helpers) = programs.split_at(count);
+    assert!(helpers.iter().all(|&its| its == HELPS), "they are the last");
     let guest = Guest {
-        cpus: Mutex::new(Cpus::new(words, &programs)),
-        each: (0..count).map(|_| Each::default()).collect(),
+        cpus: Mutex::new(Cpus::new(words, programs)),
+        each: (0..all).map(|_| Each::default()).collect(),
         told: AtomicUsize::new(0),
         events: AtomicU32::new(0),
         changes: AtomicU64::new(0),
@@ -1334,8 +1396,18 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went 
     let plan = Plan::new(Features::default());
     let tasks = history.cpus.iter().enumerate().map(|(number, cpu)| {
         let (guest, shared, plan) = (&guest, &shared, &plan);
-        let marks = marks[number].0;
+        let marks = marks.get(number).map(|marks| marks.0);
         let task = move || {
+            let Some(marks) = marks else {
+                let helper = Helper {
+                    guest,
+                    shared,
+                    stubs: link,
+                };
+                helper.goes_through(&cpu.1);
+                guest.each[number].idle.store(true, SeqCst);
+                return;
+            };
             let vcpu = &mut *Box::new(Vcpu::RESET);
             let mut own = Own {
                 number,

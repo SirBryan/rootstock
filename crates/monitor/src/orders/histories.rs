@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use super::guest::{
-    All, Do, EVENTS, Event, History, KERNEL_FRAME, KERNEL_TABLE, KERNEL_UNITS, Went, run,
+    All, Do, EVENTS, Event, HELPS, History, KERNEL_FRAME, KERNEL_TABLE, KERNEL_UNITS, Went, run,
 };
 use super::tlb::{
     Drop, KERNEL, KERNEL_ROOT, OFF, PAGE, PAGES, PART, PARTS, Program, ROW, block, page,
@@ -21,7 +21,7 @@ use super::tlb::{
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
 use Do::{
     Await, Back, Bl, Branch, Call, Code, Dsb, KernelBl, KernelRet, Loop, Met, Ret, Run, Sleep,
-    Start, Stops, Tell, Tlbi, Unkept, Write,
+    Split, Start, Stops, Tell, Tlbi, Unkept, Write,
 };
 
 const GLOBAL: bool = true;
@@ -103,6 +103,7 @@ fn needs(history: &History) -> impl Iterator<Item = Event> {
     let changes = any(&|does| matches!(does, Write(..) | Code(_) | Tlbi(_, All::Cpus)));
     let regions = any(&|does| matches!(does, Do::Region(_) | Do::Wide(_)));
     let others = history.cpus.len() > 1;
+    let helps = regions && history.cpus.iter().any(|cpu| cpu.0 == HELPS);
     let needs = [
         (Event::Other, true),
         (Event::Waits, waits && others),
@@ -110,6 +111,10 @@ fn needs(history: &History) -> impl Iterator<Item = Event> {
         (Event::InRegion, regions),
         (Event::Stopped, any(&|does| matches!(does, Stops)) && others),
         (Event::Met, any(&|does| matches!(does, Met))),
+        (
+            Event::Refused,
+            helps && any(&|does| matches!(does, Code(_))),
+        ),
     ];
     needs
         .into_iter()
@@ -8298,4 +8303,229 @@ fn who_has_a_page_by_a_block_is_told_for_as_long_as_that_is_in_any_run() {
         &[(0, 1, 120), (1, 0, 0), (0, 0, 0), (2, 0, 0), (1, 0, 0)],
         &[2, 1],
     );
+}
+
+/// The addresses of two pages of a program and of a third, which some program has at all of them, with their frames and what changes them all:
+/// who does these is every vCPU that there is, and who places regions of them is none.
+struct Helped {
+    words: BTreeMap<u64, u64>,
+    pages: [(u64, u64); 3],
+    entry: u64,
+}
+
+fn helped(is_far: bool, global: bool) -> Helped {
+    let (words, second, its, entry) = two_pages(is_far, global);
+    let pages = [(frame(0), 0), (its, second), (frame(2), 2 * PAGE)];
+    Helped {
+        words,
+        pages,
+        entry,
+    }
+}
+
+impl Helped {
+    fn runs(&self) -> [Do; 2] {
+        [Run(0), Run(self.pages[1].1)]
+    }
+
+    fn region(&self) -> Do {
+        Do::Region([self.pages[0], self.pages[1]])
+    }
+
+    /// The code of one of the pages changes.
+    fn code(&self, page: usize) -> [Do; 4] {
+        let its = self.pages[page].0;
+        [Code(its), Dsb, Tlbi(Drop::Code(its), EVERYWHERE), Dsb]
+    }
+
+    /// The second page is another one, by a `TLBI` for it alone, and is there again.
+    fn leaves(&self, global: bool) -> [Do; 8] {
+        let (its, at) = self.pages[1];
+        let tlbi = Tlbi(page_of(at, Some(1), true), EVERYWHERE);
+        [
+            Write(self.entry, page(frame(21), global)),
+            Dsb,
+            tlbi,
+            Dsb,
+            Write(self.entry, page(its, global)),
+            Dsb,
+            tlbi,
+            Dsb,
+        ]
+    }
+
+    /// Nobody waits for the one that helps: it may stop anywhere, for as long as all others take.
+    fn hold(&self, lacks: &[Event], cpus: Vec<(Program, Vec<Do>)>, units: usize) {
+        let helper = cpus.len() - 1;
+        let history = History {
+            words: self.words.clone(),
+            cpus,
+            units,
+        };
+        hold_without(lacks, &history);
+        hold_stops(&history, &[(helper, 1, 200)], &[0, 1, 2, helper]);
+        hold_stops(&history, &[(helper, 1, 200)], &[1, 2, 0, helper]);
+        hold_stops(
+            &history,
+            &[(helper, 3, 120), (0, 7, 200)],
+            &[helper, 1, 2, 0],
+        );
+        hold_stops(
+            &history,
+            &[(helper, 3, 120), (1, 7, 200)],
+            &[helper, 2, 0, 1],
+        );
+    }
+}
+
+/// One that is no vCPU places a region again and again, while every vCPU has one of its pages change: by its code, by its entry, and as
+/// others need its memory.
+#[test]
+fn a_region_is_placed_by_nobodys_leave_as_every_vcpu_drops_its_pages() {
+    for (is_far, global) in [(false, false), (true, GLOBAL)] {
+        let its = helped(is_far, global);
+        let runs = its.runs();
+        let does = |changes: &[Do]| [&runs[..], &[Tell, Await(4)], changes, &runs, &runs].concat();
+        let others = [3 * PAGE, PART + 2 * PAGE, PART + 3 * PAGE].map(Run);
+        let region = its.region();
+        its.hold(
+            &[],
+            vec![
+                (A, does(&its.code(0))),
+                (A, does(&its.leaves(global))),
+                (A, does(&[&others[..], &its.code(1)].concat())),
+                (HELPS, vec![Await(3), Start, region, region, region]),
+            ],
+            12,
+        );
+    }
+}
+
+/// Between the look at a page's words and the placing its frame is dropped, has other code, and is given to the same address again. So the page
+/// is awake as before, with a unit where the region is to be entered.
+#[test]
+fn a_frame_that_was_given_out_again_since_the_look_is_in_no_region() {
+    for (is_far, global) in [(false, false), (true, GLOBAL)] {
+        for page in [0, 1] {
+            let its = helped(is_far, global);
+            let runs = its.runs();
+            let is_there = [&runs[..], &[Tell, Await(4)], &runs, &runs].concat();
+            its.hold(
+                &[],
+                vec![
+                    (A, is_there.clone()),
+                    (
+                        A,
+                        [&runs[..], &[Tell, Await(4)], &its.code(page), &runs, &runs].concat(),
+                    ),
+                    (A, is_there),
+                    (HELPS, vec![Await(3), Start, its.region()]),
+                ],
+                48,
+            );
+        }
+    }
+}
+
+/// The units that a region is to stand behind are split, stopped and dropped all at once, and vCPUs come back to the middle of them.
+#[test]
+fn units_are_split_and_stopped_by_nobody_as_every_vcpu_comes_back_to_them() {
+    for (is_far, global) in [(false, false), (true, GLOBAL)] {
+        let its = helped(is_far, global);
+        let runs = its.runs();
+        let back = [Run(0), Back(0), Back(its.pages[1].1), Run(0)];
+        let does =
+            |changes: &[Do]| [&runs[..], &[Tell, Await(4)], &back, changes, &back, &runs].concat();
+        let split = its.pages.map(|(frame, at)| Split(frame, at));
+        let others = [3 * PAGE, PART + 2 * PAGE, PART + 3 * PAGE].map(Run);
+        its.hold(
+            &[],
+            vec![
+                (A, does(&its.code(0))),
+                (A, does(&others)),
+                (A, does(&its.leaves(global))),
+                (
+                    HELPS,
+                    vec![
+                        Await(3),
+                        Start,
+                        its.region(),
+                        Stops,
+                        split[0],
+                        its.region(),
+                        split[1],
+                        Stops,
+                    ],
+                ),
+            ],
+            12,
+        );
+    }
+}
+
+/// A region of three pages and one of two take each other's place, while vCPUs are in either, and their memory is needed.
+#[test]
+fn regions_take_each_others_place_by_nobodys_leave_as_vcpus_are_in_them() {
+    for (is_far, global) in [(false, false), (true, GLOBAL)] {
+        let its = helped(is_far, global);
+        let runs = [&its.runs()[..], &[Run(2 * PAGE)]].concat();
+        let does = |changes: &[Do]| [&runs[..], &[Tell, Await(4)], &runs, changes, &runs].concat();
+        let others = [3 * PAGE, PART + 2 * PAGE, PART + 3 * PAGE].map(Run);
+        let (two, three) = (its.region(), Do::Wide(its.pages));
+        its.hold(
+            &[],
+            vec![
+                (A, does(&its.code(2))),
+                (A, does(&others)),
+                (A, does(&its.leaves(global))),
+                (HELPS, vec![Await(3), two, Start, three, two, three]),
+            ],
+            14,
+        );
+    }
+}
+
+/// A random history, and one beside its vCPUs that places regions of what its tables lead to, splits units and stops them.
+fn helped_at_random(number: u64, mut history: History) -> History {
+    let random = &mut Random::new(!number >> 1);
+    let leads = |va: u64| {
+        let mut frames = Vec::new();
+        for program in 0..3 {
+            let part = history.words.get(&(root(program) + va / PART * 8));
+            let table = (0..6).find(|&n| part == Some(&to(Some(n))));
+            let entry = table.map(|n| last(n) + va % PART / PAGE * 8);
+            let entry = entry.and_then(|at| history.words.get(&at));
+            frames.extend(entry.map(|entry| entry & 0xffff_ffff_c000));
+        }
+        frames
+    };
+    let place = |random: &mut Random| {
+        let va = random.below(PARTS) * PART + random.below(3) * PAGE;
+        let frames = leads(va);
+        let first = frames.get(random.below(3) as usize).or(frames.first());
+        first.map(|&frame| (frame, va))
+    };
+    let mut list = Vec::new();
+    for _ in 0..6 + random.below(10) {
+        let (Some(one), Some(two), Some(three)) = (place(random), place(random), place(random))
+        else {
+            continue;
+        };
+        list.push(match random.below(8) {
+            0..4 => Do::Region([one, two]),
+            4 | 5 => Do::Wide([one, two, three]),
+            6 => Split(one.0, one.1),
+            _ => Stops,
+        });
+    }
+    history.cpus.push((HELPS, list));
+    history
+}
+
+#[test]
+fn no_vcpu_runs_what_it_may_not_in_random_histories_with_help() {
+    hold_random_ones(|number| {
+        let of = [random, random_of_shapes][number as usize % 2];
+        helped_at_random(number, of(number))
+    });
 }
