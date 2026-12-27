@@ -13,8 +13,8 @@ use std::vec::Vec;
 
 use super::guest::{All, Do, EVENTS, Event, History, KERNEL_FRAME, KERNEL_TABLE, Went, run};
 use super::tlb::{
-    Drop, KERNEL, OFF, PAGE, PAGES, PART, PARTS, Program, ROW, block, page, page_of_row, table,
-    unused,
+    Drop, KERNEL, KERNEL_ROOT, OFF, PAGE, PAGES, PART, PARTS, Program, ROW, block, page,
+    page_of_row, table, unused,
 };
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
 use Do::{
@@ -7357,5 +7357,104 @@ fn a_page_joins_no_run_whose_mark_was_lost_since_the_walk_to_it() {
         hold_stops(&history, &[(1, 1, 400)], &[0, 1]);
         // The page's own way in has the cache's lock, and who takes the mark has had it by then.
         hold_stops(&history, &[(0, 1, 100), (1, 1, 300)], &[0, 1]);
+    }
+}
+
+/// The kernel's run has pages in two tables, which a vCPU knows by what both said. One of them changes, or an entry in either, and the
+/// `TLBI` names all addresses. Another vCPU had the pages by what the first one found.
+#[test]
+fn the_kernels_code_changes_in_any_of_its_tables() {
+    const TABLE: u64 = KERNEL_ROOT + 8;
+    let [first, second] = [KERNEL + PAGE, KERNEL + PART];
+    let calls = [Call(first), Call(second), Call(first)];
+    let mut words = tables(&[&[None], &[None]], false);
+    for (n, global) in [(4, false), (5, false)] {
+        words.insert(last(n), page(frame(n * PAGES), global));
+    }
+    words.insert(TABLE, to(Some(4)));
+    words.insert(KERNEL_TABLE + 8, page(frame(1), GLOBAL));
+    let mut by_block = words.clone();
+    by_block.insert(TABLE, block(LARGE, false));
+    for (words, change) in [
+        (&words, Write(TABLE, to(Some(5)))),
+        (&words, Write(last(4), page(frame(9), false))),
+        (&words, Write(KERNEL_TABLE + 8, page(frame(9), GLOBAL))),
+        (&words, Write(TABLE, block(LARGE, false))),
+        (&by_block, Write(TABLE, block(LARGE + PART, false))),
+        (&by_block, Write(TABLE, to(Some(5)))),
+        (&by_block, Write(KERNEL_TABLE + 8, page(frame(9), GLOBAL))),
+    ] {
+        let change = [change, Dsb, Tlbi(Drop::All, EVERYWHERE), Dsb];
+        hold_some_without(
+            &[Event::Waits],
+            &History {
+                words: words.clone(),
+                cpus: vec![(A, [&calls[..], &change, &calls].concat())],
+                units: 32,
+            },
+        );
+        for waits in [&[Await(1)][..], &[]] {
+            hold_without(
+                &[Event::Overtaken],
+                &History {
+                    words: words.clone(),
+                    cpus: vec![
+                        (A, [&calls[..], &[Tell], &change, &calls].concat()),
+                        (A, [waits, &calls, &calls].concat()),
+                    ],
+                    units: 32,
+                },
+            );
+        }
+    }
+}
+
+/// The kernel has a page for one ASID alone, in a table of its own. A vCPU has it by what another one found, and never looked at it. Its
+/// entry leads elsewhere, and under the next ASID the vCPU finds that with no `TLBI`.
+#[test]
+fn who_has_the_kernels_page_of_one_asid_by_anothers_word_loses_it_with_the_asid() {
+    let [first, second] = [KERNEL + PAGE, KERNEL + PART];
+    let calls = [Call(first), Call(second), Call(first)];
+    let mut words = tables(&[&[None], &[None]], false);
+    words.insert(last(4), page(frame(4 * PAGES), false));
+    words.insert(KERNEL_ROOT + 8, to(Some(4)));
+    words.insert(KERNEL_TABLE + 8, page(frame(1), GLOBAL));
+    let change = [Write(last(4), page(frame(9), false)), Dsb];
+    let forgets = [Tlbi(Drop::All, All::Here), Dsb];
+    // Or the other one has looked at all of them again, as an entry of the first table is another one now.
+    let looks = [
+        Write(KERNEL_TABLE + 8, page(frame(2), GLOBAL)),
+        Dsb,
+        Tlbi(Drop::All, EVERYWHERE),
+        Dsb,
+    ];
+    for (looks, forgets) in [
+        (&[][..], &forgets[..]),
+        (&[], &[]),
+        (&looks, &forgets),
+        (&looks, &[]),
+    ] {
+        hold_without(
+            &[Event::Overtaken],
+            &History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&calls[..], looks, &calls, &[Tell]].concat()),
+                    (
+                        A,
+                        [
+                            &[Await(1)],
+                            forgets,
+                            &calls,
+                            &change,
+                            &[Do::Program(B)],
+                            &calls,
+                        ]
+                        .concat(),
+                    ),
+                ],
+                units: 32,
+            },
+        );
     }
 }

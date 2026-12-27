@@ -190,7 +190,8 @@ impl Tlb {
     /// All walks that a CPU with these tables could do now.
     fn walk(&mut self, words: &Words, (asid, root): Program) {
         let low = (0..PARTS).map(|part| (part, root + part * 8));
-        for (part, first) in low.chain([(KERNEL / PART, KERNEL_ROOT)]) {
+        let high = (0..PARTS).map(|part| (KERNEL / PART + part, KERNEL_ROOT + part * 8));
+        for (part, first) in low.chain(high) {
             for entry in words.all(first) {
                 let table = leads_to(entry).map(|table| (asid, part, table));
                 self.tables.extend(table);
