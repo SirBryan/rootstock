@@ -5,6 +5,7 @@
 //! MOST, of COUNT` behind it, both by [`Samples`]. Between them stands `end TIMES`: how often it was done since, for what the CPU
 //! has counted from the one line to the other. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
+mod all;
 mod calls;
 mod click;
 pub(crate) mod common;
@@ -25,6 +26,7 @@ use crate::programs::RUNNING;
 pub(crate) fn run(number: usize, name: &str) {
     RUNNING.store(number, SeqCst);
     match name {
+        "all" => all::run(),
         "calls" => calls::run(),
         "far" => far::run(),
         "kernel-calls" => kernel_calls::run(),

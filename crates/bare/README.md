@@ -65,6 +65,7 @@ counters.
 
 | Case | Shape |
 |---|---|
+| `all` | A vCPU goes from one of two programs to the other with a `TLBI` of everything. The kernel has pages below 76 tables and 160 blocks; before each `TLBI` nothing is written to the tables, or 3 pieces of 4 KiB of the kernel's, or 7 of the program's as well |
 | `calls` | A program calls its kernel by `svc`, again and again |
 | `far` | Reads from anywhere in 512 MiB, one after the other, by pages of 16 KiB in no order and by blocks of 32 MiB: page walks |
 | `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |
