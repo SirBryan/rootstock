@@ -213,14 +213,17 @@ fn watches(number: u32) {
     let mut seen = 0;
     for round in 0..rounds(20_000) as u32 {
         let mine = || TURN.load(Acquire) == 2 * round + number;
-        patience::rest(|| {
-            seen += me().marks.take() >> (apic::LOOK - 0xe0) & 1;
-            if mine() {
-                Ok(())
-            } else {
-                Err(me().timer.get())
-            }
-        });
+        patience::rest(
+            || {
+                seen += me().marks.take() >> (apic::LOOK - 0xe0) & 1;
+                if mine() {
+                    Ok(())
+                } else {
+                    Err(me().timer.get())
+                }
+            },
+            || false,
+        );
         if round % 16 == number {
             let until = x86::rdtsc() + u64::from(round) % 128 * start::boot().tsc_hz / 1_000_000;
             while x86::rdtsc() < until {

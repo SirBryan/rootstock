@@ -103,7 +103,15 @@ pub(crate) fn call<'a>(cpus: u64, words: impl Iterator<Item = &'a Word>) -> u64 
 ///
 /// With what has been found the vCPU need not attend to its marks again. Whether there is an ARM interrupt to take is for
 /// the caller to ask.
-pub(crate) fn rest<T>(cpu: &impl Cpu, own: &Word, mut look: impl FnMut() -> Result<T, u64>) -> T {
+///
+/// Before it sleeps the vCPU has `spare` do a little of what can wait and let interrupts in, as long as there is any: that
+/// says whether there was. Whoever has something for it waits for one such piece at most.
+pub(crate) fn rest<T>(
+    cpu: &impl Cpu,
+    own: &Word,
+    mut look: impl FnMut() -> Result<T, u64>,
+    mut spare: impl FnMut() -> bool,
+) -> T {
     let mut watch = Watch::new(cpu, own);
     loop {
         // The look is for all that has come so far. So whoever finds something goes on without another one for the same,
@@ -120,7 +128,10 @@ pub(crate) fn rest<T>(cpu: &impl Cpu, own: &Word, mut look: impl FnMut() -> Resu
                     if cpu.timer() != timer {
                         cpu.set_timer(timer);
                     }
-                    cpu.sleep();
+                    // Not before: a short wait is not to pay for it.
+                    if !spare() {
+                        cpu.sleep();
+                    }
                 }
             }
         }

@@ -54,6 +54,13 @@ pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
     )
 }
 
+/// Gives the VMM a little of what is not in the file yet, if it is there for a few seconds. For a vCPU before it sleeps. Whether
+/// there was any.
+pub(crate) fn rest(kept: &Kept<'_>) -> bool {
+    const SECONDS: u64 = 5;
+    kept.rest(x86::rdtsc(), SECONDS * start::boot().tsc_hz)
+}
+
 /// Gives the VMM what is not in the file yet, and waits until it is there. For the machine's end.
 pub(crate) fn finish(kept: &Kept<'_>) {
     /// Other vCPUs may still be adding to it.

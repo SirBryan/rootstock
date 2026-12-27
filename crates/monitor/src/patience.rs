@@ -269,9 +269,15 @@ pub(crate) fn lacks_a_cpu() -> bool {
     lacks
 }
 
-/// Waits until `look` has found something: [`rest::rest`].
-pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>) -> T {
-    rest::rest(&Own, &own().word, look)
+/// Waits until `look` has found something: [`rest::rest`]. `spare` does a little of what can wait, and says whether there was any.
+pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>, mut spare: impl FnMut() -> bool) -> T {
+    rest::rest(&Own, &own().word, look, || {
+        let did = spare();
+        if did {
+            x86::interrupts_for_a_moment();
+        }
+        did
+    })
 }
 
 /// This vCPU's CPU.

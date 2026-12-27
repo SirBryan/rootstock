@@ -30,7 +30,7 @@ mod join;
 mod kept;
 mod sums;
 
-use alloc::collections::{BTreeMap, btree_map::Entry};
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -113,21 +113,16 @@ impl Batch {
         added
     }
 
-    /// Takes records out until there are as many bytes as that, or as many pages as a batch has, or all. The pages that
-    /// got nothing for longest come first, as more of the others is on its way.
-    fn split(&mut self, bytes: usize) -> Batch {
+    /// Takes records out until there are as many bytes as that, or as many pages as a batch has, or all but those that
+    /// got a unit after `age`. The pages that got nothing for longest come first, as more of the others is on its way.
+    fn split(&mut self, bytes: usize, age: u64) -> Batch {
         let mut part = Batch::default();
         while part.size() < bytes
             && part.records.len() < MOST_PAGES
+            && self.has_from(age)
             && let Some((age, page)) = self.pages.pop_front()
         {
-            let Entry::Occupied(last) = self.records.entry(page) else {
-                continue;
-            };
-            if last.get().0 != age {
-                continue;
-            }
-            let (_, units) = last.remove();
+            let units = self.records.remove(&page).map_or(Vec::new(), |its| its.1);
             let len = units.iter().map(|unit| unit.bytes().len()).sum::<usize>();
             self.len -= len;
             part.len += len;
@@ -138,6 +133,17 @@ impl Batch {
 
     fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// Whether a page got nothing after `age`. If so, the first of `pages` is the one for longest.
+    fn has_from(&mut self, age: u64) -> bool {
+        while let Some((first, page)) = self.pages.front() {
+            if self.records.get(page).is_some_and(|its| its.0 == *first) {
+                return *first <= age;
+            }
+            self.pages.pop_front();
+        }
+        false
     }
 
     /// The bytes it takes in memory, or about as many as it takes in the file at most: there, the units of a page are

@@ -7,6 +7,7 @@ use alloc::vec::{self, Vec};
 use core::array::from_fn;
 use core::cmp::Reverse;
 use core::mem::{replace, take};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use unit::{Ctx, Words};
 
@@ -32,6 +33,9 @@ pub trait Sink: File {
 /// The bytes of a batch. With what one more record adds it stays below a power of two, as the monitor's heap has only such
 /// blocks.
 const BATCH: usize = 7 << 17;
+/// The bytes that go at once while there is nothing else to do: they take a vCPU a fraction of a millisecond, which is how long
+/// an interrupt may have to wait for it. Fewer would waste more of the file, as a batch ends at a multiple of [`ALIGN`](super::ALIGN).
+const PIECE: usize = 1 << 16;
 /// Units for one word of a page, each made from other words. The digest does not tell them apart if the ARM
 /// system had written to the page and code of it ran before the `IC`.
 const FOR_A_WORD: usize = 4;
@@ -42,8 +46,8 @@ pub struct Room {
     /// Units at hand. The page that was asked for longest ago goes first. One page takes half of it at most.
     pub at_hand: usize,
     /// Units on their way to the file, 0 if none is ever to go there. Half of it is held back, so that what a run makes of a
-    /// page is not strewn over the file: that half is what a crash can cost. The other is for what comes while a batch is
-    /// written, and what comes then without room is not kept.
+    /// page is not strewn over the file: that half is what a crash can cost, if no vCPU [rests](Kept::rest). The other is for
+    /// what comes while a batch is written, and what comes then without room is not kept.
     pub waiting: usize,
     /// Which units this run has added to the file. One that is forgotten, and made again after it is no longer at hand, is
     /// added again.
@@ -77,6 +81,8 @@ pub struct Kept<'a> {
     held: usize,
     /// The file is to begin anew with what this run adds, and gets what this run uses of the old once more.
     renews: bool,
+    /// Before it, a vCPU that [rests](Kept::rest) finds nothing to hand over.
+    next_rest: AtomicU64,
     new: Lock<New>,
 }
 
@@ -109,6 +115,9 @@ struct New {
     added: Halves<Made>,
     /// That of the next record: [`Place::age`].
     age: u32,
+    /// What was there of `batch` by its ages at the last mark but one, and at the last with its time: [`Kept::rest`].
+    old: u64,
+    mark: (u64, u64),
     /// A vCPU is handing a batch over.
     leaving: bool,
     /// The next batch is the one that the file begins anew with.
@@ -285,10 +294,13 @@ impl<'a> Kept<'a> {
             at_hand: room.at_hand,
             held: BATCH.max(room.waiting / 2),
             renews,
+            next_rest: AtomicU64::new(0),
             new: Lock::new(New {
                 batch: Batch::default(),
                 added: Halves::new(room.added),
                 age: NEW,
+                old: 0,
+                mark: (0, 0),
                 leaving: false,
                 begins: renews,
                 again: BTreeSet::new(),
@@ -408,7 +420,7 @@ impl<'a> Kept<'a> {
         }
         drop(new);
         if renews {
-            self.hand_over(self.held);
+            self.hand_over(self.held, u64::MAX, BATCH);
         }
     }
 
@@ -523,7 +535,7 @@ impl<'a> Kept<'a> {
                 return;
             }
         }
-        self.hand_over(self.held);
+        self.hand_over(self.held, u64::MAX, BATCH);
     }
 
     /// Forgets the units made from this word of a page, among others: others are to be made, which the file
@@ -563,20 +575,45 @@ impl<'a> Kept<'a> {
     /// Hands over what is there, as a machine that ends does. False: the batch before is not written
     /// yet, so ask again.
     pub fn save(&self) -> bool {
-        while self.hand_over(0) {}
+        while self.hand_over(0, u64::MAX, BATCH) {}
         self.new.lock().batch.is_empty()
     }
 
-    /// Hands a batch over if there are `least` bytes and the one before is done with. Whether it did.
-    fn hand_over(&self, least: usize) -> bool {
+    /// For a vCPU that has nothing to do: hands over a little of the pages that got nothing for `age`, so that a machine that
+    /// is ended without a word leaves nearly all of them in the file. `now` is a time in the unit of `age`. Whether it did.
+    pub fn rest(&self, now: u64, age: u64) -> bool {
+        // Whoever sleeps often asks often, and mostly there is nothing: that costs one look.
+        if now < self.next_rest.load(Ordering::Relaxed) {
+            return false;
+        }
+        let old = {
+            let mut new = self.new.lock();
+            if now.saturating_sub(new.mark.0) >= age {
+                new.old = new.mark.1;
+                new.mark = (now, new.batch.ages);
+            }
+            let old = new.old;
+            // A file that begins anew does so with a whole batch, or a machine that ends soon would leave next to nothing in it.
+            if new.begins || !new.batch.has_from(old) {
+                self.next_rest.store(new.mark.0 + age, Ordering::Relaxed);
+                return false;
+            }
+            old
+        };
+        self.hand_over(0, old, PIECE)
+    }
+
+    /// Hands a batch of some `most` bytes over if there are `least` and the one before is done with: of the pages that got nothing
+    /// after `age`. Whether it did.
+    fn hand_over(&self, least: usize, age: u64, most: usize) -> bool {
         let (batch, begins) = {
             let mut new = self.new.lock();
-            let due = !new.batch.is_empty() && new.batch.size() >= least;
+            let due = new.batch.has_from(age) && new.batch.size() >= least;
             if !due || new.leaving || !self.file.ready() {
                 return false;
             }
             new.leaving = true;
-            (new.batch.split(BATCH), new.begins)
+            (new.batch.split(most, age), new.begins)
         };
         // To make one unit of a page's and the sums take long, so others have the lock meanwhile. It takes memory that can't
         // be refused, too.
@@ -669,7 +706,7 @@ mod tests {
     use core::iter::{from_fn, once};
     use core::ops::Range;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     use super::super::tests::{IDENTITY, WORDS, full};
     use super::super::{ALIGN, Bytes};
@@ -1095,6 +1132,65 @@ mod tests {
         assert!(disk.start.len() > 15 * BATCH);
         let store = Store::open(&disk, &IDENTITY, usize::MAX);
         assert_eq!(store.records(&disk, PageDigest(0), Ctx(0)).count(), 1);
+    }
+
+    /// Without one, a machine that is ended without a word loses all that waits.
+    #[test]
+    fn a_vcpu_that_rests_has_the_pages_leave_that_got_nothing_for_long() {
+        const AGE: u64 = 100;
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let put = |page| kept.put(PageDigest(page), Ctx(0), 3, &full(0), &WORDS);
+        (0..20).for_each(put);
+        assert!(!kept.rest(AGE - 1, AGE));
+        // How old they are is only known from here on.
+        assert!(!kept.rest(AGE, AGE));
+        put(20);
+        assert!(!kept.rest(2 * AGE - 1, AGE));
+        assert!(kept.rest(2 * AGE, AGE) && !kept.rest(2 * AGE, AGE));
+        assert_eq!(kept.new.lock().batch.records.len(), 1);
+        assert!(kept.rest(3 * AGE, AGE) && !kept.rest(9 * AGE, AGE));
+        assert_eq!(units_of(&disk.restarted()), 21);
+
+        // No more than a piece at once, and nothing while the one before is written.
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let mut large = full(0);
+        large.code.resize(PIECE / 2, 0x90);
+        for page in 0..7 {
+            kept.put(PageDigest(page), Ctx(0), 3, &large, &WORDS);
+        }
+        assert!(!kept.rest(AGE, AGE));
+        disk.busy.store(true, Ordering::Relaxed);
+        assert!(!kept.rest(2 * AGE, AGE));
+        disk.busy.store(false, Ordering::Relaxed);
+        assert_eq!((0..9).filter(|_| kept.rest(2 * AGE, AGE)).count(), 4);
+        assert_eq!(units_of(&disk.restarted()), 7);
+    }
+
+    #[test]
+    fn a_vcpu_that_rests_does_not_begin_the_file_anew() {
+        const AGE: u64 = 100;
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        for page in 0..100 {
+            kept.put(PageDigest(page), Ctx(0), 3, &full(0), &WORDS);
+        }
+        assert!(kept.save() && kept.save());
+        drop(kept);
+        let disk = disk.restarted();
+        let room = Room {
+            index: 4096,
+            ..ROOM
+        };
+        let kept = Kept::open(&disk, IDENTITY, room);
+        kept.put(PageDigest(200), Ctx(0), 3, &full(0), &WORDS);
+        assert!((1..5).all(|n| !kept.rest(n * AGE, AGE)));
+        assert!(kept.save() && kept.save());
+        kept.put(PageDigest(201), Ctx(0), 3, &full(0), &WORDS);
+        assert!((5..9).any(|n| kept.rest(n * AGE, AGE)), "it has begun");
+        drop(kept);
+        assert_eq!(units_of(&disk.restarted()), 2);
     }
 
     /// The page does not go back to the old unit whenever it is read again, and the new one is in the file once.

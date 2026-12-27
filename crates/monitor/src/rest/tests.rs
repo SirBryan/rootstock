@@ -22,6 +22,7 @@ const TIMER: u32 = 2;
 const LEAST: u64 = 30;
 const MOST: u64 = 240;
 const MOMENT: u64 = 60;
+const PIECE: u64 = 7;
 /// A time by which any history is over but for what was forgotten.
 const FAR: u64 = 1 << 40;
 
@@ -39,8 +40,10 @@ enum Do {
     Run(u64),
     /// Leaves the CPU to others, as in a wait for a lock.
     Nap,
+    /// Has so many pieces of what can wait.
+    Spare(u64),
 }
-use Do::{Nap, Off, Rest, Run, Tell, Timer};
+use Do::{Nap, Off, Rest, Run, Spare, Tell, Timer};
 
 /// What others see of a vCPU.
 struct Seen {
@@ -75,6 +78,9 @@ struct Vcpu<'a> {
     looks: Cell<u64>,
     /// It is about to go on soon, and to look then.
     naps: Cell<bool>,
+    /// The pieces of what can wait that are left, and up to which thing it had been told when it began the last one.
+    spare: Cell<u64>,
+    heard: Cell<u64>,
     /// How many of the things it was given it has done.
     did: Cell<u64>,
     /// When ARM's timer is to come, or 0; whether it has; and what the vCPU goes by, as in `system`.
@@ -183,6 +189,24 @@ impl Vcpu<'_> {
         self.came.replace(false) || self.did.get() != did
     }
 
+    /// Does a piece of what can wait, if there is any.
+    fn spares(&self) -> bool {
+        let Some(left) = self.spare.get().checked_sub(1) else {
+            return false;
+        };
+        // Whoever told it before it began has an interrupt on its way, which waits for this piece and no other.
+        self.now();
+        let told = self.own().told.load(SeqCst);
+        assert!(self.heard.replace(told) <= self.did.get(), "a second piece");
+        if self.own().asked.load(SeqCst) == 0 {
+            self.may_go_on("does what can wait");
+        }
+        self.spare.set(left);
+        (1..PIECE).for_each(|_| _ = self.now());
+        self.takes();
+        true
+    }
+
     fn does(&self, what: Do) {
         match what {
             Tell(whom) => {
@@ -212,7 +236,7 @@ impl Vcpu<'_> {
                 self.arms();
             }
             Rest => {
-                rest(self, &self.own().word, || {
+                let look = || {
                     let look = self.attend();
                     // A vCPU has interrupts off here, but nothing goes by that.
                     self.takes();
@@ -223,7 +247,8 @@ impl Vcpu<'_> {
                         self.takes();
                         Err(self.deadline.get())
                     }
-                });
+                };
+                rest(self, &self.own().word, look, || self.spares());
                 assert!(
                     !self.noted.get() || self.marks.get() != 0,
                     "vCPU {} is to attend to nothing",
@@ -243,6 +268,7 @@ impl Vcpu<'_> {
                     }
                 }
             }
+            Spare(pieces) => self.spare.set(pieces),
             Nap => {
                 self.naps.set(true);
                 nap(self);
@@ -339,6 +365,8 @@ fn went(does: &[&[Do]], crowded: u64, choice: Choice) -> Ran {
                 noted: Cell::new(false),
                 looks: Cell::new(0),
                 naps: Cell::new(false),
+                spare: Cell::new(0),
+                heard: Cell::new(0),
                 did: Cell::new(0),
                 arm: Cell::new(0),
                 came: Cell::new(false),
@@ -413,6 +441,16 @@ fn short_waits_have_a_vcpu_watch_and_one_long_sleep_ends_that() {
     assert_eq!(after(&[0, MOST]), 0);
 }
 
+#[test]
+fn what_can_wait_makes_no_vcpu_deaf() {
+    for timer in [5, 40, 400] {
+        let wait = [Spare(3), Timer(timer), Rest];
+        let first = [&wait[..], &wait, &[Run(3)]].concat();
+        let second = [Run(9), Tell(1), Run(9), Tell(1), Tell(1)];
+        all_orders(2, &[&first, &second]);
+    }
+}
+
 /// Three vCPUs at random. Each sets its timer before it waits, so that each wait ends.
 #[test]
 fn random_histories() {
@@ -432,7 +470,7 @@ fn random_histories() {
                 match random(8) {
                     0..3 => does.push(Tell(random(8))),
                     3 => does.push(Timer(after)),
-                    4 => does.push([Off, Nap][random(2) as usize]),
+                    4 => does.push([Off, Nap, Spare(3)][random(3) as usize]),
                     5 => does.push(Run(after)),
                     _ => does.extend([Timer(after), Rest]),
                 }

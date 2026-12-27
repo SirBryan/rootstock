@@ -148,15 +148,18 @@ pub(crate) fn boot(number: u32) -> ! {
         (start::boot().arm_entry, start::boot().arm_x0)
     } else {
         // Nothing is made yet, so this is not `Monitor::sleep`.
-        let orders = patience::rest(|| {
-            if let Some(orders) = system::power()[number as usize].orders() {
-                return Ok(orders);
-            }
-            if system::parks() {
-                park(number, None);
-            }
-            Err(0)
-        });
+        let orders = patience::rest(
+            || {
+                if let Some(orders) = system::power()[number as usize].orders() {
+                    return Ok(orders);
+                }
+                if system::parks() {
+                    park(number, None);
+                }
+                Err(0)
+            },
+            || false,
+        );
         // It has attended to nothing, and the VMM may have wished that it parks as the orders came.
         percpu::me().way.note();
         orders
@@ -594,7 +597,7 @@ impl Monitor {
     fn sleep<T>(&mut self, vcpu: &mut Vcpu, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
         // Whoever wants a dropped unit's memory need not wait for a sleeper.
         cache().away(self.here.number);
-        let found = patience::rest(|| {
+        let look = || {
             self.system.attend(vcpu);
             if let Some(found) = found(&self.system, vcpu) {
                 return Ok(found);
@@ -609,7 +612,8 @@ impl Monitor {
                 self.system.check(vcpu);
             }
             Err(self.system.deadline())
-        });
+        };
+        let found = patience::rest(look, || store::rest(&MACHINE.get().kept));
         cache().quiet(self.here.number);
         if system::parks() {
             percpu::me().way.note();
