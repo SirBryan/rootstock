@@ -252,7 +252,8 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 - **A stub between libraries goes straight to where its pointer led.** Behind ADRP, perhaps ADD, and LDR, the unit compares the pointer with the one that was there when the unit was made, and leaves by a branch
   out like any other if it is the same. The unit holds how far the pointer leads from its own place, so it is good where both have moved together.
   Many a pointer leads to a function that puts another in its place at the first call, which is when the unit is made. And often it can't be read then, as its page comes in with this very load. So with another
-  pointer, or with any if the unit knows none, the unit asks the runtime (`Moved`). At the second time that has it made again with the pointer as it is then. The BR's word is in `tagged` from then on, in any
+  pointer, or with any if the unit knows none, the unit asks the runtime (`Moved`). That has it made again with the pointer as it is then: a unit that knew another one at the second time, as it may be the last, and one that knew none at the first, and
+  at once: a later start with the translation file would find it there, and drop its whole page for it. The BR's word is in `tagged` from then on, in any
   context, and a unit made with it there never asks: another pointer costs it a lookup, so programs that differ can't have it made in turns.
 - **At EL1 the cache remembers where BLR and BR go**, as ring 0 may not go by the CPU's guess: where the host has automatic IBRS, a jump to an address in a register waits for it, some 25 cycles, however often it
   went there before. A comparison and a direct jump do go by the CPU's prediction. So the jump to `Lookup` of such a branch is behind a `jmp` or `call` of its own with an aligned displacement (`Reloc::Site`), with the address in `rax`, `rcx`
@@ -309,7 +310,7 @@ that has done the next one's work. It is false also for whatever is no start of 
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh` | Where queued maintenance must be finished: in EL1 only if `Private.unfinished` says so; `DMB` is emitted inline, and `ISB` is nothing (rule 7) |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
-| `Moved` | `rax` = ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made |
+| `Moved` | `rax` = ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made, with `rdx` = 0. Or that couldn't be read then: `rdx` = one more than the word that the unit is to be made from again, now |
 | `Tables` | Nothing but that the host follows the page tables, as it does whenever a unit has been left (section 8). The instruction that found `Private.switched` set begins again behind it |
 | `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does |
 | `Mem(n)` | A rare memory form: does its accesses through `Memory::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
@@ -499,6 +500,7 @@ impl Cache {
     pub unsafe fn still(&self, unit: UnitId) -> Option<Key>;
     pub unsafe fn behind(&self, o: &Origin) -> Option<Origin>;              // behind a unit's last instruction there may be other code: compare `pc`
     pub fn met(&self, o: &Origin) -> bool;                                   // an access was done by hand for its tag, or a branch met another pointer; true: the unit is dropped, and others are to do without help
+    pub fn met_unknown(&self, o: &Origin) -> bool;                           // the same for a branch by a pointer that couldn't be read when the unit was made: true at the first time
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
     pub fn known(&self, k: &Key, to: &mut Words);                            // adds the words that the page's units can be entered at: for `translate`
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
