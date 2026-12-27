@@ -544,9 +544,21 @@ impl Runs {
                 vcpu.lost.pop_front();
             }
             any |= spaces.contains(&vcpu.now) || spaces.end().is_always();
+            let Vcpu {
+                now,
+                sets,
+                forgotten,
+                lost,
+                ..
+            } = vcpu;
+            // When all their marks are taken. Those of its program and of the kernel are two lists.
+            let mut lose = |gone: &mut Vec<u32>| {
+                gone.sort_unstable();
+                lost.push_back((moments.next(), core::mem::take(gone)));
+            };
             let mut gone = Vec::new();
-            for (&space, runs) in vcpu.sets.range_mut(spaces.clone()) {
-                let is_in_use = space.is_always() || vcpu.now == space;
+            for (&space, runs) in sets.range_mut(spaces.clone()) {
+                let is_in_use = space.is_always() || *now == space;
                 runs.retain(|&number, seen| {
                     if !parts.contains(&seen.part) {
                         return true;
@@ -554,16 +566,18 @@ impl Runs {
                     if seen.has && is_in_use {
                         self.marks.take(cpu, number);
                         gone.push(number);
+                        // In small pieces of memory, as a space may have many.
+                        if gone.len() == MOST_PAGES {
+                            lose(&mut gone);
+                        }
                     }
-                    vcpu.forgotten.insert((space, number));
+                    forgotten.insert((space, number));
                     false
                 });
             }
-            vcpu.sets.retain(|_, runs| !runs.is_empty());
+            sets.retain(|_, runs| !runs.is_empty());
             if !gone.is_empty() {
-                // Those of its program and of the kernel are two lists.
-                gone.sort_unstable();
-                vcpu.lost.push_back((moments.next(), gone));
+                lose(&mut gone);
             }
         }
         // Now, and not the last from above: another may have made some vCPU forget first, but after that one.
