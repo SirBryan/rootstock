@@ -13,7 +13,7 @@ use a64::{AtomicOp, Fill, Inst, Reg, Size};
 use state::Cpu;
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mem, RAX, RCX, RDX, Width, Xmm};
-use crate::emit::{Done, Emitter, Uncovered};
+use crate::emit::{Away, Done, Emitter, Uncovered};
 use crate::memory::width;
 
 /// What `cmpxchg16b` takes beside the scratch registers.
@@ -338,21 +338,30 @@ impl Emitter<'_> {
 
     /// Faults where an access of 2 to 8 bytes is not inside 16 aligned ones, as ARM does. Uses `rdx`.
     ///
-    /// Inside them ARM has it atomic wherever it starts (FEAT_LSE2), and x86 has it so everywhere.
+    /// Inside them ARM has it atomic wherever it starts (FEAT_LSE2), and x86 has it so everywhere. Nearly every one is at a
+    /// multiple of its size, so what looks further is out of the way: no jump is taken, and no code is fetched that doesn't run.
     fn fault_across_16(&mut self, bytes: u32, at: Gpr) {
         if bytes == 1 {
             return;
         }
         let last = bytes as i32 - 1;
         self.asm.test_imm(Width::B8, at, last);
-        let aligned = self.asm.skip_if(Cc::E);
+        let unaligned = self.asm.jump_if(Cc::Ne);
+        let back = self.asm.position();
+        self.leave(unaligned, Away::Unaligned { at, last, back }, false);
+    }
+
+    /// [`Away::Unaligned`].
+    pub(crate) fn look_across_16(&mut self, at: Gpr, last: i32, back: u32) {
         self.asm.lea(Width::B64, RDX, Mem::at(at, last));
         self.asm.alu(Width::B64, Alu::Xor, RDX, at);
         self.asm.test_imm(Width::B8, RDX, 16);
-        let inside = self.asm.skip_if(Cc::E);
+        let inside = self.asm.jump_if(Cc::E);
+        self.asm.aim(inside, back);
         self.fault_unaligned(at);
-        self.asm.land(inside);
-        self.asm.land(aligned);
+        // It never gets here, but no code may end without saying where it goes on.
+        let jump = self.asm.jump();
+        self.asm.aim(jump, back);
     }
 
     /// Faults if `at` is no multiple of 16. The runtime then finds out what the ARM instruction accesses.

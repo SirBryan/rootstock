@@ -1158,6 +1158,13 @@ impl Asm {
 
     // ------------------------------------------------------------------ control
 
+    pub(crate) fn pop(&mut self, to: Gpr) {
+        if to.0 >= 8 {
+            self.byte(0x41);
+        }
+        self.byte(0x58 | to.0 & 7);
+    }
+
     pub(crate) fn push(&mut self, from: impl Into<Rm>) {
         match from.into() {
             Rm::Reg(register) => {

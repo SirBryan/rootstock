@@ -354,6 +354,7 @@ fn atomics_and_control(l: &mut Listing) {
     for register in registers() {
         let here = name(Width::B64, register);
         l.add(format!("push {here}"), |a| a.push(register));
+        l.add(format!("pop {here}"), |a| a.pop(register));
         l.add(format!("jmp {here}"), |a| a.jump_to(register));
         l.add(format!("call {here}"), |a| a.call_to(register));
     }

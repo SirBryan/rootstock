@@ -22,7 +22,7 @@ use a64::{Cond, Inst, Reg, Shift, V};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
 
-use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
+use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, Rm, Width, Xmm};
 use crate::emptied;
 use crate::maker::base;
 use crate::maps::{self, Held, Maps, Set, choose, is_border, is_system, members};
@@ -194,6 +194,9 @@ pub(crate) enum Away {
     /// To the two registers of a pair from the vector register that has it whole, as `rax` and `rdx` have something else, and back into
     /// the same row at this position.
     Whole(u32),
+    /// An atomic access of this many bytes and one at an address that is no multiple of its size: it faults if it is not inside 16
+    /// aligned bytes, and else goes back into the same row at this position. Uses `rdx`.
+    Unaligned { at: Gpr, last: i32, back: u32 },
     /// To other code for the instruction, the step with this number, and back to what follows it.
     Again(usize, u32),
     /// Into the middle of the same row at this position, with this NZCV in EFLAGS. See
@@ -1089,6 +1092,10 @@ impl<'a> Emitter<'a> {
                     self.asm.high_half(RDX, both);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
+                }
+                Away::Unaligned { at, last, back } => {
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
+                    self.look_across_16(at, last, back);
                 }
                 Away::ByHand(back) => {
                     if let Some(back) = back {
@@ -2011,8 +2018,8 @@ impl<'a> Emitter<'a> {
         let word = self.word();
         self.end(word);
         let start = self.asm.position();
-        // EFLAGS mean nothing here: a unit is entered with the flags saved.
-        self.asm.alu_imm(Width::B64, Alu::Add, RSP, 8);
+        // A byte, where an addition takes four. No scratch register holds anything here.
+        self.asm.pop(RCX);
         self.push_row(start, word, FlagsAt::Saved, 0);
         self.begin();
     }
