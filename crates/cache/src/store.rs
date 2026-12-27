@@ -21,11 +21,12 @@
 //! The digest of a page only says where to look. A unit is good for the words it was made from, and
 //! those are compared.
 //!
-//! The file can turn into zeros between two reads of one byte, so every part is copied first, and only
+//! A disk may give anything, so every part is copied first, and only
 //! the copy is checked and used.
 //!
 //! Numbers are little-endian, and nothing is padded but a batch's end.
 
+mod fetch;
 mod kept;
 mod memory;
 mod regions;
@@ -40,6 +41,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::array::from_fn;
 use core::fmt;
+use core::mem::replace;
 use core::ops::Range;
 use core::slice;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +50,7 @@ use unit::Ctx;
 
 use crate::Image;
 use crate::queue::Queue;
+pub use fetch::{Counts, Fetched, Host, Part};
 use image::join;
 use image::reader::{Reader, Short};
 pub use kept::{Act, All, Kept, Room, Sink, Tally};
@@ -65,13 +68,47 @@ pub const MAGIC: [u8; 8] = *b"rootstk\x12";
 /// Batches start at multiples of this.
 pub const ALIGN: usize = 4096;
 
+/// Why the bytes of a file aren't there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// They come from a disk. Whoever asks later finds them, and does without them until then.
+    Late,
+    /// They can't be had.
+    Gone,
+}
+
+/// They come later: [`Miss::Late`]. What can't be had at all is as if it had never been written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Late;
+
+/// The bytes of a record. `None` if it isn't there any more, or damaged.
+type Given = Result<Option<Vec<u8>>, Late>;
+
 /// The file as it is now.
 pub trait File: Sync {
     /// Its bytes. The number does not change. What was never written reads as zeros.
     fn size(&self) -> usize;
 
-    /// Copies the bytes from `at` on. False if they can't be had; what `to` holds then means nothing.
+    /// Copies the bytes from `at` on, however long that takes. False if they can't be had; what `to` holds then means nothing.
     fn read(&self, at: usize, to: &mut [u8]) -> bool;
+
+    /// The same for a vCPU while the machine runs, which never waits for a disk, and for all that it wants now. Which are there each says.
+    fn look(&self, parts: &mut [Part]) {
+        for part in parts {
+            let had = self.read(part.at, &mut part.bytes);
+            part.had = had.then_some(()).ok_or(Miss::Gone);
+        }
+    }
+}
+
+impl dyn File + '_ {
+    /// Looks for one part.
+    fn one(&self, at: usize, len: usize) -> Result<Vec<u8>, Miss> {
+        let mut part = [Part::new(at, len).ok_or(Miss::Gone)?];
+        self.look(&mut part);
+        let [Part { bytes, had, .. }] = part;
+        had.map(|()| bytes)
+    }
 }
 
 /// What units were made by and for. Units of another identity are of no use. What their bytes mean is a part of it that nobody has to
@@ -319,6 +356,26 @@ impl Batch {
             part.pages_with.insert(page, its);
         }
         part
+    }
+
+    /// Takes those back that a [split](Batch::split) took out, as if they had come now, before what came since.
+    fn join(&mut self, part: Batch) {
+        for (page, before) in part.pages_with {
+            self.put(page, |its| {
+                let since = replace(its, before);
+                its.age = since.age;
+                if since.anew {
+                    (its.quick, its.anew) = (Vec::new(), true);
+                }
+                its.quick.extend(since.quick);
+                its.optimized.extend(since.optimized);
+                for region in since.regions {
+                    its.regions.retain(|other| !regions::is_for(other, &region));
+                    its.regions.push(region);
+                }
+                its.profile = since.profile.or(its.profile.take());
+            });
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -669,22 +726,36 @@ impl Store {
         self.used[bit / 64].load(Ordering::Relaxed) >> (bit % 64) & 1 != 0
     }
 
-    /// The bytes of a record. `None` if it isn't as it was written, there is another now, or there is no memory for it. `batch`: where
-    /// its batch lies in the file.
-    fn read(&self, file: &dyn File, batch: usize, record: &Record) -> Option<Vec<u8>> {
-        let range = record.range();
-        let range = batch + range.start..batch + range.end;
-        // Before there is room made for it: the end may be missing.
-        if range.end > file.size() {
-            return None;
+    /// The bytes of these records, each with where its batch lies in the file. `None` if one isn't as it was written, there is another now,
+    /// or there is no memory for it.
+    fn read(&self, file: &dyn File, records: &[(usize, &Record)]) -> Vec<Given> {
+        let mut parts = Vec::with_capacity(records.len());
+        for (batch, record) in records {
+            let range = record.range();
+            // Before there is room made for it: the end may be missing.
+            let is_there = batch + range.end <= file.size();
+            let part = is_there.then(|| Part::new(batch + range.start, range.len()));
+            // This one is as good as none.
+            let none = || Part {
+                at: 0,
+                bytes: Vec::new(),
+                had: Err(Miss::Gone),
+            };
+            parts.push(part.flatten().unwrap_or_else(none));
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(range.len()).ok()?;
-        bytes.resize(range.len(), 0);
-        let had = file.read(range.start, &mut bytes);
-        let place = self.places[usize::from(record.is_profile())];
-        let place = place.wrapping_add(record.start.into());
-        (had && sum(place, &bytes).to_le_bytes() == record.sum).then_some(bytes)
+        file.look(&mut parts);
+        let check = |(part, (_, record)): (Part, &(usize, &Record))| {
+            match part.had {
+                Ok(()) => {}
+                Err(Miss::Late) => return Err(Late),
+                Err(Miss::Gone) => return Ok(None),
+            }
+            let place = self.places[usize::from(record.is_profile())];
+            let place = place.wrapping_add(record.start.into());
+            let its_sum = sum(place, &part.bytes).to_le_bytes();
+            Ok((its_sum == record.sum).then_some(part.bytes))
+        };
+        parts.into_iter().zip(records).map(check).collect()
     }
 }
 
@@ -713,33 +784,65 @@ struct Index {
 }
 
 impl Index {
-    /// The index of the batch with this place in the ring, if there is one.
+    /// The index of the batch with this place in the ring, if there is one. For the machine's start.
     fn read(file: &dyn File, ring: Blocks, its_place: u64) -> Result<Index, Short> {
+        let read = |at: usize, to: &mut [u8]| file.read(at, to).then_some(()).ok_or(Miss::Gone);
+        Index::by(read, ring, its_place).map_err(|_| Short)
+    }
+
+    /// The same while the machine runs.
+    fn look(file: &dyn File, ring: Blocks, its_place: u64) -> Result<Index, Miss> {
+        let read = |at: usize, to: &mut [u8]| {
+            to.copy_from_slice(&file.one(at, to.len())?);
+            Ok(())
+        };
+        Index::by(read, ring, its_place)
+    }
+
+    fn by(
+        read: impl Fn(usize, &mut [u8]) -> Result<(), Miss>,
+        ring: Blocks,
+        its_place: u64,
+    ) -> Result<Index, Miss> {
+        let mut had = Ok(());
+        let look = |at: usize, to: &mut [u8]| {
+            had = read(at, to);
+            had.is_ok()
+        };
+        let index = Index::read_by(look, ring, its_place);
+        had.and(index.map_err(|_| Miss::Gone))
+    }
+
+    fn read_by(
+        mut read: impl FnMut(usize, &mut [u8]) -> bool,
+        ring: Blocks,
+        its_place: u64,
+    ) -> Result<Index, Short> {
         let mut head = vec![0; HEADER];
         let at = ring.at(its_place);
         let left = ring.behind(its_place) as usize * ALIGN;
-        if left < HEADER || !file.read(at, &mut head) {
+        if left < HEADER || !read(at, &mut head) {
             return Err(Short);
         }
-        let mut read = Reader(&head);
-        if read.array()? != MAGIC {
+        let mut its = Reader(&head);
+        if its.array()? != MAGIC {
             return Err(Short);
         }
-        let identity = read.array()?;
-        if u64::from_le_bytes(read.array()?) != its_place {
+        let identity = its.array()?;
+        if u64::from_le_bytes(its.array()?) != its_place {
             return Err(Short);
         }
-        let len = usize::try_from(u64::from_le_bytes(read.array()?)).map_err(|_| Short)?;
-        let count = read.u32()? as usize;
-        read.u32()?;
-        let written = read.array()?;
+        let len = usize::try_from(u64::from_le_bytes(its.array()?)).map_err(|_| Short)?;
+        let count = its.u32()? as usize;
+        its.u32()?;
+        let written = its.array()?;
         if count > MOST_ROWS || count * INDEX_ROW > left - HEADER {
             return Err(Short);
         }
         let mut rows = Vec::new();
         rows.try_reserve_exact(count).map_err(|_| Short)?;
         rows.resize(count, [0; INDEX_ROW]);
-        if !file.read(at + HEADER, rows.as_flattened_mut()) {
+        if !read(at + HEADER, rows.as_flattened_mut()) {
             return Err(Short);
         }
         let sizes = HEADER + rows.as_flattened().len()..=left;
@@ -960,7 +1063,7 @@ mod tests {
     pub(super) fn records(file: &dyn File) -> Vec<Record> {
         let Opened { ring, newest, .. } = Store::open(file, &wanted(&IDENTITY), usize::MAX);
         let slots = 0..ring.wide();
-        let table = slots.flat_map(|slot| ring.shape().read(file, slot));
+        let table = slots.flat_map(|slot| ring.shape().read(file, slot).unwrap());
         let mut all: Vec<Record> = table.chain(newest).collect();
         all.retain(|record| u64::from(record.batch) >= ring.first());
         all.sort_by_key(Record::order);
@@ -974,8 +1077,10 @@ mod tests {
         let [its, _] = store.salted((page, ctx));
         let mut records = records(file);
         records.retain(|record| record.key() == its);
-        let read =
-            |record: &Record| store.read(file, ring.blocks().at(record.batch.into()), record);
+        let read = |record: &Record| {
+            let batch = ring.blocks().at(record.batch.into());
+            store.read(file, &[(batch, record)]).remove(0).unwrap()
+        };
         records.iter().filter_map(read).collect()
     }
 

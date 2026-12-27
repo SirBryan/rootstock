@@ -3,8 +3,9 @@ use crate::exits::Counts;
 use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
 use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
 use crate::serial::Serial;
+use crate::stored::Stored;
 use crate::{Error, Linux, qemu};
-use abi::{Boot, Call, Do, Item, Registers, Shared, Span};
+use abi::{Boot, Call, Item, Registers, Shared, Span};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::c_ulong;
@@ -12,12 +13,12 @@ use std::fmt::Write;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
@@ -29,7 +30,6 @@ const SHARED: u64 = 0xc000;
 const IMAGE: u64 = 2 * MIB;
 /// Where the ARM machine's first 4 GiB are, and the translation file.
 const LOW_BASE: u64 = 1 << 38;
-const STORE: u64 = LOW_BASE + (4 << 30);
 
 pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 type Look<'a> = Box<dyn FnMut(&[Registers]) + 'a>;
@@ -108,6 +108,9 @@ pub struct Machine<'a> {
     pub store: Option<PathBuf>,
     /// Its length, unless it is longer already: a multiple of 4096.
     pub store_len: u64,
+    /// The host has no memory to spare: so often it gives up all that it has of the file, and reads it from the disk again when somebody
+    /// asks for it.
+    pub forgets: Option<Duration>,
     /// What each vCPU counts of itself for [`Control::counts`]: events of the CPU by AMD's numbers, the unit's mask in
     /// bits 8 to 15 and what is above 255 of the number from bit 32 on. Bit 16 is for one that counts in ring 3 alone, where
     /// ARM's code runs, and bit 17 for ring 0, the monitor's. A guest has five counters at least.
@@ -165,6 +168,8 @@ pub struct Outcome {
     pub took: Duration,
     /// How much of that was behind the monitor's own start. 0 in QEMU, which doesn't tell.
     pub ran: Duration,
+    /// How often a vCPU had to wait for a disk as it touched memory, and for how long with [`Machine::forgets`], all of them together.
+    pub waits: (u64, Duration),
     pub saved: Option<Saved>,
     /// What each vCPU did when, if the monitor counts and this machine is no QEMU's: `timeline.rs` in the monitor has its form.
     pub timeline: Vec<u8>,
@@ -299,8 +304,11 @@ impl Own<'_> {
     }
 }
 
+/// So many reads of the translation file go to a disk at once.
+const DISK_READS: usize = 8;
+
 /// Memory for the machine, unmapped at the end.
-struct Memory {
+pub(crate) struct Memory {
     host: NonNull<u8>,
     len: usize,
 }
@@ -310,7 +318,7 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    fn new(len: u64) -> Result<Memory, Error> {
+    pub(crate) fn new(len: u64) -> Result<Memory, Error> {
         // They make the tests quicker and change nothing else.
         Memory::with(len, libc::MADV_HUGEPAGE)
     }
@@ -339,21 +347,7 @@ impl Memory {
         Ok(Memory { host, len })
     }
 
-    /// A file as it is at each moment, to read.
-    fn of(file: &File, len: u64) -> Result<Memory, Error> {
-        let len = len as usize;
-        let (null, fd) = (std::ptr::null_mut(), file.as_raw_fd());
-        // SAFETY: a new mapping at an address of the kernel's choice.
-        let at = unsafe { libc::mmap(null, len, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
-        let host = (at != libc::MAP_FAILED).then(|| NonNull::new(at.cast()));
-        let host = host.flatten().ok_or_else(|| {
-            let error = io::Error::last_os_error();
-            Error::new(format!("mapping the translation file: {error}"))
-        })?;
-        Ok(Memory { host, len })
-    }
-
-    fn put(&self, at: u64, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn put(&self, at: u64, bytes: &[u8]) -> Result<(), Error> {
         let at = at as usize;
         if at.checked_add(bytes.len()).is_none_or(|end| end > self.len) {
             return Err(Error::new(format!(
@@ -368,7 +362,7 @@ impl Memory {
         Ok(())
     }
 
-    fn copy(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+    pub(crate) fn copy(&self, at: u64, len: u64) -> Option<Vec<u8>> {
         let (at, len) = (usize::try_from(at).ok()?, usize::try_from(len).ok()?);
         if at.checked_add(len)? > self.len {
             return None;
@@ -381,7 +375,28 @@ impl Memory {
         Some(bytes)
     }
 
-    fn shared(&self) -> &Shared {
+    /// Reads what an item says from the file. Whether all of it is there.
+    pub(crate) fn fill(&self, file: &File, item: &Item) -> bool {
+        let end = item.at.checked_add(item.len);
+        if end.is_none_or(|end| end > self.len as u64) {
+            return false;
+        }
+        let mut had = 0;
+        while had < item.len {
+            // SAFETY: inside the mapping, as checked above.
+            let to = unsafe { self.host.add((item.at + had) as usize) };
+            let (left, at) = ((item.len - had) as usize, (item.to + had) as i64);
+            // SAFETY: the kernel writes to the mapping alone, where the monitor looks at nothing until this is done.
+            let some = unsafe { libc::pread(file.as_raw_fd(), to.as_ptr().cast(), left, at) };
+            if some <= 0 {
+                return false;
+            }
+            had += some as u64;
+        }
+        true
+    }
+
+    pub(crate) fn shared(&self) -> &Shared {
         // SAFETY: the page is inside the low mapping, which is longer than this.
         let at = unsafe { self.host.add(SHARED as usize) };
         // SAFETY: aligned, zeroed, and made of atomics and cells alone.
@@ -389,7 +404,7 @@ impl Memory {
     }
 
     /// What the monitor wants done with the translation file, if that is inside.
-    fn items(&self, at: u64, count: u64) -> Option<&[Item]> {
+    pub(crate) fn items(&self, at: u64, count: u64) -> Option<&[Item]> {
         if count > abi::ITEMS {
             return None;
         }
@@ -399,7 +414,7 @@ impl Memory {
         }
         // SAFETY: inside the mapping, as checked above.
         let from = unsafe { self.host.add(at as usize) };
-        // SAFETY: aligned and inside, and any bytes are numbers. The monitor changes none of them until `saved` has gone up.
+        // SAFETY: aligned and inside, and any bytes are numbers. The monitor changes none of them until they are done.
         Some(unsafe { std::slice::from_raw_parts(from.cast().as_ptr(), count as usize) })
     }
 
@@ -541,10 +556,15 @@ struct Common<'a> {
     run_size: usize,
     /// Set at the end; every vCPU then leaves.
     stop: AtomicBool,
+    /// All vCPUs have left.
+    gone: AtomicBool,
     serial: Mutex<Serial>,
     text: Mutex<Text<'a>>,
-    /// The translation file and its length.
-    store: Option<(File, u64)>,
+    /// The translation file.
+    store: Option<Stored>,
+    /// [`Outcome::waits`], in microseconds.
+    faults: AtomicU64,
+    asleep: AtomicU64,
     end: Mutex<Option<End>>,
     ended: Condvar,
     /// Since when the monitor is, for the first ARM instruction.
@@ -696,43 +716,6 @@ impl Common<'_> {
         }
     }
 
-    /// Does what the monitor wants done with the translation file.
-    fn save(&self) {
-        let shared = self.low.shared();
-        let (at, count) = (shared.save_at.load(SeqCst), shared.save_len.load(SeqCst));
-        let Some(items) = self.low.items(at, count) else {
-            let what = format!("the monitor has {count} things to save at {at:#x}");
-            return self.end(End::Broken(what));
-        };
-        for item in items {
-            let done = self.act(item).is_some();
-            item.done.store(if done { 1 } else { 2 }, SeqCst);
-        }
-    }
-
-    fn act(&self, item: &Item) -> Option<()> {
-        let (file, size) = self.store.as_ref()?;
-        let end = item.to.checked_add(item.len)?;
-        if end > *size || !(item.to | item.len).is_multiple_of(PAGE) {
-            return None;
-        }
-        match item.what {
-            what if what == Do::Write as u32 => {
-                let bytes = self.low.copy(item.at, item.len)?;
-                file.write_all_at(&bytes, item.to).ok()
-            }
-            what if what == Do::GiveBack as u32 => {
-                let how = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
-                let (at, len) = (item.to as i64, item.len as i64);
-                // SAFETY: it touches no memory but the file's, which only ever is copied.
-                let done = unsafe { libc::fallocate(file.as_raw_fd(), how, at, len) };
-                (done == 0).then_some(())
-            }
-            // The kernel reads ahead by itself.
-            what => (what == Do::ReadAhead as u32).then_some(()),
-        }
-    }
-
     /// Takes what is new in the log and shows the watcher each whole line.
     fn take_log(&self) {
         let shared = self.low.shared();
@@ -775,6 +758,7 @@ impl<'a> Machine<'a> {
             arm_x0: 0,
             store: None,
             store_len: 1 << 30,
+            forgets: None,
             count: Vec::new(),
             without_sha: false,
             without_steal_time: false,
@@ -899,16 +883,8 @@ impl<'a> Machine<'a> {
             let Span { at, len } = self.firmware();
             regions.push(firmware.region(3, LOW_BASE + at, 0, len));
         }
-        let shown = store.as_ref().map(|(file, len)| Memory::of(file, *len));
-        let shown = shown.transpose()?;
-        if let Some(shown) = &shown {
-            regions.push(MemoryRegion {
-                flags: kvm::MEM_READONLY,
-                ..shown.region(4, STORE, 0, shown.len as u64)
-            });
-        }
         for region in regions {
-            // SAFETY: `low`, `ram`, `firmware` and `shown` live until after the last vCPU has left.
+            // SAFETY: `low`, `ram` and `firmware` live until after the last vCPU has left.
             unsafe { vm.add_memory(region)? };
         }
 
@@ -941,14 +917,23 @@ impl<'a> Machine<'a> {
             watcher: self.watcher,
             listener: self.listener,
         };
+        let store = store
+            .map(|(file, len)| Stored::new(file, len))
+            .transpose()?;
+        if let Some(store) = &store {
+            store.rung_by(&vm)?;
+        }
         let common = Common {
+            store,
             vm,
             low,
             run_size,
             stop: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             serial: Mutex::new(serial),
             text: Mutex::new(text),
-            store,
+            faults: AtomicU64::new(0),
+            asleep: AtomicU64::new(0),
             end: Mutex::new(None),
             ended: Condvar::new(),
             ready: OnceLock::new(),
@@ -958,11 +943,17 @@ impl<'a> Machine<'a> {
             turns: Turns::new(self.cpus),
         };
         let started = Instant::now();
-        let how = run_all(&common, &vcpus, self.limit, self.look, self.suspend);
+        let how = run_all(
+            &common,
+            &vcpus,
+            self.limit,
+            self.look,
+            self.suspend,
+            self.forgets,
+        );
         let took = started.elapsed();
         let ran = common.ready.get().map_or(Duration::ZERO, Instant::elapsed);
         common.take_log();
-        drop(shown);
         let state = (how == End::Suspended).then(|| common.state());
         let shared = common.low.shared();
         let [level, raised] = [&shared.level, &shared.raised]
@@ -1003,6 +994,10 @@ impl<'a> Machine<'a> {
             console: string(text.console),
             took,
             ran,
+            waits: (
+                common.faults.load(SeqCst),
+                Duration::from_micros(common.asleep.load(SeqCst)),
+            ),
             saved,
         })
     }
@@ -1083,7 +1078,8 @@ impl<'a> Machine<'a> {
             spis: 512,
             gicd: GICD,
             gicr: GICR,
-            store: stored.map_or(Span::default(), |len| Span { at: STORE, len }),
+            store_len: stored.unwrap_or(0),
+            reserved: 0,
             firmware: self.firmware(),
             engine: self.engine,
             state,
@@ -1225,6 +1221,7 @@ fn run_all(
     limit: Duration,
     mut look: Option<(Duration, Look)>,
     suspend: Option<Duration>,
+    forgets: Option<Duration>,
 ) -> End {
     extern "C" fn nothing(_: libc::c_int) {}
     let signal = libc::SIGRTMIN();
@@ -1235,9 +1232,21 @@ fn run_all(
     unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
 
     std::thread::scope(|scope| {
+        // They run before the vCPUs do, as the monitor's start waits for them, and end behind them.
+        if let Some(stored) = &common.store {
+            scope.spawn(move || {
+                if !stored.save(&common.low, &common.gone) {
+                    let what = "the monitor's list for the translation file is none";
+                    common.end(End::Broken(what.to_owned()));
+                }
+            });
+            for _ in 0..DISK_READS {
+                scope.spawn(move || stored.read_slowly());
+            }
+        }
         let (mut threads, mut tasks) = (Vec::new(), Vec::new());
         for (n, vcpu) in (0..).zip(vcpus) {
-            let task = std::sync::Arc::new(AtomicU32::new(0));
+            let task = Arc::new(AtomicU32::new(0));
             tasks.push(task.clone());
             let thread = scope.spawn(move || {
                 // SAFETY: asks for this thread's number.
@@ -1248,9 +1257,14 @@ fn run_all(
                 if let Err(e) = run_one(common, n, vcpu) {
                     common.end(End::Broken(format!("vCPU {n}: {e}")));
                 }
+                common.faults.fetch_add(faults(), SeqCst);
                 common.turns.threads[n as usize].store(0, SeqCst);
             });
             threads.push(thread);
+        }
+        if let Some(every) = forgets {
+            let tasks = tasks.clone();
+            scope.spawn(move || forget(common, &tasks, every));
         }
         let started = Instant::now();
         let mut panicked = None;
@@ -1297,11 +1311,56 @@ fn run_all(
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        common.gone.store(true, SeqCst);
+        if let Some(stored) = &common.store {
+            stored.end();
+        }
         if let Some(panic) = panicked {
             resume_unwind(panic);
         }
         end
     })
+}
+
+/// How often this thread has waited for a disk as it touched memory.
+fn faults() -> u64 {
+    // SAFETY: all zero is a valid value of this structure.
+    let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: it writes there and nowhere else.
+    let done = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut used) };
+    if done == 0 { used.ru_majflt as u64 } else { 0 }
+}
+
+/// Has the host give up what it has of the translation file, so often until the machine ends, and looks how long vCPUs sleep in a way that
+/// no signal ends, as somebody who waits for a disk does.
+fn forget(common: &Common, tasks: &[Arc<AtomicU32>], every: Duration) {
+    const LOOK: Duration = Duration::from_millis(2);
+    let mut since = Instant::now();
+    let mut last = Instant::now();
+    while !common.stop.load(SeqCst) {
+        std::thread::sleep(LOOK);
+        let took = last.elapsed().as_micros() as u64;
+        last = Instant::now();
+        let asleep = tasks.iter().filter(|task| {
+            let stat =
+                std::fs::read_to_string(format!("/proc/self/task/{}/stat", task.load(SeqCst)));
+            stat.is_ok_and(|stat| {
+                stat.rsplit(") ")
+                    .next()
+                    .is_some_and(|rest| rest.starts_with('D'))
+            })
+        });
+        common
+            .asleep
+            .fetch_add(took * asleep.count() as u64, SeqCst);
+        if since.elapsed() < every {
+            continue;
+        }
+        since = Instant::now();
+        if let Some(stored) = &common.store {
+            stored.forget();
+        }
+    }
 }
 
 /// How much of `limit` is left for a machine that has run for `elapsed`, if its vCPUs were `put_off` for so long together.
@@ -1428,15 +1487,17 @@ fn call(common: &Common, number: u32, value: u32) {
                 std::thread::sleep(Duration::from_micros(200));
             }
         }
-        v if v == Call::Save as u32 => {
-            common.save();
-            // A batch that was not written counts too.
-            common.low.shared().saved.fetch_add(1, SeqCst);
-        }
         v if v == Call::Off as u32 => common.end(End::Off),
         v if v == Call::Reset as u32 => common.end(End::Reset),
         v if v == Call::Crash as u32 => common.end(End::Crash),
         v if v == Call::NoState as u32 => common.end(End::NoState),
+        v if v & 0xff == Call::Read as u32 => {
+            let (place, count) = (v >> 8 & 0xff, v >> 16);
+            let stored = common.store.as_ref();
+            if !stored.is_some_and(|stored| stored.read(&common.low, place, count)) {
+                common.end(End::Broken(format!("no reads at the places of {v:#x}")));
+            }
+        }
         _ => common.end(End::Broken(format!("the monitor called {value}"))),
     }
 }

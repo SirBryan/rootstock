@@ -213,6 +213,7 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
         end,
         saved: None,
         ran: Duration::ZERO,
+        waits: (0, Duration::ZERO),
         log: text.log,
         console: String::from_utf8_lossy(&console).into_owned(),
         took,
@@ -237,6 +238,11 @@ fn options(
         None => format!(",x-x0={}", machine.arm_x0),
         Some(_) => String::new(),
     };
+    let mut set = with("rootstock,monitor=", &monitor, &x0);
+    if let Some(store) = &machine.store {
+        set.push(with(",store=", store, ""));
+        set.push(format!(",store-size={}B", machine.store_len));
+    }
     let mut options: Vec<OsString> = [
         "-M",
         "virt",
@@ -259,7 +265,7 @@ fn options(
     .into();
     options.extend([
         "-accel".into(),
-        with("rootstock,monitor=", &monitor, &x0),
+        set,
         "-smp".into(),
         machine.cpus.to_string().into(),
         "-m".into(),

@@ -144,22 +144,10 @@ pub(crate) unsafe fn store_16(at: *mut u8, value: u128) {
     };
 }
 
-/// Copies bytes that may change meanwhile: each is what it is at some moment.
-///
-/// # Safety
-/// All of `from` can be read, all of `to` written, and they are apart. Nobody else uses `to`.
-pub(crate) unsafe fn copy(from: *const u8, to: *mut u8, bytes: usize) {
-    // SAFETY: the caller's. The direction flag is always clear.
-    unsafe {
-        asm!("rep movsb", inout("rcx") bytes => _, inout("rsi") from => _, inout("rdi") to => _,
-            options(nostack, preserves_flags))
-    };
-}
-
 /// Copies aligned words that may change meanwhile: each is whole, as it is at some moment.
 ///
 /// # Safety
-/// As for [`copy`], and both are aligned to 4 bytes.
+/// All of `from` can be read, all of `to` written, they are apart, and both are aligned to 4 bytes. Nobody else uses `to`.
 pub(crate) unsafe fn copy_words(from: *const u32, to: *mut u32, words: usize) {
     // SAFETY: the caller's. The direction flag is always clear.
     unsafe {
@@ -231,10 +219,15 @@ pub(crate) fn rdtsc() -> u64 {
 
 /// Hands `call` to the VMM and comes back when it lets this vCPU go on.
 pub(crate) fn call_vmm(call: abi::Call) {
+    call_vmm_with(call as u32);
+}
+
+/// The same with what else belongs to the call.
+pub(crate) fn call_vmm_with(value: u32) {
     // SAFETY: the port is the VMM's alone. It may read the shared page meanwhile, so memory counts
     // as used.
     unsafe {
-        asm!("out dx, eax", in("dx") abi::PORT, in("eax") call as u32,
+        asm!("out dx, eax", in("dx") abi::PORT, in("eax") value,
             options(nostack, preserves_flags));
     }
 }

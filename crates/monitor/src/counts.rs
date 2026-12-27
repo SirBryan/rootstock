@@ -67,7 +67,7 @@ pub(crate) enum What {
     FloatFault,
     Interrupted,
     /// Parts of any of the above: watching for work, and asleep; finding a page of ARM code; copying it; translating; the
-    /// reads of the translation file; what a `TLBI` does to the mappings, and to the units.
+    /// waits for what the translation file has; what a `TLBI` does to the mappings, and to the units.
     Watches,
     Asleep,
     /// Other page tables that a unit went on with.
@@ -824,6 +824,10 @@ mod on {
         samples::tell();
         regret::told(|name, told| log::log!("counts: regret {name} {told}"));
         log::log!("counts: units {:?}", host::kept().tally());
+        log::log!(
+            "counts: of the translation file {:?}",
+            crate::store::counts()
+        );
         log::log!(
             "counts: EL1 has run code of one ASID in the high half: {}",
             host::has_kernels_own()

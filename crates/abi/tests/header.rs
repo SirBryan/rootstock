@@ -80,7 +80,7 @@ fn the_header_has_the_same_numbers() {
     assert_eq!(number("MONITOR_MAX_CPUS"), abi::MAX_CPUS as u64);
     assert_eq!(number("MONITOR_ITEMS"), abi::ITEMS);
     assert_eq!(number("MONITOR_STATE_LEN"), abi::STATE_LEN);
-    assert!(C.contains("#define MONITOR_LOG_LEN (16384 - 464)") && abi::LOG_LEN == 16384 - 464);
+    assert!(C.contains("#define MONITOR_LOG_LEN (16384 - 496)") && abi::LOG_LEN == 16384 - 496);
     for (name, call) in [
         ("MONITOR_CALL_OFF", abi::Call::Off),
         ("MONITOR_CALL_RESET", abi::Call::Reset),
@@ -90,6 +90,7 @@ fn the_header_has_the_same_numbers() {
         ("MONITOR_CALL_READY", abi::Call::Ready),
         ("MONITOR_CALL_SAVE", abi::Call::Save),
         ("MONITOR_CALL_NO_STATE", abi::Call::NoState),
+        ("MONITOR_CALL_READ", abi::Call::Read),
     ] {
         assert_eq!(number(name), call as u64);
     }
@@ -97,6 +98,7 @@ fn the_header_has_the_same_numbers() {
         ("MONITOR_DO_WRITE", abi::Do::Write),
         ("MONITOR_DO_GIVE_BACK", abi::Do::GiveBack),
         ("MONITOR_DO_READ_AHEAD", abi::Do::ReadAhead),
+        ("MONITOR_DO_READ", abi::Do::Read),
     ] {
         assert_eq!(number(name), what as u64);
     }

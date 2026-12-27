@@ -13,8 +13,8 @@
 //! In front of the table is a [`Filter`], which is in memory as well: for each block 1,024 bits, four of which each of its pages sets.
 //! So that the file has nothing of a page is known without a read of it, but for one page in some hundred.
 //!
-//! The rows of the blocks that were looked at or written stay in memory ([`Rows`]), up to a bound: a page's digest is as good as a random number, so
-//! what lies beside a block in the file is of no use for the next page. For a file of 1 GiB they take some 10 MiB, a third of what its table has.
+//! The rows of the blocks that were looked at stay in memory ([`Rows`]): a page's digest is as good as a random number, so what lies beside a
+//! block in the file is of no use for the next page. For a file of 1 GiB they take some 10 MiB, a third of what its table has.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -27,7 +27,7 @@ use regret::Bound as Kind;
 
 use super::kept::{Half, NODE, Page, named};
 use super::sums::sum;
-use super::{ALIGN, Act, File, PageDigest, Record};
+use super::{ALIGN, Act, File, Late, Miss, PageDigest, Record};
 use crate::lock::Lock;
 use crate::queue::Queue;
 use image::reader::{Reader, Short};
@@ -52,6 +52,8 @@ const LINE: usize = 16;
 const LINES: usize = WORDS / LINE - 1;
 /// So many blocks a step of a merge writes at most: some 30 microseconds of a vCPU.
 const STEP: usize = 16;
+/// Of a table whose rows all have room in memory so many blocks are read at once, which costs hardly more than one.
+const TOGETHER: usize = 16;
 
 /// How the blocks behind the heads are shared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,20 +103,44 @@ impl Shape {
         (self.table() + slot) as usize * ALIGN
     }
 
-    pub(super) fn read(self, file: &dyn File, slot: u64) -> Vec<Record> {
-        let all = (0..TRIES).find_map(|_| self.block(file, slot).ok());
-        all.unwrap_or_default()
+    #[cfg(test)]
+    pub(super) fn read(self, file: &dyn File, slot: u64) -> Result<Vec<Record>, Late> {
+        let mut all = self.read_all(file, slot..slot + 1, slot)?;
+        Ok(all.pop().map_or_else(Vec::new, |(_, rows)| rows))
     }
 
-    fn block(self, file: &dyn File, slot: u64) -> Result<Vec<Record>, Short> {
-        let mut bytes = [0; ALIGN];
-        if !file.read(self.at(slot), &mut bytes) {
-            return Err(Short);
+    /// The rows of these blocks, without those that are damaged or that the disk doesn't give. `wanted`: the one that this is for.
+    fn read_all(
+        self,
+        file: &dyn File,
+        slots: Range<u64>,
+        wanted: u64,
+    ) -> Result<Vec<(u64, Vec<Record>)>, Late> {
+        let mut all = Vec::with_capacity((slots.end - slots.start) as usize);
+        for _ in 0..TRIES {
+            all.clear();
+            let len = (slots.end - slots.start) as usize * ALIGN;
+            let bytes = match file.one(self.at(slots.start), len) {
+                Ok(bytes) => bytes,
+                Err(Miss::Late) => return Err(Late),
+                Err(Miss::Gone) => break,
+            };
+            let blocks = slots.clone().zip(bytes.as_chunks().0);
+            all.extend(
+                blocks.filter_map(|(slot, its)| Some((slot, Shape::block(slot, its).ok()?))),
+            );
+            if all.iter().any(|(slot, _)| *slot == wanted) {
+                break;
+            }
         }
-        let mut read = Reader(&bytes);
+        Ok(all)
+    }
+
+    fn block(slot: u64, bytes: &[u8; ALIGN]) -> Result<Vec<Record>, Short> {
+        let mut read = Reader(bytes);
         let (its_sum, number, count) = (read.array()?, read.u32()?, read.u32()? as usize);
         if its_sum != sum(slot, &bytes[8..]).to_le_bytes() {
-            let is_empty = bytes == [0; ALIGN];
+            let is_empty = *bytes == [0; ALIGN];
             return if is_empty { Ok(Vec::new()) } else { Err(Short) };
         }
         if u64::from(number) != slot || count > ROWS {
@@ -193,30 +219,52 @@ impl Rows {
 
     /// The rows of a page in a context, by the order of the file, but for those of batches before `first`. `wide`: so many blocks are
     /// in use.
-    pub(super) fn of(&self, file: &dyn File, wide: u64, page: &Page, first: u64) -> Vec<Record> {
+    pub(super) fn of(
+        &self,
+        file: &dyn File,
+        wide: u64,
+        page: &Page,
+        first: u64,
+    ) -> Result<Vec<Record>, Late> {
         let is_its = |row: &&Record| row.key() == *page && u64::from(row.batch) >= first;
-        self.look(file, slot(page.0, wide), |rows| {
+        self.look(file, slot(page.0, wide), wide, |rows| {
             rows.iter().filter(is_its).copied().collect()
         })
     }
 
     /// Does `then` with the rows of a block.
-    fn look<T>(&self, file: &dyn File, slot: u64, then: impl FnOnce(&[Record]) -> T) -> T {
+    fn look<T>(
+        &self,
+        file: &dyn File,
+        slot: u64,
+        wide: u64,
+        then: impl FnOnce(&[Record]) -> T,
+    ) -> Result<T, Late> {
         let mut has = self.has.lock();
         if let Some((rows, is_used)) = has.of.get_mut(&slot) {
             *is_used = true;
-            return then(rows);
+            return Ok(then(rows));
         }
-        let written = has.written;
+        let (written, bytes) = (has.written, has.bytes);
+        let has_room = bytes + TOGETHER * (NODE + ALIGN) <= has.most;
         drop(has);
-        let rows = self.shape.read(file, slot);
-        let done = then(&rows);
+        let slots = if has_room {
+            let first = slot - slot % TOGETHER as u64;
+            first..wide.min(first + TOGETHER as u64)
+        } else {
+            slot..slot + 1
+        };
+        let all = self.shape.read_all(file, slots, slot)?;
+        let its = all.iter().find(|(its, _)| *its == slot);
+        let done = then(its.map_or(&[], |(_, rows)| rows));
         let mut has = self.has.lock();
-        has.read += 1;
+        has.read += all.len() as u64;
         if has.written == written {
-            has.put(slot, rows);
+            for (slot, rows) in all {
+                has.put(slot, rows);
+            }
         }
-        done
+        Ok(done)
     }
 
     /// These were handed to the host to be written, so that whoever reads them now has them like this.
@@ -267,7 +315,6 @@ const fn slot(page: PageDigest, wide: u64) -> u64 {
 
 /// What the filter says of a block.
 type Line = [u64; LINE];
-
 /// Of a block.
 pub(super) struct Write {
     pub(super) act: Act,
@@ -386,6 +433,8 @@ pub(super) enum Step {
     Wider(u64),
     /// A head that says that the table has the rows of all batches before `to`.
     Done { to: u64, has: Has },
+    /// Nothing: what the next one needs is still on its way from the disk.
+    Late,
 }
 
 /// What the table has.
@@ -424,13 +473,17 @@ impl Merge {
     /// `first`: what is before this place has left the ring.
     pub(super) fn step(&mut self, file: &dyn File, table: &Rows, first: u64) -> Step {
         let is_split = self.wide < self.needed;
-        let writes = if is_split {
-            self.split(file, table, first)
+        let mut writes = Vec::with_capacity(STEP);
+        let had = if is_split {
+            self.split(file, table, first, &mut writes)
         } else {
-            self.add(file, table, first)
+            self.add(file, table, first, &mut writes)
         };
         if !writes.is_empty() {
             return Step::Blocks(writes);
+        }
+        if had.is_err() {
+            return Step::Late;
         }
         let wide = if is_split { 2 * self.wide } else { self.wide };
         let blocks = (wide as usize).div_ceil(LINES);
@@ -450,34 +503,44 @@ impl Merge {
         }
     }
 
-    /// Gives some blocks their second ones.
-    fn split(&mut self, file: &dyn File, table: &Rows, first: u64) -> Vec<Write> {
-        let some = self.split..self.wide.min(self.split + STEP as u64);
-        self.split = some.end;
-        let writes = some.map(|from| {
-            let to = from + self.wide;
-            let mut rows = table.look(file, from, <[_]>::to_vec);
+    /// Gives some blocks their second ones. What there are of writes until one is late are to be done.
+    fn split(
+        &mut self,
+        file: &dyn File,
+        table: &Rows,
+        first: u64,
+        writes: &mut Vec<Write>,
+    ) -> Result<(), Late> {
+        while writes.len() < STEP && self.split < self.wide {
+            let to = self.split + self.wide;
+            let mut rows = table.look(file, self.split, self.wide, <[_]>::to_vec)?;
             rows.retain(|row| slot(row.page, 2 * self.wide) == to && u64::from(row.batch) >= first);
-            table.shape.write(to, rows)
-        });
-        writes.collect()
+            writes.push(table.shape.write(to, rows));
+            self.split += 1;
+        }
+        Ok(())
     }
 
-    /// Adds the next rows to their blocks.
-    fn add(&mut self, file: &dyn File, table: &Rows, first: u64) -> Vec<Write> {
+    /// Adds the next rows to their blocks, in the same way.
+    fn add(
+        &mut self,
+        file: &dyn File,
+        table: &Rows,
+        first: u64,
+        writes: &mut Vec<Write>,
+    ) -> Result<(), Late> {
         let from = self.last.map_or(Bound::Unbounded, Bound::Excluded);
         let mut pages = self.rows.range((from, Bound::Unbounded)).peekable();
-        let mut writes = Vec::with_capacity(STEP);
         while writes.len() < STEP
             && let Some((page, _)) = pages.peek()
         {
             let its = slot(page.0, self.wide);
+            let mut rows = table.look(file, its, self.wide, <[_]>::to_vec)?;
             let mut new = Vec::new();
             while let Some((page, rows)) = pages.next_if(|next| slot(next.0.0, self.wide) == its) {
                 self.last = Some(*page);
                 new.extend(rows);
             }
-            let mut rows = table.look(file, its, <[_]>::to_vec);
             rows.retain(|row| slot(row.page, self.wide) == its);
             let before = rows.len() as u64;
             // A merge that didn't come to its end may have been here before.
@@ -490,6 +553,6 @@ impl Merge {
             self.there = (self.there + rows.len() as u64).saturating_sub(before);
             writes.push(table.shape.write(its, rows));
         }
-        writes
+        Ok(())
     }
 }

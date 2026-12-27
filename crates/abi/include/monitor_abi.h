@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define MONITOR_MAGIC 0x00726f74696e6f6dULL
-#define MONITOR_VERSION 6
+#define MONITOR_VERSION 8
 #define MONITOR_LOW_END 0xfec00000ULL
 #define MONITOR_VECTOR 0xe0
 #define MONITOR_PORT 0x5e00
@@ -63,13 +63,14 @@ typedef struct MonitorBoot {
     uint32_t spis;
     uint64_t gicd;
     uint64_t gicr;
-    MonitorSpan store;
+    uint64_t store_len;
+    uint64_t reserved;
     MonitorSpan firmware;
     MonitorEngine engine;
     MonitorSpan state;
 } MonitorBoot;
 
-#define MONITOR_LOG_LEN (16384 - 464)
+#define MONITOR_LOG_LEN (16384 - 496)
 
 typedef struct MonitorShared {
     uint64_t level[16];
@@ -85,6 +86,9 @@ typedef struct MonitorShared {
     uint64_t plain_changes;
     uint64_t log_end;
     uint8_t log[MONITOR_LOG_LEN];
+    uint64_t given;
+    uint64_t reads_at;
+    uint64_t reserved[2];
     uint64_t state_at;
     uint64_t state_len;
 } MonitorShared;
@@ -103,6 +107,7 @@ enum MonitorDo {
     MONITOR_DO_WRITE = 1,
     MONITOR_DO_GIVE_BACK = 2,
     MONITOR_DO_READ_AHEAD = 3,
+    MONITOR_DO_READ = 4,
 };
 
 typedef struct MonitorRegisters {
@@ -143,6 +148,8 @@ enum MonitorCall {
     MONITOR_CALL_READY = 6,
     MONITOR_CALL_SAVE = 7,
     MONITOR_CALL_NO_STATE = 8,
+    /* place << 8 | count << 16 | this */
+    MONITOR_CALL_READ = 10,
 };
 
 static_assert(sizeof(MonitorImageHeader) == 32, "MonitorImageHeader");
@@ -152,7 +159,7 @@ static_assert(offsetof(MonitorBoot, shared) == 64, "shared");
 static_assert(offsetof(MonitorBoot, low_base) == 96, "low_base");
 static_assert(offsetof(MonitorBoot, tsc_hz) == 128, "tsc_hz");
 static_assert(offsetof(MonitorBoot, gicr) == 152, "gicr");
-static_assert(offsetof(MonitorBoot, store) == 160, "store");
+static_assert(offsetof(MonitorBoot, store_len) == 160, "store_len");
 static_assert(offsetof(MonitorBoot, engine) == 192, "engine");
 static_assert(offsetof(MonitorBoot, state) == 368, "state");
 static_assert(sizeof(MonitorEngineKey) == 40, "MonitorEngineKey");
@@ -163,6 +170,8 @@ static_assert(offsetof(MonitorShared, registers_at) == 264, "registers_at");
 static_assert(offsetof(MonitorShared, save_at) == 280, "save_at");
 static_assert(offsetof(MonitorShared, plain) == 304, "plain");
 static_assert(offsetof(MonitorShared, log) == 448, "log");
+static_assert(offsetof(MonitorShared, given) == 16336, "given");
+static_assert(offsetof(MonitorShared, reads_at) == 16344, "reads_at");
 static_assert(offsetof(MonitorShared, state_at) == 16368, "state_at");
 static_assert(sizeof(MonitorItem) == 32, "MonitorItem");
 static_assert(offsetof(MonitorItem, done) == 4, "done");

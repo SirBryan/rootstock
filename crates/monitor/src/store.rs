@@ -1,29 +1,38 @@
-//! The translation file (docs/interfaces.md, section 7), where the VMM shows it as it is, and the lists of what the VMM is to do with
-//! it. If there is none, it is an empty one that stays so.
-//!
-//! The whole file turns to zeros if its disk fails, at any moment. So it is only ever copied, as raw bytes, and
-//! `cache` checks the copy.
+//! The translation file (docs/interfaces.md, section 7): how what is wanted of it comes into our memory, and the lists of what the VMM is to
+//! write. If there is none, it is an empty one that stays so.
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::*};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
 
-use abi::{Do, Item};
-use cache::store::{Act, File, Identity, Kept, Room, Sink};
+use abi::{Do, ITEMS, Item};
+use cache::store::{Act, Fetched, Host, Identity, Kept, Miss, Part, Room, Sink};
 use state::Plan;
 use xlate::{MadeBy, Maker};
 
 use crate::counts::{self, What};
-use crate::layout::{self, Layout, PAGE, STORE_MAX};
+use crate::layout::PAGE;
 use crate::lock::Lock;
-use crate::paging::{CONSTANTS, Error, map};
 use crate::shares::Shares;
 use crate::{heap, log, noted, start, x86};
 
+/// Of the file no more than this is used.
+const STORE_MAX: u64 = 64 << 30;
+
 struct Disk;
 
-/// How many lists the VMM was given.
-static GIVEN: AtomicU64 = AtomicU64::new(0);
+static FILE: Fetched<Disk> = Fetched::new(Disk);
+
 /// The one it has now, which stays until it is done with it, and the bytes that it names.
 static LIST: Lock<(Vec<Item>, Vec<Vec<u8>>)> = Lock::new((Vec::new(), Vec::new()));
+
+/// The [`ITEMS`] places for reads, in the heap for ever, and those of them that a vCPU has just now.
+static PLACES: AtomicPtr<Item> = AtomicPtr::new(null_mut());
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+const _: () = assert!(ITEMS == u64::BITS as u64);
+/// One vCPU has so many at most: a page has fewer records, nearly always.
+const AT_ONCE: usize = 16;
+/// A read has so many bytes at most.
+const LONGEST: usize = 1 << 20;
 
 /// The bytes of the heap that nothing here may use: [`Shares::work`].
 static WORK: AtomicU64 = AtomicU64::new(0);
@@ -33,20 +42,19 @@ pub(crate) fn leaves(bytes: u64) -> bool {
     heap::left() * PAGE > WORK.load(Relaxed) + bytes
 }
 
-/// Maps the file under the table `bare`.
-pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
-    let len = b.store.len.min(STORE_MAX);
-    // SAFETY: the tables are new, and nothing else is at these addresses.
-    unsafe { map(bare, l.store, b.store.at, len, CONSTANTS) }
-}
-
 /// The file, if the VMM keeps one. Without it, units are at hand in memory alone.
 pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
     WORK.store(shares.work, Relaxed);
-    let file = start::boot().store.at != 0;
     let mut room = Room::of(shares.kept as usize);
-    if file {
+    if start::boot().store_len != 0 {
         noted::begin();
+        let places: Vec<Item> = (0..ITEMS).map(|_| Item::default()).collect();
+        let places = places.leak().as_mut_ptr();
+        PLACES.store(places, Relaxed);
+        let shared = log::shared();
+        shared
+            .reads_at
+            .store(heap::physical(places.cast()), Relaxed);
     } else {
         (room.at_hand, room.waiting) = (shares.kept as usize - room.profiles, 0);
     }
@@ -56,7 +64,7 @@ pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
         cpu,
     } = Maker::new(plan.clone()).made_by();
     let kept = Kept::open(
-        &Disk,
+        &FILE,
         Identity {
             units: sources,
             settings,
@@ -85,36 +93,144 @@ pub(crate) fn finish(kept: &Kept<'_>) {
     const MOST: usize = 100;
     for _ in 0..MOST {
         let all = kept.save();
-        while !Disk.ready() {
+        while !FILE.ready() {
             core::hint::spin_loop();
         }
         if all {
             break;
         }
+        // What it needs of the file may be on its way.
+        Disk.pause(Disk.now() + 1000);
     }
+    let (counts, tally) = (FILE.counts(), kept.tally());
+    log::log!("monitor: of the translation file: {counts:?}, {tally:?}");
 }
 
-impl File for Disk {
-    fn size(&self) -> usize {
-        start::boot().store.len.min(STORE_MAX) as usize
+/// What came of what was looked for in the file.
+#[cfg(feature = "counts")]
+pub(crate) fn counts() -> cache::store::Counts {
+    FILE.counts()
+}
+
+/// Some places beside each other that this vCPU alone has.
+struct Places {
+    first: u32,
+    count: u32,
+}
+
+impl Places {
+    /// `None`: others have too many just now.
+    fn take(count: usize) -> Option<Places> {
+        let count = count as u32;
+        let its = u64::MAX >> (u64::BITS - count);
+        let first = |taken: u64| (0..=u64::BITS - count).find(|first| taken & its << first == 0);
+        let take = |taken| Some(taken | its << first(taken)?);
+        let taken = TAKEN.try_update(Acquire, Relaxed, take).ok()?;
+        first(taken).map(|first| Places { first, count })
     }
 
-    fn read(&self, at: usize, to: &mut [u8]) -> bool {
-        let fits = at.checked_add(to.len());
-        if fits.is_none_or(|end| end > self.size()) {
-            return false;
+    fn at(&self, n: u32) -> *mut Item {
+        assert!(n < self.count);
+        PLACES.load(Relaxed).wrapping_add((self.first + n) as usize)
+    }
+
+    fn put(&self, n: u32, item: Item) {
+        // SAFETY: there is a file, so there are places, and this is one of them. The VMM looks there only during a call of ours.
+        unsafe { self.at(n).write(item) };
+    }
+
+    /// Has the VMM do the first ones.
+    fn read(&self, count: u32) {
+        x86::call_vmm_with(abi::Call::Read as u32 | self.first << 8 | count << 16);
+    }
+
+    /// What it says of one.
+    fn done(&self, n: u32) -> Result<(), Miss> {
+        // SAFETY: as in `put`, and it holds an item.
+        let item = unsafe { &*self.at(n) };
+        match item.done.load(Acquire) {
+            1 => Ok(()),
+            3 => Err(Miss::Late),
+            _ => Err(Miss::Gone),
         }
-        let from = (layout::get().store + at as u64) as *const u8;
-        // SAFETY: `make` has mapped the file, and these bytes are in it. `to` is not part of it.
-        let copy = || unsafe { x86::copy(from, to.as_mut_ptr(), to.len()) };
-        counts::part(What::Stored, copy);
-        true
     }
 }
 
-impl Sink for Disk {
+impl Drop for Places {
+    fn drop(&mut self) {
+        let its = u64::MAX >> (u64::BITS - self.count) << self.first;
+        TAKEN.fetch_and(!its, Release);
+    }
+}
+
+impl Disk {
+    /// Has some reads done, each of a part from a byte of it on.
+    fn read(parts: &mut [Part], reads: &[(usize, usize)]) {
+        let places = Places::take(reads.len());
+        if let Some(places) = &places {
+            for (place, &(n, start)) in (0..).zip(reads) {
+                let part = &mut parts[n];
+                let len = LONGEST.min(part.bytes.len() - start);
+                let to = &mut part.bytes[start..start + len];
+                let item = Item {
+                    what: Do::Read as u32,
+                    at: heap::physical(to.as_mut_ptr()),
+                    to: (part.at + start) as u64,
+                    len: len as u64,
+                    ..Item::default()
+                };
+                places.put(place, item);
+            }
+            places.read(reads.len() as u32);
+        }
+        for (place, &(n, _)) in (0..).zip(reads) {
+            let had = places.as_ref().map(|places| places.done(place));
+            let part = &mut parts[n];
+            part.had = part.had.and(had.unwrap_or(Err(Miss::Late)));
+        }
+    }
+}
+
+impl Host for Disk {
+    fn size(&self) -> usize {
+        start::boot().store_len.min(STORE_MAX) as usize
+    }
+
+    fn fetch(&self, parts: &mut [Part]) {
+        let late = parts.iter().enumerate().filter(|(_, part)| part.is_late());
+        // What is longer than a read may be takes several, and has come only if they all have.
+        let reads = late.flat_map(|(n, part)| {
+            let starts = (0..part.bytes.len()).step_by(LONGEST);
+            starts.map(move |start| (n, start))
+        });
+        let reads: Vec<(usize, usize)> = reads.collect();
+        for part in parts.iter_mut().filter(|part| part.is_late()) {
+            part.had = Ok(());
+        }
+        let read = || {
+            for some in reads.chunks(AT_ONCE) {
+                Disk::read(parts, some);
+            }
+        };
+        counts::part(What::Stored, read);
+    }
+
+    fn pause(&self, until: u64) {
+        let look = || {
+            while self.now() < until {
+                core::hint::spin_loop();
+            }
+        };
+        counts::part(What::Stored, look);
+    }
+
+    fn now(&self) -> u64 {
+        x86::rdtsc() / (start::boot().tsc_hz / 1_000_000).max(1)
+    }
+
     fn ready(&self) -> bool {
-        log::shared().saved.load(Acquire) == GIVEN.load(Relaxed)
+        let shared = log::shared();
+        shared.saved.load(Acquire) == shared.given.load(Relaxed)
     }
 
     fn took(&self) -> bool {
@@ -146,7 +262,7 @@ impl Sink for Disk {
                 ..Item::default()
             });
         }
-        assert!(items.len() as u64 <= abi::ITEMS);
+        assert!(items.len() as u64 <= ITEMS);
         if items.is_empty() {
             return;
         }
@@ -155,7 +271,7 @@ impl Sink for Disk {
             .save_at
             .store(heap::physical(items.as_ptr().cast()), Relaxed);
         shared.save_len.store(items.len() as u64, Release);
-        GIVEN.fetch_add(1, Relaxed);
+        shared.given.fetch_add(1, SeqCst);
         x86::call_vmm(abi::Call::Save);
     }
 

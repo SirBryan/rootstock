@@ -27,14 +27,13 @@ const SET_MSRS: c_ulong = 0x4008_ae89;
 const ENABLE_CAP: c_ulong = 0x4068_aea3;
 const SIGNAL_MSI: c_ulong = 0x4020_aea5;
 const GET_STATS_FD: c_ulong = 0xaece;
+const IOEVENTFD: c_ulong = 0x4040_ae79;
 
 pub(crate) const CAP_TSC_DEADLINE_TIMER: c_ulong = 72;
 pub(crate) const CAP_SPLIT_IRQCHIP: u32 = 121;
 pub(crate) const CAP_DISABLE_EXITS: u32 = 143;
 /// Of these, `mwait` and `mwaitx`.
 pub(crate) const EXITS_OF_MWAIT: u64 = 1;
-
-pub(crate) const MEM_READONLY: u32 = 1 << 1;
 
 pub(crate) const EXIT_IO: u32 = 2;
 pub(crate) const EXIT_MMIO: u32 = 6;
@@ -157,6 +156,17 @@ struct Msi {
     pad: [u8; 12],
 }
 
+/// What KVM is to do with a value that a vCPU writes, in place of an exit.
+#[repr(C)]
+struct IoEvent {
+    value: u64,
+    at: u64,
+    len: u32,
+    fd: i32,
+    flags: u32,
+    pad: [u32; 9],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct Msr {
@@ -233,6 +243,7 @@ impl Run {
 const _: () = {
     assert!(size_of::<Regs>() == 0x90 && size_of::<Sregs>() == 0x138);
     assert!(size_of::<MemoryRegion>() == 0x20 && size_of::<EnableCap>() == 0x68);
+    assert!(size_of::<IoEvent>() == 0x40);
     assert!(size_of::<Msi>() == 0x20 && size_of::<CpuidEntry>() == 40);
     assert!(size_of::<Msr>() == 16 && size_of::<Msrs>() == 8 + 16 * MSRS);
     assert!(std::mem::offset_of!(Run, words) == 32);
@@ -316,6 +327,22 @@ impl Fd {
         // SAFETY: the structure is KVM's, and `count` says how many entries it has room for.
         unsafe { self.with("KVM_GET_SUPPORTED_CPUID", GET_SUPPORTED_CPUID, &mut *all)? };
         Ok(all)
+    }
+
+    /// Has an eventfd ring when a vCPU writes these four bytes to a port. That vCPU doesn't leave the kernel for it.
+    pub(crate) fn rings(&self, port: u16, value: u32, fd: &OwnedFd) -> Result<(), Error> {
+        /// Only this value, and a port.
+        const FLAGS: u32 = 1 | 1 << 1;
+        let mut event = IoEvent {
+            value: value.into(),
+            at: port.into(),
+            len: 4,
+            fd: fd.as_raw_fd(),
+            flags: FLAGS,
+            pad: [0; 9],
+        };
+        // SAFETY: the structure is the one the request reads.
+        unsafe { self.with("KVM_IOEVENTFD", IOEVENTFD, &mut event) }
     }
 
     /// Puts our memory at `host` into the machine.

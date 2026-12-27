@@ -6,6 +6,8 @@
 //! - `TABLE_CASE=full`: what goes from a file of 1 GiB when far more is made than it has room for, and how long a vCPU is away for it.
 //! - `TABLE_CASE=login`: a login with a file that other starts have written: each page has six records there, one of each start, and three
 //!   units of it are asked for, with so many others in between that the page is no longer at hand mostly.
+//! - `TABLE_CASE=start`: how much of a file of 1 GiB a start of macOS reads, as many pages as it has, and what for. Three starts have written it. Each page
+//!   is asked for in about the order of the first one, and twice more, for other units, at any time.
 //! - `TABLE_FILE=PATH`: the same as the first with a real file, which is made there and removed again, and what a start and a page cost
 //!   when the host has nothing of it in memory. It is written at 50 MB a second.
 
@@ -15,7 +17,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cache::Image;
-use cache::store::{ALIGN, Act, File, Identity, Kept, MAGIC, PageDigest, Profile, Room, Sink};
+use cache::store::{
+    ALIGN, Act, Fetched, File, Host, Identity, Kept, MAGIC, PageDigest, Part, Profile, Room, Sink,
+};
 use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 
 const ROOM: Room = Room::of(256 << 20);
@@ -308,6 +312,106 @@ fn login() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A host that has the file in memory.
+struct Quick<'a>(&'a Sparse);
+
+impl Host for Quick<'_> {
+    fn size(&self) -> usize {
+        self.0.size
+    }
+
+    fn fetch(&self, parts: &mut [Part]) {
+        self.0.look(parts);
+    }
+
+    fn pause(&self, _: u64) {}
+
+    fn now(&self) -> u64 {
+        0
+    }
+
+    fn hand(&self, acts: Vec<Act>) {
+        self.0.hand(acts);
+    }
+
+    fn ready(&self) -> bool {
+        self.0.ready()
+    }
+
+    fn took(&self) -> bool {
+        true
+    }
+
+    fn room(&self) -> bool {
+        true
+    }
+}
+
+fn start() -> Result<(), &'static str> {
+    const PAGES: u64 = 61_000;
+    const STARTS: u32 = 3;
+    let disk = Sparse {
+        size: 2 << 30,
+        has: 1,
+        ..Sparse::default()
+    };
+    let entries = |start: u32| [0, 20, 40, 60].map(|word| start * 100 + word);
+    // Whoever comes first is a matter of chance, but only among some hundred.
+    let order = |start: u64| {
+        let mut pages: Vec<u64> = (0..PAGES).collect();
+        pages.sort_by_key(|page| page + self::page(page << 3 | start).0 % 300);
+        pages
+    };
+    for start in 0..STARTS {
+        let unit = unit_with(CODE * 3 / 4, &entries(start)).ok_or("a unit has a form")?;
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        for (now, number) in order(start.into()).into_iter().enumerate() {
+            kept.add(page(number), Ctx(0), start * 100, &unit);
+            while !kept.rest(now as u64, 1_000) && !disk.ready() {}
+        }
+        while !kept.save() {}
+    }
+    let blocks = disk.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+    let size = (blocks.len() * ALIGN) as u64;
+    drop(blocks);
+    let mut looks: Vec<(u64, u64, u64)> = Vec::new();
+    for (at, number) in (0..).zip(order(7)) {
+        looks.push((at, number, 0));
+        for again in 1..3 {
+            let behind = page(number << 3 | again).0 % (PAGES - at);
+            looks.push((at + behind, number, again));
+        }
+    }
+    looks.sort_unstable();
+    let count = looks.len();
+    let at_hand = |more: usize| Room {
+        at_hand: ROOM.at_hand + (more << 20),
+        ..ROOM
+    };
+    for room in [ROOM, at_hand(32), at_hand(64), at_hand(128)] {
+        let file = Fetched::new(Quick(&disk));
+        let kept = Kept::open(&file, IDENTITY, room);
+        let (since, mut missing) = (used(), 0);
+        for (_, number, again) in &looks {
+            let random = page(number << 3 | again).0;
+            let word = entries(random as u32 % STARTS)[(random >> 32) as usize % 4];
+            let its = kept.unit(page(*number), Ctx(0), word, &PAGE);
+            missing += u32::from(its.is_none());
+        }
+        let used = (used() - since) * 1e6 / count as f64;
+        let read = file.counts().bytes;
+        println!(
+            "{} MiB for units at hand: of a file of {} MiB the start read {} MiB, {:.2} times as much; {used:.2} us of a CPU for each of {count} units; {missing} were not there",
+            room.at_hand >> 20,
+            size >> 20,
+            read >> 20,
+            read as f64 / size as f64
+        );
+        println!("{:?}\n{:?}", file.counts(), kept.tally());
+    }
+    Ok(())
+}
+
 /// Twelve starts with a file of 1 GiB. Each uses the same pages, of 130 MB, and four vCPUs make 200 MB of others without a pause, for a
 /// disk that takes 1 GB a second. The first start makes some units with more care, and what is known of their pages, which no later one
 /// asks for.
@@ -584,6 +688,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::var("TABLE_CASE").as_deref() {
         Ok("full") => full()?,
         Ok("login") => login()?,
+        Ok("start") => start()?,
         _ => long(gib)?,
     }
     Ok(())

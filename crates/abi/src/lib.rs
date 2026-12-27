@@ -9,7 +9,6 @@
 //! | 0xfec00000 | 4 GiB | Nothing: the x86 interrupt controllers' addresses |
 //! | 4 GiB | `Boot::low_base` | ARM physical addresses 4 GiB and up, at the same numbers |
 //! | `Boot::low_base` | + 4 GiB | ARM physical addresses 0 to 4 GiB: firmware and devices |
-//! | behind that | | `Boot::store`: the translation file as it is now, read-only |
 //!
 //! [`Boot::guest_physical`] is that rule. It never changes while the machine runs, and holds for addresses with nothing behind them. What is
 //! behind an address (memory, a device, nothing) is the VMM's to change, and the monitor does not ask: an access to a device leaves the virtual
@@ -21,6 +20,9 @@
 //! APIC has the vCPU's number as its id, in xAPIC mode, as after an x86 reset; the monitor turns x2APIC on itself. There is no other x86
 //! interrupt controller. After a machine reset the image, `Boot` and `Shared` are as at the first
 //! start, and the heap and the cache hold whatever they held. All that was asked for of the file is done before the reset.
+//!
+//! **The translation file** is no memory of the virtual machine, so that no vCPU ever waits for a disk: not to read, not to write, and not for
+//! the host to have room for a page of it. Every byte goes through memory of the monitor's own, by [`Item`]s that the VMM does.
 #![no_std]
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, AtomicU64};
@@ -28,7 +30,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 /// "monitor\0"
 pub const MAGIC: u64 = u64::from_le_bytes(*b"monitor\0");
 /// Counted up by any change of this file that the other side can notice.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 8;
 /// The monitor's own memory ends here at the latest.
 pub const LOW_END: u64 = 0xfec0_0000;
 
@@ -122,12 +124,10 @@ pub struct Boot {
     /// The GIC's distributor, its redistributors (0x20000 for each vCPU) in ARM physical addresses. The monitor answers there itself.
     pub gicd: u64,
     pub gicr: u64,
-    /// The translation file, read-only and as it is at each moment: what a [`Do::Write`] has put there can be read here once that is done.
-    /// Its length never changes while the machine runs, and is a multiple of 4096. Where nothing was written, or what was is given
-    /// back, it reads as zeros. `at` is 0 where the VMM keeps no file: then no [`Item`] is done.
-    ///
-    /// All of it turns to zeros, at any moment, if the disk fails to give a page. So what is checked and what is then used must be one copy.
-    pub store: Span,
+    /// How long the translation file is: a multiple of 4096 that never changes while the machine runs. 0 where the VMM keeps no file:
+    /// then no [`Item`] is asked for. Where nothing was written, or what was is given back, it reads as zeros.
+    pub store_len: u64,
+    pub reserved: u64,
     /// More of the guest's memory, for its firmware: in ARM physical addresses below 4 GiB, apart from `ram`, and whole pages of any
     /// size that ARM has, so both numbers are multiples of 64 KiB.
     /// Its length is 0 where there is none.
@@ -182,13 +182,13 @@ pub struct Shared {
     /// `Ready`.
     pub registers_at: AtomicU64,
     pub registers_size: AtomicU64,
-    /// Where a list of [`Item`]s is, whole and inside `Boot::heap` or `Boot::cache`: what is to be done with the translation file. Written
-    /// by the monitor before [`Call::Save`], as is `save_len`. Neither they nor the list nor the bytes it names change until `saved` has
-    /// gone up.
+    /// Where a list of [`Item`]s is, whole and inside `Boot::heap` or `Boot::cache`: what is to be written to the translation file and
+    /// given back of it, or will be read soon. Neither this nor `save_len`, the list or the bytes it names change until `saved` has gone up.
     pub save_at: AtomicU64,
     /// How many items it has: 1 to [`ITEMS`].
     pub save_len: AtomicU64,
-    /// How many lists the VMM is through with since this start or reset. What came of each item is in [`Item::done`], written before.
+    /// How many lists the VMM is through with since this start or reset. What came of each item is in [`Item::done`], written before. It has
+    /// one to do as long as this is less than `given`.
     pub saved: AtomicU64,
     /// Memory that a device has and that is plain memory of the VM too, such as a screen's: where it begins in ARM-physical addresses, and
     /// its length. It lies below 4 GiB, apart from `ram` and `firmware`, and both numbers are multiples of 64 KiB. A length of 0: no such
@@ -202,6 +202,13 @@ pub struct Shared {
     /// Bytes ever written to the log; the next goes to this modulo its length. The VMM prints what is new at [`Call::Log`].
     pub log_end: AtomicU64,
     pub log: Log,
+    /// How many lists the monitor has given since this start or reset, `saved` or one more. It counts up once the list is there, and then
+    /// the monitor makes the call [`Call::Save`].
+    pub given: AtomicU64,
+    /// Where the places for reads are, whole and inside `Boot::heap`: [`ITEMS`] items, each for a [`Do::Read`]. Written before the first
+    /// is asked for, and never again until a reset.
+    pub reads_at: AtomicU64,
+    pub reserved: [AtomicU64; 2],
     /// Where the machine's state is, once all vCPUs are parked with one number and until `park` is 0 again: all of it that is not in memory or in
     /// devices, for a machine that is suspended. The form is the monitor's own, and [`Boot::state`] takes it. Written before the first `Ready`,
     /// as is its length of at most [`STATE_LEN`].
@@ -211,27 +218,37 @@ pub struct Shared {
     pub state_len: AtomicU64,
 }
 
-/// Something to do with the translation file. The VMM reads a list once, as [`Call::Save`] comes, and does its items one after the other.
+/// Something to do with the translation file. There are two ways to ask for it:
 ///
-/// An item outside of the file, or a write from outside of `Boot::heap` and `Boot::cache`, is not done, and the VMM's log says so. A list
-/// that lies elsewhere or is too long ends the machine: the monitor's own state is wrong then.
+/// - **To write and to give back**, and to have the host read ahead for itself: by a list, [`Shared::save_at`]. A thread of the VMM's own reads it
+///   once and does its items one after the other.
+/// - **To read**: at some of the places at [`Shared::reads_at`], by the call [`Call::Read`]. The thread of the vCPU that makes it does them, before the vCPU
+///   goes on, and nobody else ever writes to the monitor's memory. A read finds all that was written by lists that `saved` had counted when it was
+///   asked for.
+///
+/// An item outside of the file, or one whose memory isn't in `Boot::heap` or `Boot::cache`, is not done, and the VMM's log says so. A list
+/// or places that lie elsewhere, or are too many, end the machine: the monitor's own state is wrong then.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct Item {
     /// A [`Do`].
     pub what: u32,
-    /// Written by the VMM, and good once `saved` has gone up: 1, it is done. 2: it is not, as the disk is full or fails, or for want of a
-    /// file. Then those bytes of the file may be anything.
+    /// Written by the VMM: 1, it is done. 2: it is not, as the disk is full or fails, or for want of a file. Then those bytes of the file, or
+    /// of the memory, may be anything. For a list it is good once `saved` has gone up, and for a read when the call comes back.
+    ///
+    /// 3, for a read: the host doesn't have all of it in its memory, and a thread of the VMM's reads it from the disk now, into memory
+    /// of the VMM's. The next read of just the same bytes finds it there, unless
+    /// a list has written there or many others were asked for meanwhile.
     pub done: AtomicU32,
-    /// For [`Do::Write`]: where the bytes are, a guest-physical address.
+    /// Where the bytes are, or are to be: a guest-physical address. Not for [`Do::GiveBack`] and [`Do::ReadAhead`].
     pub at: u64,
-    /// Which bytes of the file, from its first on. This and the length are multiples of 4096, and the length is at most 512 MiB, but for
-    /// [`Do::GiveBack`].
+    /// Which bytes of the file, from its first on. In a list this and the length are multiples of 4096, and a write has at most 512 MiB. A read has
+    /// 1 byte to 1 MiB, from anywhere.
     pub to: u64,
     pub len: u64,
 }
 
-/// A list has this many items at most.
+/// A list has this many items at most, and there are as many places for reads.
 pub const ITEMS: u64 = 64;
 
 #[repr(u32)]
@@ -241,11 +258,16 @@ pub enum Do {
     Write = 1,
     /// Those bytes of the file are needed no more: the disk has the room again, and they read as zeros.
     GiveBack = 2,
-    /// The monitor will read these soon. Done at once, whether they are in memory by then or not.
+    /// The host is to have these in its own memory soon. It is done at once, whether they are there by then or not.
+    ///
+    /// The first of a list are wanted first. The VMM has the host read no more than a quarter of the memory that it says is available, and leaves out what
+    /// comes behind that: it would push out what somebody uses.
     ReadAhead = 3,
+    /// Copies bytes of the file into memory, if the host has them in its own. Never in a list.
+    Read = 4,
 }
 
-pub const LOG_LEN: usize = 16384 - 464;
+pub const LOG_LEN: usize = 16384 - 496;
 #[repr(transparent)]
 pub struct Log(pub [core::cell::UnsafeCell<u8>; LOG_LEN]);
 /// SAFETY: one writer at a time, under the monitor's own lock; the VMM is outside of Rust's view.
@@ -320,10 +342,16 @@ pub enum Call {
     Parked = 5,
     /// The monitor has set itself up, from the first vCPU, before the first ARM instruction.
     Ready = 6,
-    /// The [`Item`]s at `Shared::save_at` are to be done. Returns at once; one list at a time.
+    /// `Shared::given` has gone up. Returns at once, and needs nothing of the vCPU: the VMM may have the host take this call and wake a
+    /// thread, without the vCPU leaving the kernel.
     Save = 7,
     /// The machine can't go on from [`Boot::state`], and the log says why. Nothing of the ARM system's memory has changed. It does not return.
     NoState = 8,
+    /// The thread that runs this vCPU is to do the reads at some of the places at `Shared::reads_at` before it goes on: those from the one in bits
+    /// 8 to 15 of what is written to the port on, and as many as bits 16 to 23 say. It never waits for a disk, nor for a lock that somebody may
+    /// hold who does. So it asks the host first what that has in its memory, without what is still on its way there (`mincore` or
+    /// `RWF_NOWAIT` on Linux, not `cachestat`).
+    Read = 10,
 }
 
 const _: () = {
@@ -351,7 +379,7 @@ const _: () = {
             && offset_of!(Boot, spis) == 140
     );
     assert!(offset_of!(Boot, gicd) == 144 && offset_of!(Boot, gicr) == 152);
-    assert!(offset_of!(Boot, store) == 160 && offset_of!(Boot, firmware) == 176);
+    assert!(offset_of!(Boot, store_len) == 160 && offset_of!(Boot, firmware) == 176);
     assert!(offset_of!(Boot, engine) == 192 && offset_of!(Engine, key) == 16);
     assert!(offset_of!(Boot, state) == 368);
     assert!(size_of::<EngineKey>() == 40 && offset_of!(EngineKey, key) == 8);
@@ -375,6 +403,7 @@ const _: () = {
             && offset_of!(Shared, log_end) == 440
             && offset_of!(Shared, log) == 448
     );
+    assert!(offset_of!(Shared, given) == 16336 && offset_of!(Shared, reads_at) == 16344);
     assert!(offset_of!(Shared, state_at) == 16368 && offset_of!(Shared, state_len) == 16376);
     assert!(
         size_of::<Registers>() == 936

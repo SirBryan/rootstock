@@ -11,8 +11,8 @@
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{
-    aes, apic, code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus,
-    waits, x86,
+    aes, apic, code, guest, heap, host, layout, log, patience, percpu, shares, traps, vcpus, waits,
+    x86,
 };
 use abi::Boot;
 use core::arch::global_asm;
@@ -254,8 +254,11 @@ fn check(b: &Boot) {
     {
         log::crash(format_args!("the firmware's memory is {more:x?}"));
     }
-    if !(b.store.at | b.store.len).is_multiple_of(PAGE) {
-        log::crash(format_args!("the translation file is {:x?}", b.store));
+    if !b.store_len.is_multiple_of(PAGE) {
+        log::crash(format_args!(
+            "the translation file has {:#x} bytes",
+            b.store_len
+        ));
     }
     let (basic, more, extended) = (
         x86::cpuid(1, 0),
@@ -329,7 +332,6 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
     vcpus::make(bare, l, b.cpus)?;
     code::make(bare, l, b.cache)?;
     guest::make(b, l, bare)?;
-    store::make(b, l, bare)?;
     BARE.store(bare, Relaxed);
     let slot = l.slot as u64 * 8;
     // SAFETY: both tables are ours, and the VMM's own is where CR3 says.

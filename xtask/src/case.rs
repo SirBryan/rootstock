@@ -7,12 +7,13 @@ use crate::vm::{GUEST_TARGET, TARGET, succeeded};
 
 /// `arguments`: `--counts` for a monitor that counts, and shows that in place of a comparison; `--small-pages` for turns in
 /// which the host has only small pages for the ARM memory; `--code` to have the CPU count in ARM's code alone; `--file` for turns
-/// with a translation file that an earlier start has filled; `--rest` to start each case on an empty one, with some seconds of rest in it
+/// with a translation file that an earlier start has filled; `--forgotten` for the same beside turns in which the host has to read that
+/// from the disk again 20 times a second, as one with little memory does; `--rest` to start each case on an empty one, with some seconds of rest in it
 /// and without, and then on what each left there; `--x86` for an x86-64 kernel that does the same beside them; `--before FILE` for another monitor to take turns with this tree's, as often as wanted; and the
 /// names of cases, or none for all.
 pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     let (mut counts, mut small, mut code, mut x86) = (false, false, false, false);
-    let (mut stored, mut rest) = (false, false);
+    let (mut stored, mut rest, mut forgotten) = (false, false, false);
     let (mut others, mut names) = (Vec::new(), Vec::new());
     let mut arguments = arguments.iter();
     while let Some(&argument) = arguments.next() {
@@ -21,6 +22,7 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
             "--small-pages" => small = true,
             "--code" => code = true,
             "--file" => stored = true,
+            "--forgotten" => forgotten = true,
             "--rest" => rest = true,
             "--x86" => x86 = true,
             "--before" => others.extend(arguments.next().copied()),
@@ -87,6 +89,8 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
         cases.arg("--code");
     } else if stored {
         cases.arg("--file");
+    } else if forgotten {
+        cases.arg("--forgotten");
     } else if rest {
         cases.arg("--rest");
     } else if x86 {

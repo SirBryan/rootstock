@@ -44,6 +44,8 @@ const NOT_YET: &[&str] = &[
     "cache/runs.rs MANY",
     // Without its table's word a run is walked to, page by page, and the asks count those.
     "cache/runs.rs TABLES",
+    // What was late before is waited for once more.
+    "cache/store/fetch.rs LATE",
     "cache/store/kept.rs FOR_A_WORD",
     "cache/store/kept.rs OUTDATED",
     "cache/store/kept.rs REFUSED",
@@ -157,6 +159,8 @@ const OTHERS: &[(&str, &[&str])] = &[
             "image/join.rs MOST",
             "cache/store/ring.rs HEADS",
             "cache/store/table.rs STEP",
+            "cache/store/table.rs TOGETHER",
+            "monitor/store.rs LONGEST",
             "cache/store/table.rs TRIES",
             "cache/store/kept.rs AHEAD",
             "cache/store/kept.rs BYTES",
@@ -221,7 +225,7 @@ const OTHERS: &[(&str, &[&str])] = &[
     ),
     (
         "The machine does not start with more",
-        &["monitor/layout.rs STORE_MAX"],
+        &["monitor/store.rs STORE_MAX"],
     ),
     (
         "Whoever makes a region ends it there, and goes on from it by a jump",

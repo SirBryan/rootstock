@@ -1,4 +1,4 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --rest | --x86 KERNEL]
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --x86 KERNEL]
 //! MONITOR... -- [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
 //! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`. With `--rest` each monitor starts with an empty translation
 //! file, once with some seconds of rest in the case and behind it and once with none, and then once more with what is in that file.
@@ -107,7 +107,7 @@ mod on_kvm {
             [programs, monitors @ ..] => (programs, "", monitors),
             [] => {
                 return Err(
-                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --rest | --x86 KERNEL] MONITOR... -- [NAME...]"
+                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --x86 KERNEL] MONITOR... -- [NAME...]"
                         .into(),
                 );
             }
@@ -149,6 +149,7 @@ mod on_kvm {
                             small_pages: false,
                             is_x86: false,
                             store: None,
+                            forgotten: false,
                         };
                         let told = run(place, &programs, number, case, Look::Whose, rings)?;
                         if let Some(file) = std::env::var_os("ROOTSTOCK_TIMELINE") {
@@ -170,7 +171,8 @@ mod on_kvm {
                 } else {
                     let sizes: &[bool] = if small { &[true, false] } else { &[false] };
                     let stores: Vec<_> = (0..2 * monitors.len()).map(store).collect();
-                    let (has_file, rests) = (how == "--file", how == "--rest");
+                    let forgotten = how == "--forgotten";
+                    let (has_file, rests) = (how == "--file" || forgotten, how == "--rest");
                     let (mut names, mut places): (Vec<_>, Vec<_>) = monitors
                         .iter()
                         .zip(&loaded)
@@ -182,12 +184,13 @@ mod on_kvm {
                                     small_pages,
                                     is_x86: false,
                                     store: None,
+                                    forgotten: false,
                                 };
                                 (format!("{file}{pages}"), place)
                             })
                         })
                         .unzip();
-                    if rests {
+                    if rests || forgotten {
                         (names, places) = (Vec::new(), Vec::new());
                     }
                     let (own, _) = stores.as_chunks::<2>();
@@ -197,6 +200,7 @@ mod on_kvm {
                             small_pages: false,
                             is_x86: false,
                             store: Some((store, None)),
+                            forgotten: false,
                         };
                         for (store, rest) in
                             [(store, 0), (other, REST)].into_iter().filter(|_| rests)
@@ -215,6 +219,15 @@ mod on_kvm {
                             ));
                             places.push(place);
                         }
+                        if forgotten {
+                            // One of its own, as the other place's lies in the host's memory.
+                            let store = Some((other.as_path(), None));
+                            let place = Place { store, ..place };
+                            run(place, &programs, number, case, Look::Times, rings)?;
+                            names
+                                .push(format!("{file}, and the host forgets it 20 times a second"));
+                            places.push(Place { forgotten, ..place });
+                        }
                     }
                     if let Some(kernel) = kernel.as_ref().filter(|_| !case.x86.is_empty()) {
                         names.push("an x86-64 kernel in place of all that".to_owned());
@@ -223,6 +236,7 @@ mod on_kvm {
                             small_pages: false,
                             is_x86: true,
                             store: None,
+                            forgotten: false,
                         });
                     }
                     let look = |turn| kernel.as_ref().map_or(Look::Cpu(turn), |_| Look::Times);
@@ -294,6 +308,8 @@ mod on_kvm {
         is_x86: bool,
         /// The translation file, and for a new one the seconds of rest in the case and behind it.
         store: Option<(&'a Path, Option<u64>)>,
+        /// The host gives up what it has of that all the time.
+        forgotten: bool,
     }
 
     /// Where the translation file of a monitor is meanwhile.
@@ -414,6 +430,7 @@ mod on_kvm {
         machine.cpus = case.cpus;
         machine.small_pages = place.small_pages;
         machine.store = place.store.map(|(store, _)| store.to_owned());
+        machine.forgets = place.forgotten.then_some(Duration::from_millis(50));
         machine.ram = Span {
             at: RAM,
             len: FAR + FAR_LEN - RAM,
@@ -447,6 +464,18 @@ mod on_kvm {
             if line.contains("more is known of how") {
                 println!("  {line}");
             }
+        }
+        if place.forgotten {
+            let (times, long) = outcome.waits;
+            let ran = outcome.ran;
+            println!("  vCPUs waited {times} times for the disk, {long:?} of {ran:?}");
+        }
+        for line in outcome
+            .log
+            .lines()
+            .filter(|line| line.contains("of the translation file:"))
+        {
+            println!("  {line}");
         }
         // The x86-64 kernel has nothing but the monitor's log.
         let console = if place.is_x86 {
