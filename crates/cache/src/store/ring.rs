@@ -220,6 +220,7 @@ impl Ring {
     }
 
     /// The places where there may be a batch at the start.
+    #[cfg(test)]
     pub(super) const fn places(&self) -> Range<u64> {
         self.first..self.told
     }

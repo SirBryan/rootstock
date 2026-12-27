@@ -28,6 +28,7 @@
 
 mod fetch;
 mod kept;
+mod last;
 mod memory;
 mod regions;
 mod ring;

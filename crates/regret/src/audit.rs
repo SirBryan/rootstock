@@ -161,7 +161,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/store/table.rs TOGETHER",
             "monitor/store.rs LONGEST",
             "cache/store/table.rs TRIES",
-            "cache/store/kept.rs AHEAD",
+            "cache/store/kept.rs TABLE",
             "cache/store/kept.rs BYTES",
             "cache/store/kept.rs UNITS",
             "mmu/shadow.rs LOOKS",

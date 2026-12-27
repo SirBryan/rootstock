@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::{self, Vec};
 use core::array::from_fn;
 use core::cmp::Reverse;
+use core::hint::spin_loop;
 use core::iter::once;
 use core::mem::{replace, take};
 use core::ops::Range;
@@ -14,6 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use regret::{Again, Bound};
 use unit::{Ctx, Words};
 
+use super::last::{self, Wanted};
 use super::ring::{Blocks, Placed, Ring};
 use super::table::{Filter, Has, Merge, Rows, Shape, Step, Write};
 use super::{
@@ -81,9 +83,12 @@ const SAVED: usize = 8;
 const REFUSED: usize = 1 << 15;
 /// What is known of a page, and units that were made with more care, stay in the file for so many starts that don't ask for them.
 const STARTS: u32 = 100;
-/// So much of the file the host is to read ahead at the start: the newest. A login wants a third to a half of what a few starts of macOS wrote, from
-/// all over it, and the first of them wrote what the next one wants first.
+/// So much of the file's newest batches the host reads ahead at the start: those that nobody has noted yet whether a start [wants](last) them.
 const AHEAD: usize = 4 << 30;
+/// The table is read ahead if it is no longer than this.
+const TABLE: usize = 32 << 20;
+/// What a run wants of the file counts for so many times as long as a page waits before it goes there: a minute.
+const FIRST: u64 = 30;
 /// Of so many pages it is known which words are [outdated](Kept::outdate).
 const OUTDATED: usize = 4096;
 /// Units for one word of a page, each made from other words. The digest does not tell them apart if the ARM
@@ -145,6 +150,8 @@ pub struct Kept<'a> {
     next_rest: AtomicU64,
     /// So many blocks of the table are in use, written before what follows from it.
     wide: AtomicU64,
+    /// What this run wants of the file at first, for the next one.
+    wanted: Wanted,
     /// A vCPU has rested since the last one with work handed something over.
     rested: AtomicBool,
     new: Lock<New>,
@@ -946,14 +953,11 @@ impl<'a> Kept<'a> {
         let identities = wanted(&identity);
         let (ring, is_known) = Ring::open(file);
         if is_known {
-            // It may be on no more than a disk, and the index lies all over it.
-            let places = ring.places();
-            let blocks = (places.end - places.start).min((AHEAD / ALIGN) as u64);
-            let pieces = ring.blocks().pieces(places.end - blocks..places.end);
-            // Each page that runs for the first time asks the table. A large one is read where it is needed.
+            // It may be on no more than a disk. The filter is read here and now, and then each page that runs for the first time asks the
+            // table. A large one is read where it is needed.
             let [filter, table] = ring.shape().used(ring.wide());
-            let table = Some(table).filter(|table| table.len() <= AHEAD / 128);
-            let pieces = once(filter).chain(table).chain(pieces);
+            let table = Some(table).filter(|table| table.len() <= TABLE);
+            let pieces = once(filter).chain(table);
             let pieces = pieces.filter(|piece| !piece.is_empty());
             file.hand(pieces.map(Act::ReadAhead).collect());
         } else if file.size() > 0 && room.waiting != 0 {
@@ -983,6 +987,7 @@ impl<'a> Kept<'a> {
             start: ring.start(),
             next_rest: AtomicU64::new(0),
             wide: AtomicU64::new(ring.wide()),
+            wanted: Wanted::new(file.size()),
             rested: AtomicBool::new(false),
             rows,
             most_rows,
@@ -1027,7 +1032,44 @@ impl<'a> Kept<'a> {
             parted: Going::new(),
         };
         kept.new.lock().note(&newest, usize::MAX);
+        if is_known {
+            kept.read_ahead();
+        }
         kept
+    }
+
+    /// Has the host read ahead what the last start wanted of the file at first, and what came to it since. For this one's start.
+    fn read_ahead(&self) {
+        let note = loop {
+            match self.read_profile(&self.sources(&self.note(), KNOWN)) {
+                Ok(note) => break note,
+                Err(Late) => spin_loop(),
+            }
+        };
+        let note = note.and_then(|note| last::read(&note, self.file.size()).ok());
+        let (mut ranges, place) = note.unwrap_or_default();
+        let (first, end) = (self.new.lock().ring.first(), self.since);
+        let newest = place.max(end.saturating_sub((AHEAD / ALIGN) as u64));
+        ranges.extend(self.blocks.pieces(newest.clamp(first, end)..end));
+        ranges.retain(|range| !range.is_empty());
+        while !self.file.ready() {
+            spin_loop();
+        }
+        self.file
+            .hand(ranges.into_iter().map(Act::ReadAhead).collect());
+    }
+
+    /// The page that is for the note of what this start wants of the file.
+    fn note(&self) -> Page {
+        (last::page(&self.identities[UNITS]), Ctx(0))
+    }
+
+    /// Notes for the next start what this one has wanted.
+    fn note_wanted(&self) {
+        let (page, ctx) = self.note();
+        if let Some(note) = self.wanted.note(self.since) {
+            self.profiled(page, ctx, &note);
+        }
     }
 
     /// What was in the file at the start.
@@ -1181,7 +1223,9 @@ impl<'a> Kept<'a> {
             let place = u64::from(record.batch);
             are_there.push(place >= first);
             if place >= first {
-                its.push((self.blocks.at(place), record));
+                let (at, range) = (self.blocks.at(place), record.range());
+                self.wanted.add(at + range.start..at + range.end);
+                its.push((at, record));
             }
         }
         let mut read = self.store.read(self.file, &its).into_iter();
@@ -1729,6 +1773,9 @@ impl<'a> Kept<'a> {
         {
             return true;
         }
+        if self.wanted.is_done(now, age.saturating_mul(FIRST)) {
+            self.note_wanted();
+        }
         // Whoever sleeps often asks often, and mostly there is nothing: that costs one look.
         if now < self.next_rest.load(Ordering::Relaxed) {
             return false;
@@ -2238,6 +2285,8 @@ mod tests {
         /// What a vCPU looks for is late the first time, by pieces of the file, and `came` has those that were asked for.
         is_slow: AtomicBool,
         came: Mutex<BTreeSet<usize>>,
+        /// What the host was to read ahead.
+        ahead: Mutex<Vec<Range<usize>>>,
     }
 
     impl Default for Disk {
@@ -2291,8 +2340,11 @@ mod tests {
             if self.is_late.load(Ordering::Relaxed) {
                 self.comes.store(lists % 4, Ordering::Relaxed);
             }
-            assert!(acts.len() <= 16);
+            assert!(acts.len() <= 64);
             for act in &acts {
+                if let Act::ReadAhead(range) = act {
+                    self.ahead.lock().unwrap().push(range.clone());
+                }
                 if let Act::Write { bytes, .. } = act
                     && bytes.starts_with(&MAGIC)
                 {
@@ -2325,6 +2377,7 @@ mod tests {
                 gate: Barrier::new(2),
                 is_slow: AtomicBool::new(false),
                 came: Mutex::default(),
+                ahead: Mutex::default(),
             }
         }
 
@@ -2447,6 +2500,53 @@ mod tests {
             for word in [3, 10] {
                 assert!(kept.get(PageDigest(page), of(page), word, &WORDS).is_some());
             }
+        }
+    }
+
+    #[test]
+    fn a_start_has_the_host_read_what_the_last_one_wanted_first_and_what_is_newer() {
+        const MIB: usize = 1 << 20;
+        let mut disk = Disk::default();
+        let mut unit = full(0);
+        unit.code.resize(1 << 16, 0x90);
+        {
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            for page in 0..400 {
+                kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
+                while !kept.save() {}
+            }
+        }
+        // Until a start has wanted something, nobody has noted what one wants.
+        let most = [usize::MAX, 8 * MIB, 8 * MIB, 8 * MIB];
+        let pages = [0..0, 100..130, 100..130, 300..310, 300..310];
+        for ((before, wanted), most) in pages.iter().zip(&pages[1..]).zip(most) {
+            disk = disk.restarted();
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            let ranges = take(&mut *disk.ahead.lock().unwrap());
+            let bytes: usize = ranges.iter().map(ExactSizeIterator::len).sum();
+            assert!(
+                bytes <= most && (most != usize::MAX || bytes > 25 * MIB),
+                "{bytes}"
+            );
+            let pieces = ranges
+                .iter()
+                .flat_map(|its| its.start / PIECE..its.end.div_ceil(PIECE));
+            disk.came.lock().unwrap().extend(pieces);
+            disk.is_slow.store(true, Ordering::Relaxed);
+            for page in before.clone() {
+                let its = kept.get(PageDigest(page), Ctx(0), 3, &WORDS);
+                assert!(its.is_some(), "{page} of {before:?}");
+            }
+            disk.is_slow.store(false, Ordering::Relaxed);
+            for page in wanted.clone() {
+                kept.get(PageDigest(page), Ctx(0), 3, &WORDS).unwrap();
+            }
+            kept.put(PageDigest(1000 + wanted.start), Ctx(0), 3, &unit, &WORDS);
+            // Some of these have something else to do first.
+            for minute in 0..100 {
+                kept.rest(minute * FIRST, 1);
+            }
+            while !kept.save() {}
         }
     }
 
