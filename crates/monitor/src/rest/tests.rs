@@ -13,7 +13,7 @@ use std::boxed::Box;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::vec::Vec;
 
-use super::{Cpu, Word, call, deadline_by, nap, rest};
+use super::{Cpu, Word, call, deadline_by, nap, next, rest};
 use crate::orders::turns::{Choice, Ran, every, run, step, wait};
 
 const LOOK: u32 = 1;
@@ -389,6 +389,19 @@ fn a_timer_that_is_put_off_taken_back_or_napped_over_still_comes() {
             all_orders(1, &[&does, &[Run(20), Nap]]);
         }
     }
+}
+
+#[test]
+fn short_waits_have_a_vcpu_watch_and_one_long_sleep_ends_that() {
+    let after = |waits: &[u64]| {
+        let next = |length, &waited| next(length, waited, (LEAST, MOST));
+        waits.iter().fold(0, next)
+    };
+    assert_eq!(after(&[MOST - 1]), LEAST);
+    assert_eq!(after(&[0; 9]), MOST);
+    assert_eq!(after(&[0, 0, 0, 0, MOST]), MOST / 2);
+    assert_eq!(after(&[0, 0, 0, 0, 5 * MOST]), 0);
+    assert_eq!(after(&[0, MOST]), 0);
 }
 
 /// Three vCPUs at random. Each sets its timer before it waits, so that each wait ends.

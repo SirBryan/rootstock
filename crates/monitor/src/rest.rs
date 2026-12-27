@@ -192,20 +192,27 @@ impl<'a, C: Cpu> Watch<'a, C> {
         self.cpu.set_marks(self.cpu.marks() | C::LOOK);
     }
 
-    /// The wait is over. The next one watches for twice as long if this one was so short that watching would have done,
-    /// and for half as long if not. So a vCPU that sleeps for milliseconds each time soon doesn't watch at all.
+    /// The wait is over.
     fn end(mut self) {
         if self.until != 0 && self.stop() {
             self.cpu.note();
         }
-        let (least, most) = self.cpu.watches();
         let waited = self.cpu.now() - self.since;
-        let length = match self.own.length.load(Relaxed) {
-            length if waited < most => (2 * length).clamp(least, most),
-            length if length < 2 * least => 0,
-            length => length / 2,
-        };
+        let length = next(self.own.length.load(Relaxed), waited, self.cpu.watches());
         self.own.length.store(length, Relaxed);
+    }
+}
+
+/// For how long to watch after a wait of `waited` in which it was for `length`: twice as long if that wait was so short that
+/// watching would have done, and half as long if not. After one that was much longer it doesn't watch at all: vCPUs without
+/// work sleep for milliseconds, wake for a moment, and are to use no CPU for the next sleep.
+fn next(length: u64, waited: u64, (least, most): (u64, u64)) -> u64 {
+    if waited < most {
+        (2 * length).clamp(least, most)
+    } else if waited >= 5 * most || length < 2 * least {
+        0
+    } else {
+        length / 2
     }
 }
 
