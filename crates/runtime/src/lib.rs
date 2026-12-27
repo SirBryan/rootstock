@@ -28,6 +28,7 @@ pub use host::{
     Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
     Peek, Reach, SysReg, Translate, Undone,
 };
+pub use registers::{give, take};
 
 /// Why a vCPU does not go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -854,9 +855,10 @@ fn by_hand(
     }
 }
 
-/// A fault of the host's instruction as one of ARM's. An atomic may read before it writes, an instruction
+/// A fault of the host's instruction as one of ARM's, whose instruction has this [`Translate::reach`]. An atomic may read before it writes, an instruction
 /// that clears a block may have an address inside of it, and the unit may have taken a tag out.
-fn as_arm_has_it(Access { va, write }: Access, reach: Option<Reach>) -> Access {
+#[must_use]
+pub fn as_arm_has_it(Access { va, write }: Access, reach: Option<Reach>) -> Access {
     reach.map_or(Access { va, write }, |reach| {
         let tag = if is_low(reach.va) {
             reach.va & !without_tag(u64::MAX)

@@ -483,14 +483,15 @@ fn noted(b: &mut Bench) {
     vcpu.private.ctx = Ctx::EL1;
     vcpu.private.regs[el1::Place::Spsr as usize] = 0;
     way.note();
-    assert!(way::eret_leaves(&mut vcpu));
+    assert!(way::eret_leaves(&mut vcpu, &mut b.host, false));
     assert!(way.take_noted(), "nobody has been told");
+    // Nor when it is the one instruction that was to run, as the runtime wants to go on after it.
+    assert!(way::eret_leaves(&mut vcpu, &mut b.host, true));
+    assert_eq!(El::of(vcpu.private.ctx), El::El1);
     // Nor does one run before the host has changed the page tables that a unit wrote of.
     vcpu.private.switched = 1;
-    assert!(way::eret_leaves(&mut vcpu));
-    vcpu.private.switched = 0;
-    assert_eq!(El::of(vcpu.private.ctx), El::El1);
-    assert!(!way::eret_leaves(&mut vcpu));
+    assert!(!way::eret_leaves(&mut vcpu, &mut b.host, false));
+    assert_eq!(vcpu.private.switched, 0);
     assert_eq!(El::of(vcpu.private.ctx), El::El0);
 }
 

@@ -1,5 +1,6 @@
 //! The ARM CPU's state between its place in memory and the host's registers.
 
+use cache::Origin;
 use state::{ARITHMETIC, Cpu, Flags, Plan, to_arm, to_eflags};
 use unit::{FlagsAt, Home, RegisterMap};
 
@@ -11,11 +12,10 @@ pub(crate) fn store(cpu: &mut Cpu, frame: &mut Frame, map: &RegisterMap, flags: 
         let bytes = frame.v[usize::from(register)].map(u64::to_le_bytes);
         bytes.as_flattened().iter().copied().fold(u8::MAX, u8::min)
     };
+    store_general(cpu, &frame.gpr, map);
     for (at, home) in map.x.iter().enumerate() {
-        match *home {
-            Home::Reg(register) => *general(cpu, at) = frame.gpr[usize::from(register)],
-            Home::Smallest(register) => *general(cpu, at) = smallest(register).into(),
-            Home::Slot => {}
+        if let Home::Smallest(register) = *home {
+            *general(cpu, at) = smallest(register).into();
         }
     }
     for (value, home) in cpu.v.iter_mut().zip(&map.v) {
@@ -25,21 +25,60 @@ pub(crate) fn store(cpu: &mut Cpu, frame: &mut Frame, map: &RegisterMap, flags: 
             Home::Slot => {}
         }
     }
-    if flags != FlagsAt::Saved {
-        cpu.flags = Flags::from_arm(to_arm(flags, cpu.flags, frame.eflags));
-    }
+    store_flags(cpu, flags, frame.eflags);
     // One that is not masked did not happen to an instruction that was done.
     cpu.fpsr |= fpsr(frame.mxcsr & frame.mxcsr >> MXCSR_MASKS);
     frame.mxcsr &= !MXCSR_FLAGS;
 }
 
-/// The host registers from the ARM CPU's, where `map` says. The others and EFLAGS stay.
-pub(crate) fn load(frame: &mut Frame, cpu: &mut Cpu, map: &RegisterMap) {
+fn store_general(cpu: &mut Cpu, gpr: &[u64; 16], map: &RegisterMap) {
     for (at, home) in map.x.iter().enumerate() {
         if let Home::Reg(register) = *home {
-            frame.gpr[usize::from(register)] = *general(cpu, at);
+            *general(cpu, at) = gpr[usize::from(register)];
         }
     }
+}
+
+fn store_flags(cpu: &mut Cpu, flags: FlagsAt, eflags: u64) {
+    if flags != FlagsAt::Saved {
+        cpu.flags = Flags::from_arm(to_arm(flags, cpu.flags, eflags));
+    }
+}
+
+fn load_general(gpr: &mut [u64; 16], cpu: &mut Cpu, map: &RegisterMap) {
+    for (at, home) in map.x.iter().enumerate() {
+        if let Home::Reg(register) = *home {
+            gpr[usize::from(register)] = *general(cpu, at);
+        }
+    }
+}
+
+/// For a host that takes an exception by itself, with the vector registers still in the CPU: the ARM CPU's state at
+/// the start of the instruction `origin`, but for what floating point has noted in MXCSR, by the general registers and
+/// EFLAGS there. False, and nothing is done, if the vector registers are not where units meet.
+///
+/// It can be done again, here or by the runtime, from the same registers.
+#[must_use]
+pub fn take(cpu: &mut Cpu, gpr: &[u64; 16], eflags: u64, plan: &Plan, origin: &Origin) -> bool {
+    let map = origin.map.as_ref().unwrap_or(&plan.map);
+    let in_vector = |home: &Home| matches!(home, Home::Smallest(_));
+    if origin.map.is_some() && (map.v != plan.map.v || map.x.iter().any(in_vector)) {
+        return false;
+    }
+    store_general(cpu, gpr, map);
+    store_flags(cpu, origin.row.flags, eflags);
+    cpu.pc = origin.pc;
+    true
+}
+
+/// The other half of [`take`]: the general registers to go to a unit with.
+pub fn give(gpr: &mut [u64; 16], cpu: &mut Cpu, plan: &Plan) {
+    load_general(gpr, cpu, &plan.map);
+}
+
+/// The host registers from the ARM CPU's, where `map` says. The others and EFLAGS stay.
+pub(crate) fn load(frame: &mut Frame, cpu: &mut Cpu, map: &RegisterMap) {
+    load_general(&mut frame.gpr, cpu, map);
     for (value, home) in cpu.v.iter().zip(&map.v) {
         if let Home::Reg(register) = *home {
             frame.v[usize::from(register)] = *value;

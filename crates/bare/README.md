@@ -19,6 +19,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
 | `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
+| `again` | Accesses that fault, are mended and tried again: interrupts, timers, PSTATE, flags, exclusives and other tables that come between |
 | `straddle-16k`, `straddle-4k` | Loads and stores of every form over the ends of pages, which go and come back in another frame while a block runs, against a model |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it

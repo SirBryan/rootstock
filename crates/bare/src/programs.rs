@@ -1,4 +1,5 @@
 //! The programs, one to a file.
+mod again;
 mod code;
 mod exceptions;
 mod exclusives;
@@ -42,6 +43,7 @@ pub(crate) fn run(number: usize, name: &str) {
     RUNNING.store(number, SeqCst);
     match name {
         "exceptions" => exceptions::run(),
+        "again" => again::run(),
         "registers" => registers::run(),
         "psci" => psci::run(),
         "exclusives" => exclusives::run(),

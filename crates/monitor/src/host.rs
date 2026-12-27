@@ -95,6 +95,11 @@ pub(crate) fn cache() -> &'static Cache {
     &shared().cache
 }
 
+/// Where the machine's units have the ARM registers.
+pub(crate) fn plan() -> &'static Plan {
+    &MACHINE.get().plan
+}
+
 /// A translator for the machine's register plan.
 pub(crate) fn translator() -> Translator {
     Translator::new(MACHINE.get().plan.clone())
@@ -297,7 +302,7 @@ impl Monitor {
 
     /// The ARM system goes on at `pc`. If that is where an access was refused, it has most likely mapped
     /// the page meanwhile: this maps it here too, which spares the access a second fault.
-    fn try_again(&mut self, vcpu: &Vcpu, pc: u64) {
+    fn try_again(&mut self, vcpu: &mut Vcpu, pc: u64) {
         let Some(aborted) = self.aborted.take_if(|aborted| aborted.pc == pc) else {
             return;
         };
@@ -310,6 +315,35 @@ impl Monitor {
             .fill(&self.here, &self.regime, va, access, user, pan);
         // If nothing can be mapped, the access finds out itself.
         let (Ok(_) | Err(_)) = filled;
+        self.tell_units(vcpu);
+    }
+
+    /// Tells units what they may do by themselves with the page tables as they are.
+    pub(crate) fn tell_units(&self, vcpu: &mut Vcpu) {
+        vcpu.private.low_end = self.shadow.low_end();
+        // EL1 with PAN set reaches nothing that is for this space alone, neither data nor code.
+        let may_switch = self.regime.on && self.shadow.keeps_from_el1() && !vcpu.private.own_code;
+        vcpu.private.may_switch = may_switch.into();
+    }
+
+    /// Comes first when a unit has been left, before anybody asks for anything: all that follows is for the page tables
+    /// that the registers name, which a unit may have written.
+    pub(crate) fn catch_up(&mut self, vcpu: &mut Vcpu) {
+        if vcpu.private.switched != 0 {
+            vcpu.private.switched = 0;
+            counts::part(What::Switch, || self.follow(vcpu));
+            self.tell_units(vcpu);
+        }
+    }
+
+    /// `ERET`, to a state that this CPU has. The address where that leads is a vector's if it lets an interrupt in.
+    pub(crate) fn go_back(&mut self, vcpu: &mut Vcpu) -> u64 {
+        let to = el1::eret(vcpu, |_, _| Ok(()));
+        self.try_again(vcpu, to);
+        match self.system.go_on(vcpu, to, Next::Goto(to)) {
+            Next::Goto(to) => to,
+            Next::Resume | Next::Leave => to,
+        }
     }
 
     /// The same for an operation that no table of ours has.
@@ -695,19 +729,14 @@ impl Host for Monitor {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         patience::done();
         let open = !pan(&self.regime, vcpu);
-        vcpu.private.low_end = self.shadow.low_end();
-        // EL1 with PAN set reaches nothing that is for this space alone, neither data nor code.
-        let may_switch = self.regime.on && self.shadow.keeps_from_el1() && !vcpu.private.own_code;
-        vcpu.private.may_switch = may_switch.into();
+        self.tell_units(vcpu);
+        let own: *mut Monitor = self;
+        percpu::me().way.serve((!self.is_alone()).then_some(own));
         counts::enter();
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
         let left = unsafe { way::enter(vcpu, frame, open) };
         counts::left(El::of(vcpu.private.ctx) == El::El1, &left);
-        if vcpu.private.switched != 0 {
-            // Before anybody asks for anything: all that follows is for the tables that the registers name.
-            vcpu.private.switched = 0;
-            counts::part(What::Switch, || self.follow(vcpu));
-        }
+        self.catch_up(vcpu);
         left
     }
 
@@ -868,7 +897,6 @@ impl Host for Monitor {
                         access,
                         user,
                     });
-                    percpu::me().way.leave_for(pc);
                 }
                 self.raise(vcpu, Trap::Data { va, write, fault }).into()
             }

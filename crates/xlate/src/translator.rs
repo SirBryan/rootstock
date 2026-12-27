@@ -73,28 +73,34 @@ impl Translate for Translator {
     }
 
     fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
-        let inst = decode(word);
-        if let Inst::Sys { op, rt } = inst
-            && cleans_address(op)
-        {
-            // Its code reads a byte there.
-            return Some(Reach {
-                va: register(&vcpu.cpu, rt),
-                bytes: 1,
-                read: true,
-                write: false,
-                user: false,
-            });
-        }
-        let access = inst.access()?;
-        Some(Reach {
-            va: address(&vcpu.cpu, &inst)?,
-            bytes: access.bytes.into(),
-            read: access.load,
-            write: access.store,
-            user: access.user,
-        })
+        reach(vcpu, word)
     }
+}
+
+/// [`Translate::reach`], for whoever has no translator at hand.
+#[must_use]
+pub fn reach(vcpu: &Vcpu, word: u32) -> Option<Reach> {
+    let inst = decode(word);
+    if let Inst::Sys { op, rt } = inst
+        && cleans_address(op)
+    {
+        // Its code reads a byte there.
+        return Some(Reach {
+            va: register(&vcpu.cpu, rt),
+            bytes: 1,
+            read: true,
+            write: false,
+            user: false,
+        });
+    }
+    let access = inst.access()?;
+    Some(Reach {
+        va: address(&vcpu.cpu, &inst)?,
+        bytes: access.bytes.into(),
+        read: access.load,
+        write: access.store,
+        user: access.user,
+    })
 }
 
 pub(crate) fn register(cpu: &Cpu, register: Reg) -> u64 {

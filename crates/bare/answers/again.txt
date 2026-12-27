@@ -1,0 +1,62 @@
+a load: [92000007, 0, 56000fff, 1] 32 times
+a store: [92000047, 56000fff, 1] 32 times
+a store to what may only be read then: [92000047, 9200004f, 0, 1000000008] 32 times
+a load with nothing done about it: [92000007, 1000000008, 92000007, 1000000008] 32 times
+a load of another address then: [56000fff, 2] 32 times
+an interrupt waits: [480, 0, 7, 1] 32 times
+an interrupt waits, and is kept out: [400, 1, 5] 32 times
+an interrupt waits that is not urgent: [400, 1, 5] 32 times
+the timer comes meanwhile: [480, 0, 1b, 1] 32 times
+00000000, then f0000000: [00000000, f0000000, 00000001] 32 times
+f0000000, then 00000000: [f0000000, 00000000, 00000001] 32 times
+50000000, then a0000000: [50000000, a0000000, 00000001] 32 times
+00000200, then 00000200: [00000200, 00000200, 00000001] 32 times
+00000000, then 00000340: [00000000, 00000340, 00000001] 32 times
+00000340, then 00000000: [00000340, 00000000, 00000001] 32 times
+01400000, then 01400000: [01400000, 01400000, 00000001] 32 times
+00000000, then 01401000: [00000000, 01401000, 00000001] 32 times
+01401000, then 00000000: [01401000, 00000000, 00000001] 32 times
+subs: [0, 60000000, 60000000, 60000000] 32 times
+subs: [ffffffffffffffff, 80000000, 80000000, 80000000] 32 times
+subs: [1, 20000000, 20000000, 20000000] 32 times
+subs: [7fffffffffffffff, 30000000, 30000000, 30000000] 32 times
+subs: [0, 60000000, 60000000, 60000000] 32 times
+subs: [fffffffffffffffe, a0000000, a0000000, a0000000] 32 times
+adds: [0, 40000000, 40000000, 40000000] 32 times
+adds: [3, 0, 0, 0] 32 times
+adds: [3, 0, 0, 0] 32 times
+adds: [8000000000000001, 80000000, 80000000, 80000000] 32 times
+adds: [0, 70000000, 70000000, 70000000] 32 times
+adds: [0, 60000000, 60000000, 60000000] 32 times
+ands: [0, 40000000, 40000000, 40000000] 32 times
+ands: [0, 40000000, 40000000, 40000000] 32 times
+ands: [0, 40000000, 40000000, 40000000] 32 times
+ands: [0, 40000000, 40000000, 40000000] 32 times
+ands: [8000000000000000, 80000000, 80000000, 80000000] 32 times
+ands: [1, 0, 0, 0] 32 times
+a fault between ldxr and stxr: [1, 1] 32 times
+without a fault a stxr went through: true
+another space, and other code: [92000007, 4d, 56000fff, 92000007] 32 times
+another space, and the same code: [92000007, 2001, 56000fff, 92000007] 32 times
+another space that has nothing there either: [92000007, 92000007, 2001, 92000007] 32 times
+another ASID for the same tables: [1001, 92000007, 56000fff, 2001] 32 times
+a page of el1's in one space and another: [1001, 2001] 32 times
+the same, mapped by the handler: [1001, 2001] 32 times
+at el1: [1, 200] 32 times
+at el1 with an interrupt: [1, 200280] 32 times
+at el1 with sp_el0: [1, 0] 32 times
+at el1 with sp_el0 and an interrupt: [1, 80] 32 times
+a program's page, by the vector's first load: [1] 32 times
+with PAN set at EL1:
+another space, and other code: [92000007, 4d, 56000fff, 92000007] 32 times
+another space, and the same code: [92000007, 2001, 56000fff, 92000007] 32 times
+another space that has nothing there either: [92000007, 92000007, 2001, 92000007] 32 times
+another ASID for the same tables: [1001, 92000007, 56000fff, 2001] 32 times
+a page of el1's in one space and another: [1001, 2001] 32 times
+the same, mapped by the handler: [1001, 2001] 32 times
+at el1: [1, 200] 32 times
+at el1 with an interrupt: [1, 200280] 32 times
+at el1 with sp_el0: [1, 0] 32 times
+at el1 with sp_el0 and an interrupt: [1, 80] 32 times
+a program's page, by the vector's first load: [2] 32 times
+# to EL0 and back: 46 ns by svc, 80 by a fault; 1402 for a page taken away, missed and mapped

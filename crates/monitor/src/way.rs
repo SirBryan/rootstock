@@ -8,8 +8,9 @@
 //!   registers into the frame and returns to `way_out` instead.
 //!
 //! `SVC` and `ERET` mostly need none of that: `short` goes from a unit of one level to one of the other,
-//! with every register but the few that change where it is. Rust code of the monitor has no vector
-//! registers, so these stay as they are.
+//! with every register but the few that change where it is. Nor does an access that faults: `short_fault` maps what it
+//! is for, or goes to the unit of the ARM system's vector, and returns from the exception there. Rust code of the monitor
+//! has no vector registers, so these stay as they are.
 //!
 //! An interrupt that arrives while the vCPU is in the monitor, or on one of these ways, is noted, and
 //! the next [`enter`] comes back at once to report it. [`enter`] is a hot path.
@@ -18,12 +19,13 @@ use core::cell::Cell;
 use core::mem::{offset_of, size_of};
 
 use cache::Addresses;
-use el1::{Place, Trap};
-use runtime::{Access, Frame, Left};
+use el1::Trap;
+use runtime::{Access, AfterFault, Frame, Host, Left, Next};
 use state::{BIAS, Cpu, Private, Shown, Vcpu, host::RETURNS, host::STATE};
 use unit::{Ctx, Home, Stub};
 
 use crate::counts::{self, What};
+use crate::host::Monitor;
 use crate::percpu::{self, GS_WAY, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
 use crate::vcpus::{self, El};
 use crate::x86::*;
@@ -48,8 +50,6 @@ pub(crate) struct Way {
     /// of EL0's `Stub::Svc`, or 0 if it goes no other way than the others.
     leave_eret: Cell<u64>,
     svc: Cell<u64>,
-    /// An `ERET` to this ARM address goes the long way, on which the host has something to do.
-    long: Cell<u64>,
     /// Where EL0's [`land`] is.
     land: Cell<u64>,
     /// Where [`short`] goes on, and with which `rsp` and `rbp`; in EL1, whether AC is to be set.
@@ -60,6 +60,8 @@ pub(crate) struct Way {
     /// The CPU has the vector registers from 16 on.
     wide: Cell<u64>,
     vcpu: Cell<*mut Vcpu>,
+    /// Whoever called [`enter`], if there is an ARM system with a kernel. Null: nothing goes a short way.
+    host: Cell<*mut Monitor>,
     /// The level whose code runs, from [`enter`] until it is back.
     inside: Cell<Option<El>>,
     /// One instruction is to run.
@@ -76,8 +78,6 @@ const RSP: usize = GS_WAY + offset_of!(Way, rsp);
 const FROM: usize = GS_WAY + offset_of!(Way, from);
 const NUMBER: usize = GS_WAY + offset_of!(Way, number);
 const BEHIND: usize = GS_WAY + offset_of!(Way, behind);
-/// No instruction is there.
-const NOWHERE: u64 = u64::MAX;
 
 const LEAVE: usize = GS_WAY + offset_of!(Way, leave);
 const WIDE: usize = GS_WAY + offset_of!(Way, wide);
@@ -116,7 +116,6 @@ impl Way {
         self.wide.set(u64::from(wide));
         self.leave.set(leave_el1 as *const () as u64);
         self.leave_eret.set(leave_el1 as *const () as u64);
-        self.long.set(NOWHERE);
         // `syscall` loads the kernel's selectors; `sysret` this one plus 8 and 16, for ring 3's.
         const { assert!(USER_DATA == (KERNEL_DATA + 8) | 3 && USER_CODE == (KERNEL_DATA + 16) | 3) };
         // AMD's takes the ring from there as well, and Intel's is always 3.
@@ -151,9 +150,26 @@ impl Way {
         self.leave_eret.set(eret as u64);
     }
 
-    /// Has an `ERET` to `pc` go the long way, until this is called for another address.
-    pub(crate) fn leave_for(&self, pc: u64) {
-        self.long.set(pc);
+    /// Whom the short ways ask, from now on until the next [`enter`] is over: it is its caller's caller.
+    pub(crate) fn serve(&self, host: Option<*mut Monitor>) {
+        self.host.set(host.unwrap_or(core::ptr::null_mut()));
+    }
+
+    /// The vCPU and the host of the [`enter`] that code runs in, for a way that needs no more than these. `None`: that is
+    /// the wrong way now, as one instruction is to run, or an interrupt has not been told of.
+    ///
+    /// # Safety
+    /// It is asked between translated code of this vCPU and more of it, and nobody else has either of them.
+    unsafe fn short<'a>(&self) -> Option<(&'a mut Vcpu, &'a mut Monitor)> {
+        // SAFETY: the `enter` that this is in does nothing with it until it is back.
+        let vcpu = unsafe { &mut *self.vcpu.get() };
+        if self.trap.get() || self.noted.get() {
+            return None;
+        }
+        // SAFETY: as above, and so for the caller of `enter`, which had it to itself.
+        let host = unsafe { self.host.get().as_mut() }?;
+        host.catch_up(vcpu);
+        Some((vcpu, host))
     }
 
     /// Has the next [`enter`] come back at once, as if an interrupt had come.
@@ -559,35 +575,35 @@ unsafe extern "sysv64" fn svc(pushed: &mut Pushed, behind: u64, immediate: u64) 
 
 unsafe extern "sysv64" fn eret(pushed: &mut Pushed) -> Short {
     let way = &percpu::me().way;
-    // SAFETY: as in `svc`.
-    let vcpu = unsafe { &mut *way.vcpu.get() };
-    // One of the host's interrupts came between the stub and its `cli`: `enter` has to tell. One that comes
-    // from here on waits until the unit runs.
-    let noted = way.noted.get();
-    // An ARM interrupt that waits may be let in now, and only the long way can try a fetch.
-    let long = way.long.get() == vcpu.private.regs[Place::Elr as usize];
-    let waits = vcpu.private.pending != 0 || vcpu.private.switched != 0;
-    if noted || way.trap.get() || waits || long || !el1::returns(vcpu) {
+    // An interrupt of the host's may have come between the stub and its `cli`. One that comes from here on waits until
+    // the unit runs.
+    // SAFETY: the stub is EL1's, and what comes next is a unit or the end of `enter`.
+    let Some((vcpu, host)) = (unsafe { way.short() }) else {
+        return Short::Leave;
+    };
+    // Only the long way can try a fetch.
+    if !el1::returns(vcpu) {
         return Short::Leave;
     }
-    go_on(way, vcpu, pushed, What::Eret, |vcpu| {
-        el1::eret(vcpu, |_, _| Ok(()))
-    })
+    go_on(way, vcpu, pushed, What::Eret, |vcpu| host.go_back(vcpu))
 }
 
-/// Whether an `ERET` here goes the long way. If not, it is done.
+/// Whether an `ERET` here goes the long way, `alone` if it is the one instruction to run. If not, it is done.
 #[cfg(feature = "selftest")]
-pub(crate) fn eret_leaves(vcpu: &mut Vcpu) -> bool {
+pub(crate) fn eret_leaves(vcpu: &mut Vcpu, host: &mut Monitor, alone: bool) -> bool {
     let way = &percpu::me().way;
+    way.trap.set(alone);
     way.vcpu.set(vcpu);
+    way.serve(Some(host));
     let mut pushed = Pushed {
         eflags: ALWAYS,
         r11: 0,
         others: [0; 5],
     };
-    // SAFETY: the vCPU is the caller's, who does nothing with it meanwhile.
+    // SAFETY: the vCPU and the host are the caller's, who does nothing with them meanwhile.
     let short = unsafe { eret(&mut pushed) };
-    // It is for the `enter` around it, which there is none of here.
+    // These are for the `enter` around it, which there is none of here.
+    way.trap.set(false);
     way.left.set(None);
     matches!(short, Short::Leave)
 }
@@ -600,13 +616,45 @@ fn go_on(
     what: What,
     take: impl FnOnce(&mut Vcpu) -> u64,
 ) -> Short {
-    let level = |vcpu: &Vcpu| El::of(vcpu.private.ctx);
-    counts::short(level(vcpu) == El::El1, what);
-    vcpu.private.ready[level(vcpu) as usize].returns = way.rsp.get();
+    let el = El::of(vcpu.private.ctx);
+    counts::short(el == El::El1, what);
+    vcpu.private.ready[el as usize].returns = way.rsp.get();
     vcpu.cpu.sp = pushed.r11;
     let pc = take(vcpu);
     pushed.r11 = vcpu.cpu.sp;
-    let (el, ctx) = (level(vcpu), vcpu.private.ctx.with(vcpu.cpu.float_ctx()));
+    let To { el, unit, returns } = look_up(vcpu, pc);
+    counts::enter();
+    let Some(unit) = unit else {
+        way.left.set(Some(Left::Stub(Stub::Lookup)));
+        way.to.set(pc);
+        way.rsp.set(returns);
+        return Short::Lookup;
+    };
+    way.inside.set(Some(el));
+    way.to.set(unit);
+    way.to_rsp.set(returns);
+    way.to_rbp.set(state(el));
+    way.to_open.set(u64::from(!host::closed(vcpu)));
+    match el {
+        El::El0 => Short::ToEl0,
+        El::El1 => Short::ToEl1,
+    }
+}
+
+/// Where a vCPU goes on that was sent to an ARM address.
+struct To {
+    el: El,
+    /// `None`: the lookup tables don't have it.
+    unit: Option<u64>,
+    /// The level's return stack, or 0 if what is on it is of no use.
+    returns: u64,
+}
+
+/// In place at each of its three uses: a call with its answer in memory costs a system call of the ARM system's 10 ns.
+#[inline(always)]
+fn look_up(vcpu: &Vcpu, pc: u64) -> To {
+    let el = El::of(vcpu.private.ctx);
+    let ctx = vcpu.private.ctx.with(vcpu.cpu.float_ctx());
     let ready = vcpu.private.ready[el as usize];
     let good = ready.ctx == ctx && ready.returns != 0;
     let (shown, private) = (&vcpu.shown, &vcpu.private);
@@ -624,23 +672,13 @@ fn go_on(
     let but = usize::from(el == El::El0 && !shown.parts.has(pc));
     let mut tables = tables.into_iter().skip(but).filter(|_| good);
     let unit = tables.find_map(|(at, mask)| host::cache().look_up_at(ctx, at, mask, pc));
-    counts::enter();
-    let Some(unit) = unit else {
-        way.left.set(Some(Left::Stub(Stub::Lookup)));
-        way.to.set(pc);
-        way.rsp.set(if good { ready.returns } else { 0 });
-        return Short::Lookup;
-    };
-    way.inside.set(Some(el));
-    way.to.set(unit);
-    way.to_rsp.set(ready.returns);
-    let number = percpu::me().number;
-    way.to_rbp.set(vcpus::vcpu(number, el) as u64 + BIAS as u64);
-    way.to_open.set(u64::from(!host::closed(vcpu)));
-    match el {
-        El::El0 => Short::ToEl0,
-        El::El1 => Short::ToEl1,
-    }
+    let returns = if good { ready.returns } else { 0 };
+    To { el, unit, returns }
+}
+
+/// What [`STATE`] is in code of a level.
+fn state(el: El) -> u64 {
+    vcpus::vcpu(percpu::me().number, el) as u64 + BIAS as u64
 }
 
 /// `rcx`, `r11` and the address after the call, where EL0's stubs save them: the last words of the `Cpu`
@@ -784,7 +822,68 @@ fn page_fault(number: u32, way: &Way, f: &mut traps::Frame, el: El) {
         ));
     }
     let write = f.error & WRITE != 0;
-    leave(way, f, Left::Fault(Some(Access { va, write })));
+    let access = Access { va, write };
+    if !short_fault(way, f, el, access) {
+        leave(way, f, Left::Fault(Some(access)));
+    }
+}
+
+/// Does what an access of code of `el` faulted for, and has the vector return to where the vCPU goes on. False: it is
+/// [`enter`]'s caller's to do, from its start.
+fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> bool {
+    // SAFETY: the fault came from translated code, and what comes next is a unit or the end of `enter`.
+    let Some((vcpu, host)) = (unsafe { way.short() }) else {
+        return false;
+    };
+    // SAFETY: the vCPU was in the unit, and has let go of nothing since.
+    let Some(origin) = (unsafe { host::cache().origin(f.rip) }) else {
+        return false;
+    };
+    let Some(word) = origin.instruction else {
+        return false;
+    };
+    let (plan, mut gpr) = (host::plan(), registers(f));
+    if !runtime::take(&mut vcpu.cpu, &gpr, f.flags, plan, &origin) {
+        return false;
+    }
+    counts::short(el == El::El1, What::Filled);
+    vcpu.private.ready[el as usize].returns = f.rsp;
+    let Access { va, write } = runtime::as_arm_has_it(access, xlate::reach(vcpu, word));
+    let after = host.data_fault(vcpu, word, va, write);
+    host.tell_units(vcpu);
+    let pc = match after {
+        AfterFault::Next(Next::Resume) => {
+            counts::enter();
+            // As the runtime does it.
+            if f.rip - origin.start < origin.row.commit.into() {
+                f.rip = origin.start;
+            }
+            return true;
+        }
+        AfterFault::Next(Next::Goto(pc)) => pc,
+        // Nothing has been done.
+        AfterFault::Next(Next::Leave) | AfterFault::ByHand => return false,
+    };
+    let To { el, unit, returns } = look_up(vcpu, pc);
+    counts::enter();
+    runtime::give(&mut gpr, &mut vcpu.cpu, plan);
+    gpr[usize::from(RETURNS)] = returns;
+    let Some(unit) = unit else {
+        gpr[0] = pc;
+        set_registers(f, gpr);
+        leave(way, f, Left::Stub(Stub::Lookup));
+        return true;
+    };
+    gpr[usize::from(STATE)] = state(el);
+    set_registers(f, gpr);
+    way.inside.set(Some(el));
+    let (cs, ss, open) = match el {
+        El::El0 => (USER_CODE, USER_DATA, false),
+        El::El1 => (KERNEL_CODE, KERNEL_DATA, !host::closed(vcpu)),
+    };
+    (f.rip, f.cs, f.ss) = (unit, cs.into(), ss.into());
+    f.flags = ALWAYS | INTERRUPTS | if open { ACCESS } else { 0 };
+    true
 }
 
 /// The level, if translated code or a stub of it was interrupted.
@@ -802,10 +901,7 @@ fn leave(way: &Way, f: &mut traps::Frame, left: Left) {
     // SAFETY: it is the frame of the `enter` that this interrupted, which does nothing until it is
     // back.
     let frame = unsafe { &mut *way.frame.get() };
-    frame.gpr = [
-        f.rax, f.rcx, f.rdx, f.rbx, f.rsp, f.rbp, f.rsi, f.rdi, f.r8, f.r9, f.r10, f.r11, f.r12,
-        f.r13, f.r14, f.r15,
-    ];
+    frame.gpr = registers(f);
     (frame.rip, frame.eflags) = (f.rip, f.flags);
     way.left.set(Some(left));
     f.rip = way_out as *const () as u64;
@@ -813,6 +909,21 @@ fn leave(way: &Way, f: &mut traps::Frame, left: Left) {
     f.flags = ALWAYS;
     f.rsp = way.host_rsp.get();
     f.ss = u64::from(KERNEL_DATA);
+}
+
+/// By their numbers.
+const fn registers(f: &traps::Frame) -> [u64; 16] {
+    [
+        f.rax, f.rcx, f.rdx, f.rbx, f.rsp, f.rbp, f.rsi, f.rdi, f.r8, f.r9, f.r10, f.r11, f.r12,
+        f.r13, f.r14, f.r15,
+    ]
+}
+
+const fn set_registers(f: &mut traps::Frame, gpr: [u64; 16]) {
+    [
+        f.rax, f.rcx, f.rdx, f.rbx, f.rsp, f.rbp, f.rsi, f.rdi, f.r8, f.r9, f.r10, f.r11, f.r12,
+        f.r13, f.r14, f.r15,
+    ] = gpr;
 }
 
 /// As [`Pushed`] and [`land`] have it.
