@@ -6,6 +6,7 @@
 //! often it was done since the line before, for what the CPU has counted from the one to the other. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod all;
+mod begin;
 mod branches;
 mod calls;
 mod click;
@@ -57,6 +58,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "tiny" => tiny::run(),
         "range" => range::run(),
         "fill" => fill::run(),
+        "begin" => begin::run(),
         _ => say!("{name} is listed and not there"),
     }
 }
@@ -72,6 +74,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "page" => page::other(),
         "slept" => slept::other(),
         "fill" => fill::other(number),
+        "begin" => begin::other(number),
         _ => {
             say!("{name} has nothing to do for vCPU {number}");
             crate::psci::off()

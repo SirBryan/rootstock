@@ -1,11 +1,13 @@
 //! A vCPU that goes from program to program, as at each system call that another one waits for. Each program runs through
 //! seven runs of code, of which one is its own and the others are libraries that all share. How long a visit takes, with
-//! a change of the program before it and without.
+//! a change of the program before it and without. And the same with more programs than a machine may keep tables for, as a
+//! desktop has them.
 use crate::cases::common::{END, PAGE, Program, RUN, TEXT, branch, frame_of, run_el0};
 use crate::cases::{Samples, now};
 use crate::mmu::{Granule, climb};
 
 const PROGRAMS: u64 = 16;
+const MANY: u64 = 120;
 /// Visits in a sample.
 const TIMES: u64 = 32 * PROGRAMS;
 
@@ -62,4 +64,35 @@ extern "C" fn main() {
             samples.tell();
         }
     }
+    many();
+}
+
+/// A round of many programs, each with a run of its own and six libraries.
+fn many() {
+    let at = |run: u64| TEXT + (64 + run) * RUN + run * PAGE;
+    let on = branch(false, (RUN + PAGE) as i64);
+    let libraries: [u64; 6] =
+        core::array::from_fn(|n| frame_of(0, &[if n == 5 { END } else { on }]));
+    let programs: [Program; MANY as usize] = core::array::from_fn(|n| {
+        let program = Program::new(130 + n as u64);
+        program.code(at(0), frame_of(0, &[on]));
+        for (n, &library) in libraries.iter().enumerate() {
+            program.code(at(1 + n as u64), library);
+        }
+        program
+    });
+    let round = || {
+        let since = now();
+        for program in &programs {
+            program.go();
+            run_el0(at(0), 0, 0);
+        }
+        now() - since
+    };
+    (0..4).for_each(|_| {
+        round();
+    });
+    let mut samples = Samples::begin("a visit of one of 120 programs, 7 runs");
+    (0..100).for_each(|_| samples.add(round(), MANY));
+    samples.tell();
 }

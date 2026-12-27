@@ -128,6 +128,7 @@ pub const CASES: &[Case] = cases! {
     "fill" 4
     "slept" 4
     "tiny" 1
+    "begin" 4
 };
 
 /// The first line in which two answers differ.
