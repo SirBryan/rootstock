@@ -70,12 +70,12 @@ xtask check` the inline assembly.
 /// The only part ring 3 can write.
 #[repr(C, align(4096))]
 pub struct Cpu {
+    pub flags: Flags,                     // in the saved form of section 3.1; with `x` one byte of displacement from `rbp`
     pub x: [u64; 31], pub sp: u64,        // sp: the current one
+    pub pc: u64,                          // valid outside translated code only
     pub v: [[u64; 2]; 32],
     pub qc: [u64; 2],                     // FPSR.QC is set if any bit is; `Cpu::fpsr()` puts the two together
     pub scratch: [u64; 8],
-    pub flags: Flags,                     // in the saved form of section 3.1
-    pub pc: u64,                          // valid outside translated code only
     pub tpidr_el0: u64,
     pub fpcr: u32, pub fpsr: u32,
     pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read; u64::MAX: the monitor is open

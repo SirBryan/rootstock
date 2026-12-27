@@ -7,7 +7,7 @@ use unit::{Ctx, SpaceId};
 
 use crate::Flags;
 
-/// How far into [`Cpu`] the state register points, so that all of X0 to X30 and SP are one byte of
+/// How far into [`Cpu`] the state register points, so that the flags and all of X0 to X30 are one byte of
 /// displacement away.
 pub const BIAS: usize = 128;
 
@@ -28,9 +28,13 @@ pub struct Vcpu {
 #[derive(Clone, Debug)]
 #[repr(C, align(4096))]
 pub struct Cpu {
+    /// Units store them more often than any register.
+    pub flags: Flags,
     pub x: [u64; 31],
-    /// The stack pointer in use.
+    /// The stack pointer in use. It is nearly always in a register of the host.
     pub sp: u64,
+    /// Valid outside translated code only. It has what follows at a multiple of 16.
+    pub pc: u64,
     /// Each register's low half first.
     pub v: [[u64; 2]; 32],
     /// FPSR.QC is set if any bit here is: a saturating instruction adds what differs from the exact
@@ -38,9 +42,6 @@ pub struct Cpu {
     pub qc: [u64; 2],
     /// Room for the inside of one ARM instruction.
     pub scratch: [u64; 8],
-    pub flags: Flags,
-    /// Valid outside translated code only.
-    pub pc: u64,
     pub tpidr_el0: u64,
     pub fpcr: u32,
     /// But for QC, which is in `qc`: [`Cpu::fpsr`] and [`Cpu::set_fpsr`] know both.
@@ -206,13 +207,13 @@ impl Vcpu {
 impl Cpu {
     /// All registers zero, and nothing reserved for an exclusive store.
     pub const RESET: Cpu = Cpu {
+        flags: Flags::CLEAR,
         x: [0; 31],
         sp: 0,
+        pc: 0,
         v: [[0; 2]; 32],
         qc: [0; 2],
         scratch: [0; 8],
-        flags: Flags::CLEAR,
-        pc: 0,
         tpidr_el0: 0,
         fpcr: 0,
         fpsr: 0,
@@ -275,8 +276,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_general_register_is_one_byte_of_displacement_away() {
-        for at in [offset_of!(Cpu, x), offset_of!(Cpu, sp)] {
+    fn flags_and_general_registers_are_one_byte_of_displacement_away() {
+        let x = offset_of!(Cpu, x);
+        for at in [offset_of!(Cpu, flags), x, x + 30 * 8] {
             assert!(i8::try_from(at as i64 - BIAS as i64).is_ok(), "{at}");
         }
         assert_eq!(offset_of!(Cpu, sp), offset_of!(Cpu, x) + 31 * 8);
