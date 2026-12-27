@@ -1,11 +1,11 @@
-//! The sizes that small blocks of memory come in: four between one power of two and the next, so that little of a
-//! block is left over. Most of what is allocated for long, what the code cache keeps about units, is of any size
-//! up to some hundred bytes.
+//! The sizes that small blocks of memory come in: eight between one power of two and the next, so that little of a
+//! block is left over: some 6 %. Most of what is allocated for long, what the code cache keeps about units, is of any size
+//! up to some thousand bytes.
 
 /// The largest. Anything above it is whole frames.
-pub(crate) const MOST: usize = 2048;
+pub(crate) const MOST: usize = 8192;
 const LEAST: usize = 16;
-pub(crate) const CLASSES: usize = 24;
+pub(crate) const CLASSES: usize = 56;
 
 /// Which size serves so many bytes, aligned so; `None`: none.
 pub(crate) const fn class(size: usize, align: usize) -> Option<usize> {
@@ -16,24 +16,25 @@ pub(crate) const fn class(size: usize, align: usize) -> Option<usize> {
     } else {
         size
     };
-    if size > MOST {
+    // The frames that blocks are cut from are aligned to one frame.
+    if size > MOST || align > 4096 {
         return None;
     }
-    if size <= 4 * LEAST {
+    if size <= 8 * LEAST {
         return Some(if size == 0 { 0 } else { (size - 1) / LEAST });
     }
-    // The size is above 2^power, by up to four steps of a quarter of that.
+    // The size is above 2^power, by up to eight steps of an eighth of that.
     let power = (size - 1).ilog2();
-    let step = ((size - 1) >> (power - 2)) & 3;
-    Some((power as usize - 5) * 4 + step)
+    let step = ((size - 1) >> (power - 3)) & 7;
+    Some((power as usize - 6) * 8 + step)
 }
 
 /// The bytes of a block of a class.
 pub(crate) const fn size(class: usize) -> usize {
-    if class < 4 {
+    if class < 8 {
         return (class + 1) * LEAST;
     }
-    (class % 4 + 5) << (class / 4 + 3)
+    (class % 8 + 9) << (class / 8 + 3)
 }
 
 #[cfg(test)]
@@ -53,7 +54,7 @@ mod tests {
 
     #[test]
     fn a_block_is_aligned_as_was_asked() {
-        for align in (0..12).map(|bits| 1 << bits) {
+        for align in (0..13).map(|bits| 1 << bits) {
             for bytes in 0..=MOST {
                 let size = class(bytes, align).map(size).unwrap();
                 assert!(
@@ -63,6 +64,6 @@ mod tests {
                 assert!(size >= align || align <= LEAST, "{bytes} at {align}");
             }
         }
-        assert_eq!(class(16, 4096), None);
+        assert_eq!(class(16, 8192), None);
     }
 }

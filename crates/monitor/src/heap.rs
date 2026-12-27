@@ -102,11 +102,11 @@ unsafe impl GlobalAlloc for Heap {
         };
         let mut small = self.small[class].lock();
         let block = small.take(reach).or_else(|| {
-            let run = small.order();
+            let (run, least) = (small.order(), small.least());
             let (at, order) = {
                 let mut frames = FRAMES.lock();
                 let many = frames.take(run, reach).map(|at| (at, run));
-                many.or_else(|| Some((frames.take(0, reach)?, 0)))?
+                many.or_else(|| Some((frames.take(least, reach)?, least)))?
             };
             // SAFETY: the frames were just taken.
             unsafe { small.add(at, order, reach) };

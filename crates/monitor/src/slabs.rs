@@ -1,4 +1,4 @@
-//! Blocks smaller than a frame: a slab, one frame or a few, is cut into blocks of one size. It goes back once all of them
+//! Blocks of up to two frames: a slab, one frame or a few, is cut into blocks of one size. It goes back once all of them
 //! are free, so memory that was used in small pieces is there again for large ones.
 //!
 //! Like `frames` it keeps physical addresses, and reaches the memory through `reach`.
@@ -26,7 +26,7 @@ struct Slab {
 
 /// The slabs with blocks of one size.
 pub(crate) struct Slabs {
-    /// A multiple of 16, up to half a frame.
+    /// A multiple of 16, up to two frames.
     size: u64,
     /// The physical address of the first frame there is, and of a [`Slab`] for each.
     start: u64,
@@ -48,11 +48,18 @@ impl Slabs {
     /// How many frames, as a power of two, are best cut at once: so many that little is left over.
     pub(crate) const fn order(&self) -> usize {
         const LARGE: u64 = 512;
-        if self.size > LARGE && !FRAME.is_multiple_of(self.size) {
+        if FRAME.is_multiple_of(self.size) || self.size <= LARGE {
+            0
+        } else if self.size <= FRAME / 4 {
             2
         } else {
-            0
+            4
         }
+    }
+
+    /// The same where there is no such run of frames: a block has to fit.
+    pub(crate) const fn least(&self) -> usize {
+        (self.size > FRAME) as usize
     }
 
     /// The bytes of the table for that many frames.
@@ -122,7 +129,7 @@ impl Slabs {
         }
     }
 
-    /// The physical address of a block, aligned to its size if that is a power of two, or else to 16 bytes. None: another
+    /// The physical address of a block, aligned to its size if that is a power of two, but no more than to a frame, or else to 16 bytes. None: another
     /// slab is needed.
     pub(crate) fn take(&mut self, reach: Reach) -> Option<u64> {
         let index = self.open;
@@ -217,7 +224,7 @@ mod tests {
     /// frames, but for one slab of each size.
     #[test]
     fn small_blocks_never_overlap_and_their_frames_come_back() {
-        const COUNT: u64 = 600;
+        const COUNT: u64 = 3000;
         let table = vec![0u32; Slabs::table_len(COUNT) as usize / 4];
         let memory = vec![0u8; ((COUNT + 1) * FRAME) as usize];
         let start = (memory.as_ptr() as u64).next_multiple_of(FRAME);
@@ -246,7 +253,8 @@ mod tests {
                 let (slabs, size) = (&mut every[class], sizes::size(class));
                 let block = slabs.take(reach).or_else(|| {
                     // Now and then there is no run of frames.
-                    let order = if random(4) == 0 { 0 } else { slabs.order() };
+                    let few = random(4) == 0;
+                    let order = if few { slabs.least() } else { slabs.order() };
                     let at = frames.take(order, reach)?;
                     // SAFETY: they were just taken.
                     unsafe { slabs.add(at, order, reach) };
@@ -255,7 +263,11 @@ mod tests {
                 let Some(at) = block else {
                     continue;
                 };
-                let align = if size.is_power_of_two() { size } else { 16 };
+                let align = if size.is_power_of_two() {
+                    size.min(FRAME as usize)
+                } else {
+                    16
+                };
                 assert_eq!(at % align as u64, 0);
                 let mark = step as u8;
                 // SAFETY: the block is this test's until it goes back.
