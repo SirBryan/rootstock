@@ -52,6 +52,22 @@ pub struct Cpu {
     /// How many more jumps to addresses that EL0's first lookup table doesn't have go by the second one alone, until one leaves so that
     /// the first gets the address. It counts down through 0.
     pub seconds: u32,
+    /// What units of EL0 and of EL1 have done, if they count it: they do in builds of `xlate` with the feature `work` alone.
+    pub work: [Work; 2],
+}
+
+/// How much ARM code ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Work {
+    /// ARM instructions.
+    pub words: u64,
+    /// The stretches they came in, each of which took [`Work::COSTS`] x86-64 instructions to count.
+    pub stretches: u64,
+}
+
+impl Work {
+    pub const COSTS: u64 = 6;
 }
 
 /// Ring 3 can only read it.
@@ -172,6 +188,10 @@ impl Cpu {
         excl_val: [0; 2],
         dit: 0,
         seconds: 0,
+        work: [Work {
+            words: 0,
+            stretches: 0,
+        }; 2],
     };
 
     /// FPSR.QC: something saturated.

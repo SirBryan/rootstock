@@ -93,6 +93,7 @@ pub struct Cpu {
     pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read; u64::MAX: the monitor is open
     pub dit: u64,                         // PSTATE.DIT at EL0, as MRS has it; at EL1 it is with the rest in `Private`
     pub seconds: u32,                     // so many more jumps by the second lookup table until one leaves for the first to be written
+    pub work: [Work; 2],                  // ARM instructions of EL0 and EL1, and the stretches they came in: only units of a build with xlate's `work` count
 }
 /// Ring 3 can only read it.
 #[repr(C, align(4096))]
