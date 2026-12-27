@@ -510,7 +510,33 @@ fn no_vcpu_runs_what_was_dropped_where_each_has_marks() {
     run(true);
 }
 
+/// Rounds until enough has happened that a fault would have shown. One is mostly enough. Where other work has the host's CPUs, the threads
+/// take turns in long pieces, and less of one's work falls into another's.
 fn run(is_marking: bool) {
+    const ROUNDS: u64 = 10;
+    let (mut did, mut taken_over) = ([0; 4], 0);
+    for number in 0..ROUNDS {
+        let (more, taken) = round(is_marking, number);
+        did = core::array::from_fn(|what| did[what] + more[what]);
+        taken_over += taken;
+        let [linked, followed, looked_up, kept] = did;
+        // Each is a third of what it usually is, or less. Without marks a page is taken over only in the short time that it is
+        // asleep, which is chance.
+        if linked > 2_000
+            && followed > 4_000
+            && looked_up > 30
+            && kept > 100
+            && (!is_marking || taken_over > 200)
+        {
+            return;
+        }
+    }
+    panic!("too little happened in {ROUNDS} rounds: {did:?}, {taken_over} pages were taken over");
+}
+
+/// How often the vCPUs linked, followed an exit, looked up, and kept what a comparison found the same, and the pages taken over.
+fn round(is_marking: bool, number: u64) -> ([u64; 4], u64) {
+    let seeds = number << 16;
     let level = || Level {
         code: area(CODE),
         tables: area(TABLES * ENTRIES as usize * size_of::<Entry>()),
@@ -544,7 +570,7 @@ fn run(is_marking: bool) {
         let vcpus: [_; VCPUS] = core::array::from_fn(|number| {
             let (cache, guest) = (&cache, &guest);
             scope.spawn(move || {
-                let random = Random(number as u64 + 1);
+                let random = Random(seeds + number as u64 + 1);
                 let (linked, followed, looked_up) = (0, 0, 0);
                 let at = At(link);
                 let mut vcpu = Vcpu {
@@ -577,7 +603,7 @@ fn run(is_marking: bool) {
         for seed in 1..=2 {
             let (cache, guest) = (&cache, &guest);
             scope.spawn(move || {
-                let mut random = Random(seed << 32);
+                let mut random = Random((seeds + seed) << 32);
                 let mut next = 0;
                 while !guest.is_over() {
                     let turns = guest.turns.load(Ordering::Relaxed);
@@ -596,18 +622,7 @@ fn run(is_marking: bool) {
         }
         change(&cache, &guest);
         let did = vcpus.map(|vcpu| vcpu.join().unwrap().unwrap());
-        let [linked, followed, looked_up, kept] =
-            core::array::from_fn(|what| did.iter().map(|did| did[what]).sum::<u64>());
-        let taken_over = cache.tally().taken_over;
-        // Each is a third of what it usually is, or less. Without marks a page is taken over only in the short time that it is
-        // asleep, which is chance.
-        assert!(
-            linked > 2_000 && followed > 4_000 && looked_up > 30 && kept > 100,
-            "too little happened: {did:?}"
-        );
-        assert!(
-            !is_marking || taken_over > 200,
-            "{taken_over} pages were taken over"
-        );
-    });
+        let all = core::array::from_fn(|what| did.iter().map(|did| did[what]).sum());
+        (all, cache.tally().taken_over)
+    })
 }
