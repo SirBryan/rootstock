@@ -98,6 +98,9 @@ macro_rules! cases {
 pub const CASES: &[Case] = cases! {
     "calls" 1
     "kernel-calls" 1
+    "kicks" 4
+    "lookup" 1
+    "switch" 1
 };
 
 /// The first line in which two answers differ.

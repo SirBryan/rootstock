@@ -50,6 +50,9 @@ The table has the middle time of the 5, and the least and the most.
 |---|---|
 | `calls` | A program calls its kernel by `svc`, again and again |
 | `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |
+| `kicks` | A vCPU does a `TLBI` by address and a `DSB` for a page, of code or not, while three others run code that has nothing to do with it, is in the same program, or in the page's run. It also says what that costs them |
+| `lookup` | Calls through a register to 64 up to 32,000 places all over 64 MiB of code, some of them much more often than others, and to libraries that begin at like addresses |
+| `switch` | A vCPU goes round 16 programs that share six libraries, each in a run of code of its own |
 
 A new case is a file in `src/cases/`, two lines in `src/cases.rs`, a line in `CASES` and one here. It does what it
 measures some times before, as it is translated then, writes `begin NAME` where a measured part begins and a line with the
@@ -74,7 +77,7 @@ each program, and left out of what it writes.
 ## Where things are
 
 - `src/programs/`: the programs. `src/programs.rs`: which name is which.
-- `src/cases/`: those that measure, in the same way. What starts them is `examples/case.rs` in [`run-vm`](../run-vm).
+- `src/cases/`: those that measure, in the same way; `common.rs` has programs with tables of their own, and code for EL0. What starts them is `examples/case.rs` in [`run-vm`](../run-vm).
 - `src/mmu.rs`: page tables, and the move to the high half that most programs begin with.
 - `src/cpu.rs`: exceptions as values, `tried!` and `tried_el0!` among them. `src/start.rs`: the first instructions and the
   exception vectors.

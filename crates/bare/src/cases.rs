@@ -5,7 +5,11 @@
 //! MOST, of COUNT` behind it, both by [`Samples`]. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod calls;
+pub(crate) mod common;
 mod kernel_calls;
+mod kicks;
+mod lookup;
+mod switch;
 
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -17,14 +21,22 @@ pub(crate) fn run(number: usize, name: &str) {
     match name {
         "calls" => calls::run(),
         "kernel-calls" => kernel_calls::run(),
+        "kicks" => kicks::run(),
+        "lookup" => lookup::run(),
+        "switch" => switch::run(),
         _ => say!("{name} is listed and not there"),
     }
 }
 
 /// What the other vCPUs do once started.
 pub(crate) fn other(number: usize, name: &str) -> ! {
-    say!("{name} has nothing to do for vCPU {number}");
-    crate::psci::off()
+    match name {
+        "kicks" => kicks::other(),
+        _ => {
+            say!("{name} has nothing to do for vCPU {number}");
+            crate::psci::off()
+        }
+    }
 }
 
 /// The virtual counter.

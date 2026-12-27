@@ -1,0 +1,149 @@
+//! What cases have in common that run programs: tables and an ASID for each, code for EL0 from its words, and numbers that
+//! vCPUs tell each other.
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+use crate::cpu::{DONE, SVC, enter, user};
+use crate::mmu::{
+    Granule, MEMORY, NOT_GLOBAL, READ_ONLY, Tables, USER, UXN, fresh, reach, use_low,
+};
+
+pub(crate) const PAGE: u64 = 1 << 14;
+/// What a table of the last level is for, which is what the monitor calls a run of code.
+pub(crate) const RUN: u64 = 1 << 25;
+/// Where programs have their code.
+pub(crate) const TEXT: u64 = 0x10_0000_0000;
+/// Where programs have what they read, and nothing to run.
+pub(crate) const DATA: u64 = 0x20_0000_0000;
+
+/// Starts the other vCPUs, so that there are `cpus`.
+pub(crate) fn together(cpus: u64) {
+    (1..cpus).for_each(crate::psci::start);
+}
+
+/// A program: tables of the low half and an ASID. All its pages are not global.
+#[derive(Clone, Copy)]
+pub(crate) struct Program {
+    tables: Tables,
+    asid: u64,
+}
+
+impl Program {
+    /// One without a page. The ASID is from 1 to 255.
+    pub(crate) fn new(asid: u64) -> Program {
+        Program {
+            tables: Tables::new(Granule::K16),
+            asid,
+        }
+    }
+
+    /// Has it run what is in a frame, at a page's address.
+    pub(crate) fn code(&self, va: u64, frame: u64) {
+        let bits = MEMORY | USER | NOT_GLOBAL | READ_ONLY;
+        self.tables.map(va, 3, frame, bits);
+    }
+
+    /// Has it read and write a frame.
+    pub(crate) fn data(&self, va: u64, frame: u64) {
+        let bits = MEMORY | USER | NOT_GLOBAL | UXN;
+        self.tables.map(va, 3, frame, bits);
+    }
+
+    /// The entry of a page, to be written anew.
+    pub(crate) fn entry(&self, va: u64) -> *mut u64 {
+        self.tables.place(va, 3)
+    }
+
+    /// Has this vCPU use its tables. What it knows of another program's stays.
+    pub(crate) fn go(&self) {
+        set!("ttbr0_el1", self.root());
+    }
+
+    /// The same for the first time: it forgets everything it knows of the low half.
+    pub(crate) fn go_first(&self) {
+        use_low(self.root());
+    }
+
+    /// What `TTBR0_EL1` gets.
+    pub(crate) const fn root(&self) -> u64 {
+        self.tables.root | self.asid << 48
+    }
+
+    /// What a `TLBI` for one of its pages by address takes.
+    pub(crate) const fn operand(&self, va: u64) -> u64 {
+        self.asid << 48 | va >> 12 & ((1 << 44) - 1)
+    }
+}
+
+/// Runs EL0 code of the program that this vCPU is in, from `pc` to its [`END`], and returns its `x0`.
+pub(crate) fn run_el0(pc: u64, x0: u64, x1: u64) -> u64 {
+    let mut frame = user(pc, x0, x1);
+    enter(&mut frame);
+    if frame.class() != SVC || frame.esr & 0xffff != DONE {
+        say!(
+            "EL0 stopped at {:#x}: esr {:#x}, far {:#x}",
+            frame.elr,
+            frame.esr,
+            frame.far
+        );
+        crate::psci::off();
+    }
+    frame.x[0]
+}
+
+/// What EL0 code of a case ends with.
+pub(crate) const END: u32 = 0xd401_ffe1;
+pub(crate) const RET: u32 = 0xd65f_03c0;
+
+/// `b` or `bl` by so many bytes.
+pub(crate) const fn branch(link: bool, bytes: i64) -> u32 {
+    let to = (bytes / 4) as u32 & 0x3ff_ffff;
+    (if link { 0x9400_0000 } else { 0x1400_0000 }) | to
+}
+
+/// A frame with these words from `at` on. No vCPU has run any of its bytes yet.
+pub(crate) fn frame_of(at: u64, words: &[u32]) -> u64 {
+    let frame = fresh(1);
+    write(frame + at, words);
+    maintain!("dc cvau", reach::<u8>(frame + at) as u64);
+    maintain!("ic ialluis");
+    frame
+}
+
+/// Writes words to physical memory.
+pub(crate) fn write(at: u64, words: &[u32]) {
+    let to = reach::<u32>(at);
+    for (n, &word) in words.iter().enumerate() {
+        // SAFETY: a frame of the case's own, which no compiled code counts on.
+        let place = unsafe { to.add(n) };
+        // SAFETY: as above.
+        unsafe { place.write_volatile(word) };
+    }
+}
+
+/// A number that vCPUs tell each other, on cache lines of its own.
+#[repr(align(128))]
+pub(crate) struct Line(AtomicU64);
+impl Line {
+    pub(crate) const fn new() -> Line {
+        Line(AtomicU64::new(0))
+    }
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(SeqCst)
+    }
+    pub(crate) fn set(&self, value: u64) {
+        self.0.store(value, SeqCst);
+    }
+    pub(crate) fn add(&self, value: u64) {
+        self.0.fetch_add(value, SeqCst);
+    }
+    pub(crate) fn wait_for(&self, is_it: impl Fn(u64) -> bool) -> u64 {
+        loop {
+            let value = self.get();
+            if is_it(value) {
+                return value;
+            }
+            spin_loop();
+        }
+    }
+}
