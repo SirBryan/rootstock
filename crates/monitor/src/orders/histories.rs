@@ -2149,17 +2149,23 @@ fn what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is() {
             let change = [Await(1), first, Dsb, Tlbi(drop, EVERYWHERE), Dsb];
             let there = [Do::Program(B)].iter().chain(&own).chain(&runs);
             let there: Vec<Do> = there.copied().chain([Do::Program(A)]).collect();
-            for between in [&[][..], &there] {
+            // Elsewhere and back, it has to look for each page anew, and does not only ask at the gate where it stands. No other program
+            // has a page of code there then, so that the `TLBI` is for few, and nobody else finds the page gone from its run.
+            let away = [Do::Program(C), Do::Program(A)];
+            for (between, behind) in [(&[][..], &[][..]), (&there, &[]), (&[], &away)] {
+                let mut cpus = vec![
+                    (
+                        A,
+                        [&runs[..], &[Tell], between, &own, behind, &runs, &runs].concat(),
+                    ),
+                    (SAME, [&change[..], &runs, &runs].concat()),
+                ];
+                if behind.is_empty() {
+                    cpus.push((A, runs.to_vec()));
+                }
                 hold(&History {
                     words: words.clone(),
-                    cpus: vec![
-                        (
-                            A,
-                            [&runs[..], &[Tell], between, &own, &runs, &runs].concat(),
-                        ),
-                        (SAME, [&change[..], &runs, &runs].concat()),
-                        (A, runs.to_vec()),
-                    ],
+                    cpus,
                     units: 48,
                 });
             }
