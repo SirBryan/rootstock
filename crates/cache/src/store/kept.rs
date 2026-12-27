@@ -7,7 +7,7 @@ use alloc::vec::{self, Vec};
 use core::array::from_fn;
 use core::cmp::Reverse;
 use core::mem::{replace, take};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use regret::{Again, Bound};
 use unit::{Ctx, Words};
@@ -34,9 +34,13 @@ pub trait Sink: File {
 /// The bytes of a batch. With what one more record adds it stays below a power of two, as the monitor's heap has only such
 /// blocks.
 const BATCH: usize = 7 << 17;
-/// The bytes that go at once while there is nothing else to do: they take a vCPU a fraction of a millisecond, which is how long
-/// an interrupt may have to wait for it. Fewer would waste more of the file, as a batch ends at a multiple of [`ALIGN`](super::ALIGN).
+/// The bytes that go at once: they take a vCPU a fraction of a millisecond, which is how long an interrupt, or the program that needs
+/// another unit, may have to wait for it. Fewer would waste more of the file, as a batch ends at a multiple of [`ALIGN`](super::ALIGN).
 const PIECE: usize = 1 << 16;
+/// So many pages that have to go are freed at once, by a vCPU that has something to do, and by one that hasn't. A page has some
+/// twenty units, each a piece of memory, so that takes microseconds, and a tenth of a millisecond.
+const FREED: usize = 4;
+const FREED_AT_REST: usize = 64;
 /// Units for one word of a page, each made from other words. The digest does not tell them apart if the ARM
 /// system had written to the page and code of it ran before the `IC`.
 const FOR_A_WORD: usize = 4;
@@ -85,6 +89,80 @@ pub struct Kept<'a> {
     /// Before it, a vCPU that [rests](Kept::rest) finds nothing to hand over.
     next_rest: AtomicU64,
     new: Lock<New>,
+    /// What had to go of [`New::at_hand`] and [`New::added`].
+    going: Going<Place>,
+    forgotten: Going<Made>,
+}
+
+/// Lists for pages that had to go. A half has thousands, and to free them all takes a vCPU some 10 milliseconds, so whoever
+/// comes by frees a few.
+struct Going<T> {
+    any: AtomicBool,
+    lists: Lock<Vec<Half<T>>>,
+}
+
+impl<T> Going<T> {
+    const fn new() -> Going<T> {
+        Going {
+            any: AtomicBool::new(false),
+            lists: Lock::new(Vec::new()),
+        }
+    }
+
+    /// Takes what somebody finds that is to go. To be asked for before the lock is taken under which it is found.
+    const fn gone(&self) -> Gone<'_, T> {
+        Gone {
+            lists: Vec::new(),
+            to: self,
+        }
+    }
+
+    /// Frees those of some `most` pages. Whether there were any.
+    fn free(&self, most: usize) -> bool {
+        if !self.any.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut some = Vec::with_capacity(most);
+        let mut lists = self.lists.lock();
+        while some.len() < most
+            && let Some(half) = lists.last_mut()
+        {
+            match half.pop_first() {
+                Some(page) => some.push(page),
+                None => drop(lists.pop()),
+            }
+        }
+        self.any.store(!lists.is_empty(), Ordering::Relaxed);
+        drop(lists);
+        !some.is_empty()
+    }
+
+    /// Frees them all, as memory is short.
+    fn free_all(&self) {
+        let mut lists = self.lists.lock();
+        let all = take(&mut *lists);
+        self.any.store(false, Ordering::Relaxed);
+        drop(lists);
+        drop(all);
+    }
+}
+
+/// What a vCPU has found that is to go.
+struct Gone<'a, T> {
+    lists: Vec<Half<T>>,
+    to: &'a Going<T>,
+}
+
+impl<T> Drop for Gone<'_, T> {
+    fn drop(&mut self) {
+        self.lists.retain(|half| !half.is_empty());
+        if !self.lists.is_empty() {
+            let mut lists = self.to.lists.lock();
+            lists.append(&mut self.lists);
+            self.to.any.store(true, Ordering::Relaxed);
+        }
+        self.to.free(FREED);
+    }
 }
 
 /// What came of the units that were asked for, since the start.
@@ -362,6 +440,8 @@ impl<'a> Kept<'a> {
                     ..Tally::default()
                 },
             }),
+            going: Going::new(),
+            forgotten: Going::new(),
         }
     }
 
@@ -381,11 +461,11 @@ impl<'a> Kept<'a> {
     /// an earlier one.
     pub fn unit(&self, page: PageDigest, ctx: Ctx, word: u32, words: &[u32]) -> Option<Image> {
         let (key, short) = ((page, ctx), u16::try_from(word).ok()?);
-        let mut gone = Vec::new();
-        let mut found = self.new.lock().find(&key, short, &mut gone);
+        let mut gone = self.going.gone();
+        let mut found = self.new.lock().find(&key, short, &mut gone.lists);
         if found.is_none() {
             self.read(key);
-            found = self.new.lock().find(&key, short, &mut gone);
+            found = self.new.lock().find(&key, short, &mut gone.lists);
         }
         let mut units = found?.into_iter().flatten().map(|place| place.unit);
         let unit = units.find(|unit| unit.is_of(words))?;
@@ -395,14 +475,14 @@ impl<'a> Kept<'a> {
 
     /// Adds to `to` the words of a page that units of it can be entered at, of this run or an earlier one.
     pub fn known(&self, page: PageDigest, ctx: Ctx, to: &mut Words) {
-        let (key, mut gone) = ((page, ctx), Vec::new());
+        let (key, mut gone) = ((page, ctx), self.going.gone());
         let mut new = self.new.lock();
-        if new.places(&key, &mut gone).is_none() {
+        if new.places(&key, &mut gone.lists).is_none() {
             drop(new);
             self.read(key);
             new = self.new.lock();
         }
-        if let Some(places) = new.places(&key, &mut gone) {
+        if let Some(places) = new.places(&key, &mut gone.lists) {
             places.iter().for_each(|place| to.add(place.made.0.into()));
         }
     }
@@ -410,14 +490,16 @@ impl<'a> Kept<'a> {
     /// The units of a page but `one`, and but for those that have a newer one at each of their entries. The newest come first.
     pub fn all(&self, page: PageDigest, ctx: Ctx, one: Option<&Image>) -> All {
         let key = (page, ctx);
-        let mut gone = Vec::new();
-        if self.new.lock().places(&key, &mut gone).is_none() {
+        let mut gone = self.going.gone();
+        if self.new.lock().places(&key, &mut gone.lists).is_none() {
             self.read(key);
         }
         let mut firsts: Vec<Place> = Vec::new();
         {
             let mut new = self.new.lock();
-            let places = new.places(&key, &mut gone).map_or(&[][..], |places| places);
+            let places = new
+                .places(&key, &mut gone.lists)
+                .map_or(&[][..], |places| places);
             let words = places.chunk_by(|a, b| a.made.0 == b.made.0);
             if firsts.try_reserve_exact(words.clone().count()).is_ok() {
                 firsts.extend(words.filter_map(|word| word.first()).cloned());
@@ -435,9 +517,11 @@ impl<'a> Kept<'a> {
     #[must_use]
     pub fn has_room(&self) -> bool {
         self.file.room() || {
-            let mut gone = Vec::new();
-            self.new.lock().at_hand.clear(&mut gone);
+            let mut gone = self.going.gone();
+            self.new.lock().at_hand.clear(&mut gone.lists);
             drop(gone);
+            self.going.free_all();
+            self.forgotten.free_all();
             self.file.room()
         }
     }
@@ -445,7 +529,7 @@ impl<'a> Kept<'a> {
     /// Has the units of a page at hand that the file has: none, if there is no memory for them, and the newest, if there
     /// are too many.
     fn read(&self, key: (PageDigest, Ctx)) {
-        let mut gone = Vec::new();
+        let mut gone = self.going.gone();
         let places = self.places(&key);
         let counted = places.and_then(|(places, all)| Some((taken(&places)?, places, all)));
         let (bytes, mut places, all) = match counted {
@@ -460,11 +544,11 @@ impl<'a> Kept<'a> {
             }
         }
         // Another vCPU may have done the same, and added to it.
-        if new.places(&key, &mut gone).is_none() {
+        if new.places(&key, &mut gone.lists).is_none() {
             if !all {
                 new.partly.insert(key);
             }
-            new.at_hand.grow(bytes, &mut gone);
+            new.at_hand.grow(bytes, &mut gone.lists);
             new.tally.pages += u64::from(!places.is_empty());
             if renews {
                 new.add_again(&key, &places);
@@ -473,7 +557,7 @@ impl<'a> Kept<'a> {
         }
         drop(new);
         if renews {
-            self.hand_over(self.held, u64::MAX, BATCH);
+            self.hand_over(self.held, u64::MAX, PIECE);
         }
     }
 
@@ -524,16 +608,15 @@ impl<'a> Kept<'a> {
         let mut entries = Vec::with_capacity(places.len());
         entries.push(first);
         entries.extend(places.map(|place| place.made).filter(|made| *made != first));
-        let room = self.file.room();
+        let room = self.has_room();
         let key = (page, ctx);
         let was_at_hand = regret::needed(Bound::AtHand, named(&key, first));
-        let (mut gone, mut forgotten) = (Vec::new(), Vec::new());
+        let (mut gone, mut forgotten) = (self.going.gone(), self.forgotten.gone());
         {
             let mut new = self.new.lock();
             let new = &mut *new;
             new.tally.made += 1;
             if !room {
-                new.at_hand.clear(&mut gone);
                 new.tally.lost += 1;
                 return was_at_hand;
             }
@@ -541,7 +624,7 @@ impl<'a> Kept<'a> {
             let (mut known, mut enough) = (false, false);
             let age = new.age;
             new.age = age.saturating_add(1);
-            if let Some(places) = new.places(&key, &mut gone) {
+            if let Some(places) = new.places(&key, &mut gone.lists) {
                 let its = places.iter().filter(|place| place.made.0 == word);
                 (known, enough) = (
                     its.clone().any(|place| place.made == first),
@@ -553,12 +636,12 @@ impl<'a> Kept<'a> {
                 }
                 let places = entries.len() * size_of::<Place>();
                 new.at_hand
-                    .grow(block(unit.bytes()) + 2 * places, &mut gone);
+                    .grow(block(unit.bytes()) + 2 * places, &mut gone.lists);
             }
             if new.most_waiting == 0 {
                 return was_at_hand;
             }
-            let mut added = new.added.get(&key, noted_size, &mut forgotten);
+            let mut added = new.added.get(&key, noted_size, &mut forgotten.lists);
             let is_there = |added: &mut Vec<Made>| added.binary_search(&first).is_ok();
             if known || added.as_mut().is_some_and(|added| is_there(added)) {
                 new.tally.again = new.tally.again.map(|times| times + 1);
@@ -581,7 +664,7 @@ impl<'a> Kept<'a> {
             if has_room {
                 // Up to twice as much, as the list doubles.
                 new.added
-                    .grow(NODE + 2 * size_of_val(&entries[..]), &mut forgotten);
+                    .grow(NODE + 2 * size_of_val(&entries[..]), &mut forgotten.lists);
             }
             if !kept {
                 new.tally.lost += 1;
@@ -591,7 +674,7 @@ impl<'a> Kept<'a> {
                 return was_at_hand;
             }
         }
-        self.hand_over(self.held, u64::MAX, BATCH);
+        self.hand_over(self.held, u64::MAX, PIECE);
         was_at_hand
     }
 
@@ -599,8 +682,8 @@ impl<'a> Kept<'a> {
     /// gets too. The next start then takes these.
     pub fn outdate(&self, page: PageDigest, ctx: Ctx, word: u32) {
         let key = (page, ctx);
-        let mut gone = Vec::new();
-        let read = self.new.lock().places(&key, &mut gone).is_some();
+        let mut gone = self.going.gone();
+        let read = self.new.lock().places(&key, &mut gone.lists).is_some();
         if !read {
             self.read(key);
         }
@@ -615,15 +698,20 @@ impl<'a> Kept<'a> {
             added.retain(|made| old.iter().all(|place| place.made != *made));
         }
         // The file's would come back once the page had to go.
-        let mut forgotten = Vec::new();
+        let mut forgotten = self.forgotten.gone();
         if let Ok(word) = u16::try_from(word) {
-            if new.added.get(&key, noted_size, &mut forgotten).is_none() {
+            if new
+                .added
+                .get(&key, noted_size, &mut forgotten.lists)
+                .is_none()
+            {
                 new.added.of[0].insert(key, Vec::new());
             }
             if let Some(added) = new.added.of[0].get_mut(&key) {
                 note(added, &[(word, OLD)]);
             }
-            new.added.grow(NODE + 2 * size_of::<Made>(), &mut forgotten);
+            new.added
+                .grow(NODE + 2 * size_of::<Made>(), &mut forgotten.lists);
         }
         drop(new);
         drop(old);
@@ -638,7 +726,11 @@ impl<'a> Kept<'a> {
 
     /// For a vCPU that has nothing to do: hands over a little of the pages that got nothing for `age`, so that a machine that
     /// is ended without a word leaves nearly all of them in the file. `now` is a time in the unit of `age`. Whether it did.
+    /// It frees a little of what had to go before.
     pub fn rest(&self, now: u64, age: u64) -> bool {
+        if self.going.free(FREED_AT_REST) || self.forgotten.free(FREED_AT_REST) {
+            return true;
+        }
         // Whoever sleeps often asks often, and mostly there is nothing: that costs one look.
         if now < self.next_rest.load(Ordering::Relaxed) {
             return false;
@@ -650,7 +742,6 @@ impl<'a> Kept<'a> {
                 new.mark = (now, new.batch.ages);
             }
             let old = new.old;
-            // A file that begins anew does so with a whole batch, or a machine that ends soon would leave next to nothing in it.
             if new.begins || !new.batch.has_from(old) {
                 self.next_rest.store(new.mark.0 + age, Ordering::Relaxed);
                 return false;
@@ -670,6 +761,8 @@ impl<'a> Kept<'a> {
                 return false;
             }
             new.leaving = true;
+            // A file that begins anew does so with a whole batch, or a machine that ends soon would leave next to nothing in it.
+            let most = if new.begins { BATCH } else { most };
             (new.batch.split(most, age), new.begins)
         };
         // To make one unit of a page's and the sums take long, so others have the lock meanwhile. It takes memory that can't
@@ -1163,6 +1256,53 @@ mod tests {
         assert_eq!(units_of(&disk.restarted()), WAITING / (BATCH / 2));
     }
 
+    /// The program waits for as long as that takes.
+    #[test]
+    fn a_vcpu_with_work_hands_over_and_frees_a_little_at_a_time() {
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let mut unit = full(0);
+        unit.code.resize(PIECE / 4, 0x90);
+        // What a page has is at hand once it was asked for.
+        let make = |page| {
+            let page = PageDigest(page);
+            assert!(kept.get(page, Ctx(0), 3, &WORDS).is_none());
+            kept.put(page, Ctx(0), 3, &unit, &WORDS);
+        };
+        let left = || {
+            let lists = kept.going.lists.lock();
+            lists.iter().map(BTreeMap::len).sum::<usize>()
+        };
+        let (mut before, mut most) = (0, 0);
+        for page in 0..2_000 {
+            make(page);
+            let now = left();
+            // The two calls each free some, and a read in between.
+            assert!(now + 4 * FREED >= before, "{before} {now}");
+            (before, most) = (now, most.max(now));
+        }
+        // A half has more than are freed at once.
+        assert!(most > 16 * FREED, "{most}");
+        for part in &*disk.added.lock().unwrap() {
+            assert!(part.len() <= 2 * PIECE, "{}", part.len());
+        }
+        while left() > 0 {
+            assert!(kept.rest(0, 1));
+        }
+
+        // Where memory is short all goes at once.
+        for page in 2_000..4_000 {
+            make(page);
+            if left() > 0 {
+                break;
+            }
+        }
+        assert!(left() > 0);
+        disk.no_room.store(true, Ordering::Relaxed);
+        assert!(!kept.has_room());
+        assert_eq!(left(), 0);
+    }
+
     #[test]
     fn a_page_that_gets_units_all_the_time_is_in_the_file_as_few_records() {
         const ROUNDS: u64 = 200;
@@ -1489,7 +1629,7 @@ mod tests {
         }
         while !kept.save() {}
         let batches = disk.added.lock().unwrap().len();
-        assert_eq!(batches, 3000_usize.div_ceil(super::super::MOST_PAGES));
+        assert!(batches >= 3000_usize.div_ceil(super::super::MOST_PAGES));
         const {
             assert!(
                 super::super::HEADER + super::super::MOST_PAGES * super::super::INDEX_ROW
