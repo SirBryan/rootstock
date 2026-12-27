@@ -2922,6 +2922,42 @@ fn a_page_that_gets_a_run_of_its_own_during_a_tlbi_for_many_addresses_goes_as_we
     }
 }
 
+/// The same for one page that a `TLBI` names: it goes to a run of its own between the look for its run and the taking of that one's marks.
+#[test]
+fn a_page_that_gets_a_run_of_its_own_during_a_tlbi_for_it_goes_as_well() {
+    for asid in [None, Some(1), Some(3)] {
+        for is_last in [true, false] {
+            let named = Drop::Page {
+                va: PAGE,
+                asid,
+                last: is_last,
+            };
+            let change = [
+                Await(1),
+                Write(last(0) + 8, 0),
+                Dsb,
+                Tlbi(named, EVERYWHERE),
+                Dsb,
+                Write(last(0) + 8, page(frame(9), GLOBAL)),
+                Dsb,
+                Tell,
+            ];
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(0)], &[None]], GLOBAL),
+                cpus: vec![
+                    (
+                        A,
+                        vec![Run(0), Run(PAGE), Tell, Await(2), Run(PAGE), Run(0)],
+                    ),
+                    (C, change.to_vec()),
+                    (B, vec![Await(1), Run(0), Await(2), Run(PAGE)]),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
 /// The same while somebody finds one of the pages for an ASID alone. So it sleeps, and comes to another run. Whoever is in it since
 /// before that is waited for.
 #[test]

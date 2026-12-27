@@ -3654,3 +3654,41 @@ fn each_flaw_of_a_unit_and_of_a_way_to_it_is_seen() {
     b.cache.forget(None, SpaceId::all_of(0), EVERYWHERE);
     assert_eq!([from, to].map(|it| looks(it.host, &WORDS)), [None; 2]);
 }
+
+/// A page that slept wakes, and somebody may still be in it from before. That is noted with its earlier moment behind what went since. A
+/// `TLBI` waits for who is in the page that went, though all were quiet since the first one slept.
+#[test]
+fn a_tlbi_waits_for_who_is_in_a_page_that_slept_before_an_older_one_woke() {
+    let (b, _) = marking();
+    let (first, second) = (key(1, A), key(2, B));
+    for page in [first, second] {
+        b.place(page, &piece(0, 0)).unwrap();
+    }
+    let sleep = |page| {
+        let mut inner = b.cache.inner.lock();
+        b.cache.put_to_sleep(&mut inner, page);
+        inner.pages[&page].slept
+    };
+    for cpu in 0..3 {
+        b.cache.quiet(cpu);
+    }
+    let early = sleep(first);
+    b.cache.quiet(1);
+    let late = sleep(second);
+    assert!(b.find(&first, 0).is_some());
+    let last = b
+        .cache
+        .inner
+        .lock()
+        .retired
+        .iter()
+        .next_back()
+        .map(|&(at, _)| at);
+    assert_eq!(last, Some(early), "it is noted as it wakes");
+    for cpu in [0, 2] {
+        b.cache.quiet(cpu);
+    }
+    assert!(b.cache.passed(early) && !b.cache.passed(late));
+    let moment = b.cache.unmark(None, B..=B);
+    assert!(!b.cache.passed(moment), "vCPU 1 may be there");
+}
