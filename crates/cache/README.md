@@ -46,3 +46,4 @@ cargo bench -p cache --profile dist
 ```
 
 With `-- full` it only times a store that stays full while four threads run, link and place more code than it holds.
+With `-- kept` it only times what each new unit costs on its way to the translation file.

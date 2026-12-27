@@ -30,7 +30,7 @@ mod join;
 mod kept;
 mod sums;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, btree_map::Entry};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -38,6 +38,7 @@ use core::ops::Range;
 use unit::Ctx;
 
 use crate::Image;
+use crate::queue::Queue;
 use crate::reader::{Reader, Short};
 use join::join;
 pub use kept::{All, Kept, Room, Sink, Tally};
@@ -87,10 +88,10 @@ const MOST_PAGES: usize = 900;
 /// Units on their way to the store.
 #[derive(Default)]
 pub struct Batch {
-    /// Of each page the units, and its place in `by_age`.
+    /// Of each page the units, and when it last got one.
     records: BTreeMap<(PageDigest, Ctx), (u64, Vec<Image>)>,
-    /// The pages in the order in which they last got a unit.
-    by_age: BTreeMap<u64, (PageDigest, Ctx)>,
+    /// The pages of all units, in the order they came. One counts for nothing if its page has got another unit since.
+    pages: Queue<(u64, (PageDigest, Ctx))>,
     ages: u64,
     /// The bytes of the units.
     len: usize,
@@ -102,8 +103,7 @@ impl Batch {
         self.ages += 1;
         let page = (page, ctx);
         let (age, units) = self.records.entry(page).or_default();
-        self.by_age.remove(age);
-        self.by_age.insert(self.ages, page);
+        self.pages.push_back((self.ages, page));
         *age = self.ages;
         let added = units.try_reserve(1).is_ok();
         if added {
@@ -119,13 +119,18 @@ impl Batch {
         let mut part = Batch::default();
         while part.size() < bytes
             && part.records.len() < MOST_PAGES
-            && let Some((age, page)) = self.by_age.pop_first()
+            && let Some((age, page)) = self.pages.pop_front()
         {
-            let units = self.records.remove(&page).map_or(Vec::new(), |its| its.1);
+            let Entry::Occupied(last) = self.records.entry(page) else {
+                continue;
+            };
+            if last.get().0 != age {
+                continue;
+            }
+            let (_, units) = last.remove();
             let len = units.iter().map(|unit| unit.bytes().len()).sum::<usize>();
             self.len -= len;
             part.len += len;
-            part.by_age.insert(age, page);
             part.records.insert(page, (age, units));
         }
         part

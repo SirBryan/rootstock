@@ -8,6 +8,12 @@ pub(crate) const BLOCK: usize = 1 << 12;
 
 pub(crate) struct Queue<T>(VecDeque<VecDeque<T>>);
 
+impl<T> Default for Queue<T> {
+    fn default() -> Queue<T> {
+        Queue::new()
+    }
+}
+
 impl<T> Queue<T> {
     const EACH: usize = BLOCK / size_of::<T>();
 

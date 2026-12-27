@@ -1,5 +1,6 @@
 //! What the cache costs with as much code in it as a start of macOS translates: `cargo bench -p cache
-//! --profile dist`, some ten seconds. `-- full`: only with a store that stays full.
+//! --profile dist`, some ten seconds. `-- full`: only with a store that stays full, `-- kept`: only the units on
+//! their way to the file.
 //!
 //! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
 //! shared region, both global, and a third in 100 programs' spaces, which use the same addresses. Each vCPU has to find
@@ -15,13 +16,14 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
 use cache::{
     Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, MARKS, Mapping,
     MarkSet, Moment, PAGE, PlaceError, Table, Waits,
 };
 use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, JMP, MapId, RegisterMap, Reloc, Row, SpaceId,
-    Stub, Unit,
+    Stub, Unit, Words,
 };
 
 const PAGES: usize = 10_000;
@@ -431,6 +433,9 @@ fn main() {
     if std::env::args().any(|arg| arg == "full") {
         return full_store();
     }
+    if std::env::args().any(|arg| arg == "kept") {
+        return kept();
+    }
     let (link, [user, kernel, user_tables, kernel_tables]) = areas([128, 80, 16, 16]);
     let level = |code, tables| Level { code, tables };
     COUNT.store(true, Ordering::Relaxed);
@@ -461,6 +466,7 @@ fn main() {
         flush_and_return(spaces);
     }
     full_store();
+    kept();
 }
 
 std::thread_local! {
@@ -1120,5 +1126,75 @@ impl Bench {
                 Err(error) => fail(&format!("unit {unit}: {error:?}")),
             }
         }
+    }
+}
+
+/// What the units for the file and those at hand cost each vCPU that makes one: it asks for it in vain, asks where else the page
+/// is entered, and adds it.
+fn kept() {
+    struct Nowhere;
+    impl File for Nowhere {
+        fn size(&self) -> usize {
+            0
+        }
+        fn read(&self, _: usize, _: &mut [u8]) -> bool {
+            false
+        }
+    }
+    impl Sink for Nowhere {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn append(&self, _: Vec<u8>) {}
+    }
+    const EACH: usize = PAGES * 25;
+    let identity = Identity {
+        translator: 1,
+        plan: 1,
+        host_features: 0,
+        guest_features: 0,
+    };
+    for threads in THREADS {
+        let kept = Kept::open(&Nowhere, identity, Room::of(1 << 30));
+        let one = |thread: usize| {
+            let (mut template, mut words, mut took) = (template(), Words::NONE, [0.0; 3]);
+            for n in (thread..EACH).step_by(threads) {
+                let unit = nth(n);
+                let (page, word) = position(unit);
+                let (digest, ctx) = (PageDigest(mix(page) as u64), key(page).ctx);
+                become_unit(&mut template, unit);
+                let Ok(image) = Image::new(&template, &COPY) else {
+                    fail("the template is no unit");
+                };
+                let mut last = Instant::now();
+                let mut step = |to: usize| {
+                    let now = Instant::now();
+                    took[to] += (now - last).as_nanos() as f64;
+                    last = now;
+                };
+                if kept.unit(digest, ctx, word, &COPY).is_some() {
+                    fail("a unit is there before it was made");
+                }
+                step(0);
+                kept.known(digest, ctx, &mut words);
+                step(1);
+                kept.add(digest, ctx, word, &image);
+                step(2);
+            }
+            took
+        };
+        let all: Vec<[f64; 3]> = std::thread::scope(|scope| {
+            let one = &one;
+            let threads: Vec<_> = (0..threads).map(|n| scope.spawn(move || one(n))).collect();
+            threads
+                .into_iter()
+                .filter_map(|it| it.join().ok())
+                .collect()
+        });
+        let [unit, known, add] =
+            [0, 1, 2].map(|step| all.iter().map(|its| its[step]).sum::<f64>() / EACH as f64);
+        println!(
+            "{threads} threads, for the file: unit {unit:.0}, known {known:.0}, add {add:.0} ns"
+        );
     }
 }

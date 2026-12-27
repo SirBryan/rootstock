@@ -248,29 +248,6 @@ impl New {
             places.next().filter(|place| place.made.0 == word).cloned()
         }))
     }
-
-    /// Notes that these entries of a page go to the file. False, if it is not to have the first: there are enough for its
-    /// word, or there is no memory to note it.
-    fn note(&mut self, page: &Page, entries: &[Made], gone: &mut Vec<Half<Made>>) -> bool {
-        let Some((&first, others)) = entries.split_first() else {
-            return false;
-        };
-        // Up to twice as much, as the list doubles. Room comes first, as that may move the page to the other half.
-        self.added.grow(NODE + 2 * size_of_val(entries), gone);
-        if self.added.get(page, noted_size, gone).is_none() {
-            self.added.of[0].insert(*page, Vec::new());
-        }
-        let Some(list) = self.added.of[0].get_mut(page) else {
-            return false;
-        };
-        let noted = insert(list, first);
-        if noted {
-            for &made in others {
-                insert(list, made);
-            }
-        }
-        noted
-    }
 }
 
 impl<'a> Kept<'a> {
@@ -463,12 +440,6 @@ impl<'a> Kept<'a> {
             }
             // What is at hand is what the file had, and what this run has added since, but for what was lost.
             let (mut known, mut enough) = (false, false);
-            // If the page had to go, the file comes first again.
-            if new.places(&key, &mut gone).is_some() {
-                let places = entries.len() * size_of::<Place>();
-                new.at_hand
-                    .grow(block(unit.bytes()) + 2 * places, &mut gone);
-            }
             let age = new.age;
             new.age = age.saturating_add(1);
             if let Some(places) = new.places(&key, &mut gone) {
@@ -481,22 +452,42 @@ impl<'a> Kept<'a> {
                     let unit = unit.clone();
                     put_first(places, Place { made, age, unit });
                 }
+                let places = entries.len() * size_of::<Place>();
+                new.at_hand
+                    .grow(block(unit.bytes()) + 2 * places, &mut gone);
             }
             if new.most_waiting == 0 {
                 return;
             }
-            let added = new.added.get(&key, noted_size, &mut forgotten);
-            if known || added.is_some_and(|added| added.binary_search(&first).is_ok()) {
+            let mut added = new.added.get(&key, noted_size, &mut forgotten);
+            let is_there = |added: &mut Vec<Made>| added.binary_search(&first).is_ok();
+            if known || added.as_mut().is_some_and(|added| is_there(added)) {
                 new.tally.again += 1;
                 return;
             }
-            let kept = !enough
-                && !new.partly.contains(&key)
-                && new.batch.size() < new.most_waiting
-                && new.note(&key, &entries, &mut forgotten)
+            let has_room =
+                !enough && !new.partly.contains(&key) && new.batch.size() < new.most_waiting;
+            let kept = has_room
+                && match added {
+                    Some(added) => note(added, &entries),
+                    None => {
+                        let mut added = Vec::new();
+                        let noted = note(&mut added, &entries);
+                        new.added.of[0].insert(key, added);
+                        noted
+                    }
+                }
                 && new.batch.add(page, ctx, unit);
+            if has_room {
+                // Up to twice as much, as the list doubles.
+                new.added
+                    .grow(NODE + 2 * size_of_val(&entries[..]), &mut forgotten);
+            }
             if !kept {
                 new.tally.lost += 1;
+                return;
+            }
+            if new.leaving || new.batch.size() < self.held {
                 return;
             }
         }
@@ -525,7 +516,13 @@ impl<'a> Kept<'a> {
         // The file's would come back once the page had to go.
         let mut forgotten = Vec::new();
         if let Ok(word) = u16::try_from(word) {
-            new.note(&key, &[(word, OLD)], &mut forgotten);
+            if new.added.get(&key, noted_size, &mut forgotten).is_none() {
+                new.added.of[0].insert(key, Vec::new());
+            }
+            if let Some(added) = new.added.of[0].get_mut(&key) {
+                note(added, &[(word, OLD)]);
+            }
+            new.added.grow(NODE + 2 * size_of::<Made>(), &mut forgotten);
         }
         drop(new);
         drop(old);
@@ -586,6 +583,21 @@ fn taken(places: &[Place]) -> Option<usize> {
 /// The bytes that a page's entries take which this run has added.
 fn noted_size(list: &[Made]) -> Option<usize> {
     Some(NODE + 2 * block(list))
+}
+
+/// Notes that these entries of a page go to the file. False, if it is not to have the first: there are enough for its
+/// word, or there is no memory to note it.
+fn note(added: &mut Vec<Made>, entries: &[Made]) -> bool {
+    let Some((&first, others)) = entries.split_first() else {
+        return false;
+    };
+    let noted = insert(added, first);
+    if noted {
+        for &made in others {
+            insert(added, made);
+        }
+    }
+    noted
 }
 
 /// Puts one at its place. False: it is there, there are enough for its word, or there is no memory for it.
