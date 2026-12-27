@@ -1,5 +1,8 @@
 //! What the vCPUs do: histories that were wrong once, or would be if one step of the code were left out, and random
 //! ones. [`orders`](super) says how to run them for longer.
+//!
+//! **A fault that no history had found**, but a reader or somebody's luck, gets a line at [`random_of_shapes`]: all that has to come together for
+//! it. And there has to be a history that has it all, or a shape there that often does.
 use core::cell::Cell;
 use core::ops::Range;
 use std::collections::{BTreeMap, VecDeque};
@@ -5067,6 +5070,57 @@ fn who_gets_back_what_it_dropped_gets_no_run_that_is_gone() {
     }
 }
 
+/// A vCPU knows a run by its table, and is at another program while a `TLBI` takes its mark, and then the run's only page goes. It finds the same words when it is back, but
+/// the run's number is for the next one by now, and that one's `TLBI`s would not know of a mark that this vCPU took for the old one.
+#[test]
+fn who_comes_back_to_a_program_gets_no_run_that_went_meanwhile() {
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    for asid in [None, Some(1)] {
+        let drop = Drop::Pages {
+            va: 0,
+            count: PAGES,
+            asid,
+        };
+        let one = Drop::Page {
+            va: 0,
+            asid,
+            last: true,
+        };
+        let tlbi = [Tlbi(drop, All::Here), Dsb];
+        let knows = [Run(0), Back(0)];
+        let there = [
+            &[Run(PART)][..],
+            &knows,
+            &tlbi,
+            &knows,
+            // Its space is another only once it runs something there.
+            &[Do::Program(C), Run(PART), Tell, Await(2), Do::Program(A)],
+            // The other one has made this page. It is new to this vCPU, which looks for all others then as well.
+            &[
+                Run(PART + PAGE),
+                Tell,
+                Await(4),
+                Run(0),
+                Tell,
+                Await(6),
+                Run(0),
+            ],
+        ];
+        let changes = [
+            &[Await(1), Tlbi(drop, EVERYWHERE), Dsb, Run(PART + PAGE)][..],
+            &[Code(frame(0)), Dsb, ic, Dsb, Tell],
+            &[Await(3), Run(0), Tell, Await(5)],
+            &[Write(last(0), page(frame(9), false)), Dsb],
+            &[Tlbi(one, EVERYWHERE), Dsb, Tell],
+        ];
+        hold(&History {
+            words: tables(&[&[Some(0), Some(1)], &[], &[None, Some(2)]], false),
+            cpus: vec![(A, there.concat()), (A, changes.concat())],
+            units: 32,
+        });
+    }
+}
+
 /// Another vCPU brings a page to a run that this one knows by its table. From its next look on it knows that page's entry too, and
 /// so finds that it is another one when it has dropped them all for itself.
 #[test]
@@ -5595,9 +5649,13 @@ fn random(number: u64) -> History {
     let cpus = (0..cpus)
         .map(|_| (PROGRAMS[random.below(4) as usize], list(random)))
         .collect();
-    let units = 8 + random.below(24) as usize;
+    let units = UNITS + random.below(24) as usize;
     History { words, cpus, units }
 }
+
+/// Room for so many units at least. With half of that, three vCPUs that all go along some pages took each other's room 64 times in a row,
+/// and one gave up, as it does where there is none.
+const UNITS: usize = 16;
 
 /// Tables of the last level by which some lead to pages that others have as well: one of whose pages some are a program's own, one for a
 /// large piece of memory page by page, one with all of that [in a row](page_of_row), and one with the next in its place.
@@ -5606,9 +5664,43 @@ const BY_PAGE: u64 = 3;
 const IN_A_ROW: u64 = 4;
 const NEXT_ROW: u64 = 5;
 
+/// Who has run at the page where they meet, as something changes there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// Some, as it comes.
+    Any,
+    /// One, and the others come for the first time then.
+    Late,
+    /// The one that changes it, by entries of its own. The two others are one program, and come for the first time.
+    TwoLate,
+    /// All, by one table of the last level, and that is what changes.
+    ByOneTable,
+    /// One, by pages, which has a larger mapping of the same in their place then. That changes at once, as another one comes for the first
+    /// time. All are one program.
+    Larger,
+}
+
 /// What macOS does, more often than it comes about by chance: two programs have the same pages, by the same entry or by another kind, for all ASIDs or
 /// each for its own. All have run there before, or some come late. One vCPU changes what one of them has, by the rules, and names an address of
 /// it, which may be another than any that was run, while the others go on, change programs, and drop what they have found for themselves.
+///
+/// **A fault that was found by reading, or by luck, gets a line here: all that must come together for it.** The chances of these multiply, so
+/// four things of which each is there one time in ten take 10,000 histories. The rarest is made frequent, and then the fault is put in
+/// again to see how many histories it takes.
+///
+/// - *Two pages by one entry* (a run took the new page while it had the old one, and a vCPU that knew the run by its table got both again): an
+///   entry of the last table changes with no break; another vCPU finds the new page between that write and the `TLBI`; the one that has
+///   the old page knows the run by its table, so it had dropped its pages for itself and come back; and the `TLBI` is for a range.
+/// - *A larger mapping noted by another* (a walk from before the `TLBI` gave a mark): the run is known by pages; two vCPUs come for the
+///   first time by one larger mapping, both between their walk and the run's lock; a third changes that mapping, and names an address of it that
+///   nobody ran, or another ASID; and one of the two has noted the mapping before the other goes on.
+/// - *The same for who does the `TLBI`*: it has the mark, and its own table has the larger mapping since; it has looked, and another vCPU's
+///   `TLBI` for the mapping by an address without code comes between that and the lock, as does the note of a third, who had walked before.
+/// - *Who lost the mark is not waited for*: a vCPU is in the code; a `TLBI` takes its mark, and has no `dsb` yet; somebody else comes to the
+///   run by a walk; and a second `TLBI` for the page has its `dsb` while the first vCPU is still there.
+/// - *A mark for a run that is gone*: a vCPU knows the run by its table, and has another program's space as a `TLBI` for a range takes the mark;
+///   the run's last page goes then; the vCPU comes back and finds the same words; the next run gets the number, and the vCPU goes by its gate
+///   without a walk; and a `TLBI` for a page alone asks who has walked. `who_comes_back_to_a_program_gets_no_run_that_went_meanwhile`.
 fn random_of_shapes(number: u64) -> History {
     let random = &mut Random::new(number);
     let global = random.one_in(2);
@@ -5644,7 +5736,19 @@ fn random_of_shapes(number: u64) -> History {
         block(LARGE + PART, global),
         to(Some(NEXT_ROW)),
     ];
-    let is_large = [random.one_in(2), random.one_in(2)];
+    // They meet at one page more often than not.
+    let (hot, beside) = (random.below(PARTS), random.below(3) * PAGE);
+    let before = [
+        Before::Late,
+        Before::Any,
+        Before::TwoLate,
+        Before::ByOneTable,
+        Before::Larger,
+    ][random.below(5) as usize];
+    let mut is_large = [random.one_in(2), random.one_in(2)];
+    is_large[hot as usize] |= before == Before::TwoLate && !random.one_in(4);
+    is_large[hot as usize] &= before != Before::ByOneTable;
+    is_large[hot as usize] |= before == Before::Larger;
     let entry = |random: &mut Random, part: usize| {
         if is_large[part] {
             large[random.below(5).min(random.below(5)) as usize]
@@ -5655,10 +5759,19 @@ fn random_of_shapes(number: u64) -> History {
     // Two have the same there, and the third the same pages by another entry, or others.
     let apart = random.below(3);
     for part in 0..PARTS {
-        let most = entry(random, part as usize);
+        let most = match before {
+            Before::ByOneTable if part == hot => code[0],
+            Before::Larger if part == hot => to(Some(BY_PAGE)),
+            // What two find first by a larger mapping, the third had by pages.
+            Before::TwoLate if part == hot && is_large[part as usize] => {
+                large[random.below(2) as usize]
+            }
+            _ => entry(random, part as usize),
+        };
         for program in 0..3 {
-            let is_other = program == apart || random.one_in(4);
-            let its = if is_other && is_large[part as usize] && random.one_in(2) {
+            let is_other = program == apart && before != Before::ByOneTable || random.one_in(4);
+            let by_page = if before == Before::TwoLate { 4 } else { 2 };
+            let its = if is_other && is_large[part as usize] && !random.one_in(by_page) {
                 to(Some(BY_PAGE))
             } else if is_other {
                 entry(random, part as usize)
@@ -5668,8 +5781,6 @@ fn random_of_shapes(number: u64) -> History {
             words.insert(root(program) + part * 8, its);
         }
     }
-    // They meet at one page more often than not.
-    let (hot, beside) = (random.below(PARTS), random.below(3) * PAGE);
     let part = |random: &mut Random| {
         if random.one_in(3) {
             random.below(PARTS)
@@ -5685,22 +5796,58 @@ fn random_of_shapes(number: u64) -> History {
         };
         part(random) * PART + at
     };
-    let change = |random: &mut Random, list: &mut Vec<Do>| {
-        let (part, at) = (part(random), random.below(PAGES));
-        let program = random.below(3);
-        let (place, to) = if random.one_in(4) {
-            let table = random.below(4);
-            let its = [frame(12 + at), frame(at), LARGE + at * PAGE][random.below(3) as usize];
+    // Or along the pages, from one to the next by the jumps between them: only by those does anybody come to a page that no table of the
+    // cache leads to any more.
+    let go = |random: &mut Random, list: &mut Vec<Do>| {
+        if random.one_in(2) {
+            list.push(Run(va(random)));
+        } else {
+            let first = part(random) * PART;
+            let pages = 2 + random.below(2);
+            list.extend((0..pages).map(|n| Run(first + n * PAGE)));
+        }
+    };
+    let change = |random: &mut Random, list: &mut Vec<Do>, whose: Option<u64>| {
+        let part = whose.map_or_else(|| part(random), |_| hot);
+        // An entry of the table by which all are there.
+        let is_theirs = before == Before::ByOneTable && !random.one_in(4);
+        let part = if is_theirs { hot } else { part };
+        let at = if random.one_in(if is_theirs { 4 } else { 2 }) {
+            random.below(PAGES)
+        } else {
+            beside / PAGE
+        };
+        let program = whose.unwrap_or_else(|| random.below(3));
+        let (place, to) = if is_theirs || random.one_in(if whose.is_some() { 8 } else { 3 }) {
+            let table = if is_theirs { 0 } else { random.below(4) };
+            let its = [frame(12 + at), LARGE + at * PAGE, frame(at)];
+            let its = its[random.below(if is_theirs { 2 } else { 3 }) as usize];
             let its = page(its, global && !random.one_in(4));
             (last(table) + at * 8, its)
         } else {
-            (root(program) + part * 8, entry(random, part as usize))
+            let its = match whose {
+                // Something else than they have.
+                Some(_) if !random.one_in(4) => [large[3], large[4], 0][random.below(3) as usize],
+                _ => entry(random, part as usize),
+            };
+            (root(program) + part * 8, its)
         };
         // The page itself, one that nobody runs, or any.
-        let of = [at, PAGES - 1, random.below(PAGES)][random.below(3) as usize];
+        let of = match random.below(if whose.is_some() { 6 } else { 3 }) {
+            0 => at,
+            1 => random.below(PAGES),
+            _ => PAGES - 1,
+        };
         let of = part * PART + of * PAGE;
-        let asid = (!random.one_in(3)).then_some(1 + program as u16);
-        let drop = match random.below(8) {
+        let asid = (!random.one_in(if is_theirs { 2 } else { 3 })).then_some(1 + program as u16);
+        // At once, and by one address, where others are on their way with what they have found.
+        let is_quick = whose.is_some() && !random.one_in(4);
+        let kind = if is_quick {
+            4
+        } else {
+            random.below(if is_theirs { 5 } else { 8 })
+        };
+        let drop = match kind {
             0 => Drop::Asid(1 + program as u16),
             1 | 2 => Drop::Pages {
                 va: part * PART,
@@ -5714,40 +5861,88 @@ fn random_of_shapes(number: u64) -> History {
         } else {
             All::Cpus
         };
-        if random.one_in(3) {
-            list.extend([Write(place, to), Dsb, Tlbi(drop, all), Dsb]);
+        if is_theirs || random.one_in(2) {
+            list.extend([Write(place, to), Dsb]);
+            // Some find the new page before the `TLBI`, where others still have the old one.
+            let there = part * PART;
+            if is_theirs {
+                list.push(Run(there + at * PAGE));
+            }
+            let runs = if is_quick { 0 } else { random.below(3) };
+            list.extend((0..runs).map(|_| Run(there + random.below(3) * PAGE)));
+            list.push(Tlbi(drop, all));
+            // Or before the `dsb`, while who had the old one may still be in it.
+            if !is_quick && random.one_in(3) {
+                list.push(Run(va(random)));
+            }
+            list.push(Dsb);
         } else {
-            list.extend([Write(place, 0), Dsb, Tlbi(drop, all), Dsb]);
+            list.extend([Write(place, 0), Dsb, Tlbi(drop, all)]);
+            if !is_quick && random.one_in(3) {
+                list.push(Run(va(random)));
+            }
+            list.push(Dsb);
             list.extend([Write(place, to), Dsb]);
         }
     };
     let programs = [A, B, C, (1, root(1))];
-    let count = 2 + usize::from(!random.one_in(4));
-    // One has run there, and the others come for the first time just as something changes, or all are where they like.
-    let first_time = random.one_in(2);
+    let count =
+        2 + usize::from(matches!(before, Before::TwoLate | Before::Larger) || !random.one_in(4));
+    let late = (apart + 1 + random.below(2)) % 3;
     let list = |random: &mut Random, cpu: usize| {
         let changes = cpu == 0 || random.one_in(4);
-        let was_there = if first_time {
-            cpu == 1
-        } else {
-            random.one_in(2)
+        let was_there = match before {
+            Before::Late => cpu == 1,
+            Before::TwoLate | Before::Larger => cpu == 0,
+            Before::Any => random.one_in(2),
+            Before::ByOneTable => true,
         };
         let mut list = Vec::new();
         if was_there {
-            list.extend((0..=random.below(3)).map(|_| Run(va(random))));
+            let mut there = Vec::new();
+            if matches!(before, Before::TwoLate | Before::Larger) {
+                there.push(Run(hot * PART + beside));
+            }
+            (0..=random.below(2)).for_each(|_| go(random, &mut there));
+            list.extend(&there);
+            // Then it knows what its tables said of them.
+            if random.one_in(2) || before == Before::ByOneTable {
+                let drop = Drop::Pages {
+                    va: hot * PART,
+                    count: PAGES,
+                    asid: None,
+                };
+                list.extend([Tlbi(drop, All::Here), Dsb]);
+                list.extend(&there);
+            }
         }
         list.extend([Tell, Await(count)]);
-        if first_time && cpu == 0 {
-            change(random, &mut list);
+        // The others are to have looked by then, as they come for the first time, and that takes them some steps.
+        if matches!((before, cpu), (Before::TwoLate, 0) | (Before::Larger, 0..2)) {
+            let away = (1 - hot) * PART;
+            list.extend((0..random.below(8)).map(|_| Run(away + random.below(3) * PAGE)));
+        }
+        match before {
+            Before::Late | Before::ByOneTable if cpu == 0 => change(random, &mut list, None),
+            Before::TwoLate if cpu == 0 => change(random, &mut list, Some(late)),
+            Before::Larger if cpu == 0 => {
+                let asid = (!random.one_in(2)).then_some(1 + late as u16);
+                let same = large[random.below(2) as usize];
+                let tlbi = Tlbi(page_of(hot * PART + beside, asid, false), EVERYWHERE);
+                list.extend([Write(root(late) + hot * 8, same), Dsb, tlbi, Dsb]);
+            }
+            Before::Larger if cpu == 1 => change(random, &mut list, Some(late)),
+            Before::TwoLate | Before::Larger => list.push(Run(hot * PART + beside)),
+            _ => {}
         }
         // To another program, where it finds the code by other entries.
-        if random.one_in(2) {
+        if random.one_in(if before == Before::ByOneTable { 8 } else { 2 }) {
             list.push(Do::Program(programs[random.below(3) as usize]));
             list.push(Run(va(random)));
         }
         for _ in 0..1 + random.below(4) {
             match random.below(if changes { 14 } else { 9 }) {
-                0..4 => list.push(Run(va(random))),
+                0..4 => go(random, &mut list),
                 4 => list.push(Do::Program(programs[random.below(4) as usize])),
                 5 => list.push(Dsb),
                 6 | 7 => {
@@ -5769,23 +5964,23 @@ fn random_of_shapes(number: u64) -> History {
                     ]);
                 }
                 8 => list.push(Sleep(0)),
-                _ => change(random, &mut list),
+                _ => change(random, &mut list, None),
             }
         }
-        list.extend([Run(va(random)), Run(va(random))]);
+        (0..2).for_each(|_| go(random, &mut list));
         list
     };
     let cpus = (0..count)
         .map(|cpu| {
-            let its = if first_time && cpu == 1 {
-                apart
-            } else {
-                random.below(4)
+            let its = match (before, cpu) {
+                (Before::Late, 1) | (Before::TwoLate, 0) => apart,
+                (Before::TwoLate | Before::Larger, _) => late,
+                _ => random.below(4),
             };
             (programs[its as usize], list(random, cpu))
         })
         .collect();
-    let units = 8 + random.below(24) as usize;
+    let units = UNITS + random.below(24) as usize;
     History { words, cpus, units }
 }
 

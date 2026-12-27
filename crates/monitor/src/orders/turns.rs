@@ -14,6 +14,8 @@ use stacks::{Paused, Stack};
 
 /// More steps than any history takes, unless everyone waits for each other.
 const MOST: usize = 200_000;
+/// So many bytes, and so of anything else as many as no history has.
+const OF_A_PAGE: usize = super::tlb::PAGE as usize;
 pub(crate) const EVERYBODY_WAITS: &str = "everybody waits";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,7 +65,7 @@ struct State {
     waited: Option<usize>,
     /// The one whose turn it is has just looked at something without a lock.
     has_looked: bool,
-    all_are_few: bool,
+    few: usize,
     /// Whether that made a difference: some code asked for it.
     few_asked: bool,
 }
@@ -109,16 +111,17 @@ pub(crate) fn looked() {
     }
 }
 
-/// How many are few, for what has another way for many: one, so that no history needs many. But in half of the orders all are few, as
-/// the other way is to be seen as well.
+/// How many are few, for what has another way for many: one, so that no history needs many. But in a third of the orders all are few, as
+/// the other way is to be seen as well. In another third the addresses of one page are few and those of more are many, so that one
+/// `TLBI` goes this way and the next one that.
 pub(crate) fn few() -> usize {
     let turns = NOW.with_borrow(Clone::clone);
-    let all = turns.is_some_and(|turns| {
+    let few = turns.map(|turns| {
         let state = &mut *turns.state.borrow_mut();
         state.few_asked = true;
-        state.all_are_few
+        state.few
     });
-    if all { usize::MAX } else { 1 }
+    few.unwrap_or(1)
 }
 
 /// The plan begins.
@@ -164,9 +167,10 @@ pub(crate) fn run(choice: Choice, all_are_few: bool, tasks: Vec<Box<dyn FnOnce()
     say_nothing_of_these();
     let count = tasks.len();
     // No low bit, which says something of the other two as well.
-    let all_are_few = match choice {
-        Choice::Seed { state, .. } => state >> 40 & 1 != 0,
-        Choice::Given(_) | Choice::Plan(_) => all_are_few,
+    let few = match choice {
+        Choice::Seed { state, .. } => [1, OF_A_PAGE, usize::MAX][(state >> 40 & 0xff) as usize % 3],
+        Choice::Given(_) | Choice::Plan(_) if all_are_few => usize::MAX,
+        Choice::Given(_) | Choice::Plan(_) => 1,
     };
     let turns = Rc::new(Turns {
         state: RefCell::new(State {
@@ -180,7 +184,7 @@ pub(crate) fn run(choice: Choice, all_are_few: bool, tasks: Vec<Box<dyn FnOnce()
             other: None,
             waited: None,
             has_looked: false,
-            all_are_few,
+            few,
             few_asked: false,
         }),
         paused: (0..=count).map(|_| Paused::default()).collect(),
@@ -338,13 +342,18 @@ impl State {
                 *state ^= *state >> 7;
                 *state ^= *state << 17;
                 let random = *state >> 11;
-                let naps = if has_looked { naps.div_ceil(8) } else { *naps };
+                // Each time where naps are the most frequent, and long enough there for all that another one does.
+                let (naps, long) = if has_looked {
+                    (naps.div_ceil(16), [30, 100, 300, 1000])
+                } else {
+                    (*naps, [10, 30, 100, 1000])
+                };
                 let napping = naps != 0 && (random >> 20).is_multiple_of(naps);
                 if awake.is_empty() || !random.is_multiple_of(*one_in) && !napping {
                     return me;
                 }
                 if napping {
-                    self.naps[me] = at + [10, 30, 100, 1000][(random >> 40) as usize % 4];
+                    self.naps[me] = at + long[(random >> 40) as usize % 4];
                 }
                 awake[(random / *one_in) as usize % awake.len()]
             }
