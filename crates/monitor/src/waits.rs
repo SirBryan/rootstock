@@ -151,13 +151,14 @@ unsafe extern "sysv64" fn amd(word: *const u32, value: u32, cycles: u64) {
     );
 }
 
-/// `umwait` in C0.1, from which the way back is the shorter one, and which gives the core to the other thread too.
+/// `umwait` in C0.2. On an i9-13900H C0.1 has the shorter way back, but mostly ends after some microseconds without a reason
+/// to: of 999 waits of 20 us each, half took less than 1.4 to 6 us there, and in C0.2 all but a few the 20.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn intel(word: *const u32, value: u32, end: u64) {
     naked_asm!(
         "mov rax, rdx",
         "shr rdx, 32",
-        "mov ecx, 1",
+        "xor ecx, ecx",
         "sti",
         "wait_intel_on:",
         "umonitor rdi",
