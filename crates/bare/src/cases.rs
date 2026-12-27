@@ -2,7 +2,8 @@
 //! tables and vCPUs, in which order. `cargo xtask case` runs them, and compares monitors by what they say.
 //!
 //! A case has parts, each with a name. It writes `begin NAME` where a part begins that is measured, and `NAME: MIDDLE ns, LEAST to
-//! MOST, of COUNT` behind it, both by [`Samples`]. All parts together take a few seconds. What a case does for the first time is
+//! MOST, of COUNT` behind it, both by [`Samples`]. Between them stands `end TIMES`: how often it was done since, for what the CPU
+//! has counted from the one line to the other. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod calls;
 pub(crate) mod common;
@@ -54,6 +55,7 @@ pub(crate) struct Samples {
     /// Picoseconds.
     all: [u64; MOST],
     count: usize,
+    times: u64,
 }
 
 impl Samples {
@@ -64,12 +66,14 @@ impl Samples {
             name,
             all: [0; MOST],
             count: 0,
+            times: 0,
         }
     }
 
     /// Something that was done `times` times took so many ticks of the counter. The counter may be a slow one, so it should
     /// be many.
     pub(crate) fn add(&mut self, ticks: u64, times: u64) {
+        self.times += times;
         let each = u128::from(ticks) * 1_000_000_000_000 / u128::from(read!("cntfrq_el0") * times);
         if let Some(place) = self.all.get_mut(self.count) {
             *place = each as u64;
@@ -84,6 +88,8 @@ impl Samples {
 
     /// The part ends here.
     pub(crate) fn tell(mut self) {
+        // Before what follows is translated.
+        say!("end {}", self.times);
         let name = self.name;
         let all = &mut self.all[..self.count];
         all.sort_unstable();

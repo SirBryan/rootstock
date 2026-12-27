@@ -46,6 +46,16 @@ cargo xtask case calls --counts               # what the monitor's time went to
 That needs Linux on x86-64 with `/dev/kvm`, and takes seconds. Each case is started 5 times on each monitor, by turns.
 The table has the middle time of the 5, and the least and the most.
 
+Below the times stands what the CPU counted meanwhile for each of what was measured, in the vCPU that tells of it:
+cycles and instructions; slots for operations that got no code (`no code`); branches that nothing foretold (`unseen`),
+that were foretold wrongly (`wrong`), and the returns and other jumps to an address among these; branches taken; code
+that was in no cache of decoded operations, not in L1 and not in L2; addresses of code that only the second TLB had or
+neither, and of data that neither had; data that was not in L1; loads that waited for a store they overlap; cycles
+that retired nothing. Cycles and instructions are the middle of 5 starts, the others from one start each. All that the
+vCPU did from the line `begin` to the line `end` is in them, but not what the host did meanwhile: cycles that don't
+fit the time say that the case did other things between its samples. That needs a Zen 4 CPU whose KVM gives guests its
+counters.
+
 | Case | Shape |
 |---|---|
 | `calls` | A program calls its kernel by `svc`, again and again |
@@ -55,8 +65,8 @@ The table has the middle time of the 5, and the least and the most.
 | `switch` | A vCPU goes round 16 programs that share six libraries, each in a run of code of its own |
 
 A new case is a file in `src/cases/`, two lines in `src/cases.rs`, a line in `CASES` and one here. It does what it
-measures some times before, as it is translated then, writes `begin NAME` where a measured part begins and a line with the
-times at its end, both by `Samples`, and takes some seconds at most.
+measures some times before, as it is translated then, writes `begin NAME` where a measured part begins, and `end` and
+a line with the times at its end, all by `Samples`, and takes some seconds at most.
 
 ## Recordings
 
