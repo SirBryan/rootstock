@@ -2890,6 +2890,58 @@ fn an_entry_that_changes_before_a_program_gets_its_table_is_read_again() {
     }
 }
 
+/// One vCPU writes the tables and another does the `TLBI`, for itself alone or for all: the entry changes before that, during it or behind
+/// it. In the last case the old page may go on until the next `TLBI`, and no longer: whether a table is as it was at the last one is for
+/// whoever wrote it to say, and not for who does the `TLBI`.
+#[test]
+fn a_tlbi_is_for_what_another_vcpu_wrote_since_the_last_one() {
+    let runs = [Run(0), Run(PAGE)];
+    let its = Drop::Page {
+        va: PAGE,
+        asid: Some(1),
+        last: true,
+    };
+    for global in [false, GLOBAL] {
+        for all in [All::Here, EVERYWHERE] {
+            for drop in [Drop::All, Drop::Asid(1), its] {
+                // What names an ASID alone is for nothing global.
+                if global && matches!(drop, Drop::Asid(_)) {
+                    continue;
+                }
+                let tlbi = [Tlbi(drop, all), Dsb];
+                let writes = [
+                    Await(1),
+                    Write(last(0) + 8, page(frame(9), global)),
+                    Dsb,
+                    Tell,
+                ];
+                hold(&History {
+                    words: tables(&[&[Some(0)], &[Some(0)], &[None]], global),
+                    cpus: vec![
+                        (
+                            A,
+                            [
+                                &runs[..],
+                                &[Tell],
+                                &tlbi,
+                                &runs,
+                                &[Await(2)],
+                                &tlbi,
+                                &[Tell],
+                                &runs,
+                            ]
+                            .concat(),
+                        ),
+                        (C, writes.to_vec()),
+                        (A, [&runs[..], &[Await(3)], &runs].concat()),
+                    ],
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
 /// The kernel clears a page's access flag to hear of the next access to it, and sets it again with no `TLBI`. In between nobody gets
 /// to the page's code by a link, a lookup, a shut gate or the return stack, though the entry leads to the same frame as before.
 #[test]
