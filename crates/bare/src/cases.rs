@@ -20,6 +20,7 @@ mod lookup;
 mod own_page;
 mod page;
 mod range;
+mod slept;
 mod switch;
 mod tiny;
 mod visits;
@@ -44,6 +45,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "own-page" => own_page::run(),
         "click" => click::click(),
         "opening" => click::opening(),
+        "slept" => slept::run(),
         "switch" => switch::run(),
         "page" => page::run(),
         "tiny" => tiny::run(),
@@ -60,6 +62,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "kicks" => kicks::other(),
         "own-page" => own_page::other(),
         "page" => page::other(),
+        "slept" => slept::other(),
         "fill" => fill::other(number),
         _ => {
             say!("{name} has nothing to do for vCPU {number}");
