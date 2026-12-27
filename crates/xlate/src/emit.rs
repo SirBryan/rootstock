@@ -869,6 +869,22 @@ impl<'a> Emitter<'a> {
         self.is_at(&self.maps.plan()) && self.flags.are_saved() && !self.open
     }
 
+    /// The row for the way back into the unit, once the instruction `word` was done elsewhere. With `then`, which is where the
+    /// next instruction has the registers, that is all, and whoever is interrupted here goes on there without a step, if the
+    /// unit has that one.
+    fn go_back(&mut self, then: Option<Held>, word: u32, flags: FlagsAt) {
+        let is_over = then.is_some() && self.region.find(i64::from(word) + 1).is_some();
+        if let Some(then) = then {
+            self.rearrange(then, word, 0);
+        }
+        let (word, commit) = if is_over {
+            (word + 1, NEVER)
+        } else {
+            (word, 0)
+        };
+        self.push_row(self.asm.position(), word, flags, commit);
+    }
+
     fn finish(mut self, emit: Emit) {
         self.fused = 1;
         self.again = true;
@@ -915,10 +931,7 @@ impl<'a> Emitter<'a> {
                 Away::Through(stub, back) => {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.stub(stub);
-                    if let Some(then) = cold.then {
-                        self.rearrange(then, word, 0);
-                    }
-                    self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
+                    self.go_back(cold.then, word, FlagsAt::Saved);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
                 }
@@ -968,10 +981,8 @@ impl<'a> Emitter<'a> {
                     let done = emit(&mut self, &inst);
                     debug_assert!(done.is_ok(), "it had code before");
                     self.end(word);
-                    if let Some(then) = cold.then {
-                        self.rearrange(then, word, 0);
-                    }
-                    self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
+                    // Those that it made may be the CPU's, for the next instruction to use.
+                    self.go_back(cold.then, word, self.flags.at());
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
                 }

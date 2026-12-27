@@ -262,4 +262,35 @@ mod tests {
         assert_eq!(trapped(Ctx::FP_TRAPPED), [Some(1), Some(2), Some(3)]);
         assert_eq!(trapped(Ctx(0)), []);
     }
+
+    /// So an interrupt that came meanwhile is taken there at once, and not only after a step back into the unit.
+    #[test]
+    fn behind_a_call_in_cold_code_that_does_an_instruction_the_next_one_begins() {
+        let words = [
+            0xd518_2009, // msr ttbr0_el1, x9
+            0x8b01_0001, // add x1, x0, x1
+            0xd65f_03c0, // ret
+        ];
+        let request = Request {
+            words: &words,
+            entry: 0,
+            ctx: Ctx::EL1,
+            tagged: &[],
+            ends: &Words::NONE,
+            plan: &Plan::new(Features::default()),
+            limit: 3,
+        };
+        let mut unit = Unit::default();
+        translate(&request, &mut NoPeek, &mut unit);
+        let calls = unit.relocs.iter().filter_map(|reloc| match reloc {
+            Reloc::Stub {
+                at,
+                id: Stub::SysWrite,
+            } => Some(at + 4),
+            _ => None,
+        });
+        let behind = |at| unit.side.iter().find(|row| row.host == at);
+        let behind = calls.map(|at| behind(at).map(|row| (row.word, row.commit)));
+        assert_eq!(behind.collect::<Vec<_>>(), [Some((1, u16::MAX))]);
+    }
 }
