@@ -82,7 +82,8 @@ fn made(plan: &Plan, shares: Shares) -> Kept<'static> {
             .reads_at
             .store(heap::physical(places.cast()), Relaxed);
     } else {
-        (room.at_hand, room.waiting) = (shares.kept as usize - room.profiles, 0);
+        let others = room.profiles + room.entries;
+        (room.at_hand, room.waiting) = (shares.kept as usize - others, 0);
     }
     let MadeBy {
         sources,

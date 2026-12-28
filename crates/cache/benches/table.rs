@@ -8,6 +8,8 @@
 //!   units of it are asked for, with so many others in between that the page is no longer at hand mostly.
 //! - `TABLE_CASE=start`: how much of a file of 1 GiB a start of macOS reads, as many pages as it has, and what for. Three starts have written it. Each page
 //!   is asked for in about the order of the first one, and twice more, for other units, at any time.
+//! - `TABLE_CASE=first`: how much of the file that it writes the first start of macOS reads again, as each page gets its units a few at a time.
+//!   An eighth of such a start, with an eighth of the room.
 //! - `TABLE_CASE=notes`: how often what is known of a page is read again, when somebody goes over all pages again and again: each is asked for
 //!   when it gets its stops, and once more when 8,000 others had theirs.
 //! - `TABLE_FILE=PATH`: the same as the first with a real file, which is made there and removed again, and what a start and a page cost
@@ -22,7 +24,7 @@ use cache::Image;
 use cache::store::{
     ALIGN, Act, Fetched, File, Host, Identity, Kept, MAGIC, PageDigest, Part, Profile, Room, Sink,
 };
-use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
+use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit, Words};
 
 const ROOM: Room = Room::of(256 << 20);
 const IDENTITY: Identity = Identity {
@@ -418,6 +420,88 @@ fn start() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A first start makes some 1.5 million units of 90,000 pages, 3.9 GB in the file. A page gets some five at a time, 3.4 times, and what is made
+/// of others in between is 8 MiB to 3 GiB, each doubling as often as any other. So 0.46 of the times 152 MiB at hand don't have the page any
+/// more, 0.65 with 64 MiB and 0.13 with 1 GiB, by the order of the records in such a file. Everything here is an eighth of that.
+fn first() -> Result<(), &'static str> {
+    const PAGES: u64 = 11_250;
+    const MADE: u64 = 480 << 20;
+    const TIMES: u64 = 4;
+    const AT_ONCE: u32 = 5;
+    let chance = |number: u64, time: u64| page(number << 8 | time).0;
+    // By the bytes made before.
+    let mut times: Vec<(u64, u64, u32)> = Vec::new();
+    for number in 0..PAGES {
+        let mut at = number * MADE / PAGES;
+        for time in 0..TIMES {
+            let part = (chance(number, time) >> 32) as f64 / f64::from(u32::MAX);
+            times.push((at, number, time as u32));
+            at += ((1_u64 << 20) as f64 * 384_f64.powf(part)) as u64;
+            if at >= MADE {
+                break;
+            }
+        }
+    }
+    times.sort_unstable();
+    // Some 60 words of a page are entries.
+    let words = |number: u64, nth: u32| {
+        let first = (nth * 15 + chance(number, 99) as u32 % 7) % WORDS;
+        let mut words = [first, (first + 4) % WORDS, (first + 9) % WORDS];
+        words.sort_unstable();
+        words
+    };
+    for (at_hand, entries) in [(19, 0), (17, 2), (18, 1), (12, 2), (8, 2), (6, 2), (4, 2)] {
+        let room = Room {
+            at_hand: at_hand << 20,
+            entries: entries << 20,
+            ..Room::of(32 << 20)
+        };
+        let disk = Sparse {
+            size: 2 << 30,
+            has: 1,
+            ..Sparse::default()
+        };
+        let file = Fetched::new(Quick(&disk));
+        let kept = Kept::open(&file, IDENTITY, room);
+        let (mut spent, mut made, mut hinted) = (0.0, 0_u64, 0_u64);
+        for (now, &(_, number, time)) in times.iter().enumerate() {
+            for nth in time * AT_ONCE..(time + 1) * AT_ONCE {
+                let entries = words(number, nth);
+                let unit = unit_with(1_500, &entries).ok_or("a unit has a form")?;
+                let (page, since) = (page(number), used());
+                let has = kept.unit(page, Ctx(0), entries[0], &PAGE).is_some();
+                let mut known = Words::NONE;
+                kept.known(page, Ctx(0), &mut known);
+                if !has {
+                    kept.add(page, Ctx(0), entries[0], &unit);
+                }
+                spent += used() - since;
+                made += u64::from(!has);
+                hinted += known
+                    .0
+                    .iter()
+                    .map(|words| u64::from(words.count_ones()))
+                    .sum::<u64>();
+            }
+            while !kept.rest(now as u64, 1_000) && !disk.ready() {}
+        }
+        let (tally, counts) = (kept.tally(), file.counts());
+        println!(
+            "at hand {at_hand:3} MiB, entries {entries} MiB: {made} units made at {} times, {} times a page was read, {} looks, {} MiB; {:.2} us of a CPU for each unit; {hinted} entries told",
+            times.len(),
+            tally.pages,
+            counts.looks,
+            counts.bytes >> 20,
+            spent * 1e6 / made as f64
+        );
+        println!(
+            "    {counts:?}\n    {tally:?}, {} MiB written",
+            disk.written() >> 20
+        );
+    }
+    Ok(())
+}
+
 fn notes() -> Result<(), &'static str> {
     const PAGES: u64 = 60_000;
     /// So many have their stops at one time.
@@ -751,6 +835,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("full") => full()?,
         Ok("login") => login()?,
         Ok("start") => start()?,
+        Ok("first") => first()?,
         Ok("notes") => notes()?,
         _ => long(gib)?,
     }

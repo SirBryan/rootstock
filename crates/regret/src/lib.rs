@@ -53,6 +53,8 @@ bounds! {
     Profiles "profiles at hand" ["cache/store/kept.rs profiles"],
     /// The same of units of several pages.
     Regions "units of several pages at hand" ["cache/store/kept.rs regions"],
+    /// The same of the words that a page's units are entered at. The cost is that of reading them all.
+    Entries "words that units are entered at" ["cache/store/kept.rs entries"],
     /// A page in a vCPU's x86 tables, whose program's tables went for another program's. The cost is that of the fault that has it
     /// again, from the walk of ARM's tables on.
     Spaces "pages of programs beyond those with tables" ["mmu/shadow.rs SETS"],
