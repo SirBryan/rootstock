@@ -50,8 +50,15 @@ mod tests {
                     line.starts_with("monitor: vCPU 0 heard nothing for ") && line.contains(what)
                 };
                 assert!(lines.iter().any(told), "{what}: {lines:?}");
-                let all =
-                    |line: &String| line.contains(" times over 20 ms ") && line.contains(what);
+                let all = |line: &String| {
+                    let when = [
+                        " times over 20 ms ",
+                        "; the longest ",
+                        " ms on vCPU ",
+                        ", until ",
+                    ];
+                    line.contains(what) && when.iter().all(|part| line.contains(part))
+                };
                 assert!(lines.iter().any(all), "{what}: {lines:?}");
             }
             let slept_on = |line: &&String| line.starts_with("monitor: vCPU 0 rested for ");

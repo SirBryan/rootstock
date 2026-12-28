@@ -59,13 +59,12 @@ impl Display for What {
 /// So many milliseconds are long: a frame of the screen is late by then.
 const LONG: u64 = 20;
 /// Those of so many are told as they come, the first [`TOLD`].
-const TELL: u64 = 100;
+const TELL: u64 = 50;
 const TOLD: u32 = 50;
 /// A vCPU without work that comes to look so many milliseconds behind its timer has slept through it.
 const RESTED: u64 = 50;
 
 struct Sum {
-    most: AtomicU64,
     /// How many were long, and how long together.
     long: AtomicU64,
     all: AtomicU64,
@@ -73,7 +72,6 @@ struct Sum {
 
 static SUMS: [Sum; ALL.len()] = [const {
     Sum {
-        most: AtomicU64::new(0),
         long: AtomicU64::new(0),
         all: AtomicU64::new(0),
     }
@@ -81,8 +79,23 @@ static SUMS: [Sum; ALL.len()] = [const {
 static LINES: AtomicU32 = AtomicU32::new(0);
 static BEGAN: AtomicU64 = AtomicU64::new(0);
 
+/// One that a vCPU was in.
+struct Stretch {
+    /// How many cycles it took, and when it was over.
+    took: AtomicU64,
+    until: AtomicU64,
+    /// For how many ns of it the host had no CPU for the vCPU.
+    stolen: AtomicU64,
+    /// Of an access to a device, the ARM-physical address; or 0.
+    at: AtomicU64,
+}
+
 /// One vCPU's, which it alone writes.
 struct Own {
+    /// The longest of each kind.
+    most: [Stretch; ALL.len()],
+    /// The address of the device that it is at.
+    at: AtomicU64,
     /// What it is in, and 1; or 0.
     doing: AtomicU8,
     /// Since when its timer is to come.
@@ -100,6 +113,15 @@ struct Own {
 
 static OWN: [Own; abi::MAX_CPUS as usize] = [const {
     Own {
+        most: [const {
+            Stretch {
+                took: AtomicU64::new(0),
+                until: AtomicU64::new(0),
+                stolen: AtomicU64::new(0),
+                at: AtomicU64::new(0),
+            }
+        }; ALL.len()],
+        at: AtomicU64::new(0),
         doing: AtomicU8::new(0),
         set: AtomicU64::new(0),
         stolen: AtomicU64::new(0),
@@ -124,6 +146,12 @@ fn milliseconds(cycles: u64) -> u64 {
     cycles / (start::boot().tsc_hz / 1000).max(1)
 }
 
+/// Does `run`, an access that the VMM answers for the device at an ARM-physical address.
+pub(crate) fn at_device<T>(at: u64, run: impl FnOnce() -> T) -> T {
+    own().at.store(at, Relaxed);
+    during(What::Device, run)
+}
+
 /// Does `run`, in which this vCPU may hear nothing. One in another counts as that.
 pub(crate) fn during<T>(what: What, run: impl FnOnce() -> T) -> T {
     let own = own();
@@ -136,8 +164,9 @@ pub(crate) fn during<T>(what: What, run: impl FnOnce() -> T) -> T {
     let done = run();
     let took = x86::rdtsc() - from;
     own.doing.store(0, Relaxed);
-    if note(what, took) {
-        tell(what, took, patience::stolen() - stolen);
+    let stolen = patience::stolen() - stolen;
+    if note(what, took, stolen) {
+        tell(what, took, stolen);
     }
     done
 }
@@ -255,10 +284,11 @@ pub(crate) fn timer(at: u64) {
     } else {
         What::Else
     };
-    if note(what, late) {
+    let taken = stolen - before;
+    if note(what, late, taken) {
         own.late.store(late, Relaxed);
         own.late_in.store(what as u8, Relaxed);
-        own.taken.store(stolen - before, Relaxed);
+        own.taken.store(taken, Relaxed);
         own.unsaid.store(true, Relaxed);
     }
 }
@@ -273,11 +303,15 @@ pub(crate) fn say() {
     }
 }
 
-/// Counts it. Whether it is worth a line.
-fn note(what: What, took: u64) -> bool {
-    let sum = &SUMS[what as usize];
-    if took > sum.most.load(Relaxed) {
-        sum.most.fetch_max(took, Relaxed);
+/// Counts one that is over just now. Whether it is worth a line.
+fn note(what: What, took: u64, stolen: u64) -> bool {
+    let (sum, own) = (&SUMS[what as usize], own());
+    let most = &own.most[what as usize];
+    if took > most.took.load(Relaxed) {
+        most.took.store(took, Relaxed);
+        most.until.store(x86::rdtsc(), Relaxed);
+        most.stolen.store(stolen, Relaxed);
+        most.at.store(own.at.load(Relaxed), Relaxed);
     }
     let took = milliseconds(took);
     if took < LONG {
@@ -302,19 +336,37 @@ fn tell(what: What, took: u64, stolen: u64) {
         return;
     };
     log::log!(
-        "monitor: vCPU {} heard nothing for {} ms {what}, until {} ms after the start; the host had no CPU for it for {} ms{end}",
+        "monitor: vCPU {} heard nothing for {} ms {what}{}, until {} ms after the start; the host had no CPU for it for {} ms{end}",
         me().number,
         milliseconds(took),
+        Address(what, own().at.load(Relaxed)),
         milliseconds(x86::rdtsc() - BEGAN.load(Relaxed)),
         stolen / 1_000_000,
     );
 }
 
-/// The machine's end: the longest of each kind in microseconds, and how many were long.
+/// Where the device is, if it was one.
+struct Address(What, u64);
+
+impl Display for Address {
+    fn fmt(&self, to: &mut Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Address(What::Device, at) => write!(to, " ({at:#x})"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The machine's end: the longest of each kind in microseconds, how many were long, and of the longest one of those which vCPU it was and
+/// when, for whoever has a record of the host's beside it.
 pub(crate) fn tell_all() {
+    let longest = |what: What| {
+        let all = OWN.iter().map(|own| &own.most[what as usize]).enumerate();
+        all.max_by_key(|(_, most)| most.took.load(Relaxed))
+    };
     let most = |what: What| {
-        let most = SUMS[what as usize].most.load(Relaxed);
-        most / (start::boot().tsc_hz / 1_000_000).max(1)
+        let took = longest(what).map_or(0, |(_, most)| most.took.load(Relaxed));
+        took / (start::boot().tsc_hz / 1_000_000).max(1)
     };
     let long = |what: What| {
         let sum = &SUMS[what as usize];
@@ -325,8 +377,16 @@ pub(crate) fn tell_all() {
         "monitor: the longest that a vCPU heard nothing: {device} us at a device, {file} for the translation file, {spare} in spare work, {asleep} in its sleep, {other} in something else"
     );
     for (what, (times, all)) in ALL.map(|what| (what, long(what))) {
-        if times != 0 {
-            log::log!("monitor: {times} times over {LONG} ms {what}, {all} ms in all");
+        if times != 0
+            && let Some((cpu, most)) = longest(what)
+        {
+            log::log!(
+                "monitor: {times} times over {LONG} ms {what}, {all} ms in all; the longest {} ms on vCPU {cpu}{}, until {} ms after the start; the host had no CPU for it for {} ms",
+                milliseconds(most.took.load(Relaxed)),
+                Address(what, most.at.load(Relaxed)),
+                milliseconds(most.until.load(Relaxed) - BEGAN.load(Relaxed)),
+                most.stolen.load(Relaxed) / 1_000_000,
+            );
         }
     }
 }

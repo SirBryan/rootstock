@@ -141,9 +141,7 @@ pub(crate) fn device(pa: u64, bytes: usize, value: Option<u64>) -> u64 {
             unsafe { x86::load(at, bytes) }
         }
     };
-    counts::exit(Exit::Device, || {
-        hearing::during(hearing::What::Device, access)
-    })
+    counts::exit(Exit::Device, || hearing::at_device(pa, access))
 }
 
 /// Where this vCPU has the page of an ARM-physical address, until it asks for another.
