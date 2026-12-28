@@ -612,6 +612,8 @@ struct Blocks {
     shares: Vec<u32>,
     /// The number of the block of each step.
     number: Vec<u16>,
+    /// Whether [`Block::fails`] says so of some.
+    has_checks: bool,
 }
 
 impl Blocks {
@@ -665,6 +667,7 @@ impl Buffers {
             ways,
             shares,
             number,
+            has_checks: _,
         } = &mut self.blocks;
         empty(all);
         empty(ways);
@@ -894,6 +897,8 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
         last.end = steps.len();
     }
     let none = all.len() as u16;
+    // Whether the last one was a short call, and whether two such came one after the other: few units have that.
+    let (mut is_short, mut has_rows) = (false, false);
     for (at, block) in all.iter_mut().enumerate() {
         let last = &steps[block.end - 1];
         let next = steps.get(block.end);
@@ -926,22 +931,11 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
             .max(1)
             .saturating_sub(known + (block.more.end - block.more.start));
         (block.cond, block.went) = (last.kind == Kind::Cond, last.went);
+        let was_short = is_short;
+        is_short = calls(last) && block.end - block.start <= SHORT;
+        has_rows |= was_short && is_short;
     }
-    // Calls that a program makes one after the other look the same, but no branch leads to the second.
-    let fails = |block: &Block| {
-        block.checked && block.end - block.start <= SHORT && calls(&steps[block.end - 1])
-    };
-    for at in 0..all.len() {
-        let Block { cond, to, .. } = all[at];
-        if cond && let Some(to) = all.get_mut(usize::from(to[1])) {
-            to.checked = true;
-        }
-    }
-    for at in 1..all.len() {
-        if fails(&all[at - 1]) && fails(&all[at]) {
-            (all[at - 1].fails, all[at].fails) = (true, true);
-        }
-    }
+    blocks.has_checks = has_rows && find_checks(steps, all);
     all.push(Block {
         dies: true,
         seen: Seen::Done,
@@ -950,6 +944,28 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
     blocks.shares.clear();
     blocks.shares.resize(blocks.ways.len(), 0);
     usize::from(blocks.number[entry])
+}
+
+/// Finds the calls that [checks](Block::fails) lead to, and says if there are some.
+fn find_checks(steps: &[Step], all: &mut [Block]) -> bool {
+    for at in 0..all.len() {
+        let Block { cond, to, .. } = all[at];
+        if cond && let Some(to) = all.get_mut(usize::from(to[1])) {
+            to.checked = true;
+        }
+    }
+    // Calls that a program makes one after the other look the same, but no branch leads to the second.
+    let fails = |block: &Block| {
+        block.checked && block.end - block.start <= SHORT && calls(&steps[block.end - 1])
+    };
+    let mut has_some = false;
+    for at in 1..all.len() {
+        if fails(&all[at - 1]) && fails(&all[at]) {
+            (all[at - 1].fails, all[at].fails) = (true, true);
+            has_some = true;
+        }
+    }
+    has_some
 }
 
 fn calls(step: &Step) -> bool {
@@ -1097,16 +1113,18 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
             Some(way) if out != 0 => u32::from(usize::from(two[way]) == none),
             _ => out,
         };
-        let (mut lives, mut fails) = (0, 0);
-        for (way, to) in blocks.to(at).enumerate() {
-            let to = &blocks.all[to];
-            if !to.dies && only.is_none_or(|only| way == only) {
-                lives += 1;
-                fails += u32::from(to.fails);
+        let lives = match only {
+            None => blocks.to(at).filter(|&to| !blocks.all[to].dies).count() as u32,
+            Some(way) => {
+                let to = blocks.all.get(usize::from(two[way]));
+                u32::from(to.is_some_and(|to| !to.dies))
             }
-        }
+        };
         // One of its two ways is a check that fails.
-        let is_check = cond && went == 0 && fails == 1 && out + lives == 2;
+        let is_check = blocks.has_checks && cond && went == 0 && out + lives == 2 && {
+            let fails = |to: &usize| !blocks.all[*to].dies && blocks.all[*to].fails;
+            blocks.to(at).filter(fails).count() == 1
+        };
         let [each, rare] = if is_check {
             [often - often / RARE, often / RARE]
         } else {
