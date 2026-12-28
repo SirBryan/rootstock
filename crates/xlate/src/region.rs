@@ -118,8 +118,8 @@ pub(crate) struct Step {
     pub(crate) next: bool,
     pub(crate) kind: Kind,
     pub(crate) jump: Jump,
-    /// For a branch through a register whose targets are known, their number in [`Region::switches`].
-    pub(crate) switch: Option<u16>,
+    /// For a branch through a register whose targets are known, their number in [`Region::switches`], if that is one of the first 256.
+    pub(crate) switch: Option<u8>,
     /// The pages of programs are open to EL1 as it starts: [`Region::open_for_users`].
     pub(crate) open: bool,
     /// Its code is not on the way of those that have run: [`Region::put_aside`].
@@ -127,12 +127,18 @@ pub(crate) struct Step {
     /// It is a [leader](Step::leader) only as it stands aside: whoever comes from elsewhere may have other registers there than
     /// the step before it leaves, and some of what is emitted counts on those.
     pub(crate) follows: bool,
+    pub(crate) pair: Pair,
 }
 
 // Many of them are written and read for each unit, and a larger one is copied by a call.
 const _: () = assert!(size_of::<Step>() == 64);
 
 impl Step {
+    /// Whether what it does, or where it goes, comes between a load-exclusive and its store.
+    pub(crate) fn comes_between(&self) -> bool {
+        self.pair == Pair::ComesBetween
+    }
+
     /// Whether it may jump somewhere, which the region need not have.
     pub(crate) fn jumps(&self) -> bool {
         self.jump != Jump::Never
@@ -182,6 +188,19 @@ impl Kind {
             Flow::Exception => Kind::Exception,
         }
     }
+}
+
+/// What an instruction has to do with a load-exclusive before it whose store-exclusive has not come yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Pair {
+    /// Behind it there is none, on no way to here, or it is known that something came between.
+    #[default]
+    No,
+    /// There may be one, and nothing has come between.
+    Open,
+    /// There may be one, and this is the first that comes between: another access, or a way out of the region. Behind it that is
+    /// known.
+    ComesBetween,
 }
 
 /// Where a branch goes whose target is known.
@@ -259,6 +278,7 @@ impl Region {
                 open: false,
                 aside: false,
                 follows: false,
+                pair: Pair::No,
             }
         });
         let mut steps: Vec<Step> = steps.collect();
@@ -628,6 +648,14 @@ impl<'a> Start<'a> {
     }
 }
 
+/// Few pairs of a load-exclusive and its store have more words between them.
+const PAIR: u32 = 16;
+
+/// Whether a word is a load-exclusive, which has bit 22, or a store-exclusive.
+const fn is_exclusive(raw: u32) -> bool {
+    raw >> 24 & 0x3f == 0b00_1000 && raw >> 23 & 1 == 0 && (raw >> 21 & 1 == 0 || raw >> 31 != 0)
+}
+
 /// All that is reached from the entry, `limit` words at most, without going through a word of `ends`: another unit begins
 /// there. Loops that go around the entry end at it if the second set has it.
 fn reached(
@@ -661,8 +689,8 @@ fn reached(
     let [ends, splits] = ends;
     // What is in front of an entry that is left when somebody comes back to it would go on into it.
     let is_left = splits.has(entry);
-    let is_end = |word: u32| {
-        word != entry && (ends.has(word) || splits.has(word) || is_left && word < entry)
+    let is_end = |word: u32, in_pair: bool| {
+        word != entry && (ends.has(word) && !in_pair || splits.has(word) || is_left && word < entry)
     };
     let mut count = 0;
     // The first rounds of SHA-512, if they are to be done together: they count as one instruction.
@@ -670,11 +698,17 @@ fn reached(
     let mut may_have = true;
     while let Some(start) = open.pop() {
         let mut word = start;
+        // Up to where the store-exclusive of the last load-exclusive may be. Where the unit ends between them, others may do
+        // anything, and what is to be right then takes long.
+        let mut pair = start;
         while let Some(&raw) = words.get(word as usize)
             && !seen.has(word)
-            && !is_end(word)
+            && !is_end(word, word < pair)
             && count < limit
         {
+            if is_exclusive(raw) {
+                pair = word + if raw >> 22 & 1 != 0 { PAIR } else { 0 };
+            }
             seen.add(word);
             if may_have && rounds::is_sha512h(raw) {
                 may_have = false;
@@ -827,7 +861,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         let switch = if kind == Kind::JumpReg {
             let own = branches.iter().position(|&(at, _)| at == word);
             own.filter(|&at| !branches[at].1.is_empty())
-                .map(|at| at as u16)
+                .and_then(|at| u8::try_from(at).ok())
         } else {
             None
         };
@@ -852,6 +886,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
             open: false,
             aside: false,
             follows: false,
+            pair: Pair::No,
         });
     }
     buffers.take_back_leaders(leaders);
@@ -866,7 +901,8 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         targets.iter_mut().for_each(|to| *to = place(*to));
         targets
     });
-    let switches = switches.collect();
+    let switches: Vec<Vec<u32>> = switches.collect();
+    pairs(&mut steps);
     Some(Region {
         steps,
         switches,
@@ -876,6 +912,63 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         rounds,
         places,
     })
+}
+
+/// Whether an instruction is a load-exclusive.
+pub(crate) fn begins_pair(inst: &Inst) -> bool {
+    matches!(inst, Inst::LoadEx { .. } | Inst::LoadExPair { .. })
+}
+
+/// Whether it is what ends one's hold: the store, or CLREX.
+fn ends_pair(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::StoreEx { .. }
+            | Inst::StoreExPair { .. }
+            | Inst::Barrier {
+                op: a64::BarrierOp::Clrex,
+                ..
+            }
+    )
+}
+
+/// Fills in [`Step::pair`].
+fn pairs(steps: &mut [Step]) {
+    if !steps.iter().any(|step| begins_pair(&step.inst)) {
+        return;
+    }
+    let mut before = alloc::vec![false; steps.len()];
+    loop {
+        let mut changed = false;
+        for at in 0..steps.len() {
+            let step = &steps[at];
+            let stays = match step.kind {
+                Kind::Next => step.next && step.inst.access().is_none(),
+                Kind::Cond => true,
+                Kind::Jump => step.to().is_some(),
+                Kind::Call | Kind::JumpReg | Kind::Ret | Kind::Exception => false,
+            };
+            let pair = if begins_pair(&step.inst) || before[at] && stays && !ends_pair(&step.inst) {
+                Pair::Open
+            } else if before[at] && !ends_pair(&step.inst) {
+                Pair::ComesBetween
+            } else {
+                Pair::No
+            };
+            let (word, next, to) = (step.word, step.next, step.to());
+            steps[at].pair = pair;
+            if pair == Pair::Open {
+                let next = steps.get(at + 1).filter(|on| next && on.word == word + 1);
+                for to in next.map(|_| at + 1).into_iter().chain(to) {
+                    changed |= !before[to];
+                    before[to] = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
 }
 
 /// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read every flag.
@@ -1221,5 +1314,94 @@ mod tests {
         // A branch over an access may lead to another.
         let both = [LDTR, b_eq(2), LDTR, LDTR, RET];
         assert_eq!(open(&both), [false, true, true, true, false]);
+    }
+
+    const LDXR: u32 = 0xc85f_7c02;
+    const STXR: u32 = 0xc803_7c02;
+    const LDR: u32 = 0xf940_0044;
+
+    #[test]
+    fn the_first_access_between_a_pair_of_exclusives_comes_between() {
+        use Pair::{ComesBetween, No, Open};
+        let pairs = |words: &[u32]| -> Vec<Pair> {
+            let steps = reach(words, 0, 100);
+            assert_eq!(steps.len(), words.len());
+            steps.iter().map(|step| step.pair).collect()
+        };
+        let clrex = 0xd503_3f5f;
+        assert_eq!(
+            pairs(&[LDR, LDXR, NOP, STXR, LDR, RET]),
+            [No, Open, Open, No, No, No]
+        );
+        assert_eq!(
+            pairs(&[LDXR, LDR, LDR, STXR, RET]),
+            [Open, ComesBetween, No, No, No]
+        );
+        assert_eq!(pairs(&[LDXR, clrex, LDR, RET]), [Open, No, No, No]);
+        assert_eq!(
+            pairs(&[LDXR, LDXR, LDR, RET]),
+            [Open, Open, ComesBetween, No]
+        );
+        // The ways out: a call, a return, and an instruction that the runtime goes on after.
+        assert_eq!(
+            pairs(&[LDXR, bl(9), STXR, RET]),
+            [Open, ComesBetween, No, No]
+        );
+        assert_eq!(pairs(&[LDXR, RET]), [Open, ComesBetween]);
+        // One of two ways to the store has an access, and one of two to the access has none before it.
+        assert_eq!(
+            pairs(&[LDXR, b_eq(2), LDR, STXR, RET]),
+            [Open, Open, ComesBetween, No, No]
+        );
+        assert_eq!(
+            pairs(&[LDXR, b_eq(2), LDR, LDR, RET]),
+            [Open, Open, ComesBetween, ComesBetween, No]
+        );
+        // By a jump back.
+        assert_eq!(
+            pairs(&[b(3), LDR, RET, LDXR, b(-3)]),
+            [No, ComesBetween, No, Open, Open]
+        );
+    }
+
+    #[test]
+    fn no_unit_ends_inside_a_pair_as_another_begins_there() {
+        let words = [LDXR, CMP, b_eq(2), STXR, NOP, RET];
+        let mut ends = Words::NONE;
+        (1..=4).for_each(|word| ends.add(word));
+        let made = |entry| {
+            let ends = [&ends, &Words::NONE];
+            let buffers = &mut Buffers::default();
+            let region = region(&words, entry, 100, Ctx::EL1, ends, &mut NoPeek, buffers);
+            region
+                .steps
+                .iter()
+                .map(|step| step.word)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(made(0), [0, 1, 2, 3]);
+        assert_eq!(made(1), [1]);
+    }
+
+    #[test]
+    fn the_words_of_exclusives_are_known_by_their_bits() {
+        let mut raw = 1u32;
+        for _ in 0..2_000_000 {
+            raw = raw.wrapping_mul(0x9e37_79b1).wrapping_add(0x7f4a_7c15);
+            let raw = raw & 0xc0ff_ffff | 0x0800_0000;
+            let inst = decode(raw);
+            let is_store = matches!(inst, Inst::StoreEx { .. } | Inst::StoreExPair { .. });
+            if begins_pair(&inst) || is_store {
+                assert!(
+                    is_exclusive(raw) && (raw >> 22 & 1 != 0) != is_store,
+                    "{raw:#x}"
+                );
+            } else {
+                assert!(
+                    !is_exclusive(raw) || matches!(inst, Inst::Undefined(_)),
+                    "{raw:#x}"
+                );
+            }
+        }
     }
 }

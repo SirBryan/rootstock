@@ -2,7 +2,14 @@
 //!
 //! **Exclusives.** The load notes its address and what it read, in `Cpu.excl_addr` and `excl_val`. The
 //! store is a compare-and-exchange with that value, and so fails if memory holds another one. If others
-//! wrote there and then put the old value back, it succeeds, where ARM's would fail.
+//! wrote there and then put the old value back, it succeeds: where the vCPU has accessed nothing else in between, nobody can
+//! tell that from a load right before the store, behind all that the others did. ARM's own would fail and be tried again.
+//!
+//! It does tell if there was another access: whoever takes the first node off a list loads that node's `next` in between, which is
+//! out of date once others have taken two nodes and put the first one back. So the first access behind a load-exclusive notes in
+//! `excl_addr` that it [came between](Cpu::BETWEEN), and so does whatever leaves the unit there, as no other unit knows
+//! of the load. Then the address is no longer the store's, and the store is done by hand: docs/interfaces.md, "Exclusives". The
+//! others keep their code.
 //!
 //! An x86 instruction with `lock`, and `xchg`, is one step that no access before or after it passes. So
 //! acquire and release ask for nothing more, and the forms without them get it too.
@@ -201,6 +208,10 @@ impl Emitter<'_> {
         self.asm.zero_extend(Width::B8, RAX, RAX);
         let done = self.asm.skip();
         self.asm.land(other);
+        let byte = Mem::state(offset_of!(Cpu, excl_addr) + Cpu::BETWEEN_AT);
+        self.asm
+            .alu_imm(Width::B8, Alu::Cmp, byte, i32::from(Cpu::BETWEEN));
+        self.by_hand_if_other(Cc::E);
         // Stores what is there already: it faults where the store would, as ARM CPUs do here too.
         if bytes == 16 {
             self.fault_unaligned(base);
@@ -376,5 +387,71 @@ fn after(first: Reg) -> Reg {
     match first {
         Reg::LR | Reg::ZR => Reg::ZR,
         Reg(number) => Reg(number + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use state::{Features, Plan};
+    use unit::{Ctx, NoPeek, Unit, Words};
+
+    use super::*;
+    use crate::{Request, translate};
+
+    const LDXR: u32 = 0xc85f_7c02; // ldxr x2, [x0]
+    const STXR: u32 = 0xc803_7c02; // stxr w3, x2, [x0]
+    const LDR: u32 = 0xf940_0044; // ldr x4, [x2]
+    const RET: u32 = 0xd65f_03c0;
+
+    /// How often the unit notes that something came between, before its first store-exclusive and in all.
+    fn notes(words: &[u32]) -> [usize; 2] {
+        let mut unit = Unit::default();
+        let request = Request {
+            words,
+            entry: 0,
+            ctx: Ctx::default(),
+            tagged: &[],
+            ends: &Words::NONE,
+            splits: &Words::NONE,
+            ways: None,
+            plan: &Plan::new(Features::default()),
+            limit: words.len() as u32,
+        };
+        translate(&request, &mut NoPeek, &mut unit);
+        assert_eq!(unit.check(), Ok(()));
+        let buffers = &mut crate::asm::Buffers::default();
+        let mut asm = Asm::new([0, 1, 2], Vec::new(), buffers);
+        let byte = Mem::state(offset_of!(Cpu, excl_addr) + Cpu::BETWEEN_AT);
+        asm.store_imm(Width::B8, byte, i32::from(Cpu::BETWEEN));
+        let note = &asm.finish(buffers)[..];
+        let places: Vec<usize> = unit
+            .code
+            .windows(note.len())
+            .enumerate()
+            .filter(|(_, code)| *code == note)
+            .map(|(at, _)| at)
+            .collect();
+        let store = words.iter().position(|&word| word == STXR);
+        let row = unit
+            .side
+            .iter()
+            .find(|row| Some(row.word as usize) == store);
+        let before = |&&at: &&usize| row.is_some_and(|row| at < row.host as usize);
+        [places.iter().filter(before).count(), places.len()]
+    }
+
+    #[test]
+    fn only_a_pair_with_something_between_says_so() {
+        const CMP: u32 = 0xeb01_005f; // cmp x2, x1
+        const OUT: u32 = 0x5400_0801; // b.ne +64
+        assert_eq!(notes(&[LDXR, CMP, STXR, LDR, RET]), [0; 2]);
+        assert_eq!(notes(&[LDXR, LDR, STXR, RET]), [1; 2]);
+        // On the way out alone.
+        assert_eq!(notes(&[LDXR, CMP, OUT, STXR, RET]), [0, 1]);
+        // At the end of the words.
+        assert_eq!(notes(&[LDXR, CMP]), [0, 1]);
+        assert_eq!(notes(&[LDXR]), [0, 1]);
     }
 }

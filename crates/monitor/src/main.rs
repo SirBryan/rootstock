@@ -15,7 +15,7 @@
 //! - `store`: the translation file, as the VMM reads and writes it. `suspend`: a machine that stops here and goes on in another monitor.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `meltdown`: whether the CPU has the fault that lets a program read its kernel. It is tested on any other machine too.
-//! - `patience`: how a vCPU waits for another, which the host may not be running. `rest`: how it waits for work.
+//! - `alone`: keeps other vCPUs out of ARM code for a moment. `patience`: how a vCPU waits for another, which the host may not be running. `rest`: how it waits for work.
 //!   `waits`: how the CPU does that without running.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `idle`: what is done while a vCPU has no work. `hot`: samples of where vCPUs are. `calls`: who calls whom, by these samples.
@@ -34,6 +34,8 @@
 #[cfg(any(target_os = "none", test))]
 extern crate alloc;
 
+#[cfg(target_os = "none")]
+mod alone;
 #[cfg(any(target_os = "none", test))]
 mod budget;
 #[cfg(any(target_os = "none", test))]

@@ -111,6 +111,7 @@ pub(crate) fn run(number: usize, name: &str) {
 /// What the other vCPUs do once started.
 pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
+        "atomics" => atomics::other(),
         "back" => back::other(number),
         "busy" | "starved" => busy::other(number),
         "click" | "opening" => click::other(number),

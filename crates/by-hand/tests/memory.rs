@@ -15,6 +15,8 @@ struct Device {
     /// be done any more, as on a device.
     found: Vec<u128>,
     seen: Vec<Seen>,
+    /// Others are kept out.
+    is_alone: bool,
 }
 
 fn inside(va: u64, len: usize) -> Result<(), u64> {
@@ -56,6 +58,14 @@ impl Memory for Device {
         }
         self.seen.push((va, bytes, Some(new)));
         Ok(self.found.remove(0))
+    }
+
+    fn is_kept_alone(&mut self) -> bool {
+        core::mem::replace(&mut self.is_alone, true)
+    }
+
+    fn let_others_in(&mut self) {
+        self.is_alone = false;
     }
 }
 
@@ -206,6 +216,41 @@ fn a_store_exclusive_stores_only_where_and_what_was_loaded() {
         let stored = seen.iter().filter(|(.., value)| value.is_some());
         assert_eq!(stored.count(), found.len(), "it faults as a store does");
     }
+}
+
+#[test]
+fn a_store_exclusive_with_something_between_stores_only_once_others_were_kept_out() {
+    // ldxr x1, [x2]; stxr w3, x4, [x2]
+    let [load, store] = [0xc85f_7c41, 0xc803_7c44];
+    let there = 0x0706_0504_0302_0100;
+    let mut vcpu = Vcpu::RESET;
+    let mut device = Device::default();
+    vcpu.cpu.x[2] = DEVICE;
+    vcpu.cpu.x[4] = 5;
+    let mut pair = |device: &mut Device| {
+        by_hand::access(&mut vcpu, load, device).unwrap();
+        vcpu.cpu.come_between();
+        by_hand::access(&mut vcpu, store, device).unwrap();
+        assert_eq!(vcpu.cpu.excl_addr, u64::MAX);
+        vcpu.cpu.x[3]
+    };
+    let exchange = |new| (DEVICE, 8, Some(new));
+    // The value is as it was each time.
+    for _ in 0..2 {
+        device.found = vec![there];
+        assert_eq!((pair(&mut device), device.is_alone), (1, true));
+        device.found = vec![there; 2];
+        assert_eq!((pair(&mut device), device.is_alone), (0, false));
+        let stores: Vec<_> = device
+            .seen
+            .drain(..)
+            .filter(|seen| seen.2.is_some())
+            .collect();
+        assert_eq!(stores, [exchange(0), exchange(0), exchange(5)]);
+    }
+    device.is_alone = true;
+    device.found = vec![there, there + 1];
+    assert_eq!((pair(&mut device), device.is_alone), (1, false));
 }
 
 #[test]

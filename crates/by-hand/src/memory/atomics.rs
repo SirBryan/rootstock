@@ -151,14 +151,22 @@ impl Hand<'_> {
     fn store_exclusive(&mut self, rs: Reg, va: u64, bytes: u32, new: u128) -> Done {
         aligned(bytes, va, true)?;
         let cpu = &self.vcpu.cpu;
+        let [first, second] = cpu.excl_val;
+        let old = (u128::from(second) << 64 | u128::from(first)) & low(bytes);
         let stored = if cpu.excl_addr == va {
-            let [first, second] = cpu.excl_val;
-            let old = (u128::from(second) << 64 | u128::from(first)) & low(bytes);
             self.exchange(va, bytes, old, new)? == old
         } else {
+            let may = cpu.is_exclusive_at(va);
             // It changes nothing, and faults where the store would.
             self.exchange(va, bytes, 0, 0)?;
-            false
+            // The value alone doesn't tell whether others wrote there, and what came between may count on it.
+            if may && self.memory.is_kept_alone() {
+                let found = self.exchange(va, bytes, old, new);
+                self.memory.let_others_in();
+                found? == old
+            } else {
+                false
+            }
         };
         self.vcpu.cpu.excl_addr = u64::MAX;
         self.set(rs, u64::from(!stored));

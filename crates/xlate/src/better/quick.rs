@@ -17,7 +17,7 @@ use crate::asm::{self, Asm, Gpr, RAX, RBP, RCX, RDX, RSP, Width};
 use crate::can_be_together;
 use crate::emit::{Alone, Made};
 use crate::memory::is_stack;
-use crate::region::is_users;
+use crate::region::{begins_pair, is_users};
 use crate::vector::{Zeros, rounds};
 
 /// General registers of an instruction, and what they have.
@@ -110,7 +110,8 @@ fn may(inst: &Inst) -> bool {
             matches!(field, PstateField::DaifSet | PstateField::DaifClr)
         }
         Inst::Msr { .. } | Inst::Exc { .. } | Inst::Eret { .. } | Inst::Hint { .. } => false,
-        _ => !is_users(inst),
+        // Whatever comes between it and its store has to say so, and the quick version does.
+        _ => !is_users(inst) && !begins_pair(inst),
     }
 }
 

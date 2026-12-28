@@ -38,8 +38,8 @@ use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
-    aes, apart, apic, better, code, codes, counts, guest, heap, hearing, hot, idle, log, noted,
-    own, patience, percpu, start, store, way, x86,
+    aes, alone, apart, apic, better, code, codes, counts, guest, heap, hearing, hot, idle, log,
+    noted, own, patience, percpu, start, store, way, x86,
 };
 
 /// What all vCPUs share.
@@ -293,6 +293,7 @@ pub(crate) struct Monitor {
     row: Row,
     /// The last moment that [`Monitor::go_in`] has come back for.
     told: Moment,
+    tries: alone::Tries,
     #[cfg(feature = "checks")]
     checks: crate::checks::Checks,
     /// There is no ARM kernel: an exception ends [`run`], and any interrupt ends a `wfi`.
@@ -504,6 +505,7 @@ impl Monitor {
             events: EVENTS.load(Relaxed),
             row: Row::default(),
             told: Moment::default(),
+            tries: alone::Tries::default(),
             #[cfg(feature = "checks")]
             checks: crate::checks::Checks::new(),
             #[cfg(feature = "selftest")]
@@ -557,6 +559,11 @@ impl Monitor {
             word(leaf.at(vcpu.cpu.pc))
         });
         word.map(a64::decode)
+    }
+
+    /// The vCPU's.
+    pub(crate) const fn number(&self) -> usize {
+        self.here.number
     }
 
     pub(crate) const fn is_alone(&self) -> bool {
@@ -929,6 +936,13 @@ impl Monitor {
     fn go_in(&mut self) {
         cache().go_in(self.here.number);
         self.shadow.wake(&self.here);
+        while alone::is_anothers(self.here.number) {
+            self.shadow.sleep(&self.here);
+            cache().come_out(self.here.number);
+            alone::wait(self.here.number);
+            cache().go_in(self.here.number);
+            self.shadow.wake(&self.here);
+        }
         // Once for each change: the rest of an instruction is done in the unit it began in.
         if let Some(moment) = cache().missed(self.here.number)
             && self.told != moment
@@ -1122,9 +1136,9 @@ impl Monitor {
     }
 
     fn watch_for_event(&mut self, vcpu: &Vcpu) {
-        let (address, first) = (vcpu.cpu.excl_addr, vcpu.cpu.excl_val[0] as u8);
+        let first = vcpu.cpu.excl_val[0] as u8;
         let mut watched = None;
-        if address != state::Cpu::RESET.excl_addr {
+        if let Some(address) = vcpu.cpu.exclusive_address() {
             // How many bytes it read is not known. A lock's lowest one changes with every owner.
             let _ = self.parts(vcpu, address, 1, Access::Read, |piece, _, _| {
                 if let Piece::Ram(at) = piece {
@@ -1263,29 +1277,41 @@ impl Monitor {
             // From the next one on, units do it.
             self.shadow.close(&self.here);
         }
-        let regime = &self.regime;
-        self.shadow.by_hand_with(&self.here, |shadow, here| {
-            let mut find = |va: u64| {
-                let at = regime.untag(va, false);
-                let leaf = walk(*here, regime, vcpu, at, access, user);
-                let pa = leaf.map_err(|_| va)?.at(at);
-                if access == Access::Write {
-                    shadow.writes(here, pa);
+        let (regime, number) = (&self.regime, self.here.number);
+        loop {
+            let done = self.shadow.by_hand_with(&self.here, |shadow, here| {
+                if access == Access::Write && alone::is_anothers(number) {
+                    return None;
                 }
-                Ok::<_, u64>(Piece::at(pa))
-            };
-            let parts = [(0, first), (first, len)];
-            let mut found = [None; 2];
-            for (found, (from, to)) in found.iter_mut().zip(parts) {
-                if from < to {
-                    *found = Some(find(va.wrapping_add(from as u64))?);
+                let mut find = |va: u64| {
+                    let at = regime.untag(va, false);
+                    let leaf = walk(*here, regime, vcpu, at, access, user);
+                    let pa = leaf.map_err(|_| va)?.at(at);
+                    if access == Access::Write {
+                        shadow.writes(here, pa);
+                    }
+                    Ok::<_, u64>(Piece::at(pa))
+                };
+                let parts = [(0, first), (first, len)];
+                let mut found = [None; 2];
+                for (found, (from, to)) in found.iter_mut().zip(parts) {
+                    if from < to {
+                        match find(va.wrapping_add(from as u64)) {
+                            Ok(start) => *found = Some(start),
+                            Err(va) => return Some(Err(va)),
+                        }
+                    }
                 }
+                for (start, (from, to)) in found.into_iter().flatten().zip(parts) {
+                    each(start, from, to);
+                }
+                Some(Ok(()))
+            });
+            match done {
+                Some(done) => return done,
+                None => alone::wait(number),
             }
-            for (start, (from, to)) in found.into_iter().flatten().zip(parts) {
-                each(start, from, to);
-            }
-            Ok(())
-        })
+        }
     }
 
     /// Whether a DSB has something to wait for.
@@ -1839,6 +1865,21 @@ impl Memory for Monitor {
         })
         .map_err(|va| Undone::Fault(runtime::Access { va, write: true }))?;
         found
+    }
+
+    fn is_kept_alone(&mut self) -> bool {
+        let number = self.here.number;
+        if start::boot().cpus == 1 || alone::is_kept(number) {
+            return true;
+        }
+        alone::keep_others_out(number, &mut self.tries, || {
+            self.shadow.wait_until_alone(&self.here);
+        });
+        false
+    }
+
+    fn let_others_in(&mut self) {
+        alone::done(&mut self.tries);
     }
 }
 

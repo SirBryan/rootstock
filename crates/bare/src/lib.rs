@@ -165,7 +165,7 @@ pub const RESTS_AT: u32 = 48;
 pub const CASES: &[Case] = cases! {
     "all" 1
     "apps" 1
-    "atomics" 1
+    "atomics" 4
     "back" 8 room 3840
     "branches" 1
     "busy" 4

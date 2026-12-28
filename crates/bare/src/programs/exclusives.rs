@@ -169,7 +169,7 @@ fn alone() {
 
 type Step = fn(cpu: usize);
 /// What all vCPUs do at once. Each step has the memory zeroed before.
-const STEPS: [(&str, Step); 15] = [
+const STEPS: [(&str, Step); 17] = [
     ("add by ldxr and stxr", |_| {
         repeat(|| {
             // SAFETY: an addition to `A`, here and in the steps below.
@@ -324,6 +324,12 @@ const STEPS: [(&str, Step); 15] = [
             }
         }
     }),
+    // A list whose head comes back while its first node's successor is another. Whoever takes a node with what it read before that makes a
+    // node the head that somebody has, unless the store-exclusive sees that the head was written, whatever is there now.
+    ("a list taken from and given back to", |cpu| list(cpu, 0)),
+    ("the same, and one waits before its stxr", |cpu| {
+        list(cpu, if cpu == 0 { 300 } else { 0 });
+    }),
     (
         "a turn that goes round, and whoever waits for it sleeps",
         |cpu| {
@@ -355,6 +361,56 @@ const KICK: u64 = 0xc300_0006;
 /// Whether the machine has that service. Without it vCPUs only look again.
 fn kicks() -> bool {
     call(OWNER, [0; 3]) == 0x9cbb_6ebb
+}
+
+/// Of each: the next node's address, and how many vCPUs have it.
+static NODES: [Line; 3] = [const { Line::new() }; 3];
+
+/// All take nodes from the list and give them back. The head is the second word of `A`, whose address is no multiple of 16, as who has 16 bytes there
+/// counts how often it was written. `waits` turns of a loop pass before a store-exclusive. The last one leaves the list's length in `A`.
+fn list(cpu: usize, waits: u64) {
+    let head = A.0[1].as_ptr();
+    let give = |node: *mut u64| {
+        // SAFETY: the node is this vCPU's own until it is the head.
+        unsafe {
+            asm!("ldr {v}, [{h}]", "2: str {v}, [{n}]", "ldxr {w}, [{h}]", "cmp {v}, {w}", "mov {v}, {w}", "b.ne 2b",
+                "stlxr {f:w}, {n}, [{h}]", "cbnz {f:w}, 2b",
+                h = in(reg) head, n = in(reg) node, v = out(reg) _, w = out(reg) _, f = out(reg) _)
+        };
+    };
+    if cpu == 0 {
+        for node in &NODES {
+            node.0[1].store(0, SeqCst);
+            give(node.at());
+        }
+    }
+    for _ in 0..ROUNDS {
+        let node: *mut u64;
+        // SAFETY: all nodes are there for good, so the first one's successor can be read, whoever has it.
+        unsafe {
+            asm!("2: ldaxr {n}, [{h}]", "cbz {n}, 4f", "ldr {v}, [{n}]", "mov {t}, {waits}",
+                "3: cbz {t}, 5f", "sub {t}, {t}, #1", "b 3b",
+                "5: stxr {f:w}, {v}, [{h}]", "cbnz {f:w}, 2b", "b 6f", "4: clrex", "6:",
+                h = in(reg) head, waits = in(reg) waits, n = out(reg) node, v = out(reg) _, t = out(reg) _, f = out(reg) _)
+        };
+        if let Some(node) = NODES.iter().find(|its| its.at() == node) {
+            if node.0[1].fetch_add(1, SeqCst) != 0 {
+                wrong();
+            }
+            node.0[1].fetch_sub(1, SeqCst);
+            give(node.at());
+        }
+    }
+    if B.0[0].fetch_add(1, SeqCst) + 1 == CPUS as u64 {
+        let mut at = A.0[1].swap(0, SeqCst);
+        let mut len = 0;
+        while let Some(node) = NODES.iter().find(|its| its.at() as u64 == at)
+            && len < 10
+        {
+            (at, len) = (node.get(), len + 1);
+        }
+        A.set(len);
+    }
 }
 
 static SEEN: [Line; 2] = [const { Line::new() }; 2];

@@ -27,7 +27,7 @@ use crate::emptied;
 use crate::maker::base;
 use crate::maps::{self, Held, Maps, Set, choose, is_border, is_system, members};
 use crate::memory::Tested;
-use crate::region::{Kind, Region, Step, is_users};
+use crate::region::{Kind, Pair, Region, Step, is_users};
 use crate::system::SWITCHED;
 use crate::vector::Zeros;
 use crate::vector::rounds::Rounds;
@@ -162,7 +162,9 @@ struct Cold {
     /// The jump or call that goes there.
     from: Near,
     to: Away,
-    /// The instruction it belongs to, or of several done together the one that is not done yet.
+    /// The step it belongs to, or of several done together the one that is not done yet.
+    at: usize,
+    /// Its instruction.
     word: u32,
     /// Whether that instruction has changed something by then.
     changed: bool,
@@ -584,7 +586,7 @@ impl<'a> Emitter<'a> {
             self.rearrange(self.maps.plan(), last.word, 0);
             self.open_users(false, last.word, 0);
             self.push_row(self.asm.position(), last.word, FlagsAt::Saved, 0);
-            self.exit(next.into());
+            self.exit(last, next.into());
             return false;
         };
         if follows.leader && follows.needs != 0 {
@@ -650,6 +652,11 @@ impl<'a> Emitter<'a> {
         self.places[self.at] = Some(self.asm.position());
         self.tally(step.word);
         self.count(step.word, [RAX, RCX]);
+        if step.comes_between() {
+            let start = self.asm.position();
+            self.come_between();
+            self.push_row(start, step.word, self.flags.at(), NEVER);
+        }
         if self.ctx.has(Ctx::EL1) && is_users(&step.inst) {
             self.open_users(true, step.word, NEVER);
         }
@@ -711,6 +718,13 @@ impl<'a> Emitter<'a> {
             self.stub(Stub::Undefined);
         }
         self.end(step.word);
+    }
+
+    /// Notes that the store of the last load-exclusive is not to go by what is in memory alone. It leaves EFLAGS alone, and once more
+    /// does no harm.
+    fn come_between(&mut self) {
+        let byte = Mem::state(offset_of!(Cpu, excl_addr) + Cpu::BETWEEN_AT);
+        self.asm.store_imm(Width::B8, byte, i32::from(Cpu::BETWEEN));
     }
 
     /// With the feature `count`: how often what follows runs, up to the next of these, goes into a number
@@ -1012,7 +1026,12 @@ impl<'a> Emitter<'a> {
         });
     }
 
-    fn exit(&mut self, word: i64) {
+    /// Leaves the unit behind `step`, in the row that has begun.
+    fn exit(&mut self, step: &Step, word: i64) {
+        if step.pair == Pair::Open {
+            // The next unit doesn't know of the load-exclusive, and so not whether something of its own comes between.
+            self.come_between();
+        }
         let jump = self.asm.exit();
         self.exit_from(jump, word);
     }
@@ -1148,7 +1167,7 @@ impl<'a> Emitter<'a> {
                     self.rearrange(self.maps.plan(), word, commit);
                     self.open_users(false, word, commit);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
-                    self.exit(to);
+                    self.exit(&self.steps[cold.at], to);
                 }
                 Away::Step(step) => {
                     if self.steps[step].needs != 0 {
@@ -1211,7 +1230,7 @@ impl<'a> Emitter<'a> {
                     self.rearrange(self.maps.plan(), word, 0);
                     self.open_users(false, word, 0);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
-                    self.exit(i64::from(word) + 1);
+                    self.exit(&self.steps[cold.at], i64::from(word) + 1);
                 }
                 Away::Flags(nzcv, back) => {
                     // With the feature `count` there is a row before this one.
@@ -1297,7 +1316,9 @@ impl<'a> Emitter<'a> {
         let follows = step.word == self.word() + u32::from(by)
             && !step.leader
             && self.maps.fixed(at).is_none()
-            && self.maps.same_part(at, self.at);
+            && self.maps.same_part(at, self.at)
+            // That one's row begins with a note of its own.
+            && !step.comes_between();
         follows.then_some((step.inst, step.live))
     }
 
@@ -1736,7 +1757,11 @@ impl<'a> Emitter<'a> {
 
     /// The same, where the way there brings this NZCV to the instruction at a word, which is a branch.
     pub(crate) fn go_with(&mut self, test: Test, word: i64, brings: Option<(u8, u32)>) {
-        let links = brings.is_none() && self.is_ready_to_leave() && !self.is_inside(word);
+        // On the way out of a pair of exclusives there is something to do.
+        let links = brings.is_none()
+            && self.is_ready_to_leave()
+            && !self.is_inside(word)
+            && self.steps[self.at + usize::from(self.fused) - 1].pair != Pair::Open;
         for jump in self.jumps_if(test, links).into_iter().flatten() {
             if links {
                 self.exit_from(jump, word);
@@ -1867,10 +1892,12 @@ impl<'a> Emitter<'a> {
         if let Away::Through(..) | Away::Again(..) | Away::Tables(_) | Away::ByHand(Some(_)) = to {
             self.vector_halves_may_be_written();
         }
+        let at = self.at + usize::from(self.done);
         self.cold.push(Cold {
             from,
             to,
-            word: self.steps[self.at + usize::from(self.done)].word,
+            at,
+            word: self.steps[at].word,
             changed,
             map: self.there(),
             then: None,
@@ -1898,6 +1925,12 @@ impl<'a> Emitter<'a> {
     pub(crate) fn by_hand_if(&mut self, cc: Cc, tables: Option<u32>) {
         let jump = self.asm.jump_if(cc);
         self.leave(jump, Away::ByHand(tables), false);
+    }
+
+    /// The same on a way on which nothing has changed, though the code before this has done so on another.
+    pub(crate) fn by_hand_if_other(&mut self, cc: Cc) {
+        let jump = self.asm.jump_if(cc);
+        self.lead_out(jump, Away::ByHand(None), false);
     }
 
     /// Has code for the other way of doing the instruction, off the main way, do it if `cc` holds. Nothing

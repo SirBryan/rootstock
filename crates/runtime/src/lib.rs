@@ -372,6 +372,10 @@ impl<'a> Runtime<'a> {
             (to.second, to.second_mask) = (table.second, table.second_mask);
         }
         let (frame, cpu) = (&mut *self.frame, &mut vcpu.cpu);
+        if cpu.exclusive_address().is_some() {
+            // The unit may begin between a load-exclusive and its store, and knows nothing of that.
+            cpu.come_between();
+        }
         match to {
             To::Entry(host) => registers::enter(frame, cpu, &self.exits.between, host),
             To::Row => {

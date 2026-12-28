@@ -1,7 +1,9 @@
 //! What each kind of atomic and ordered access takes where nobody else has its line, as nearly all have it in an operating system's
-//! kernel: locks and counters. A loop does one and nothing else; the first part is the loop alone.
+//! kernel: locks and counters. A loop does one and nothing else; the first part is the loop alone. The last is a pair of exclusives with a
+//! load in between, as whoever takes the first node off a list has it, by a vCPU alone and beside three that run code of their own.
 use core::arch::asm;
 
+use crate::cases::common::{Line, together};
 use crate::cases::{Samples, now};
 use crate::mmu::{Granule, climb, fresh, reach};
 
@@ -12,7 +14,7 @@ pub(crate) fn run() -> ! {
 }
 
 macro_rules! part {
-    ($name:literal, $at:expr, $($code:literal),+) => {{
+    ($name:expr, $at:expr, $($code:literal),+) => {{
         let round = || {
             // SAFETY: the code reads and writes the 16 bytes at `$at` and changes these registers.
             unsafe {
@@ -67,4 +69,34 @@ extern "C" fn main() {
     part!("LDAR", at, "ldar x2, [x9]");
     part!("STLR", at, "stlr x1, [x9]");
     part!("DMB ISH", at, "dmb ish");
+    for name in [
+        "LDXR, LDR and STXR until it stores",
+        "the same beside three vCPUs that run",
+    ] {
+        part!(
+            name,
+            at,
+            "3:",
+            "ldxr x2, [x9]",
+            "ldr x5, [x9, #8]",
+            "stxr w4, x2, [x9]",
+            "cbnz w4, 3b"
+        );
+        if BUSY.get() == 0 {
+            together(CPUS);
+            BUSY.wait_for(|busy| busy == CPUS - 1);
+        }
+    }
+}
+
+const CPUS: u64 = 4;
+/// So many of the others run.
+static BUSY: Line = Line::new();
+
+pub(crate) fn other() -> ! {
+    BUSY.add(1);
+    loop {
+        // SAFETY: it does nothing. A hint to wait would leave the ARM code.
+        unsafe { asm!("nop", options(nomem, nostack)) };
+    }
 }
