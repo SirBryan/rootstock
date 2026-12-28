@@ -1200,6 +1200,7 @@ impl Monitor {
     /// The vCPU's registers that say how addresses are translated have changed.
     fn follow(&mut self, vcpu: &mut Vcpu) {
         let registers = system::paging(vcpu);
+        counts::tables(registers.ttbr0);
         self.translate(vcpu, &registers);
         vcpu.private.recalled = Private::NO_PAGE;
         self.codes.work_off(shared(), copy);

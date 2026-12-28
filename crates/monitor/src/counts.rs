@@ -147,7 +147,7 @@ mod off {
     pub(crate) fn timer(_: u64) {}
     pub(crate) fn interrupts() {}
     pub(crate) fn reads(_: SysReg, _: Option<u64>) {}
-    pub(crate) fn writes(_: SysReg, _: u64) {}
+    pub(crate) fn tables(_: u64) {}
     pub(crate) fn waits(_: u32, turn: impl FnOnce()) {
         turn();
     }
@@ -692,11 +692,10 @@ mod on {
         }
     }
 
-    /// The ARM system writes a register, by which it may go to another program.
-    pub(crate) fn writes(register: SysReg, value: u64) {
-        if register == SysReg::TTBR0_EL1 {
-            timeline::instant(45 << 16, value);
-        }
+    /// The vCPU goes on with these tables for the low half, by which one knows the program. Units write the register themselves, so
+    /// this is as late as they were left for the first time since.
+    pub(crate) fn tables(ttbr0: u64) {
+        timeline::instant(45 << 16, ttbr0);
     }
 
     /// The other vCPUs that are `wanted`, a bit for each by number.

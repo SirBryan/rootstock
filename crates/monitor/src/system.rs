@@ -243,7 +243,6 @@ impl System {
         register: SysReg,
         value: u64,
     ) -> Option<Effect> {
-        counts::writes(register, value);
         let written = el1::write(vcpu, &self.machine(vcpu), register, value);
         let effect = written
             .map_err(|refused| self.missing(vcpu, refused))
