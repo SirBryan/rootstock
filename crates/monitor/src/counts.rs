@@ -187,11 +187,12 @@ mod on {
     use unit::{Ctx, Stub, Unit};
 
     use super::{Target, Them, What};
-    use crate::deaf::Deaf;
+    use crate::deaf::{Deaf, Wait};
     pub(crate) use crate::exits::timed as exit;
     use crate::lock::Lock;
     use crate::{
-        apic, exits, heap, host, late, log, patience, percpu, quiet, samples, start, timeline, x86,
+        apic, exits, heap, hearing, host, late, log, patience, percpu, quiet, samples, start,
+        timeline, x86,
     };
 
     /// Places for different things, more than there are.
@@ -227,6 +228,13 @@ mod on {
         now: Cell<Now>,
         /// When the last turn of a wait was over, and what it was for.
         waited: Cell<(u64, What)>,
+        /// The last wait for other vCPUs.
+        wait: Cell<Wait>,
+        /// The longest of those: when it began, how long it was, and of the others the one that had been at one thing for longest: its number,
+        /// at what, and for how long.
+        stood: [AtomicU64; 5],
+        /// What it is at, and since when, for the others.
+        at: [AtomicU64; 2],
         /// What each vCPU was at when this one last sent it an interrupt, for the same reason that is on now.
         sent: [Cell<Them>; abi::MAX_CPUS as usize],
         /// The same as `now` for whoever asks when it was.
@@ -235,7 +243,7 @@ mod on {
         told: Cell<u64>,
     }
 
-    // SAFETY: `now`, `ear`, `waited`, `sent`, `line` and `told` are its own vCPU's alone.
+    // SAFETY: `now`, `ear`, `waited`, `wait`, `sent`, `line` and `told` are its own vCPU's alone.
     unsafe impl Sync for Table {}
 
     #[derive(Clone, Copy)]
@@ -264,6 +272,9 @@ mod on {
                 parts: 0,
             }),
             waited: Cell::new((0, What::Locked)),
+            wait: Cell::new(Wait::NEW),
+            stood: [const { AtomicU64::new(0) }; 5],
+            at: [const { AtomicU64::new(0) }; 2],
             sent: [const { Cell::new(Them::Runs) }; abi::MAX_CPUS as usize],
             line: UnsafeCell::new(timeline::Line::NEW),
             #[cfg(feature = "selftest")]
@@ -458,6 +469,8 @@ mod on {
 
         fn changes(&self, now: u64, to: u32) {
             let is_tried = core::ptr::eq(self, &TRIED);
+            self.at[0].store(to.into(), Relaxed);
+            self.at[1].store(now, Relaxed);
             self.line(|line| timeline::change(line, now, to, !is_tried));
         }
 
@@ -481,6 +494,34 @@ mod on {
             let mut ear = self.ear.get();
             ear.had(number(what), cycles);
             self.ear.set(ear);
+        }
+
+        /// One more turn of a wait for `cpus` is over, which began at `from` and was for `what`. If none was longer, it is noted who of them
+        /// stood for longest meanwhile, and at what: whoever waits is often told of, and says nothing of why.
+        fn waits(&self, from: u64, what: What, cpus: u64) {
+            let (now, mut wait) = (x86::rdtsc(), self.wait.get());
+            let (began, length) = wait.turn(from, now);
+            self.wait.set(wait);
+            // It is one part of what this vCPU has no ear for, however many turns it takes.
+            self.had(what, length);
+            let [is_of, longest, who, at, long] = &self.stood;
+            if length <= longest.load(Relaxed) || length < start::boot().tsc_hz / 1000 {
+                return;
+            }
+            let its = (0..).zip(&TABLES).filter(|&(cpu, _)| cpus >> cpu & 1 != 0);
+            let its = its.map(|(cpu, table)| {
+                let [at, since] = table.at.each_ref().map(|its| its.load(Relaxed));
+                (now.saturating_sub(since), cpu, at)
+            });
+            if let Some((stands, cpu, what)) = its.max()
+                && (is_of.load(Relaxed) != began || stands > long.load(Relaxed))
+            {
+                who.store(cpu, Relaxed);
+                at.store(what, Relaxed);
+                long.store(stands, Relaxed);
+            }
+            is_of.store(began, Relaxed);
+            longest.store(length, Relaxed);
         }
 
         /// It listens again, after it was about `what`.
@@ -737,7 +778,10 @@ mod on {
                 .map(|(_, them)| them.get());
             What::Others(them.max().unwrap_or_default())
         };
+        let from = x86::rdtsc();
         waits_as(them, || bits(&wanted), turn);
+        let mine = mine();
+        mine.waits(from, mine.waited.get().1, bits(&wanted));
     }
 
     /// Runs one turn of a wait. What lies between two turns is waiting too, if it is short enough to be no more than
@@ -920,6 +964,23 @@ mod on {
                 "counts: deaf for over {DEAF} us {times:>6} times, {:>6} us at most: {}",
                 cycles / mhz.max(1),
                 name(number)
+            );
+        }
+        let waited = (0..).zip(&TABLES).map(|(cpu, table)| {
+            let [began, length, who, at, long] =
+                table.stood.each_ref().map(|its| its.load(Relaxed));
+            (length, cpu, began + length, who, at, long)
+        });
+        if let Some((length, cpu, until, who, at, long)) = waited.max()
+            && length != 0
+        {
+            let since = x86::rdtsc().saturating_sub(until) / 1000 / mhz.max(1);
+            log::log!(
+                "counts: the longest wait for other vCPUs: {} us of vCPU {cpu:?}, until {} ms after the start, for vCPU {who}, which had been at one thing for {} us: {}",
+                length / mhz.max(1),
+                hearing::since_start().saturating_sub(since),
+                long / mhz.max(1),
+                name(at)
             );
         }
         let [second, written, neither] = LOOKED_UP.each_ref().map(|count| count.load(Relaxed));

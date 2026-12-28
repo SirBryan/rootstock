@@ -52,6 +52,29 @@ impl Deaf {
     }
 }
 
+/// A wait of many turns, between which the vCPU looks whether it is over.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Wait {
+    began: u64,
+    /// When the last turn was over.
+    last: u64,
+}
+
+impl Wait {
+    pub(crate) const NEW: Wait = Wait { began: 0, last: 0 };
+
+    /// One more turn is over, or the first of another wait. Gives when the wait began, and how long it is by now, in cycles.
+    pub(crate) fn turn(&mut self, from: u64, now: u64) -> (u64, u64) {
+        /// What two turns of one wait have at most between them.
+        const BETWEEN: u64 = 20_000;
+        if from - self.last >= BETWEEN {
+            self.began = from;
+        }
+        self.last = now;
+        (self.began, now - self.began)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +106,14 @@ mod tests {
         // 10 us, of 40.
         let end = deaf.ends(1000 + 120_000, 15_000, 1, HZ);
         assert_eq!(end, Some((90_000, 1)));
+    }
+
+    #[test]
+    fn turns_right_behind_each_other_are_one_wait() {
+        let mut wait = Wait::NEW;
+        assert_eq!(wait.turn(100_000, 103_000), (100_000, 3000));
+        assert_eq!(wait.turn(103_500, 110_000), (100_000, 10_000));
+        assert_eq!(wait.turn(200_000, 201_000), (200_000, 1000));
     }
 
     #[test]
