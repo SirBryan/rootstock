@@ -192,6 +192,7 @@ const OTHERS: &[(&str, &[&str])] = &[
         "So much is done in one go, or so often is it tried",
         &[
             "cache/lib.rs COMPARED_AT_ONCE",
+            "cache/lib.rs CHANGED_AT_ONCE",
             "cache/lib.rs LOOKED_AT",
             "cache/lib.rs TIRED",
             "cache/lock.rs LEFT",
@@ -306,7 +307,6 @@ const OTHERS: &[(&str, &[&str])] = &[
     (
         "From so much on something is worth its work, or is due. Until then it waits or stays as it is, and nothing goes",
         &[
-            "cache/pages/starts.rs most",
             "cache/store/kept.rs held",
             "cache/store/kept.rs held",
             "cache/store/kept.rs held",

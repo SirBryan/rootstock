@@ -913,6 +913,8 @@ const LINKS_AT_ONCE: usize = if cfg!(feature = "orders") { 1 } else { 32 };
 
 /// How many units `drop_changed` compares at one taking of the lock.
 const COMPARED_AT_ONCE: usize = 64;
+/// So many slots of units that changed are gathered, to cut off those of a page together.
+const CHANGED_AT_ONCE: usize = 1 << 12;
 
 fn level(ctx: Ctx) -> usize {
     usize::from(ctx.has(Ctx::EL1))
@@ -1331,15 +1333,19 @@ impl Cache {
             && key.frame == frame
         {
             last = Bound::Excluded(key);
-            for slot in slots_of(&page.starts) {
+            let mut slots = slots_of(&page.starts);
+            slots.retain(|&slot| {
                 let unit = inner.placed.of(slot);
-                if unit.notes().source.is_of(words) {
+                let is_same = unit.notes().source.is_of(words);
+                if is_same {
                     unit.is_right(since);
-                    continue;
                 }
+                !is_same
+            });
+            if !slots.is_empty() {
                 inner.tagged.remove(frame);
                 inner.splits.remove(frame);
-                self.cut(&mut inner, key, Some(slot), Why::Changed);
+                self.cut(&mut inner, key, Some(&slots), Why::Changed);
             }
         }
         true
@@ -1665,7 +1671,12 @@ impl Cache {
         if inner.live(origin.unit).is_some() {
             // The page may go with it, and the file that has such a unit is told of it by the digest.
             inner.remember(&origin.key);
-            self.cut(&mut inner, origin.key, Some(origin.unit.slot), Why::Tagged);
+            self.cut(
+                &mut inner,
+                origin.key,
+                Some(&[origin.unit.slot]),
+                Why::Tagged,
+            );
         }
         true
     }
@@ -1983,7 +1994,7 @@ impl Cache {
         inner.made_room.clear();
         inner.tagged.clear();
         inner.splits.clear();
-        let mut from = 0;
+        let (mut from, mut all) = (0, Vec::with_capacity(CHANGED_AT_ONCE));
         loop {
             self.reclaim(&mut inner);
             let to = inner.slots.len().min(from + COMPARED_AT_ONCE);
@@ -2000,19 +2011,45 @@ impl Cache {
                     if !is_changed {
                         unit.is_right(since);
                     }
-                    is_changed.then_some(unit.key())
+                    is_changed.then_some(slot)
                 });
-                if let Some(key) = changed {
-                    self.cut(&mut inner, key, Some(slot), Why::Changed);
-                }
+                all.extend(changed);
             }
-            if to == inner.slots.len() {
+            let is_end = to == inner.slots.len();
+            if is_end || all.len() + COMPARED_AT_ONCE > CHANGED_AT_ONCE {
+                inner = self.cut_changed(inner, &mut all);
+            }
+            if is_end && to == inner.slots.len() {
                 // Which of the units that others dropped meanwhile had changed, nobody knows.
                 return inner.last_retired(&Dropped::Everything, &self.moments);
             }
             from = to;
             inner = inner.give_way();
         }
+    }
+
+    /// Cuts off the units in some slots, each page's together. Others had the lock since these were looked at, but a unit too many that
+    /// goes is only made again.
+    fn cut_changed<'a>(
+        &'a self,
+        mut inner: Guard<'a, Inner>,
+        all: &mut Vec<u32>,
+    ) -> Guard<'a, Inner> {
+        let page = |inner: &Inner, slot: u32| inner.slots[slot].page;
+        all.sort_unstable_by_key(|&slot| (page(&inner, slot), slot));
+        while let Some(&last) = all.last() {
+            let number = page(&inner, last);
+            let first = all.iter().rposition(|&slot| page(&inner, slot) != number);
+            let mut slots = all.split_off(first.map_or(0, |at| at + 1));
+            slots.retain(|&slot| inner.slots[slot].live);
+            slots.sort_unstable();
+            if let Some(&slot) = slots.first() {
+                let key = inner.placed.of(slot).key();
+                self.cut(&mut inner, key, Some(&slots), Why::Changed);
+            }
+            inner = inner.give_way();
+        }
+        inner
     }
 
     /// Drops the pages that have slept for longest, so that there is room for units of a page once every vCPU has been
@@ -2321,8 +2358,9 @@ impl Cache {
         }
     }
 
-    /// Cuts off the units of a key, or one of them.
-    fn cut(&self, inner: &mut Inner, key: Key, only: Option<u32>, why: Why) {
+    /// Cuts off the units of a key, or those in some slots, in order. All that go for one reason go at once: each time the page gets a new
+    /// list of its entries, and the old one, of up to some hundred KiB, waits until every vCPU has been quiet.
+    fn cut(&self, inner: &mut Inner, key: Key, only: Option<&[u32]>, why: Why) {
         let wide = inner.wide(&key);
         // Before the page itself goes: it may still be run.
         inner.places.parts.add(key.va_page);
@@ -3484,7 +3522,7 @@ impl Inner {
         true
     }
 
-    /// Makes the units of a key, or one of them, impossible to reach: the links to them, then their
+    /// Makes the units of a key, or those in some slots, in order, impossible to reach: the links to them, then their
     /// table entries, then themselves. Their memory stays as it is. Returns the slot of the first, or
     /// [`NONE`], and how many there are.
     ///
@@ -3492,28 +3530,30 @@ impl Inner {
     fn cut(
         &mut self,
         key: &Key,
-        only: Option<u32>,
+        only: Option<&[u32]>,
         is_split: bool,
         moments: &Moments,
     ) -> (u32, usize, Option<u32>) {
-        match only.filter(|&slot| is_split && self.has_others(key, slot)) {
-            Some(slot) => self.cut_regions_at(key, slot),
-            None => self.cut_regions(key),
+        let some = only.filter(|slots| self.has_others(key, slots));
+        match some {
+            Some(slots) if is_split => slots
+                .iter()
+                .for_each(|&slot| self.cut_regions_at(key, slot)),
+            _ => self.cut_regions(key),
+        }
+        // Nearly always the whole page goes, and then nothing is copied. It goes as well if there is no memory for the list of the others:
+        // they are made again, and nobody can do without what this gives back.
+        let lists = some.and_then(|slots| self.pages.get(key)?.starts.without(slots));
+        if some.is_some() && lists.is_none() {
+            self.cut_regions(key);
         }
         let level = level(key.ctx);
         let Some(page) = self.pages.get_mut(key) else {
             return (NONE, 0, None);
         };
         let mut number = None;
-        let is_it = |start: &&Start| only.is_none_or(|slot| start.slot == slot);
-        let goes = page.starts.iter().all(|start| is_it(&start));
-        // Nearly always the whole page goes, and then nothing is copied: what is kept about it may be large, and nobody can refuse this memory.
-        let left = if goes {
-            Starts::NONE
-        } else {
-            let stay = page.starts.iter().filter(|start| !is_it(start));
-            Starts::new(stay.cloned().collect())
-        };
+        let goes = lists.is_none();
+        let (left, some) = lists.unwrap_or_default();
         let before = core::mem::replace(&mut page.starts, left);
         if let Some(code) = self.records.code(page.code) {
             if goes {
@@ -3523,13 +3563,7 @@ impl Inner {
             code.publish(&page.starts);
         }
         self.notes = self.notes + page.starts.bytes() - before.bytes();
-        let some: Vec<Start>;
-        let cut = if goes {
-            &before[..]
-        } else {
-            some = before.iter().filter(is_it).cloned().collect();
-            &some[..]
-        };
+        let cut = if goes { &before[..] } else { &some };
         if goes {
             self.replaced.push(Old::Page(page.code));
             self.by_age[usize::from(page.asleep)][level].remove(&page.age);

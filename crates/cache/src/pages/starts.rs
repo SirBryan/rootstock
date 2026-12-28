@@ -80,6 +80,14 @@ pub(crate) struct Head {
     entries: [Start; 0],
 }
 
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+std::thread_local!(
+    /// There is no memory for a list.
+    pub(crate) static REFUSED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }
+);
+
 /// The entries of a page. Of several for one word the first is the one that is found.
 pub(crate) struct Starts(NonNull<Head>);
 
@@ -153,23 +161,41 @@ impl Starts {
 
     /// These, and room for some more.
     pub(crate) fn new(mut starts: Vec<Start>) -> Starts {
-        /// So many are looked through at most by whoever finds nothing among the sorted ones.
-        const OTHERS: u32 = 16;
         starts.sort_by_key(|start| start.word);
         let count = starts.len() as u32;
         if count == 0 {
             return Starts::NONE;
         }
-        // A new list for each eighth that comes, so all of them together cost a few copies of the last.
-        let most = count + (count / 8).min(OTHERS);
-        let layout = Starts::layout(most);
-        // SAFETY: it is some bytes long.
-        let memory = unsafe { alloc(layout) }.cast::<Head>();
-        let Some(head) = NonNull::new(memory) else {
-            handle_alloc_error(layout);
+        let most = Starts::with_more(count);
+        let Some(list) = Starts::of(starts.into_iter(), [count; 2], most) else {
+            handle_alloc_error(Starts::layout(most));
         };
+        list
+    }
+
+    /// How many there is to be room for if so many are sorted.
+    fn with_more(sorted: u32) -> u32 {
+        /// So many are looked through at most by whoever finds nothing among the sorted ones.
+        const OTHERS: u32 = 16;
+        // A new list for each eighth that comes, so all of them together cost a few copies of the last.
+        sorted + (sorted / 8).min(OTHERS)
+    }
+
+    /// As many as there are, the first of which are sorted, with room for `most`. `None`: there is no memory.
+    fn of(
+        starts: impl Iterator<Item = Start>,
+        [sorted, count]: [u32; 2],
+        most: u32,
+    ) -> Option<Starts> {
+        #[cfg(test)]
+        if REFUSED.get() {
+            return None;
+        }
+        // SAFETY: it is some bytes long.
+        let memory = unsafe { alloc(Starts::layout(most)) }.cast::<Head>();
+        let head = NonNull::new(memory)?;
         let new = Head {
-            sorted: count,
+            sorted,
             count: AtomicU32::new(count),
             most,
             entries: [],
@@ -177,11 +203,29 @@ impl Starts {
         // SAFETY: the memory is new, and as `layout` says.
         unsafe { head.write(new) };
         let list = Starts(head);
-        for (n, start) in (0..).zip(starts) {
+        for (n, start) in (0..count).zip(starts) {
             // SAFETY: there is room for as many, and nobody else has the list yet.
             unsafe { list.put(n, start) };
         }
-        list
+        Some(list)
+    }
+
+    /// Two lists: the entries of all units but those in some slots, which are in order, and theirs. `None` if there is no memory for them. A
+    /// page can have thousands of entries while the heap is full.
+    pub(crate) fn without(&self, slots: &[u32]) -> Option<(Starts, Vec<Start>)> {
+        let goes = |start: &&Start| slots.binary_search(&start.slot).is_ok();
+        let Entries { sorted, others } = self.entries();
+        let stay = [sorted, others].map(|of| of.iter().filter(|start| !goes(start)).count() as u32);
+        let count = stay[0] + stay[1];
+        let mut some = Vec::new();
+        some.try_reserve_exact(self.len() - count as usize).ok()?;
+        some.extend(self.iter().filter(goes).cloned());
+        if count == 0 {
+            return Some((Starts::NONE, some));
+        }
+        let left = self.iter().filter(|start| !goes(start)).cloned();
+        let most = Starts::with_more(stay[0]).max(count);
+        Some((Starts::of(left, [stay[0], count], most)?, some))
     }
 
     /// Writes an entry.

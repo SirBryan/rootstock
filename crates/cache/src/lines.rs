@@ -98,17 +98,20 @@ impl Cache {
                     inner.cut_region(slot);
                 }
             }
-            for slot in named {
+            named.retain(|&slot| {
                 let (unit, since) = (inner.placed.of(slot), self.moments.now());
                 let is_same = unit.notes().source.is_still(&mut words, |start, words| {
                     read(key.frame + u64::from(start) * 4, words)
                 });
                 if is_same {
                     unit.is_right(since);
-                } else {
-                    inner.tagged.remove(key.frame);
-                    self.cut(&mut inner, key, Some(slot), Why::Changed);
                 }
+                !is_same
+            });
+            if !named.is_empty() {
+                named.sort_unstable();
+                inner.tagged.remove(key.frame);
+                self.cut(&mut inner, key, Some(&named), Why::Changed);
             }
             self.retire_regions(&mut inner);
             inner = inner.give_way();

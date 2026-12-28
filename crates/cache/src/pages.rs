@@ -13,6 +13,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use index::Index;
 pub(crate) use record::Code;
 use regret::Bound;
+#[cfg(test)]
+pub(crate) use starts::REFUSED;
 pub(crate) use starts::{Entries, Gate, Start, Starts};
 use unit::Ctx;
 

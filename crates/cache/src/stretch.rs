@@ -7,9 +7,11 @@
 //! comes back late would find it too short each time: see [`Extents::hold`](crate::extents::Extents::hold). Of many stretches to take the one with the fewest units, or with those that sleep, saves nothing: they
 //! are all alike.
 
+use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::lock::Guard;
+use crate::pages::Number;
 use crate::x86::Guesses;
 use crate::{BITE, Block, Cache, GRAIN, Inner, Key, Moment, Why};
 
@@ -40,18 +42,20 @@ impl Cache {
         let Some(Range { start, end }) = self.hold_stretch(&mut inner, level, key, len) else {
             return Err(inner);
         };
-        let (mut at, mut went) = (start, 0);
-        while at < end {
-            let Some((to, whose)) = inner.part_at(level, at) else {
-                break;
-            };
-            at = to;
-            if let Some(slot) = whose.filter(|&slot| inner.slots[slot].live) {
-                let before = inner.unfreed[level];
-                self.cut_one(&mut inner, slot);
-                went += u64::from(inner.unfreed[level] - before);
-                inner = inner.give_way();
-            }
+        // Those of a page go together, or it would get a new list of its entries for each.
+        let mut units = inner.units_in(level, start..end);
+        units.sort_unstable();
+        units.dedup_by_key(|unit| unit.slot);
+        let (mut slots, mut went) = (Vec::new(), 0);
+        for its in units.chunk_by(|a, b| a.page == b.page) {
+            // Others had the lock in between, and the unit may have gone, and another one be in its slot.
+            let stays = |unit: &&Lying| inner.is_there(level, unit);
+            slots.clear();
+            slots.extend(its.iter().filter(stays).map(|unit| unit.slot));
+            let before = inner.unfreed[level];
+            self.cut_some(&mut inner, &mut slots);
+            went += u64::from(inner.unfreed[level] - before);
+            inner = inner.give_way();
         }
         inner.note_go(len.into(), went);
         Ok(self.all_free(&inner))
@@ -84,16 +88,34 @@ impl Cache {
         None
     }
 
-    /// Cuts off one unit for its room.
-    fn cut_one(&self, inner: &mut Inner, slot: u32) {
-        let unit = inner.placed.of(slot);
-        if unit.region.is_some() {
-            inner.cut_region(slot);
-            inner.gone[Why::Code as usize] += 1;
-            return self.retire_regions(inner);
+    /// Cuts off units of one page for their room, and regions that begin there.
+    fn cut_some(&self, inner: &mut Inner, slots: &mut Vec<u32>) {
+        let Some(&first) = slots.first() else {
+            return;
+        };
+        let key = inner.placed.of(first).key();
+        slots.retain(|&slot| {
+            let is_region = inner.placed.of(slot).region.is_some();
+            // One may have gone with a unit that it is entered at.
+            if is_region && inner.slots[slot].live {
+                inner.cut_region(slot);
+                inner.gone[Why::Code as usize] += 1;
+            }
+            !is_region
+        });
+        self.retire_regions(inner);
+        if !slots.is_empty() {
+            self.cut(inner, key, Some(slots), Why::Code);
         }
-        self.cut(inner, unit.key(), Some(slot), Why::Code);
     }
+}
+
+/// A unit of a stretch: that it has, or something of its own that lies there.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Lying {
+    page: Number,
+    slot: u32,
+    at: u32,
 }
 
 impl Inner {
@@ -124,6 +146,28 @@ impl Inner {
             (from..to).contains(&at).then_some(to)
         });
         Some((end?, Some(slot)))
+    }
+
+    /// The units that are in the way in a part of the area.
+    fn units_in(&self, level: usize, part: Range<u32>) -> Vec<Lying> {
+        let (mut units, mut at) = (Vec::new(), part.start);
+        while at < part.end
+            && let Some((to, whose)) = self.part_at(level, at)
+        {
+            if let Some(slot) = whose.filter(|&slot| self.slots[slot].live) {
+                let page = self.slots[slot].page;
+                units.push(Lying { page, slot, at });
+            }
+            at = to;
+        }
+        units
+    }
+
+    /// Whether a unit is still there.
+    fn is_there(&self, level: usize, unit: &Lying) -> bool {
+        let whose = self.part_at(level, unit.at).and_then(|(_, whose)| whose);
+        let is_its = |slot: u32| self.slots[slot].live && self.slots[slot].page == unit.page;
+        whose == Some(unit.slot) && is_its(unit.slot)
     }
 
     /// Whether all of a part of the area is units' or free.

@@ -1,5 +1,6 @@
 //! What units cost all others in a full cache, above all those that need more room in one piece than there is.
 use super::*;
+use crate::pages::REFUSED;
 
 /// For the code of EL0: a hundred times less than a machine's.
 const AREA: usize = 16 << 20;
@@ -350,4 +351,96 @@ fn what_others_free_meanwhile_is_not_thrown_out_once_more() {
     });
     let (went, all) = (full.gone() - before, cache.tally().units);
     assert!(went > 0 && went < all / 32, "{went} units of {all} went");
+}
+
+/// Each time some of a page's units go it gets a new list of its entries, and the old one waits until every vCPU has been quiet. A
+/// program's page can have an entry for each word, and its units lie next to each other as they were made one after the other.
+#[test]
+fn units_of_a_page_that_go_at_once_leave_one_list_of_its_entries() {
+    const ALL: u32 = PAGE as u32 / 4;
+    type Act = fn(&Cache);
+    let cases: [(&str, Act); 4] = [
+        ("room", |c| {
+            c.make_room(&key(0, A), 64 << 10, 0);
+        }),
+        ("other words", |c| {
+            let mut words = WORDS;
+            words[..1000].fill(8);
+            c.drop_frame(0);
+            assert!(c.compare(0, c.now(), &words));
+        }),
+        ("all may be others", |c| {
+            c.drop_changed(|_, from, to| {
+                for (word, to) in (from..).zip(to) {
+                    *to = if word < 1000 { 8 } else { 7 };
+                }
+                true
+            });
+        }),
+        ("a split", |c| {
+            assert!(c.split_at(&key(0, A), 401));
+        }),
+    ];
+    for (what, act) in cases {
+        let b = bench_of(192 << 10);
+        b.cache.quiet(0);
+        for word in 0..ALL {
+            let mut unit = piece(word.min(ALL - 2), 0);
+            if what == "a split" {
+                // From each word of a run on to its end.
+                let end = (word + 1)
+                    .next_multiple_of(800)
+                    .min(ALL)
+                    .max(word.min(ALL - 2) + 2);
+                unit.used = core::iter::once(word.min(ALL - 2)..end).collect();
+            }
+            if b.place(key(0, A), &unit).is_err() {
+                break;
+            }
+        }
+        let list = |inner: &Inner| inner.pages[&key(0, A)].starts.bytes();
+        let inner = b.cache.inner.lock();
+        let (before, units, waits) = (list(&inner), inner.units, inner.old_bytes);
+        drop(inner);
+        act(&b.cache);
+        let inner = b.cache.inner.lock();
+        let live = |slot: u32| inner.slots[slot].live;
+        let went = units
+            - (0..inner.slots.len() as u32)
+                .filter(|&slot| live(slot))
+                .count();
+        let waits = inner.old_bytes - waits;
+        std::println!(
+            "{what}: {went} of {units} units went, {waits} bytes wait, the list had {before}"
+        );
+        assert!(went > 100, "{what}: {went} units went");
+        assert!(
+            waits <= 2 * before,
+            "{what}: {waits} bytes wait, of a list of {before}"
+        );
+    }
+}
+
+#[test]
+fn a_page_goes_as_a_whole_if_there_is_no_memory_for_the_list_of_its_other_units() {
+    let b = bench();
+    b.cache.quiet(0);
+    let there = || [0, 2, 4].map(|word| b.find(&key(1, A), word).is_some());
+    for (is_refused, left) in [(false, [true, false, true]), (true, [false; 3])] {
+        for word in [0, 2, 4] {
+            if b.find(&key(1, A), word).is_none() {
+                b.place(key(1, A), &piece(word, 0)).unwrap();
+            }
+        }
+        let unit = b.find(&key(1, A), 2).unwrap().unit.slot;
+        REFUSED.set(is_refused);
+        let mut inner = b.cache.inner.lock();
+        b.cache.cut(&mut inner, key(1, A), Some(&[unit]), Why::Code);
+        drop(inner);
+        REFUSED.set(false);
+        assert_eq!(there(), left);
+    }
+    b.cache.quiet(0);
+    b.cache.free();
+    assert_eq!((b.cache.tally().units, b.cache.tally().pages), (0, 0));
 }

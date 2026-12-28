@@ -209,7 +209,7 @@ fn a_region_goes_before_any_of_its_pages_changes() {
         // The unit of its first word goes alone.
         |two| {
             let (cache, slot) = (&two.b.cache, two.quick.unit.slot);
-            cache.cut(&mut cache.inner.lock(), FIRST, Some(slot), Why::Tagged);
+            cache.cut(&mut cache.inner.lock(), FIRST, Some(&[slot]), Why::Tagged);
         },
         // Somebody has the first page beside another one, so the second comes to a run of its own.
         |two| {

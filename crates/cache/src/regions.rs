@@ -159,12 +159,12 @@ impl Cache {
         if !inner.end_at(key.frame, word, true) {
             return false;
         }
-        let starts = inner.pages.get(key).map(|page| slots_of(&page.starts));
-        for slot in starts.unwrap_or_default() {
-            if inner.placed.of(slot).notes().source.uses(word.into()) {
-                inner.remember(key);
-                self.cut(&mut inner, *key, Some(slot), Why::Split);
-            }
+        let slots = inner.pages.get(key).map(|page| slots_of(&page.starts));
+        let mut slots = slots.unwrap_or_default();
+        slots.retain(|&slot| inner.placed.of(slot).notes().source.uses(word.into()));
+        if !slots.is_empty() {
+            inner.remember(key);
+            self.cut(&mut inner, *key, Some(&slots), Why::Split);
         }
         true
     }
@@ -438,10 +438,13 @@ impl Inner {
         }
     }
 
-    /// Whether a page has units but this one.
-    pub(crate) fn has_others(&self, key: &Key, slot: u32) -> bool {
+    /// Whether a page has units but those in these slots, which are in order.
+    pub(crate) fn has_others(&self, key: &Key, slots: &[u32]) -> bool {
         let page = self.pages.get(key);
-        page.is_some_and(|page| page.starts.iter().any(|start| start.slot != slot))
+        page.is_some_and(|page| {
+            let mut starts = page.starts.iter();
+            starts.any(|start| slots.binary_search(&start.slot).is_err())
+        })
     }
 
     /// The same for those regions alone that are entered where one of the page's units is.
