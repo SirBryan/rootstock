@@ -13,10 +13,15 @@ use crate::budget::Budget;
 use crate::rest::Cpu;
 use crate::start::boot;
 use crate::x86::rdtsc;
-use crate::{apart, apic, host, idle, log, patience, percpu, system};
+use crate::{apart, apic, better, host, idle, log, patience, percpu, system};
 
 /// While the host has no CPU to spare, or nothing is made yet, it looks so many times a second whether that is over.
 const LOOKS: u64 = 200;
+
+/// For how many such vCPUs there is work, which the image's header tells the VMM. None as long as there are no second versions: what is left
+/// takes 2 to 10 CPU-s of a first login, and brings its next start 0.3 % at best. The tests have one all the same, or it would break unseen.
+pub(crate) const WANTED: u32 =
+    (better::IS_ON || cfg!(any(feature = "selftest", feature = "checks"))) as u32;
 
 /// It has begun, and nobody else does its work from now on. If the VMM never starts it, the others do.
 static THERE: AtomicBool = AtomicBool::new(false);
@@ -60,6 +65,11 @@ fn begins() -> bool {
 
 /// All that this vCPU does. Interrupts are off, but for its sleep and the work.
 pub(crate) fn run() -> ! {
+    // The VMM has made one that nobody asked for. It isn't there for the others, and does only what the VMM asks of each vCPU.
+    while WANTED == 0 {
+        attend();
+        sleep_until(0);
+    }
     let look = boot().tsc_hz / LOOKS;
     while !begins() {
         attend();

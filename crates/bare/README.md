@@ -88,7 +88,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `all` | A vCPU goes from one of two programs to the other with a `TLBI` of everything. The kernel has pages below 76 tables and 160 blocks; before each `TLBI` nothing is written to the tables, or 3 pieces of 4 KiB of the kernel's, or 7 of the program's as well. Then what comes behind one: a way through 300 pages of the kernel's code, in pages or in a block, and 60 of a program's, and another TTBR0 right after it, as a kernel does that gives an ASID to another program |
 | `atomics` | EL1 does one kind of atomic or ordered access in a loop, on a line that nobody else has: LDADD, LDSET, CAS, exclusives, STLR and others |
 | `branches` | A conditional branch whose target wants a register that only the other way has used, taken and not taken |
-| `busy` | Loops with calls on four vCPUs that never rest, others in every second: what the monitor gets done beside them, and what it costs them. `--own` runs it with a vCPU of the monitor's own and without |
+| `busy` | Loops with calls on four vCPUs that never rest, others in every second: what the monitor gets done beside them, and what it costs them. `--own` runs it with a vCPU of the monitor's own and without, which is the same unless second versions are on: the monitor asks for none otherwise |
 | `calls` | A program calls its kernel by `svc`, again and again |
 | `exits` | EL1 reads a register that the machine answers, and calls the firmware, each again and again from one place: ways out of the code and back |
 | `timer` | The deadline of the virtual timer put off, set earlier, and let come |

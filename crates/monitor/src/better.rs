@@ -47,7 +47,7 @@ fn has_room_for(steps: usize) -> bool {
     store::leaves(A_STEP * steps as u64)
 }
 /// Whether any is made, and whether samples are taken at all. Off for users until macOS is measured to gain by it.
-const IS_ON: bool = IS_FORCED;
+pub(crate) const IS_ON: bool = IS_FORCED;
 /// The same, for the memory that this monitor has.
 pub(crate) fn is_on() -> bool {
     IS_ON && HAS_MEMORY.load(Relaxed)

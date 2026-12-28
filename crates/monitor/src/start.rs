@@ -11,8 +11,8 @@
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{
-    aes, apart, apic, code, guest, heap, host, layout, log, patience, percpu, shares, traps, vcpus,
-    waits, x86,
+    aes, apart, apic, code, guest, heap, host, layout, log, own, patience, percpu, shares, traps,
+    vcpus, waits, x86,
 };
 use abi::Boot;
 use core::arch::global_asm;
@@ -29,7 +29,7 @@ global_asm!(
     // beside the ARM machine's.
     ".skip 8, 0",
     ".long {version}",
-    ".long 1",
+    ".long {own}",
     ".skip 8, 0",
     "2:",
     "cli",
@@ -96,6 +96,7 @@ global_asm!(
     crash = const abi::Call::Crash as u32,
     stack = sym STACK,
     version = const abi::VERSION,
+    own = const own::WANTED,
     stack_size = const STACK_SIZE,
     first = sym first,
     tables = sym TABLES,
@@ -388,7 +389,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     apic::end_in_memory();
     if number == u64::from(boot().cpus) {
         // Nobody waits for it, as it may never come.
-        crate::own::run()
+        own::run()
     }
     waits::init();
     // SAFETY: nobody uses any before `ONLINE` lets all on.
