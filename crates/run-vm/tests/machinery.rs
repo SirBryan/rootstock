@@ -21,6 +21,10 @@ mod tests {
         machine
     }
 
+    /// Where macOS's machines have all their memory. An address below 4 GiB has another place in the machine than one above, and all
+    /// other tests have theirs below.
+    const ABOVE: u64 = 4 << 30;
+
     fn ends(outcome: &Outcome, end: &End) {
         assert_eq!(&outcome.end, end, "{}\n{}", outcome.log, outcome.cpus);
     }
@@ -219,7 +223,10 @@ mod tests {
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn small_arm_programs_run_and_see_code_changed_under_them() {
         for cpus in [1, 2, 4, 16] {
-            let machine = selftest(9, cpus);
+            let mut machine = selftest(9, cpus);
+            if [2, 16].contains(&cpus) {
+                machine.ram.at = ABOVE;
+            }
             let outcome = machine.run().unwrap();
             ends(&outcome, &End::Off);
             assert_eq!(outcome.console, "by hand\n");
@@ -232,6 +239,9 @@ mod tests {
     fn arm_page_tables_say_what_programs_reach_while_others_change_them() {
         for cpus in [1, 2, 4, 16] {
             let mut machine = selftest(10, cpus);
+            if [2, 16].contains(&cpus) {
+                machine.ram.at = ABOVE;
+            }
             machine.ram.len = 512 << 20;
             let outcome = machine.run().unwrap();
             ends(&outcome, &End::Off);

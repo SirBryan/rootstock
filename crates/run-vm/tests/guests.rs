@@ -1926,6 +1926,13 @@ mod tests {
         machine.boot(linux)
     }
 
+    /// The memory of the smallest machine that runs macOS: all of the ARM system's from 4 GiB on, and 1 GiB for the monitor, as QEMU shares it out.
+    fn as_macos_has_it(machine: &mut Machine<'_>) {
+        const MIB: u64 = 1 << 20;
+        machine.ram.at = 4 << 30;
+        (machine.heap, machine.cache) = (512 * MIB, 496 * MIB);
+    }
+
     /// What a monitor with its feature `counts` tells, and how deep the stacks of one with self-tests were used.
     fn show_counts(log: &str) {
         let is_shown = |line: &&str| line.contains("counts: ") || line.contains("stacks: ");
@@ -1948,7 +1955,10 @@ mod tests {
         let mut failed = Vec::new();
         // A vCPU without work makes better code: one alone seldom has none.
         for guest in each(&kernels, &cpus("1,4")) {
-            let machine = start(&monitor, &guest, &initramfs, "");
+            let mut machine = start(&monitor, &guest, &initramfs, "");
+            if guest.1 > 1 && has_other_machines() {
+                as_macos_has_it(&mut machine);
+            }
             let outcome = machine.listen(|line, _| println!("{line}")).run().unwrap();
             println!(
                 "{}, vCPUs: {}: {:?} after {:?}",
