@@ -12,6 +12,7 @@ mod ways;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::counts::{self, What};
 use crate::layout::PAGE;
 use crate::paging::{self, DATA, map};
 use crate::patience::Own;
@@ -149,6 +150,7 @@ fn machinery(number: u32) -> ! {
     meet();
     if number == 0 {
         deaf();
+        listens();
     }
     meet();
     crumbs(number);
@@ -456,6 +458,30 @@ fn samples(number: u32) {
     }
     meet();
     same!(hot::counted(&key) + hot::waits(), written);
+}
+
+/// Where a vCPU looks for interrupts between two pieces of its work, each piece is counted by itself.
+fn listens() {
+    let half = start::boot().tsc_hz / 1_000_000 * 150;
+    let is_deaf = |looks_between: bool| {
+        let before = counts::deaf_to(What::Spare)?;
+        counts::listens(What::Spare);
+        for _ in 0..2 {
+            let until = x86::rdtsc() + half;
+            while x86::rdtsc() < until {
+                core::hint::spin_loop();
+            }
+            if looks_between {
+                counts::listens(What::Spare);
+            }
+        }
+        counts::listens(What::Spare);
+        Some(counts::deaf_to(What::Spare)? != before)
+    };
+    assert_ne!(is_deaf(false), Some(false), "300 us in one piece");
+    // The host may have stopped the vCPU in one of them without saying so.
+    let is_never_heard = (0..100).all(|_| is_deaf(true) == Some(true));
+    assert!(!is_never_heard, "300 us in two pieces count as one");
 }
 
 /// A vCPU that lets nothing in is told of, whether it does what is known to take long or not, and once.

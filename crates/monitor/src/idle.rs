@@ -14,6 +14,7 @@ use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Vcpu};
 use unit::{Ctx, Unit};
 
+use crate::counts::{self, What};
 #[cfg(feature = "selftest")]
 use crate::selftest::beside;
 use crate::{better, hot, noted, patience, percpu, x86};
@@ -211,7 +212,8 @@ pub(crate) fn go_on_for(cycles: u64) -> bool {
     let since = x86::rdtsc();
     IDLE.until.set(since.saturating_add(cycles));
     // SAFETY: interrupts are off, and this vCPU alone has the stack, which is as `switch` left it or as if.
-    unsafe { switch(IDLE.vcpu.as_ptr(), IDLE.work.get()) };
+    let work = || unsafe { switch(IDLE.vcpu.as_ptr(), IDLE.work.get()) };
+    counts::part(What::Spare, work);
     let took = x86::rdtsc().wrapping_sub(since);
     better::TOLD.idle.fetch_add(took, Relaxed);
     IDLE.taken.store(false, Release);
@@ -241,6 +243,8 @@ pub(crate) fn breathe() {
         leave();
         x86::interrupts_on();
     }
+    // One that comes from here on is seen at the next breath.
+    counts::listens(What::Spare);
 }
 
 fn leave() {

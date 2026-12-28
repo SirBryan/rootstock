@@ -1,6 +1,7 @@
 //! For how long a vCPU has no ear for an interrupt: with the feature `counts`, for whoever asks why the ARM system stood still.
 //!
-//! A vCPU looks for interrupts while it runs translated code, and while it rests. Whatever the monitor does in between, it does
+//! A vCPU looks for interrupts while it runs translated code, while it rests, and between two pieces of the work that it does before a
+//! rest. Whatever the monitor does in between, it does
 //! in one piece, and what the ARM system had to do on that vCPU waits. Such a piece may be rare and take nearly nothing of the
 //! whole time, so the sums of `counts` don't show it: of 7,000 `TLBI`s of all in 16 s of macOS 134 took 5 to 12 ms (2026-12-27).
 //!

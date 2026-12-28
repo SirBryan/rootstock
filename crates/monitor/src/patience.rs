@@ -351,8 +351,10 @@ pub(crate) fn rest<T>(
     };
     let found = rest::rest(&Own, &own().word, look, || {
         hearing::say();
-        if hearing::during(hearing::What::Spare, &mut spare) {
+        let spare = || counts::part(What::Spare, &mut spare);
+        if hearing::during(hearing::What::Spare, spare) {
             x86::interrupts_for_a_moment();
+            counts::listens(What::Spare);
             return true;
         }
         let mut worked = false;

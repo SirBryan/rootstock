@@ -70,6 +70,8 @@ pub(crate) enum What {
     /// waits for what the translation file has; what a `TLBI` does to the mappings, and to the units.
     Watches,
     Asleep,
+    /// What can wait, done before a sleep.
+    Spare,
     /// Other page tables that a unit went on with.
     Switch,
     CodePage,
@@ -135,6 +137,7 @@ mod off {
     pub(crate) fn part<T>(_: What, run: impl FnOnce() -> T) -> T {
         run()
     }
+    pub(crate) fn listens(_: What) {}
     pub(crate) fn exit<T>(_: Exit, run: impl FnOnce() -> T) -> T {
         run()
     }
@@ -163,6 +166,10 @@ mod off {
     #[cfg(feature = "selftest")]
     pub(crate) fn told() -> u64 {
         0
+    }
+    #[cfg(feature = "selftest")]
+    pub(crate) fn deaf_to(_: What) -> Option<u64> {
+        None
     }
 }
 
@@ -305,6 +312,7 @@ mod on {
             What::Interrupted => (20, 0),
             What::Asleep => (21, 0),
             What::Watches => (35, 0),
+            What::Spare => (36, 0),
             What::CodePage => (22, 0),
             What::CopyCode => (23, 0),
             What::Translate => (24, 0),
@@ -399,6 +407,7 @@ mod on {
             20 => "interrupt".into(),
             21 => "- asleep".into(),
             35 => "- watching for work".into(),
+            36 => "- what can wait".into(),
             22 => "- finding a page of code".into(),
             23 => "- copying a page of code".into(),
             24 => "- translating".into(),
@@ -613,6 +622,12 @@ mod on {
         NEXT.store(1, Relaxed);
     }
 
+    /// How often this vCPU was deaf for long, and that was `what`.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn deaf_to(what: What) -> Option<u64> {
+        slot(&mine().deaf, number(what)).map(|slot| slot.1.load(Relaxed))
+    }
+
     /// How many sums this vCPU has told.
     #[cfg(feature = "selftest")]
     pub(crate) fn told() -> u64 {
@@ -627,6 +642,13 @@ mod on {
     /// Runs a part of what is going on, whose time is not to count as that.
     pub(crate) fn part<T>(what: What, run: impl FnOnce() -> T) -> T {
         mine().part(what, run)
+    }
+
+    /// In the middle of `what` the vCPU looks whether an interrupt has come, and would go to it.
+    pub(crate) fn listens(what: What) {
+        let (mine, now) = (mine(), x86::rdtsc());
+        mine.hears(now, what);
+        mine.grows_deaf(now);
     }
 
     /// Sends an interrupt to those of the vCPUs that are `wanted`.
