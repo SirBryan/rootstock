@@ -66,13 +66,21 @@ impl Meanings {
     }
 }
 
+/// ARM's tables, and when they were written.
+pub(crate) trait Watched: Tables {
+    /// A word for the 4 KiB around physical `at`, not 0 and not all ones: as long as it is the same, no CPU has written there. Whoever
+    /// sees what one wrote, or did later, sees another word. `None`: nobody would know.
+    fn unwritten(&self, at: u64) -> Option<u64>;
+}
+
 /// The machine around one vCPU.
 pub(crate) trait Around {
-    type Tables: Tables;
+    type Tables: Watched;
     /// Has `read` read ARM's tables, maybe more than once: all that it finds in the end was there at some time since it began. No
     /// `dsb` waits for it, so what is made of it has to be asked for again.
     ///
-    /// What it finds before that may be anything, so it leaves nothing behind but what the next time overwrites.
+    /// What it finds before that may be anything, so it leaves nothing behind but what the next time overwrites, and what is true of the
+    /// tables whenever somebody finds it.
     fn look<T>(&mut self, read: impl FnMut(&Self::Tables) -> T) -> T;
     /// One turn of a wait for that vCPU.
     fn pause_for(&mut self, cpu: usize);
@@ -303,8 +311,8 @@ impl Codes {
                 let mut of = |its: &OfTable| {
                     let table = walker.last_table(its.va, says.user)?;
                     (table.packed() == its.table).then(|| {
-                        let mut entries = its.entries.iter();
-                        entries.all(|&(at, entry)| table.entry(tables, at) == Some(entry))
+                        let word = |at| tables.unwritten(table.place(at));
+                        its.is_same(word, |at| table.entry(tables, at))
                     })
                 };
                 let is_so = says.means.is_none_or(|its| its == means);

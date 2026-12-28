@@ -31,7 +31,7 @@ use unit::{
 
 use super::tlb::{self, Cpus, Drop, KERNEL, KERNEL_ROOT, PAGE, PART, Program};
 use super::turns::{self, Choice, Ran, step, wait, wait_for};
-use crate::codes::{Around, Codes, Shared};
+use crate::codes::{Around, Codes, Shared, Watched};
 
 /// What a vCPU is to do next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +188,17 @@ struct Guest {
     ran: Mutex<BTreeMap<u64, (u64, u16)>>,
     /// How many `TLBI`s for all vCPUs there were.
     tlbis: AtomicU64,
+    /// Of each 4 KiB of tables that somebody has written.
+    kept: Mutex<BTreeMap<u64, Kept>>,
+}
+
+/// How the vCPUs keep 4 KiB of tables, as the shadow tables have it: whoever is about to write there stops to, and all others go on.
+#[derive(Default)]
+struct Kept {
+    /// How often one has stopped to.
+    stopped: u64,
+    /// Those that don't keep it now. What they write next changes nothing here.
+    not_by: Vec<usize>,
 }
 
 /// What the others see of a vCPU.
@@ -226,8 +237,45 @@ impl Guest {
         self.told.fetch_add(1, SeqCst);
     }
 
+    fn kept(&self) -> MutexGuard<'_, BTreeMap<u64, Kept>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A vCPU's store to a table. It stops to keep the page before that.
+    fn write(&self, cpu: usize, at: u64, entry: u64) {
+        {
+            let mut kept = self.kept();
+            let page = kept.entry(at / 4096).or_default();
+            if !page.not_by.contains(&cpu) {
+                page.not_by.push(cpu);
+                page.stopped += 1;
+            }
+        }
+        step();
+        self.cpus().write(cpu, at, entry);
+    }
+
+    /// A vCPU keeps again what it has written.
+    fn keep(&self, cpu: usize) {
+        step();
+        for page in self.kept().values_mut() {
+            page.not_by.retain(|&by| by != cpu);
+        }
+    }
+
     fn has(&self, event: Event) {
         self.events.fetch_or(1 << event as u32, Relaxed);
+    }
+}
+
+impl Watched for Guest {
+    fn unwritten(&self, at: u64) -> Option<u64> {
+        step();
+        let kept = self.kept();
+        let Some(page) = kept.get(&(at / 4096)) else {
+            return Some(1);
+        };
+        page.not_by.is_empty().then_some(page.stopped << 8 | 1)
     }
 }
 
@@ -759,7 +807,7 @@ impl<'a> Own<'a> {
                 None => return asks(frame, Stub::Hvc),
                 Some(Do::Write(at, entry)) => {
                     self.list.pop_front();
-                    self.guest.cpus().write(self.number, at, entry);
+                    self.guest.write(self.number, at, entry);
                     self.changes();
                     continue;
                 }
@@ -1069,6 +1117,8 @@ impl Host for Own<'_> {
             unreachable!("another list");
         };
         let all = all == All::Cpus;
+        // Real ones do so at a `TLBI` of all, and as they sleep.
+        self.guest.keep(self.number);
         step();
         self.guest.cpus().tlbi(self.number, drop, all);
         self.changes();
@@ -1126,6 +1176,7 @@ impl Host for Own<'_> {
         let mut around = self.around();
         self.codes.finish(self.shared, &mut around, behind);
         self.guest.cpus().done(self.number);
+        self.guest.keep(self.number);
         Next::Resume
     }
 
@@ -1389,6 +1440,7 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went 
         stopped: AtomicU64::new(0),
         ran: Mutex::default(),
         tlbis: AtomicU64::new(0),
+        kept: Mutex::default(),
     };
     let mut memory = [const { Vec::new() }; 4];
     let marks: Vec<_> = (0..count).map(|_| Marks::unused()).collect();
@@ -1493,6 +1545,7 @@ fn what_is_global_is_found_again_where_tables_mean_something_else() {
             stopped: AtomicU64::new(0),
             ran: Mutex::default(),
             tlbis: AtomicU64::new(0),
+            kept: Mutex::default(),
         };
         let mut memory = [const { Vec::new() }; 4];
         let marks = [Marks::unused()];
@@ -1576,6 +1629,7 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
         stopped: AtomicU64::new(0),
         ran: Mutex::default(),
         tlbis: AtomicU64::new(0),
+        kept: Mutex::default(),
     };
     let mut around = Waits { guest: &guest };
     let mut codes = Codes::new(0);
@@ -1596,15 +1650,18 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
         means: Some(first.means),
         user: true,
         is_own: false,
-        tables: vec![Arc::new(OfTable {
-            va: 0,
-            table: first.table,
-            entries: entries_of.map(|entry| (entry.at, entry.says)).into(),
-        })],
+        tables: vec![Arc::new(OfTable::new(
+            0,
+            first.table,
+            entries_of.map(|entry| (entry.at, entry.says)).into(),
+        ))],
         blocks: Vec::new(),
     });
     let mut now = |at, entry| {
-        guest.cpus().write(0, at, entry);
+        guest.write(0, at, entry);
+        // The first look behind that notes the page's word, if it is as before. This one says what it was.
+        guest.keep(0);
+        codes.compare(&shared, &regime, &mut around, &mut [Look::new(&says)]);
         let mut look = [Look::new(&says)];
         codes.compare(&shared, &regime, &mut around, &mut look);
         look[0].is_same
@@ -1619,7 +1676,7 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
     assert_eq!(now(ROOT, to_last), Some(true));
     // Of code that the kernel has for one ASID alone the vCPU knows as if it had looked at the pages, and loses it with the ASID.
     let mut has_own = |entry, is_own| {
-        guest.cpus().write(0, LAST + 8, entry);
+        guest.write(0, LAST + 8, entry);
         let kernels = Says {
             user: false,
             is_own,
@@ -1634,7 +1691,7 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
     assert!(has_own(entries[1], true));
     // A page of a larger mapping of the kernel's, which no table of the last level has.
     const BLOCK: u64 = 0x400_0000;
-    guest.cpus().write(0, ROOT + 8, tlb::block(BLOCK, true));
+    guest.write(0, ROOT + 8, tlb::block(BLOCK, true));
     let its = Key {
         frame: cache::frame(BLOCK + PAGE, PAGE_WORDS),
         va_page: (1 << 25) + PAGE,
@@ -1651,7 +1708,7 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
         ..(*says).clone()
     });
     let mut now = |at, entry| {
-        guest.cpus().write(0, at, entry);
+        guest.write(0, at, entry);
         let mut look = [Look::new(&kernels)];
         codes.compare(&shared, &regime, &mut around, &mut look);
         look[0].is_same

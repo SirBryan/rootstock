@@ -66,6 +66,7 @@ mod watch;
 
 use origins::Origins;
 use places::Places;
+pub use watch::unwritten;
 use watch::{Compared, Watch};
 
 /// The machine around the tables: words of memory that all vCPUs see, and this vCPU's TLB. The

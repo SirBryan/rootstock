@@ -14,7 +14,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ops::RangeInclusive;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cache::store::{Act, File, Identity, Kept, PageDigest, Room, Sink};
@@ -44,6 +44,8 @@ const CODE: usize = 240;
 static COPY: [u32; 4096] = [0; 4096];
 const EXIT_STUB: usize = 17;
 const THREADS: [usize; 3] = [1, 4, 8];
+/// Where macOS has its libraries.
+const LIBRARIES: u64 = 0x1_8000_0000;
 /// The same, where one more thread does something else.
 const BESIDE: [usize; 3] = [1, 3, 7];
 /// One more than the threads: it stays in translated code when it is told to.
@@ -454,6 +456,9 @@ fn main() {
     if std::env::args().any(|arg| arg == "libraries") {
         return libraries();
     }
+    if std::env::args().any(|arg| arg == "turns") {
+        return by_turns();
+    }
     if std::env::args().any(|arg| arg == "ahead") {
         return ahead();
     }
@@ -497,6 +502,7 @@ fn main() {
     ranges();
     back_one_by_one();
     libraries();
+    by_turns();
     ahead();
     full_store();
     kept();
@@ -1021,7 +1027,6 @@ fn ranges() {
     /// A table of the last level is for 32 MiB.
     const IN_TABLE: usize = (32 << 20) / PAGE as usize;
     const CPUS: usize = 4;
-    const LIBRARIES: u64 = 0x1_8000_0000;
     let key = |table: usize, run: usize, page: usize| {
         let at = (table * IN_TABLE + page * RUNS + run) as u64;
         Key {
@@ -1225,10 +1230,10 @@ impl Walks for Entries {
                 let table = its.va >> 25 << 25;
                 let is_as_before =
                     |&(at, says): &(u16, u64)| self.says(table + u64::from(at) * PAGE).1 == says;
-                if !its.entries.iter().all(is_as_before) {
+                if !its.entries().iter().all(is_as_before) {
                     look.is_same = Some(false);
                 }
-                self.words += its.entries.len();
+                self.words += its.entries().len();
             }
         }
     }
@@ -1342,7 +1347,6 @@ fn libraries() {
     const PAGES_IN_RUN: usize = 56;
     const IN_TABLE: usize = (32 << 20) / PAGE as usize;
     const CPUS: usize = 4;
-    const LIBRARIES: u64 = 0x1_8000_0000;
     let key = |table: usize, page: usize| {
         let at = (table * IN_TABLE + page * 9) as u64;
         Key {
@@ -1450,6 +1454,206 @@ fn libraries() {
         waits.iter().sum::<f64>() / 1e3,
         b.cache.tally().split,
     );
+}
+
+/// Programs with other libraries at the same addresses take turns on each vCPU, and the kernel does a TLBI of all in between, as macOS does
+/// 1,500 times a second while a window is dragged. A vCPU has code of so many tables of the last level by each of three sets: 50 runs come
+/// back each time, and 75 of its records are of the other two sets (27.3, 2026-12-27: 46 to 52, and 58 to 87).
+fn by_turns() {
+    for (cold, knows) in [(0, false), (0, true), (48 << 20, false), (48 << 20, true)] {
+        let how = if knows {
+            "a word tells that nobody wrote"
+        } else {
+            "all entries are read"
+        };
+        println!("{} MiB of others read between two turns, {how}", cold >> 20);
+        by_turns_with(cold, knows);
+    }
+}
+
+fn by_turns_with(cold: usize, knows: bool) {
+    const TURNS: usize = 60;
+    const TABLES: usize = 50;
+    const PAGES_IN_RUN: usize = 40;
+    const IN_TABLE: usize = (32 << 20) / PAGE as usize;
+    const CPUS: usize = 8;
+    /// The third set has code by every other table.
+    const SETS: usize = 3;
+    let has = |set: usize, table: usize| set < 2 || table.is_multiple_of(2);
+    let key = |set: usize, table: usize, page: usize| {
+        // Some 40 pages here and there in the table, as a library's hot ones are.
+        let at = (table * IN_TABLE + page * 40 + mix(table * 64 + page) % 40) as u64;
+        Key {
+            frame: (0x8 + set as u64) << 32 | (at * PAGE),
+            va_page: LIBRARIES + at * PAGE,
+            ctx: Ctx(0),
+        }
+    };
+    // For each set a table of the tables, and those.
+    let words = (0..SETS * (TABLES + 1) * IN_TABLE).map(|n| AtomicUsize::new(n + 1));
+    let memory: Vec<AtomicUsize> = words.collect();
+    let pages = 0..memory.len() / 512 + 4;
+    let words_of_pages: Vec<AtomicU64> = pages.map(|_| AtomicU64::new(8)).collect();
+    let (at, [user, kernel, user_tables, kernel_tables]) = areas([64, 1, 16, 1]);
+    let level = |code, tables| Level { code, tables };
+    let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
+    let b = Bench {
+        cache: Cache::new(user, kernel, CPUS, TABLE_ENTRIES).marking(marks(CPUS)),
+        at: At(at),
+    };
+    let mut template = template();
+    become_unit(&mut template, 0);
+    let Ok(image) = Image::new(&template, &COPY) else {
+        fail("the template is no unit");
+    };
+    let sets = |set| Set {
+        words: knows.then_some(&words_of_pages[..]),
+        memory: &memory,
+        set,
+        in_set: (TABLES + 1) * IN_TABLE,
+        in_table: IN_TABLE,
+    };
+    let find = |cpu: usize, key: &Key, own: &mut Set<'_>| {
+        if b.cache.find_by(cpu, key, 0, b.cache.now(), own).is_none() {
+            fail("a page is not found");
+        }
+    };
+    let other: Vec<Vec<u64>> = (0..2).map(|n| vec![n as u64 + 1; cold / 8]).collect();
+    let turn = |cpu: usize, set: usize, n: usize| {
+        b.cache.quiet(cpu);
+        // What a program does until the next one's turn: its own memory pushes this out of the CPU's caches.
+        let read = other[cpu % 2].iter().step_by(8);
+        core::hint::black_box(read.fold(0_u64, |all, word| all.wrapping_add(*word)));
+        let begin = Instant::now();
+        let _: Moment = b
+            .cache
+            .forget(Some(cpu), SpaceId(0)..=SpaceId::GLOBAL, 0..=u64::MAX);
+        let forgot = begin.elapsed();
+        let own = &mut sets(set);
+        find(cpu, &key(set, n % TABLES / 2 * 2, 0), own);
+        let begin = Instant::now();
+        b.cache.give_back_taken(cpu, own);
+        (forgot, begin.elapsed())
+    };
+    for set in 0..SETS {
+        for table in (0..TABLES).filter(|&table| has(set, table)) {
+            for page in 0..PAGES_IN_RUN {
+                let key = key(set, table, page);
+                if let Err(error) = b.cache.place(key, b.cache.now(), None, &image, &b.at) {
+                    fail(&format!("table {table}: {error:?}"));
+                }
+            }
+        }
+    }
+    for cpu in 0..CPUS {
+        for set in 0..SETS {
+            turn(cpu, set, 0);
+            for table in (0..TABLES).filter(|&table| has(set, table)) {
+                (0..PAGES_IN_RUN)
+                    .for_each(|page| find(cpu, &key(set, table, page), &mut sets(set)));
+            }
+        }
+    }
+    let before = b.cache.tally().given_back;
+    let mut all = 0;
+    for threads in [1, 2] {
+        let ready = AtomicUsize::new(0);
+        let mut times = std::thread::scope(|scope| {
+            let (turn, ready) = (&turn, &ready);
+            let each = (0..threads).map(|cpu| {
+                scope.spawn(move || {
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    while ready.load(Ordering::SeqCst) < threads {
+                        core::hint::spin_loop();
+                    }
+                    let turns = (0..TURNS).map(|n| turn(cpu, n % 2, cpu + n));
+                    turns.collect::<Vec<_>>()
+                })
+            });
+            let each: Vec<_> = each.collect();
+            let mut times = [const { Vec::new() }; 2];
+            for (forgot, back) in each
+                .into_iter()
+                .flat_map(|one| one.join().unwrap_or_default())
+            {
+                times[0].push(forgot.as_nanos() as f64);
+                times[1].push(back.as_nanos() as f64);
+            }
+            times
+        });
+        all += threads * TURNS;
+        print_row(
+            &format!("two libraries by turns, {threads} vCPUs: the TLBI"),
+            &mut times[0],
+        );
+        print_row("  and the way back", &mut times[1]);
+    }
+    let now = b.cache.tally().given_back;
+    let each = [1, 2].map(|n| (now[n] - before[n]) as f64 / all as f64);
+    println!(
+        "  runs that came back each time: {:.1}, of other tables: {:.1}",
+        each[0], each[1]
+    );
+}
+
+/// The tables of a program with one of several sets of libraries, in memory as a walk meets them.
+struct Set<'a> {
+    /// For each 4 KiB of it a word that is another one once somebody has written there, if anybody knows.
+    words: Option<&'a [AtomicU64]>,
+    memory: &'a [AtomicUsize],
+    set: usize,
+    /// Words of a set, the first ones of which say where its tables are, and of a table.
+    in_set: usize,
+    in_table: usize,
+}
+
+impl Set<'_> {
+    /// Its table for an address, by the place of the table's first word.
+    fn table(&self, va: u64) -> usize {
+        let table = ((va - LIBRARIES) >> 25) as usize;
+        let above = self.set * self.in_set;
+        core::hint::black_box(self.memory[above + table].load(Ordering::Relaxed));
+        above + (table + 1) * self.in_table
+    }
+
+    fn entry(&self, table: usize, at: u16) -> u64 {
+        self.memory[table + usize::from(at)].load(Ordering::Relaxed) as u64
+    }
+}
+
+impl Walks for Set<'_> {
+    fn look(&mut self, pages: &mut [Asked]) {
+        for page in pages {
+            let va = page.key.va_page;
+            let (table, at) = (self.table(va), (va >> 14) as u16 & 0x7ff);
+            let says = self.entry(table, at);
+            let is_its = page.key.frame >> 32 == 0x8 + self.set as u64;
+            page.found = is_its.then_some(Mapping {
+                global: true,
+                ..Mapping::PAGE
+            });
+            page.entry = is_its.then_some(Said {
+                table: table as u64,
+                means: 0,
+                at,
+                says,
+            });
+        }
+    }
+
+    fn compare(&mut self, looks: &mut [Look]) {
+        for Look { says, is_same } in looks {
+            *is_same = says.tables.iter().try_fold(true, |all, its| {
+                let table = self.table(its.va);
+                let word = |at: u16| {
+                    let page = (table + usize::from(at)) / 512;
+                    self.words.map(|words| words[page].load(Ordering::Acquire))
+                };
+                (table as u64 == its.table)
+                    .then(|| all & its.is_same(word, |at| Some(self.entry(table, at))))
+            });
+        }
+    }
 }
 
 fn print_row(name: &str, times: &mut [f64]) {

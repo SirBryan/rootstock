@@ -158,8 +158,10 @@ pub(crate) struct World {
     tags: bool,
     /// The CPU's own walks see its waiting stores.
     pub(crate) forwards: bool,
-    shape: Shape,
+    pub(crate) shape: Shape,
     words: Vec<u64>,
+    /// Of pages of ARM's tables, the word that somebody found last, and some entries that he read behind it.
+    pub(crate) noted: HashMap<usize, (u64, HashMap<u64, Option<u64>>)>,
     /// ARM's page tables; a word that was never written is 0.
     pub(crate) tables: HashMap<u64, u64>,
     pub(crate) cpus: Vec<Cpu>,
@@ -239,6 +241,7 @@ impl Machine {
                 tags,
                 shape,
                 words: words(&shape),
+                noted: HashMap::new(),
                 tables: HashMap::new(),
                 cpus: cpus.collect(),
                 guest,
@@ -408,6 +411,34 @@ impl World {
         all.filter(|&(_, word)| (word & 0xff) as usize == self.shape.cpus)
             .map(|(page, _)| page)
             .collect()
+    }
+
+    /// The pages of ARM's tables that some vCPU keeps from being written.
+    pub(crate) fn kept_by_some(&self) -> Vec<usize> {
+        let states = &self.words[self.shape.states()..];
+        let all = states.iter().take(self.shape.pages).enumerate();
+        all.filter(|&(_, word)| word & 0xff != 0)
+            .map(|(page, _)| page)
+            .collect()
+    }
+
+    /// The entries that were ever written in a page of ARM's tables, in order: one seed is one run.
+    pub(crate) fn entries_of(&self, page: usize) -> Vec<u64> {
+        let all = self.tables.keys().copied();
+        let mut its: Vec<_> = all
+            .filter(|&at| crate::arm::page_of_tables(at) == Some(page))
+            .collect();
+        its.sort_unstable();
+        its
+    }
+
+    /// What somebody read in a page of ARM's tables behind `word`. What was read behind the same one stays.
+    pub(crate) fn note_table(&mut self, page: usize, word: u64, read: Vec<(u64, Option<u64>)>) {
+        let noted = self.noted.entry(page).or_default();
+        if noted.0 != word {
+            *noted = (word, HashMap::new());
+        }
+        noted.1.extend(read);
     }
 
     /// How many pages of ARM's tables all vCPUs keep from being written, and how often one stopped to.

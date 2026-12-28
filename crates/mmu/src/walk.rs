@@ -529,7 +529,7 @@ impl LastTable {
     }
 
     /// The physical address of an entry.
-    pub(crate) const fn place(&self, index: u16) -> u64 {
+    pub const fn place(&self, index: u16) -> u64 {
         self.at + index as u64 * 8
     }
 

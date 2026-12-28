@@ -20,6 +20,9 @@
 //! **Programs may have the same page beside others that differ.** Who asks for it finds that some of the run's pages
 //! aren't theirs. These leave together, for a run of their own. So in the end a run is what always goes together.
 //!
+//! **A vCPU that did a `TLBI` of all for itself has its runs back** by comparing what its tables say with what they said of the pages last
+//! ([`Says`]). A table that nobody has written since isn't read for that: [`OfTable::is_same`].
+//!
 //! **Asking for a mark is a hot path**, and takes no lock that is one for all: each run has one, and what each vCPU has found
 //! another. ARM's tables are walked with neither held. So there is a second look before the mark: if something came to the
 //! log meanwhile, or the vCPU was made to forget, what was walked is not enough. Locks are taken in this order: the
@@ -283,14 +286,107 @@ pub struct Says {
 }
 
 /// What one of them said.
-#[derive(Clone)]
 pub struct OfTable {
     /// An address that the table is for.
     pub va: u64,
     /// Which table it is, and what those above it take away.
     pub table: u64,
     /// The place of each page's entry, in order, and what a CPU looks at of it.
-    pub entries: Vec<(u16, u64)>,
+    entries: Vec<(u16, u64)>,
+    /// For each 4 KiB of the table, the word that was there when it last said the same of these entries: see [`OfTable::is_same`].
+    unwritten: [AtomicU64; PARTS_OF_TABLE],
+}
+
+/// So many 4 KiB of a table have a word: all of one for pages of 16 KiB. One for 64 KiB, which the guest is told don't exist, is read
+/// each time.
+const PARTS_OF_TABLE: usize = 4;
+/// Entries of 4 KiB.
+const IN_PART_OF_TABLE: usize = 512;
+/// What stands for the word of 4 KiB where nobody knows one, and where there is no entry to ask for.
+const NO_WORD: u64 = 0;
+const NO_ENTRY: u64 = u64::MAX;
+
+impl Clone for OfTable {
+    /// Whoever wants a copy is about to change it, and the words are of what it says now.
+    fn clone(&self) -> OfTable {
+        OfTable::new(self.va, self.table, self.entries.clone())
+    }
+}
+
+impl OfTable {
+    /// The entries in the order of their places.
+    #[must_use]
+    pub fn new(va: u64, table: u64, entries: Vec<(u16, u64)>) -> OfTable {
+        OfTable {
+            va,
+            table,
+            entries,
+            unwritten: Default::default(),
+        }
+    }
+
+    /// Whether the table still says the same. `word` says of an entry's place what stands for the 4 KiB around it: as long as that is the
+    /// same, no CPU has written there, whichever vCPU asks. `None`: nobody would know of it. A device's writes it doesn't tell of; what a
+    /// device fills is a table only once a CPU has made it one. `entry` is what a CPU looks at there now, which nothing but the memory may
+    /// change: no register of the vCPU's.
+    ///
+    /// Reading the entries is most of what a way back costs, so where the word is that of last time they aren't read. A word is noted
+    /// if it was read before the first entry behind it, and all of those said the same. This is true whenever it is noted, and by whom,
+    /// so nobody else has to know.
+    pub fn is_same(
+        &self,
+        mut word: impl FnMut(u16) -> Option<u64>,
+        mut entry: impl FnMut(u16) -> Option<u64>,
+    ) -> bool {
+        let part_of = |at: u16| usize::from(at) / IN_PART_OF_TABLE;
+        let last = self.entries.last();
+        if last.is_some_and(|&(at, _)| part_of(at) >= PARTS_OF_TABLE) {
+            return self
+                .entries
+                .iter()
+                .all(|&(at, says)| entry(at) == Some(says));
+        }
+        let (mut now, mut is_known) = ([NO_WORD; PARTS_OF_TABLE], [false; PARTS_OF_TABLE]);
+        for (part, noted) in self.unwritten.iter().enumerate() {
+            step();
+            let noted = noted.load(Ordering::Acquire);
+            if noted == NO_ENTRY {
+                is_known[part] = true;
+                continue;
+            }
+            now[part] = word((part * IN_PART_OF_TABLE) as u16).unwrap_or(NO_WORD);
+            is_known[part] = noted != NO_WORD && noted == now[part];
+        }
+        if is_known == [true; PARTS_OF_TABLE] {
+            return true;
+        }
+        let mut has = [false; PARTS_OF_TABLE];
+        for &(at, says) in &self.entries {
+            let part = part_of(at);
+            has[part] = true;
+            if !is_known[part] && entry(at) != Some(says) {
+                return false;
+            }
+        }
+        for part in (0..PARTS_OF_TABLE).filter(|&part| !is_known[part]) {
+            let word = if has[part] { now[part] } else { NO_ENTRY };
+            step();
+            self.unwritten[part].store(word, Ordering::Release);
+        }
+        true
+    }
+
+    /// The entries that it was made of, in the order of their places.
+    #[must_use]
+    pub fn entries(&self) -> &[(u16, u64)] {
+        &self.entries
+    }
+
+    /// The same, to change them.
+    fn entries_mut(&mut self) -> &mut Vec<(u16, u64)> {
+        self.unwritten = Default::default();
+        &mut self.entries
+    }
 }
 
 /// What a table of the last level said of a page.
@@ -339,18 +435,16 @@ impl Says {
                 }
                 continue;
             };
-            let its = tables.entry(part(va)).or_insert_with(|| OfTable {
-                va,
-                table,
-                entries: Vec::new(),
-            });
+            let its = tables
+                .entry(part(va))
+                .or_insert_with(|| OfTable::new(va, table, Vec::new()));
             if *says.means.get_or_insert(means) != means || its.table != table {
                 return None;
             }
-            its.entries.push((at, entry));
+            its.entries_mut().push((at, entry));
         }
         let tables = tables.into_values().map(|mut table| {
-            table.entries.sort_unstable();
+            table.entries_mut().sort_unstable();
             Arc::new(table)
         });
         says.tables = tables.collect();
@@ -434,11 +528,7 @@ impl Says {
             let at = match says.table_of(va) {
                 Ok(at) => at,
                 Err(at) => {
-                    let new = OfTable {
-                        va,
-                        table: entry.table,
-                        entries: vec![its],
-                    };
+                    let new = OfTable::new(va, entry.table, vec![its]);
                     Arc::make_mut(&mut says).tables.insert(at, Arc::new(new));
                     continue;
                 }
@@ -455,7 +545,7 @@ impl Says {
                 return None;
             }
             // Only this table is copied, if somebody else has it.
-            let entries = &mut Arc::make_mut(&mut Arc::make_mut(&mut says).tables[at]).entries;
+            let entries = Arc::make_mut(&mut Arc::make_mut(&mut says).tables[at]).entries_mut();
             match place {
                 Ok(place) => entries[place] = its,
                 Err(place) => entries.insert(place, its),

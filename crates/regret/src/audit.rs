@@ -238,6 +238,10 @@ const OTHERS: &[(&str, &[&str])] = &[
         &["image/lib.rs REGION_PAGES"],
     ),
     (
+        "A table that is longer is read each time, and the guest is told that there are none",
+        &["cache/runs.rs PARTS_OF_TABLE"],
+    ),
+    (
         "Of the feature `checks` alone, which counts what it can't tell for want of it",
         &["cache/runs.rs MOST"],
     ),

@@ -1700,6 +1700,30 @@ fn who_drops_all_of_its_own_sees_every_change_of_what_programs_share() {
     }
 }
 
+/// A vCPU that knows what a table said doesn't read it again while nobody has written there. Somebody does so before the look that notes
+/// what stands for the page, in the middle of it, or behind it.
+#[test]
+fn a_table_that_is_written_while_a_vcpu_looks_is_read_again() {
+    let sees = [Run(0), Run(PAGE), Run(0)];
+    let looks = [&[Tlbi(Drop::All, All::Here), Dsb][..], &sees].concat();
+    let writes = [Write(last(0) + 8, page(frame(9), GLOBAL)), Dsb, Tell];
+    hold(&History {
+        words: tables(&[&[Some(0)]], GLOBAL),
+        cpus: vec![
+            (A, [&sees[..], &looks, &looks, &[Await(1)], &looks].concat()),
+            (A, writes.to_vec()),
+        ],
+        units: 32,
+    });
+    // Two look, each by what the other has noted.
+    let both = [&sees[..], &looks, &[Await(1)], &looks].concat();
+    hold(&History {
+        words: tables(&[&[Some(0)]], GLOBAL),
+        cpus: vec![(A, both.clone()), (A, both), (A, writes.to_vec())],
+        units: 32,
+    });
+}
+
 #[test]
 fn another_table_is_seen_by_who_runs_the_program_and_by_who_comes_back_to_it() {
     let other = Write(root(0) + 8, to(Some(2)));

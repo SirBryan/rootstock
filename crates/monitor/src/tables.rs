@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use mmu::{Hardware, SETS, Shadow, Shape, Tables};
 
+use crate::codes::Watched;
 use crate::frames::FRAME;
 use crate::heap::{begun, reach, zeroed};
 use crate::layout;
@@ -133,6 +134,12 @@ impl Tables for Here {
         // SAFETY: eight bytes of the ARM system's memory, which ends at a multiple of any page. Others
         // may be writing them, so they are read at once.
         Some(unsafe { AtomicU64::from_ptr(guest::ram(at)?.cast()) }.load(Acquire))
+    }
+}
+
+impl Watched for Here {
+    fn unwritten(&self, at: u64) -> Option<u64> {
+        mmu::unwritten(self, &MEMORY.get().shape, at)
     }
 }
 

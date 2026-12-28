@@ -20,6 +20,6 @@ mod walk;
 
 pub use el1::{Access, Attributes, Fault, Leaf, Level, Reason, Registers};
 pub use regime::{Granule, Half, Refused, Regime};
-pub use shadow::{Failed, Filled, Hardware, Key, Op, SETS, Shadow, Shape};
+pub use shadow::{Failed, Filled, Hardware, Key, Op, SETS, Shadow, Shape, unwritten};
 pub use tlbi::tlbi;
 pub use walk::{LastTable, Tables, Walker, walk};

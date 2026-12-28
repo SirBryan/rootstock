@@ -320,6 +320,8 @@ pub(crate) struct Counts {
     /// Pages of tables that nobody could write unseen at the end, and how often one was written after that.
     pub(crate) kept: u64,
     pub(crate) written: u64,
+    /// So often a vCPU found the word of a page that somebody had found when he last read that.
+    pub(crate) by_word: u64,
 }
 
 impl Counts {
@@ -341,6 +343,7 @@ impl Counts {
         self.moved += other.moved;
         self.kept += other.kept;
         self.written += other.written;
+        self.by_word += other.by_word;
     }
 }
 

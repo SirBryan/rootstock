@@ -1526,7 +1526,7 @@ impl Walks for Own {
                 let first = its.va >> 25 << 25;
                 let entry = |at: u16| self.pages.get(&(first + (u64::from(at) << 12)));
                 let is_its = |&(at, says): &(u16, u64)| entry(at).is_some_and(|its| its.1 == says);
-                its.entries.iter().all(is_its)
+                its.entries().iter().all(is_its)
             };
             let mut tables = says.tables.iter();
             let is_it = says.means.is_none_or(|means| means == self.means)
@@ -5470,4 +5470,75 @@ fn a_tlbi_waits_for_who_is_in_a_page_that_slept_before_an_older_one_woke() {
     assert!(b.cache.passed(early) && !b.cache.passed(late));
     let moment = b.cache.unmark(None, B..=B);
     assert!(!b.cache.passed(moment), "vCPU 1 may be there");
+}
+
+#[test]
+fn a_table_is_read_again_only_where_somebody_may_have_written() {
+    let entries = vec![(3, 30), (7, 70), (600, 6), (601, 7)];
+    let its = OfTable::new(0, 1, entries.clone());
+    // Which entries were read, and whether it says the same.
+    let ask = |its: &OfTable, words: [Option<u64>; 4], now: &[(u16, u64)]| {
+        let mut read = Vec::new();
+        let word = |at: u16| words[usize::from(at) / 512];
+        let is_same = its.is_same(word, |at| {
+            read.push(at);
+            now.iter().find(|entry| entry.0 == at).map(|entry| entry.1)
+        });
+        (is_same, read)
+    };
+    let all = vec![3, 7, 600, 601];
+    // As long as nobody would know that it was written, it is read each time.
+    for _ in 0..2 {
+        let nobody = ask(&its, [None; 4], &entries);
+        assert_eq!(nobody, (true, all.clone()));
+    }
+    let mut words = [Some(8), Some(9), None, None];
+    assert_eq!(ask(&its, words, &entries), (true, all.clone()));
+    assert_eq!(ask(&its, words, &entries), (true, vec![]));
+    // Somebody writes to the second 4 KiB, first the same as before.
+    words[1] = Some(10);
+    assert_eq!(ask(&its, words, &entries), (true, vec![600, 601]));
+    assert_eq!(ask(&its, words, &entries), (true, vec![]));
+    let mut other = entries.clone();
+    other[3].1 = 0;
+    words[1] = Some(11);
+    for _ in 0..2 {
+        assert_eq!(ask(&its, words, &other), (false, vec![600, 601]));
+    }
+    // It is put back, which somebody has to look at.
+    words[1] = Some(12);
+    assert_eq!(ask(&its, words, &entries), (true, vec![600, 601]));
+    assert_eq!(ask(&its, words, &entries), (true, vec![]));
+    // While somebody may be writing there, nobody would know.
+    words[1] = None;
+    assert_eq!(ask(&its, words, &other), (false, vec![600, 601]));
+    // What is known of it is not known of a copy, which somebody changes.
+    words[1] = Some(12);
+    let copy = its.clone();
+    assert_eq!(ask(&copy, words, &entries), (true, all));
+    assert_eq!(ask(&its, words, &entries), (true, vec![]));
+}
+
+/// One with pages of 64 KiB, which a guest can ask for though it is told that there are none.
+#[test]
+fn a_table_that_is_longer_than_the_words_for_it_is_read_each_time() {
+    let entries = [(3, 30), (2048, 6), (8191, 7)];
+    let its = OfTable::new(0, 1, entries.to_vec());
+    let ask = |now: [(u16, u64); 3]| {
+        let mut read = 0;
+        let is_same = its.is_same(
+            |_| Some(8),
+            |at| {
+                read += 1;
+                now.iter().find(|entry| entry.0 == at).map(|entry| entry.1)
+            },
+        );
+        (is_same, read)
+    };
+    for _ in 0..2 {
+        assert_eq!(ask(entries), (true, 3));
+    }
+    let mut other = entries;
+    other[2].1 = 0;
+    assert_eq!(ask(other), (false, 3));
 }

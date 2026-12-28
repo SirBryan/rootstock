@@ -22,7 +22,7 @@ mod tests {
         Use, WINDOWS, page_of_tables,
     };
     use crate::x86::{Broken, Machine, On, Pending, RESERVED, Random, Rates};
-    use mmu::{Access, Failed, Filled, Hardware, Op, Regime, Shadow, Shape, walk};
+    use mmu::{Access, Failed, Filled, Hardware, Op, Regime, Shadow, Shape, Tables, walk};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -638,9 +638,49 @@ mod tests {
             }
         }
 
+        /// Reads some entries of a table, and before and behind them what stands for its page. If that is still what one of them found
+        /// before he read, no CPU has seen another entry since: nobody has to read them. A page that not all vCPUs keep has no such word.
+        fn look_by_word(&self) {
+            const MOST: usize = 16;
+            let on = self.on;
+            let (shape, page, entries) = {
+                let w = &mut *on.step();
+                let pages = w.kept_by_some();
+                if pages.is_empty() {
+                    return;
+                }
+                let page = pages[w.random.below(pages.len())];
+                let mut entries = w.entries_of(page);
+                while entries.len() > MOST {
+                    let which = w.random.below(entries.len());
+                    entries.swap_remove(which);
+                }
+                (w.shape, page, entries)
+            };
+            let at = 0x1000_0000 + ((page as u64) << 12);
+            let first = mmu::unwritten(&on, &shape, at);
+            let now: Vec<_> = entries.into_iter().map(|at| (at, on.read(at))).collect();
+            let then = mmu::unwritten(&on, &shape, at);
+            let mut w = on.step();
+            if let Some((_, noted)) = w.noted.get(&page).filter(|(word, _)| then == Some(*word)) {
+                let is_same = |(at, entry): &(u64, _)| noted.get(at).is_none_or(|was| was == entry);
+                let same = now.iter().all(is_same);
+                w.guest.counts.by_word += 1;
+                if !same {
+                    w.fail("a table was written, and its page's word is the same");
+                }
+            }
+            if let Some(word) = first {
+                w.note_table(page, word, now);
+            }
+        }
+
         fn act(&mut self) {
             self.boundary();
             self.look_at_kept();
+            if self.below(4) == 0 {
+                self.look_by_word();
+            }
             self.follow_moves();
             let dice = self.below(8);
             if dice < self.on.step().rates.all {
@@ -817,6 +857,7 @@ mod tests {
             "{:?}",
             counts.shapes
         );
+        assert!(count < 1000 || counts.by_word > 0);
     }
 
     /// The run above is worth something only if it notices when what it stands on gives way.

@@ -64,6 +64,13 @@ const MAPS: usize = 4;
 const PAGES: usize = 1 << (LARGE_BITS - PAGE_BITS);
 const BITS: usize = u64::BITS as usize;
 
+/// A word for the 4 KiB around ARM physical `at`, if every vCPU keeps them: as long as it is the same, no CPU has written there. Whoever
+/// sees what one wrote, or did later, sees another word. It is neither 0 nor all ones.
+pub fn unwritten<H: Hardware>(h: &H, shape: &super::Shape, at: u64) -> Option<u64> {
+    let word = h.load(shape.states() + h.page(h.guest_physical(at))?);
+    (word & KEEPERS == shape.cpus as u64).then_some(word)
+}
+
 /// A vCPU's words about `pages` pages: a bit for each that it is to keep, one for each that it does, and one for
 /// each 2 MiB with any of the first.
 pub(super) const fn words(pages: usize) -> usize {
