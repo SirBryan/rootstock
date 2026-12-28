@@ -10,4 +10,6 @@ crates/monitor/src/hot.rs
 crates/monitor/src/idle.rs
 crates/monitor/src/path.rs
 crates/monitor/src/walk.rs
+crates/xlate/src/asm
+crates/xlate/src/asm.rs
 crates/xlate/src/better
