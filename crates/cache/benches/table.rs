@@ -8,6 +8,8 @@
 //!   units of it are asked for, with so many others in between that the page is no longer at hand mostly.
 //! - `TABLE_CASE=start`: how much of a file of 1 GiB a start of macOS reads, as many pages as it has, and what for. Three starts have written it. Each page
 //!   is asked for in about the order of the first one, and twice more, for other units, at any time.
+//! - `TABLE_CASE=notes`: how often what is known of a page is read again, when somebody goes over all pages again and again: each is asked for
+//!   when it gets its stops, and once more when 8,000 others had theirs.
 //! - `TABLE_FILE=PATH`: the same as the first with a real file, which is made there and removed again, and what a start and a page cost
 //!   when the host has nothing of it in memory. It is written at 50 MB a second.
 
@@ -47,6 +49,8 @@ struct Sparse {
     busy: Mutex<Option<Instant>>,
     blocks: Mutex<HashMap<usize, Box<[u8; ALIGN]>>>,
     reads: AtomicU64,
+    /// Of `reads`, those of less than a block: the table is read by the block.
+    records: AtomicU64,
     written: AtomicU64,
 }
 
@@ -59,6 +63,7 @@ impl File for Sparse {
 
     fn read(&self, at: usize, to: &mut [u8]) -> bool {
         self.reads.fetch_add(1, Relaxed);
+        self.records.fetch_add((to.len() < ALIGN).into(), Relaxed);
         let blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut at, mut to) = (at, to);
         while !to.is_empty() {
@@ -413,6 +418,62 @@ fn start() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn notes() -> Result<(), &'static str> {
+    const PAGES: u64 = 60_000;
+    /// So many have their stops at one time.
+    const AT_ONCE: usize = 8_000;
+    // As long as those in the file of a start of macOS: half has 72 bytes at most, and a tenth 128 or more.
+    let long = |number: u64| match page(number << 3).0 % 10 {
+        0 => 34,
+        1..6 => 60,
+        6..9 => 100,
+        _ => 140,
+    };
+    // Half of the pages of that start had notes.
+    for one_in in [2, 1] {
+        let disk = Sparse {
+            size: 1 << 30,
+            has: 1,
+            ..Sparse::default()
+        };
+        let is_known = |number: &u64| number.is_multiple_of(one_in);
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        for number in (0..PAGES).filter(is_known) {
+            let known = Profile::new(&vec![1; long(number)]).ok_or("a profile has a length")?;
+            kept.profiled(page(number), Ctx(0), &known);
+            while !kept.rest(number, 1_000) && !disk.ready() {}
+        }
+        while !kept.save() {}
+        for mib in [8, 12, 16, 20, 24, 32] {
+            let file = Fetched::new(Quick(&disk));
+            let profiles = mib << 20;
+            let kept = Kept::open(&file, IDENTITY, Room { profiles, ..ROOM });
+            let pages: Vec<u64> = (0..PAGES).collect();
+            let mut rounds = Vec::new();
+            for _ in 0..3 {
+                let (before, since) = (disk.records.load(Relaxed), used());
+                let mut there = 0;
+                for some in pages.chunks(AT_ONCE) {
+                    for number in some.iter().chain(some) {
+                        let known = kept.profile(page(*number), Ctx(0));
+                        there += u32::from(known.is_some());
+                    }
+                }
+                let read = disk.records.load(Relaxed) - before;
+                rounds.push(format!(
+                    "{read} read for {there}, {:.0} ms of a CPU",
+                    (used() - since) * 1e3
+                ));
+            }
+            println!(
+                "1 of {one_in} pages has notes, {mib} MiB: {}",
+                rounds.join("; ")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Twelve starts with a file of 1 GiB. Each uses the same pages, of 130 MB, and four vCPUs make 200 MB of others without a pause, for a
 /// disk that takes 1 GB a second. The first start makes some units with more care, and what is known of their pages, which no later one
 /// asks for.
@@ -690,6 +751,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("full") => full()?,
         Ok("login") => login()?,
         Ok("start") => start()?,
+        Ok("notes") => notes()?,
         _ => long(gib)?,
     }
     Ok(())

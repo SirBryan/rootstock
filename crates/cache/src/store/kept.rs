@@ -106,7 +106,8 @@ pub struct Room {
     pub waiting: usize,
     /// Where those are that went to the file last. The file's own table gets them when they take a quarter of it.
     pub index: usize,
-    /// What is known of pages, at hand.
+    /// What is known of pages, at hand. While the machine rests somebody goes over all pages that have units, and asks for it of each. So
+    /// half of it is to hold that of all pages: if it doesn't, each round pushes out what the next one asks for.
     pub profiles: usize,
     /// Units of several pages, at hand.
     pub regions: usize,
@@ -119,10 +120,10 @@ impl Room {
     #[must_use]
     pub const fn of(bytes: usize) -> Room {
         Room {
-            at_hand: bytes / 2 + bytes / 8 + bytes / 32,
+            at_hand: bytes / 2 + bytes / 16 + bytes / 32,
             waiting: bytes / 8,
             index: bytes / 32,
-            profiles: bytes / 32,
+            profiles: bytes / 16 + bytes / 32,
             regions: bytes / 16,
             table: bytes / 16,
         }
@@ -161,7 +162,7 @@ pub struct Kept<'a> {
     /// What had to go of [`New::at_hand`], and what the table has of [`New::newest`].
     going: Going<OfPage>,
     forgotten: Going<Vec<Record>>,
-    unknown: Going<Vec<Profile>>,
+    unknown: Going<Option<Profile>>,
     parted: Going<Vec<Region>>,
 }
 
@@ -302,8 +303,8 @@ struct New {
     again: [BTreeSet<Page>; 2],
     /// The units read from the file, and those made in this run.
     at_hand: Halves<OfPage>,
-    /// What is known of pages, by the file or by this run. An empty list: nothing.
-    profiles: Halves<Vec<Profile>>,
+    /// What is known of pages, by the file or by this run, or that it is nothing.
+    profiles: Halves<Option<Profile>>,
     /// Units of several pages, under each of these.
     regions: Halves<Vec<Region>>,
     /// Pages of which the file has more than may be at hand. It gets nothing more for them: what is not at hand would be
@@ -405,12 +406,11 @@ impl List for OfPage {
     }
 }
 
-/// A page has one, or an empty list.
-impl List for Vec<Profile> {
+impl List for Option<Profile> {
     fn size(&self) -> Option<usize> {
-        // The list, and the two counts.
-        let its = |profile: &Profile| 32 + block(profile.bytes());
-        Some(NODE + self.first().map_or(0, its))
+        // With the two counts.
+        let its = |profile: &Profile| 16 + block(profile.bytes());
+        Some(NODE + self.as_ref().map_or(0, its))
     }
     fn made(&self) -> impl Iterator<Item = Made> {
         self.iter().map(|_| (0, 0))
@@ -742,13 +742,17 @@ impl New {
     }
 
     /// Notes what is known of a page, or that nothing is.
-    fn know(&mut self, page: &Page, profile: Option<Profile>, gone: &mut Vec<Half<Vec<Profile>>>) {
-        let list: Vec<Profile> = profile.into_iter().collect();
-        let bytes = list.size().unwrap_or(0);
+    fn know(
+        &mut self,
+        page: &Page,
+        profile: Option<Profile>,
+        gone: &mut Vec<Half<Option<Profile>>>,
+    ) {
+        let bytes = profile.size().unwrap_or(0);
         // What was there counts until its half goes.
         self.profiles.of[1].remove(page);
         self.profiles.grow(bytes, gone);
-        self.profiles.of[0].insert(*page, list);
+        self.profiles.of[0].insert(*page, profile);
     }
 
     /// [`UNITS`], or [`KNOWN`].
@@ -1128,10 +1132,7 @@ impl<'a> Kept<'a> {
     /// What earlier runs of a page have shown, in this start or before it.
     pub fn profile(&self, page: PageDigest, ctx: Ctx) -> Option<Profile> {
         let (key, mut gone) = ((page, ctx), self.unknown.gone());
-        let known = |new: &mut New, gone: &mut Vec<_>| {
-            let list = new.profiles.get(&key, gone)?;
-            Some(list.first().cloned())
-        };
+        let known = |new: &mut New, gone: &mut Vec<_>| new.profiles.get(&key, gone).cloned();
         if let Some(known) = known(&mut self.new.lock(), &mut gone.lists) {
             return known;
         }
@@ -3243,6 +3244,35 @@ mod tests {
             kept.add_optimized(PAGE, Ctx(0), &Image::new(&full(target), &changed).unwrap());
             assert_eq!(kept.get(PAGE, Ctx(0), 3, &changed), Some(full(target)));
         }
+    }
+
+    /// As many as macOS has units of once somebody is logged in, half of them with something known.
+    #[test]
+    fn who_asks_what_is_known_of_all_pages_again_and_again_reads_it_once() {
+        const PAGES: u64 = 60_000;
+        const ALL: Room = Room::of(256 << 20);
+        let page = |number: u64| PageDigest::of(&[number as u32]);
+        let disk = Disk::new(64 << 20);
+        let kept = Kept::open(&disk, IDENTITY, ALL);
+        let known = Profile::new(&[1; 100]).unwrap();
+        for number in (0..PAGES).step_by(2) {
+            kept.profiled(page(number), Ctx(0), &known);
+            if number % 1_000 == 0 {
+                assert!(kept.save());
+            }
+        }
+        while !kept.save() {}
+        drop(kept);
+        let disk = disk.restarted();
+        let kept = Kept::open(&disk, IDENTITY, ALL);
+        let round = || {
+            let before = disk.reads.load(Ordering::Relaxed);
+            let its = (0..PAGES).filter_map(|number| kept.profile(page(number), Ctx(0)));
+            assert_eq!(its.count() as u64, PAGES / 2);
+            disk.reads.load(Ordering::Relaxed) - before
+        };
+        assert!(round() as u64 >= PAGES / 2);
+        assert_eq!([round(), round()], [0, 0]);
     }
 
     #[test]
