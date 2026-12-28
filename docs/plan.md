@@ -308,12 +308,12 @@ Every x86 instruction that ten real programs execute, by what it is there for, c
 | Other branches to a register | 0.8 % | 0.0 % | 5.6 % | 5.7 % | 0.0 % | 0.0 % | 0.0 % | 1.5 % | 2.3 % | 1.3 % |
 | Jumps between units and in them | 2.4 % | 1.1 % | 1.6 % | 1.7 % | 0.1 % | 0.1 % | 1.9 % | 2.2 % | 1.9 % | 2.5 % |
 | The rest | 3.7 % | 7.9 % | 5.2 % | 2.4 % | 15 % | 43 % | 1.8 % | 2.3 % | 3.9 % | 3.1 % |
-| x86 for each ARM instruction | 2.08 | 1.76 | 2.15 | 2.10 | 1.37 | 2.08 | 1.35 | 2.36 | 2.03 | 2.00 |
-| ARM for each one of the x86-64 build | 0.95 | 1.01 | 0.93 | 0.98 | 0.75 | 0.69 | 1.11 | 1.12 | 1.05 | 1.05 |
+| x86 for each ARM instruction | 2.16 | 1.76 | 2.21 | 2.15 | 1.37 | 2.08 | 1.36 | 2.46 | 2.07 | 2.05 |
+| ARM for each one of the x86-64 build | 0.91 | 1.01 | 0.91 | 0.96 | 0.75 | 0.69 | 1.09 | 1.08 | 1.02 | 1.02 |
 | **x86 for each one of the x86-64 build** | 1.97 | 1.77 | 2.01 | 2.06 | 1.03 | 1.43 | 1.49 | 2.66 | 2.12 | 2.09 |
 
-The floor is native speed: ARM code has about as many instructions as x86-64 code for the same program, 0.93 to 1.12 for each one but in the hashes, which have the use of more registers and of better
-instructions. An ARM instruction's own work takes 1.0 to 1.1 of x86. What is above that is ours: registers that have no place in the CPU, 19 to 27 % of all in ordinary programs, then flags, and calls and returns.
+The floor is native speed: ARM code has about as many instructions as x86-64 code for the same program, 0.91 to 1.08 for each one but in the hashes, which have the use of more registers and of better
+instructions. An ARM instruction's own work takes 1.0 to 1.2 of x86. What is above that is ours: registers that have no place in the CPU, 19 to 27 % of all in ordinary programs, then flags, and calls and returns.
 Behind them are single instructions: shifted operands and bit fields in `gzip` and `sha256`, and SHA256H, which makes 26 % of what the program with the CPU's own SHA-256 executes.
 Nothing is to be had there: each two of the 64 rounds wait 4 cycles for the two before, as in a native build. A block takes 24.7 ns on a Core Ultra 9, which is little more than that, and without the shuffle that brings half
 of the state into ARM's order it takes 23.8.
@@ -334,7 +334,7 @@ of the state into ARM's order it takes 23.8.
 | Other branches to a register | 5.7 % | 6.2 % | 1.4 % |
 | Jumps between units and in them | 1.1 % | 2.1 % | 2.6 % |
 | The rest | 5.4 % | 3.7 % | 4.5 % |
-| x86 for each ARM instruction | 1.88 | 1.94 | 1.88 |
+| x86 for each ARM instruction | 1.88 | 2.05 | 2.01 |
 
 macOS's column is an estimate. 59,784 samples of the program counter on Zen 4 say how long each stretch of code between two branches took, its pages were translated again, and the time of a stretch is spread evenly over
 its instructions: so one that waits for memory weighs more than it was run. The two others are exact. Each branch behind an ADRP and a load is counted
