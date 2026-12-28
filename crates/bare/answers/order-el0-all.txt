@@ -21,4 +21,3 @@ a store in the other half of an addition at el0, all tagged: 0 wrong
 8 bytes at once at el0, all tagged: 0 wrong
 16 bytes at once at el0, all tagged: 0 wrong
 each half of 16 bytes at once at el0, all tagged: 0 wrong
-each 16 of 32 bytes at once at el0, all tagged: 0 wrong

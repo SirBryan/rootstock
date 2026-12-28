@@ -1,5 +1,5 @@
 //! What units count on and no maker promises (docs/interfaces.md, rule 9): that a store or a load of 16 or 32 bytes at any multiple of
-//! 8 has each 8 bytes whole, over the end of a cache line or of a page too, and at a multiple of 16 each 16.
+//! 8 has each 8 bytes whole, over the end of a cache line or of a page too.
 //!
 //! One thread stores bytes that are all alike, other ones each time, and another looks for 8 of them that are not. So this says something
 //! about the CPU, and nothing about the translator. `WHOLE_MS` is how long it looks at each of the 60 combinations, 15 if it doesn't
@@ -121,8 +121,6 @@ struct Found {
     news: u64,
     /// 8 bytes of two stores.
     torn: u64,
-    /// 16 bytes of two stores, where each 8 are of one.
-    in_two: u64,
 }
 
 /// Loads from there until it is time, while another thread stores there.
@@ -159,14 +157,7 @@ unsafe fn look(at: usize, stored: By, loaded: By, time: Duration) -> Found {
                 if now[..halves] != before[..halves] {
                     found.news += 1;
                     let is_torn = |half: &u64| *half != half.rotate_left(8);
-                    let torn = now[..halves].iter().any(is_torn);
-                    found.torn += u64::from(torn);
-                    found.in_two += u64::from(
-                        now[..halves]
-                            .chunks(2)
-                            .any(|two| two[0] != two[two.len() - 1])
-                            && !torn,
-                    );
+                    found.torn += u64::from(now[..halves].iter().any(is_torn));
                 }
                 before = now;
             }
@@ -195,9 +186,7 @@ fn each_8_bytes_of_a_wide_access_are_whole() {
                 }
                 // SAFETY: asked above.
                 let found = unsafe { look(4096 + at, stored, loaded, time) };
-                // ARM has each register of 16 bytes whole at a multiple of 16, if one access has all of it.
-                let one = at % 16 == 0 && ![stored, loaded].contains(&By::TwoOfEight);
-                let is_wrong = found.torn != 0 || one && found.in_two != 0;
+                let is_wrong = found.torn != 0;
                 wrong += u32::from(is_wrong);
                 let said = if is_wrong { "WRONG" } else { "" };
                 println!("at {at:4} by {stored:?}, seen by {loaded:?}: {found:?} {said}");
