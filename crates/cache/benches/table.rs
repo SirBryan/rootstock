@@ -320,8 +320,9 @@ impl Host for Quick<'_> {
         self.0.size
     }
 
-    fn fetch(&self, parts: &mut [Part]) {
+    fn fetch(&self, parts: &mut [Part]) -> bool {
         self.0.look(parts);
+        true
     }
 
     fn pause(&self, _: u64) {}

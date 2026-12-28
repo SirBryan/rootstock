@@ -58,8 +58,8 @@ pub trait Host: Sync {
     fn size(&self) -> usize;
 
     /// Copies those of the late ones that it has in its memory, and has the others brought there. `had` says which is which. It never waits for a
-    /// disk.
-    fn fetch(&self, parts: &mut [Part]);
+    /// disk. False: some it didn't even look for, as too many vCPUs ask just now.
+    fn fetch(&self, parts: &mut [Part]) -> bool;
 
     /// In microseconds.
     fn now(&self) -> u64;
@@ -95,6 +95,22 @@ pub struct Counts {
     pub waited: u64,
     /// So often somebody went on without it.
     pub late: u64,
+    /// Of those, so often it was being written, and so often the host had no time to look. All others had a disk to wait for.
+    pub written: u64,
+    pub unasked: u64,
+    /// And so often one of the parts had been late before.
+    pub again: u64,
+}
+
+/// Why something isn't there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// It comes from a disk.
+    Away,
+    /// It was being written, or perhaps was.
+    Written,
+    /// The host had no time to look.
+    Unasked,
 }
 
 struct Notes {
@@ -163,6 +179,9 @@ impl<H: Host> Fetched<H> {
                 waits: 0,
                 waited: 0,
                 late: 0,
+                written: 0,
+                unasked: 0,
+                again: 0,
             },
         };
         Fetched {
@@ -191,7 +210,11 @@ impl<H: Host> Fetched<H> {
         let since = self.host.now();
         let mut until = since.saturating_add(patience);
         let (mut waits, mut is_known) = (None, false);
-        while !self.once(parts) {
+        let why = loop {
+            let why = self.once(parts);
+            if why.is_none() {
+                break why;
+            }
             let now = self.host.now();
             if waits.is_none() {
                 waits = Some(now);
@@ -202,10 +225,10 @@ impl<H: Host> Fetched<H> {
                 }
             }
             if now >= until {
-                break;
+                break why;
             }
             self.host.pause(until.min(now + PAUSE));
-        }
+        };
         let now = self.host.now();
         let has = &mut *self.has.lock();
         let is_late = parts.iter().any(Part::is_late);
@@ -223,19 +246,24 @@ impl<H: Host> Fetched<H> {
         counts.took += now.saturating_sub(since);
         counts.waits += u64::from(waits.is_some());
         counts.waited += waits.map_or(0, |waits| now.saturating_sub(waits));
-        counts.late += u64::from(is_late);
+        if is_late {
+            counts.late += 1;
+            counts.written += u64::from(why == Some(Why::Written));
+            counts.unasked += u64::from(why == Some(Why::Unasked));
+            counts.again += u64::from(is_known);
+        }
     }
 
-    /// Asks once. Whether none of them is late.
-    fn once(&self, parts: &mut [Part]) -> bool {
+    /// Asks once. `None`: none of them is late.
+    fn once(&self, parts: &mut [Part]) -> Option<Why> {
         let lists = {
             let has = self.has.lock();
             if has.writes_to(parts) && !self.host.ready() {
-                return false;
+                return Some(Why::Written);
             }
             has.lists
         };
-        self.host.fetch(parts);
+        let is_asked = self.host.fetch(parts);
         let has = self.has.lock();
         // Of more than one that came meanwhile, nobody knows what the first has written.
         let is_other = match has.lists - lists {
@@ -248,7 +276,12 @@ impl<H: Host> Fetched<H> {
             let had = parts.iter_mut().filter(|part| part.had.is_ok());
             had.for_each(|part| part.had = Err(Miss::Late));
         }
-        !parts.iter().any(Part::is_late)
+        let why = match (is_other, is_asked) {
+            (true, _) => Why::Written,
+            (_, false) => Why::Unasked,
+            (false, true) => Why::Away,
+        };
+        parts.iter().any(Part::is_late).then_some(why)
     }
 }
 
@@ -364,7 +397,7 @@ mod tests {
         fn size(&self) -> usize {
             SIZE
         }
-        fn fetch(&self, parts: &mut [Part]) {
+        fn fetch(&self, parts: &mut [Part]) -> bool {
             for part in parts.iter_mut().filter(|part| part.is_late()) {
                 if self.fails.load(Relaxed) {
                     part.had = Err(Miss::Gone);
@@ -383,6 +416,7 @@ mod tests {
             if let Some(meanwhile) = meanwhile {
                 meanwhile(self);
             }
+            true
         }
         fn now(&self) -> u64 {
             self.now.load(Relaxed)
@@ -435,6 +469,7 @@ mod tests {
         assert_eq!(has(&file, 5000, 200), Ok(()));
         let counts = file.counts();
         assert_eq!((counts.looks, counts.late, counts.waits), (3, 2, 2));
+        assert_eq!((counts.again, counts.written, counts.unasked), (1, 0, 0));
         assert_eq!(counts.waited, PATIENCE);
         assert_eq!(has(&file, SIZE - 10, 11), Err(Miss::Gone));
         // Whoever comes for another part waits, though others were late before.

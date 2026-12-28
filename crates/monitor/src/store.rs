@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
 
 use abi::{Do, ITEMS, Item};
 use cache::store::{Act, Fetched, Host, Identity, Kept, Miss, Part, Room, Sink};
@@ -105,7 +105,25 @@ fn made(plan: &Plan, shares: Shares) -> Kept<'static> {
 /// Whether there was any. What the while is worth: `cargo timed -p cache --bench again`.
 pub(crate) fn rest(kept: &Kept<'_>) -> bool {
     const SECONDS: u64 = 2;
+    tell_of_the_start();
     kept.rest(x86::rdtsc(), SECONDS * start::boot().tsc_hz)
+}
+
+/// Says once what came of the looks into the file in the first minute, which are what a user waits for.
+fn tell_of_the_start() {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    const MINUTE: u64 = 60_000_000;
+    if TOLD.load(Relaxed) || start::boot().store_len == 0 {
+        return;
+    }
+    let now = Disk.now();
+    // Another vCPU's time may be the later one.
+    let since = SINCE.try_update(Relaxed, Relaxed, |since| (since == 0).then_some(now));
+    if since.is_err_and(|since| now.saturating_sub(since) > MINUTE) && !TOLD.swap(true, Relaxed) {
+        let counts = FILE.counts();
+        log::log!("monitor: of the translation file in the first minute: {counts:?}");
+    }
 }
 
 /// Gives the VMM what is not in the file yet, and waits until it is there. For the machine's end.
@@ -219,7 +237,8 @@ impl Read {
 }
 
 impl Disk {
-    fn read(parts: &mut [Part], reads: &[Read]) {
+    /// False: there was no place for them.
+    fn read(parts: &mut [Part], reads: &[Read]) -> bool {
         let places = Places::take(reads.len());
         if let Some(places) = &places {
             for (place, read) in (0..).zip(reads) {
@@ -239,6 +258,7 @@ impl Disk {
             let part = &mut parts[read.part];
             part.had = part.had.and(had.unwrap_or(Err(Miss::Late)));
         }
+        places.is_some()
     }
 }
 
@@ -247,7 +267,7 @@ impl Host for Disk {
         start::boot().store_len.min(STORE_MAX) as usize
     }
 
-    fn fetch(&self, parts: &mut [Part]) {
+    fn fetch(&self, parts: &mut [Part]) -> bool {
         let late = parts.iter_mut().enumerate();
         let late = late.filter(|(_, part)| part.is_late());
         // A part has come only if all of its reads have.
@@ -255,14 +275,16 @@ impl Host for Disk {
         for part in parts.iter_mut().filter(|part| part.is_late()) {
             part.had = Ok(());
         }
+        let mut is_asked = true;
         let read = || {
             for some in reads.chunks(AT_ONCE) {
-                Disk::read(parts, some);
+                is_asked &= Disk::read(parts, some);
             }
         };
         counts::part(What::Stored, || {
             hearing::during(hearing::What::File, read);
         });
+        is_asked
     }
 
     fn pause(&self, until: u64) {
