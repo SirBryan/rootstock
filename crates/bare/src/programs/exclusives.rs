@@ -355,11 +355,11 @@ const STEPS: [(&str, Step); 17] = [
 
 /// Of Apple's hypervisor's own service: whose it is, and the calls by which a vCPU sleeps until another one wakes it.
 const OWNER: u64 = 0x8300_ff01;
-const AWAIT_KICK: u64 = 0xc300_0005;
-const KICK: u64 = 0xc300_0006;
+pub(super) const AWAIT_KICK: u64 = 0xc300_0005;
+pub(super) const KICK: u64 = 0xc300_0006;
 
 /// Whether the machine has that service. Without it vCPUs only look again.
-fn kicks() -> bool {
+pub(super) fn kicks() -> bool {
     call(OWNER, [0; 3]) == 0x9cbb_6ebb
 }
 

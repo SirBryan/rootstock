@@ -11,6 +11,7 @@ mod handoff;
 mod hot;
 mod interrupts;
 mod keys;
+mod kicked;
 mod messages;
 mod order;
 mod paging;
@@ -81,6 +82,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "pieces" => pieces::run(),
         "wide" => wide::run(),
         "handoff" => handoff::run(),
+        "kicked" => kicked::run(),
         "threads" => threads::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),
@@ -116,6 +118,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "wakes" => wakes::other(),
         "handoff" => handoff::other(number),
         "messages" => messages::other(number),
+        "kicked" => kicked::other(number),
         "threads" => threads::other(number),
         "pointers" => pointers::other(),
         "keys" => keys::other(),
