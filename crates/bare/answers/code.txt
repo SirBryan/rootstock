@@ -2,6 +2,7 @@ written and announced: 2000 of 2000
 announced for all: 200 of 200
 run at another address: 200 of 200
 changed by el0 itself: 500 of 500
+changed by el0 itself at another address: 500 of 500
 changed right ahead: 499 of 499
 another page at the address: 200 of 200
 announced line by line: 100 of 100

@@ -14,6 +14,9 @@ use crate::mmu::{
 use crate::psci::cpu_off;
 
 const LOW: u64 = 0x10_0000_0000;
+/// Two addresses of one page.
+const REPLACED: u64 = LOW + (1 << 14);
+const OTHER: u64 = LOW + (2 << 14);
 const RET: u32 = 0xd65f_03c0;
 const CPUS: usize = 4;
 
@@ -92,13 +95,19 @@ extern "C" fn main() {
     });
     say!("run at another address: {} of 200", good.count());
 
-    // EL0, by its own `dc` and `ic`: x1 has the address, w2 the word.
+    // EL0, by its own `dc` and `ic`: x1 has the address, w2 the word, and x3 the address to write it at. That is in the page of
+    // the code that writes, and then in another by a second address, among code that a machine may have to replace.
     set!("sctlr_el1", read!("sctlr_el1") | 1 << 26);
+    let c = fresh(1);
+    put(c + 4, 0xdac1_43e5); // xpaci x5
+    put(c + 8, RET);
     low.set(LOW, 3, 0);
     maintain!("tlbi vaae1is", LOW >> 12);
     low.map(LOW, 3, a, MEMORY | USER);
+    low.map(REPLACED, 3, c, MEMORY | USER | READ_ONLY);
+    low.map(OTHER, 3, c, MEMORY | USER);
     let own = [
-        0xb900_0022_u32, // str w2, [x1]
+        0xb900_0062_u32, // str w2, [x3]
         0xd50b_7b21,     // dc cvau, x1
         0xd503_3b9f,     // dsb ish
         0xd50b_7521,     // ic ivau, x1
@@ -110,14 +119,20 @@ extern "C" fn main() {
     for (n, word) in own.into_iter().enumerate() {
         put(a + 256 + n as u64 * 4, word);
     }
-    announce(high(a) + 256);
-    let good = (0..500).filter(|n| {
-        let mut frame = user(LOW + 256, 0, LOW);
-        frame.x[2] = u64::from(give(*n));
-        enter(&mut frame);
-        frame.x[0] == *n && frame.esr & 0xffff == 0xfff
-    });
-    say!("changed by el0 itself: {} of 500", good.count());
+    for (what, run, write) in [
+        ("itself", LOW, LOW),
+        ("itself at another address", REPLACED, OTHER),
+    ] {
+        announce(high(a) + 256);
+        let good = (0..500).filter(|n| {
+            let mut frame = user(LOW + 256, 0, run);
+            frame.x[2] = u64::from(give(*n));
+            frame.x[3] = write;
+            enter(&mut frame);
+            frame.x[0] == *n && frame.esr & 0xffff == 0xfff
+        });
+        say!("changed by el0 {what}: {} of 500", good.count());
+    }
 
     // An instruction right behind the one that announces it, in the same line.
     let ahead = [

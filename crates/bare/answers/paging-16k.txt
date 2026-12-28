@@ -126,6 +126,17 @@ ffffff9000000000 user 1 read-only 1 uxn 1 pxn 1
   pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
   pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
   fetch 8600000f, el0: ldr ok str 9200004f fetch 8200000f
+below 1000000000 user 1: ldtr ok 0 sttr ok 0, left 0
+below 1000000000 user 0: ldtr 9600000f 1000000010 sttr 9600004f 1000000010, left 5
+below ffffff9000000000 user 1: ldtr ok 0 sttr ok 0, left 0
+below ffffff9000000000 user 0: ldtr 9600000f ffffff9000000010 sttr 9600004f ffffff9000000010, left 5
+below 0, Some(0): ldr ok ldtrb 9600000f fffffffffffffff8 sttr 9600004f ffffffffffffff00
+below 0, Some(40): ldr ok ldtrb ok 0 sttr ok 0
+below 0, None: ldr 96000007 ldtrb 96000007 fffffffffffffff8 sttr 96000047 ffffffffffffff00
+copied to 1000000000: 96000047 at 1000004000, on by 16 and 32, left 48, has 13 14, there [0, 11, 12, 13]
+copied from 1000000000: 96000007 at 1000004000, on by 16 and 48, left 16, has 13 12, there [11, 12, 13, 12]
+copied to ffffff9000000000: 96000047 at ffffff9000004000, on by 16 and 32, left 48, has 13 14, there [0, 11, 12, 13]
+copied from ffffff9000000000: 96000007 at ffffff9000004000, on by 16 and 48, left 16, has 13 12, there [11, 12, 13, 12]
 a block of 2000000:
   at 0: 0
   at 4000: 4000

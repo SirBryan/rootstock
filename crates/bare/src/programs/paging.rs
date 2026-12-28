@@ -91,6 +91,8 @@ fn main(granule: Granule) {
     low.map(CODE, 3, code, MEMORY | USER | READ_ONLY);
     maintain!("ic ialluis");
     space.rights();
+    space.below();
+    space.copied();
     space.sizes();
     space.missing();
     space.returns();
@@ -197,6 +199,92 @@ impl Space {
             }
             self.half(va).set(va, 3, 0);
             maintain!("tlbi vmalle1is");
+        }
+    }
+
+    /// The kernel's accesses with a program's rights, at an offset below 0: that of a program's page and of the kernel's in
+    /// both halves, and the one that leads from the low half to the high one.
+    fn below(&self) {
+        let page = fresh(1);
+        let came = |frame: Option<Frame>| {
+            let far = frame.as_ref().map_or(0, |frame| frame.far);
+            (Came(frame), far)
+        };
+        for va in [LOW, HIGHER] {
+            for user in [USER, 0] {
+                mark(page + 16, 5);
+                self.half(va).map(va, 3, page, MEMORY | user);
+                let (load, at) = came(probe!("ldtr x1, [x0, #-16]", va + 32));
+                let (store, to) = came(probe!("sttr xzr, [x0, #-16]", va + 32));
+                say!(
+                    "below {va:x} user {}: ldtr {load} {at:x} sttr {store} {to:x}, left {}",
+                    user / USER,
+                    marked(page + 16)
+                );
+                self.half(va).set(va, 3, 0);
+                maintain!("tlbi vaae1is", va >> 12);
+            }
+        }
+        // From the low half to the last page of the high one, which is the kernel's, a program's, and nobody's.
+        let last = 0_u64.wrapping_sub(self.granule.page());
+        for entry in [Some(0), Some(USER), None] {
+            if let Some(user) = entry {
+                self.high.map(last, 3, page, MEMORY | user);
+            }
+            // An access of the kernel's own first: what a machine keeps of that is no right for the next.
+            let own = load(last);
+            let (load, at) = came(probe!("ldtrb w1, [x0, #-16]", 8));
+            let (store, to) = came(probe!("sttr xzr, [x0, #-256]", 0));
+            say!("below 0, {entry:x?}: ldr {own} ldtrb {load} {at:x} sttr {store} {to:x}");
+            self.high.set(last, 3, 0);
+            maintain!("tlbi vaae1is", last >> 12 & 0xfff_ffff_ffff);
+        }
+    }
+
+    /// Loops that copy with a program's rights over the end of what is mapped: how far each has come at its first fault, which a
+    /// kernel goes by. The handler goes on behind the instruction, so all rounds are done.
+    fn copied(&self) {
+        let (page, own, bytes) = (fresh(1), fresh(1), self.granule.page());
+        let own_at = reach::<u64>(own) as u64;
+        for va in [LOW, HIGHER] {
+            for at in 0..8 {
+                mark(own + 8 * at, 11 + at);
+            }
+            for at in 1..=4 {
+                mark(page + bytes - 8 * at, 0);
+            }
+            self.half(va).map(va, 3, page, MEMORY | USER);
+            let start = va + bytes - 24;
+            let came = |what: &str, there: u64| {
+                let frame = seen().unwrap_or_default();
+                let [x0, _, x2, x3, x4, x5] = [0, 1, 2, 3, 4, 5].map(|n| frame.x[n]);
+                say!(
+                    "{what} {va:x}: {:08x} at {:x}, on by {} and {}, left {x3}, has {x4} {x5}, there {:?}",
+                    frame.esr,
+                    frame.far,
+                    x0.wrapping_sub(start),
+                    x2.wrapping_sub(own_at),
+                    [0, 8, 16, 24].map(|at| marked(there + at))
+                );
+            };
+            forget();
+            // SAFETY: 24 bytes of the page, which is nobody else's, then exceptions, whose handler keeps all registers.
+            unsafe {
+                asm!("2: ldp x4, x5, [x2], #16", "sttr x4, [x0]", "sttr x5, [x0, #8]", "add x0, x0, #16",
+                    "subs x3, x3, #16", "b.ne 2b", inout("x0") start => _, inout("x2") own_at => _,
+                    inout("x3") 64_u64 => _, out("x4") _, out("x5") _);
+            }
+            came("copied to", page + bytes - 32);
+            forget();
+            // SAFETY: the same page, and 64 bytes of the other.
+            unsafe {
+                asm!("2: ldtr x4, [x0]", "ldtr x5, [x0, #8]", "stp x4, x5, [x2], #16", "add x0, x0, #16",
+                    "subs x3, x3, #16", "b.ne 2b", inout("x0") start => _, inout("x2") own_at + 32 => _,
+                    inout("x3") 32_u64 => _, inout("x4") 0_u64 => _, inout("x5") 0_u64 => _);
+            }
+            came("copied from", own + 32);
+            self.half(va).set(va, 3, 0);
+            maintain!("tlbi vaae1is", va >> 12);
         }
     }
 
