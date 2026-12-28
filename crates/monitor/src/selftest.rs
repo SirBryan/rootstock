@@ -156,7 +156,7 @@ fn machinery(number: u32) -> ! {
     meet();
     crumbs(number);
     meet();
-    spares();
+    spares(number);
     meet();
     from_the_vmm(number);
     end(number)
@@ -210,8 +210,9 @@ fn crumbs(number: u32) {
     });
 }
 
-/// However many vCPUs have memory for reads of the file at once, what is to be free stays so.
-fn spares() {
+/// However many vCPUs have memory for reads of the file at once, what is to be free stays so. Once all is had, one piece is given back again and
+/// again, and all want it: more than one gets it only if two saw the same room.
+fn spares(number: u32) {
     /// As a large page's units are read.
     const LEN: usize = 512 << 10;
     static SPARE: AtomicU64 = AtomicU64::new(0);
@@ -223,11 +224,22 @@ fn spares() {
     meet();
     let spare = SPARE.load(Relaxed);
     pieces.extend(core::iter::from_fn(|| store::zeros(LEN, spare)));
-    meet();
-    let left = left();
-    // And no less was had than there is.
-    if !(spare..spare + LEN as u64).contains(&left) {
-        log::crash(format_args!("{left} bytes are free, not {spare}"));
+    let cpus = start::boot().cpus;
+    for round in 0..rounds(200) as u32 {
+        meet();
+        let left = left();
+        // And no less was had than there is.
+        if !(spare..spare + LEN as u64).contains(&left) {
+            log::crash(format_args!(
+                "{left} bytes are free, not {spare}, in round {round}"
+            ));
+        }
+        meet();
+        if round % cpus == number {
+            pieces.pop();
+        }
+        meet();
+        pieces.extend(store::zeros(LEN, spare));
     }
     meet();
     drop(pieces);
