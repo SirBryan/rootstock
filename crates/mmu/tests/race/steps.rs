@@ -2235,6 +2235,43 @@ fn a_block_takes_no_more_tables_for_coming_and_going_often() {
     }
 }
 
+/// A CPU keeps where a table is for each program by itself, and forgets that for the one it runs alone when a page is dropped. A table of
+/// the kernel's that a block comes in place of may be known to it for another program.
+#[test]
+fn a_table_that_a_block_came_in_place_of_is_found_by_no_program_once_it_is_another() {
+    let (beside, next) = (9 * PAGE, 10 * PAGE);
+    // The CPU doesn't always begin where it could.
+    for chance in 0..40 {
+        let (machine, shape) = machine(true, 60);
+        for _ in 0..chance {
+            machine.world().random.below(2);
+        }
+        let mut one = One::new(&machine, shape);
+        one.touch_kernel();
+        let link = machine.world().guest.table_above(0, KERNEL) + (WINDOWS[0] >> 25 & 0x7ff) * 8;
+        let block = machine.world().tables[&link];
+        let entry = SPARE_TABLE + beside / PAGE * 8;
+        machine.world().tables.insert(entry, MEMORY | OPEN);
+        one.write_at(None, link, SPARE_TABLE | 3);
+        one.invalidate(None, WINDOWS[0], 32 << 20);
+        // The other program is the last to have come to it.
+        one.enter(1);
+        one.touch(WINDOWS[0] + beside);
+        one.enter(0);
+        one.write_at(None, link, block);
+        // Without a load, whose translation would be there for both programs.
+        assert_eq!(one.fill(WINDOWS[0] + (1 << 20)), Ok(Filled::Mapped));
+        // This takes the table that is free now.
+        let new = KERNEL + (2 << 20) + next;
+        one.set(new, (MEMORY + PAGE) | OPEN);
+        one.touch(new);
+        one.enter(1);
+        let reached = one.reach(WINDOWS[0] + next);
+        let right = [None, Some(TABLES_AT + next)];
+        assert!(right.contains(&reached), "{chance}: {reached:x?}");
+    }
+}
+
 /// A CPU may fault at a page that is there by now, and what is there then stays.
 #[test]
 fn a_split_block_keeps_its_table_when_a_page_of_it_faults_once_more() {
