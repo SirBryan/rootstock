@@ -24,6 +24,7 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
 
 use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Moves, Near, RAX, RCX, RDX, Rm, Width, Xmm};
 use crate::emptied;
+use crate::lone::{self, Lows};
 use crate::maker::base;
 use crate::maps::{self, Held, Maps, Set, choose, is_border, is_system, members};
 use crate::memory::Tested;
@@ -261,6 +262,10 @@ pub(crate) struct Emitter<'a> {
     open: bool,
     /// What is known of the vector registers.
     pub(crate) zeros: Zeros,
+    /// For each step, or none, what the ways to it say of them.
+    lows: Vec<Lows>,
+    /// [`Unit::low`].
+    low: Cell<Lows>,
     /// The words whose addresses may have a tag, and a bit for each base register that such an address was
     /// made with.
     tagged: &'a [u16],
@@ -439,6 +444,8 @@ impl<'a> Emitter<'a> {
             flags: Flags::SAVED,
             open: false,
             zeros: Zeros::default(),
+            lows: lone::lows(region),
+            low: Cell::new([0; 2]),
             tagged: &[],
             tagged_bases: 0,
             passed_by: None,
@@ -522,6 +529,7 @@ impl<'a> Emitter<'a> {
             self.go_on_in(entry, self.steps[entry].word);
         }
         self.finish(emit);
+        self.out.low = self.low.get();
     }
 
     /// Emits those steps that stand aside, or those that don't, in the order of their addresses.
@@ -534,7 +542,7 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             if step.leader {
-                self.zeros = Zeros::default();
+                self.zeros = Zeros::where_ways_meet(self.lows.get(self.at));
                 self.tested = Tested::default();
                 self.flags = Flags::SAVED;
                 if self.at == entry && !comes {
@@ -894,6 +902,14 @@ impl<'a> Emitter<'a> {
     /// What comes now counts on something known that is more than the ARM CPU's state.
     pub(crate) fn count_on_known(&self) {
         self.counted_on.set(true);
+    }
+
+    /// The same for a register that is known to have zeros from 32 or 64 on by all ways to where some meet: then so it has to be
+    /// wherever somebody comes in.
+    pub(crate) fn count_on_ways(&self, register: V, from: usize) {
+        let mut low = self.low.get();
+        low[from] |= 1 << register.0;
+        self.low.set(low);
     }
 
     /// The same for what the instructions behind `word` have left: nobody comes in there, or at this one.
@@ -1275,10 +1291,20 @@ impl<'a> Emitter<'a> {
         // A call that stands aside may come back to the step that the unit is entered at.
         self.doors.dedup_by_key(|&mut (step, _)| step);
         let mut doors = self.doors.iter().peekable();
+        // What the code counts on there, whoever comes from elsewhere may not have.
+        let low = self.low.get();
+        let counts = |at: usize| {
+            let its = self.lows.get(at).copied().unwrap_or_default();
+            its[0] & low[0] | its[1] & low[1] != 0
+        };
         for (at, step) in self.steps.iter().enumerate() {
             let door = doors.next_if(|&&(to, _)| to == at).map(|&(_, host)| host);
-            let is_place = step.leader && !step.follows && self.is_door(at);
+            let is_place = step.leader && !step.follows && !counts(at) && self.is_door(at);
             let place = self.places[at].filter(|_| is_place);
+            debug_assert!(
+                door.is_none() || !counts(at),
+                "a door to what came another way"
+            );
             if let Some(host) = door.or(place) {
                 self.out.entries.push(EntryPoint {
                     word: step.word,

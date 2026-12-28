@@ -143,6 +143,8 @@ struct Came {
     ctx: Ctx,
     place: Middle,
     flags: FlagsAt,
+    /// [`Origin::low`].
+    low: [u32; 2],
     /// How often it has come back.
     times: u8,
     moves: Moves,
@@ -531,11 +533,12 @@ impl<'a> Runtime<'a> {
                     ctx,
                     place,
                     flags: row.row.flags,
+                    low: row.low,
                     times: times + 1,
                     moves: exits.moves(&row),
                 };
                 new.keep(places, number);
-                registers::has_flags(&vcpu.cpu, row.row.flags).then_some(Start::Row)
+                registers::may_go_on(&vcpu.cpu, row.row.flags, row.low).then_some(Start::Row)
             };
             if let Some(found) = find_first(host) {
                 if !key.ctx.has(Ctx::EL1) {
@@ -715,7 +718,7 @@ impl<'a> Runtime<'a> {
             return false;
         }
         came.times += 1;
-        registers::has_flags(cpu, came.flags)
+        registers::may_go_on(cpu, came.flags, came.low)
     }
 
     /// Notes where the vCPU was stopped by an interrupt or a fault, as it will mostly come back there.
@@ -735,6 +738,7 @@ impl<'a> Runtime<'a> {
             ctx,
             place,
             flags: origin.row.flags,
+            low: origin.low,
             times,
             moves: moves.clone(),
         };
@@ -1479,6 +1483,7 @@ fn clear(unit: &mut Unit) {
     unit.side.clear();
     unit.maps.clear();
     unit.is_region = false;
+    unit.low = [0; 2];
     unit.exits.clear();
     unit.relocs.clear();
 }

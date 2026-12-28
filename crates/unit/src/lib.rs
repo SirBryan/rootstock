@@ -402,6 +402,9 @@ pub struct Unit {
     /// places in `Cpu` may hold anything: only a row's map says where they are. So whoever takes them from there and stores
     /// them goes on in other code. All rows have a map of the unit's own, and none is to `enter`.
     pub is_region: bool,
+    /// The vector registers whose bits have to be zero from 32 on, and those from 64 on, a bit for each, where a vCPU goes on at a row
+    /// that it may [enter](Row::enter). The code knows it of them where a loop begins, from all the ways there.
+    pub low: [u32; 2],
 }
 
 /// What is wrong with a unit. One read from a file may be anything.

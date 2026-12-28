@@ -729,8 +729,9 @@ impl Monitor {
             regret::needed(Bound::Stops, self.stop_name(pc, ctx(vcpu))).cost(0);
         }
         stop.is_some_and(|stop| {
+            let vectors = || percpu::me().way.vectors();
             // SAFETY: the vCPU is between two units, and goes there now or not at all.
-            stop.homes.have_flags(&vcpu.cpu)
+            stop.homes.may_go_on(&vcpu.cpu, homes(), vectors)
                 && unsafe { cache().again(self.here.number, &stop.place) }
         })
     }

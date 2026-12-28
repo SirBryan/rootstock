@@ -19,6 +19,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
   flags are still read.
 - `src/switch.rs`: where a branch through a compiler's table goes, so that the cases of a `switch` are in the unit.
 - `src/maps.rs`: which ARM registers the unit and each of its loops have in host registers, and when they come and go.
+- `src/lone.rs`: which vector registers have nothing above a lone number where a loop begins.
 - `src/emit.rs`: what every emitter works with: registers, flags, the side table, the ways out.
 - `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/atomics.rs`, `src/system.rs`, `src/fp.rs`, `src/vector.rs`: one
   kind of instruction each.
@@ -40,6 +41,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
 - `tests/maps.rs` runs random programs of loops, calls and switches against the same ones translated one instruction at a time,
   and interrupts them at every host instruction.
+- `tests/lone.rs` does the same with loops that sum numbers up, and has them go on in their middle with full upper halves.
 - `tests/found.rs` translates code that was found on a machine from each of its words, and runs it as `tests/frames.rs` runs its
   own. The code stays out of the repository, so both tests are for whoever has some.
 - `src/fp/tests.rs` runs short random programs of floating point, scalar and on vectors, in every mode of FPCR, and

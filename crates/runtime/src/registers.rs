@@ -166,6 +166,8 @@ pub struct Homes {
     /// The ARM register that each of the host's has, or [`Homes::NONE`].
     general: [u8; 16],
     flags: FlagsAt,
+    /// [`Origin::low`].
+    low: [u32; 2],
 }
 
 impl Homes {
@@ -192,6 +194,7 @@ impl Homes {
         Some(Homes {
             general,
             flags: origin.row.flags,
+            low: origin.low,
         })
     }
 
@@ -222,14 +225,27 @@ impl Homes {
         store_flags(cpu, self.flags, eflags);
     }
 
-    /// Whether a vCPU can go to the start of that row with the flags that it has now, or may have changed since it was there.
+    /// Whether a vCPU can go to the start of that row with the flags and vector registers that it has now, or may have changed since
+    /// it was there. `vectors` gives the host's, which have the ARM CPU's where `plan` says; few units ask for them.
     #[must_use]
-    pub fn have_flags(&self, cpu: &Cpu) -> bool {
+    pub fn may_go_on(
+        &self,
+        cpu: &Cpu,
+        plan: &cache::Homes,
+        vectors: impl FnOnce() -> [[u64; 2]; 32],
+    ) -> bool {
         has_flags(cpu, self.flags)
+            && (self.low == [0; 2] || {
+                let (there, [_, v]) = (vectors(), plan.halves());
+                has_zeros(self.low, |arm| match v[arm] {
+                    cache::Homes::SLOT => cpu.v[arm],
+                    host => there[usize::from(host)],
+                })
+            })
     }
 
     /// The other half of [`Homes::take`]: the general registers to go to the start of that row with, and EFLAGS. It is for a vCPU
-    /// that [has the flags](Homes::have_flags).
+    /// that [may go there](Homes::may_go_on).
     pub fn give(&self, cpu: &mut Cpu, gpr: &mut [u64; 16]) -> u64 {
         for (&arm, to) in self.general.iter().zip(gpr) {
             if arm != Homes::NONE {
@@ -328,6 +344,21 @@ pub(crate) fn has_flags(cpu: &Cpu, flags: FlagsAt) -> bool {
         FlagsAt::SavedAnd(_) | FlagsAt::Of { .. } | FlagsAt::Chain { .. } | FlagsAt::Word => false,
         _ => to_arm(flags, cpu.flags, to_eflags(flags, nzcv)) == nzcv,
     }
+}
+
+/// Whether a vCPU may go on at a row with these `flags`, in a unit that counts on these [zeros](unit::Unit::low).
+pub(crate) fn may_go_on(cpu: &Cpu, flags: FlagsAt, low: [u32; 2]) -> bool {
+    has_flags(cpu, flags) && (low == [0; 2] || has_zeros(low, |arm| cpu.v[arm]))
+}
+
+/// Whether the vector registers have the zeros that a unit [counts on](unit::Unit::low). A program may have changed them since the
+/// vCPU was there, or the vCPU has come there by another unit, which counts on none.
+fn has_zeros([from_32, from_64]: [u32; 2], value: impl Fn(usize) -> [u64; 2]) -> bool {
+    (0..32).all(|arm| {
+        let [low, high] = value(arm);
+        let clear = |lows: u32, bits: u64| lows >> arm & 1 == 0 || bits == 0;
+        clear(from_32, low >> 32 | high) && clear(from_64, high)
+    })
 }
 
 /// The frame a unit is entered with, by where units meet.
@@ -503,6 +534,7 @@ mod tests {
         let mut before = Homes {
             general: [Homes::NONE; 16],
             flags: FlagsAt::Saved,
+            low: [0; 2],
         };
         for (arm, host) in [(0, 7), (1, 6), (19, 12)] {
             before.general[host] = arm;
@@ -756,6 +788,7 @@ mod tests {
     #[test]
     fn flags_that_a_row_can_not_have_keep_a_vcpu_out_of_it() {
         let compared = FlagsAt::FpCompare { swapped: false };
+        let plan = cache::Homes::of(&Plan::new(Features::default()).map);
         // N alone is less, Z and C equal, C greater, and C and V unordered.
         for (nzcv, [logic, compare]) in [
             (0b0000, [true, false]),
@@ -776,7 +809,57 @@ mod tests {
             assert!(!has_flags(&cpu, FlagsAt::SavedAnd(HostFlags(1))));
             for (flags, are_there) in [(FlagsAt::Logic, logic), (compared, compare)] {
                 let general = [Homes::NONE; 16];
-                assert_eq!(Homes { general, flags }.have_flags(&cpu), are_there);
+                let low = [0; 2];
+                let homes = Homes {
+                    general,
+                    flags,
+                    low,
+                };
+                let nobody_asks = || unreachable!("a unit that counts on none asks for them");
+                assert_eq!(homes.may_go_on(&cpu, &plan, nobody_asks), are_there);
+            }
+        }
+    }
+
+    #[test]
+    fn bits_that_a_unit_takes_for_zero_keep_a_vcpu_out_if_they_are_not() {
+        for plan in plans() {
+            let plan = cache::Homes::of(&plan.map);
+            let [_, homes] = plan.halves();
+            for arm in 0..32 {
+                for (value, zero) in [
+                    ([u32::MAX.into(), 0], [true, true]),
+                    ([1 << 32, 0], [false, true]),
+                    ([0, 1], [false, false]),
+                    ([0, 1 << 63], [false, false]),
+                ] {
+                    // All others are full, and nobody asks for them.
+                    let mut cpu = Cpu::RESET;
+                    cpu.v = [[u64::MAX; 2]; 32];
+                    cpu.v[arm] = value;
+                    let mut host = [[u64::MAX; 2]; 32];
+                    let (mut stale, home) = (cpu.clone(), homes[arm]);
+                    if home != cache::Homes::SLOT {
+                        host[usize::from(home)] = value;
+                        stale.v[arm] = [u64::MAX; 2];
+                    }
+                    for (from, zero) in zero.into_iter().enumerate() {
+                        let mut low = [0; 2];
+                        low[from] = 1 << arm;
+                        let flags = FlagsAt::Saved;
+                        assert_eq!(may_go_on(&cpu, flags, low), zero, "{arm} {value:x?} {from}");
+                        let homes = Homes {
+                            general: [Homes::NONE; 16],
+                            flags,
+                            low,
+                        };
+                        assert_eq!(
+                            homes.may_go_on(&stale, &plan, || host),
+                            zero,
+                            "{arm} {from}"
+                        );
+                    }
+                }
             }
         }
     }

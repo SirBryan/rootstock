@@ -238,6 +238,7 @@ fn template() -> Unit {
             Reloc::Known { at: 60, id: 0 },
         ],
         is_region: false,
+        low: [0; 2],
     }
 }
 

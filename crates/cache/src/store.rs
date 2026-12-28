@@ -65,7 +65,7 @@ use table::Filter;
 
 /// A batch starts with this. Its last byte is the version of the form. Raise it too with the mend of any fault by which a wrong unit may
 /// have got into a file, wherever that was: a monitor with the same translator goes on with the file, and no digest can know of it.
-pub const MAGIC: [u8; 8] = *b"rootstk\x12";
+pub const MAGIC: [u8; 8] = *b"rootstk\x13";
 
 /// Batches start at multiples of this.
 pub const ALIGN: usize = 4096;
@@ -1287,6 +1287,7 @@ mod tests {
             }],
             relocs,
             is_region: false,
+            low: [1 << 3, 1 << 31 | 1],
         }
     }
 

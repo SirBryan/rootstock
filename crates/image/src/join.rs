@@ -31,11 +31,13 @@ pub fn join(images: &[Image], bytes: &mut Vec<u8>) {
             continue;
         }
         let len = view.code.len().next_multiple_of(GRAIN as usize);
-        let joins = can_join(&view);
-        let fits = |group: &&mut Group<'_>| joins && group.code + len <= MOST && group.is_of(&view);
+        let (joins, low) = (can_join(&view), view.notes().low);
+        let fits = |group: &&mut Group<'_>| {
+            joins && group.low == low && group.code + len <= MOST && group.is_of(&view)
+        };
         match groups.iter_mut().find(fits) {
             Some(group) => group.add(image, view),
-            None => groups.push(Group::new(image, view)),
+            None => groups.push(Group::new(image, view, low)),
         }
     }
     // The newest come last.
@@ -59,16 +61,19 @@ struct Group<'a> {
     /// Those that one of them has an entry at.
     entries: Words,
     code: usize,
+    /// [`Unit::low`](unit::Unit::low) of each. A vCPU that goes on in one of them is not to be kept out for what only others count on.
+    low: [u32; 2],
 }
 
 impl<'a> Group<'a> {
-    fn new(image: &'a Image, view: View<'a>) -> Group<'a> {
+    fn new(image: &'a Image, view: View<'a>, low: [u32; 2]) -> Group<'a> {
         let mut group = Group {
             parts: Vec::new(),
             words: vec![0; WORDS],
             used: Words::of_pages(1),
             entries: Words::of_pages(1),
             code: if can_join(&view) { 0 } else { MOST },
+            low,
         };
         group.add(image, view);
         group
@@ -161,6 +166,7 @@ impl<'a> Group<'a> {
             rows,
             maps: &maps,
             trail: &[],
+            low: self.low,
             entries: &entries,
             exits: &exits,
             relocs: &relocs,
@@ -427,6 +433,16 @@ mod tests {
         odd.side[0].host = 8;
         let all = joined(&[image(&c, &words), image(&odd, &words), image(&a, &words)]);
         assert_eq!(entries(&all), [vec![5], vec![0, 1]]);
+        // Whoever goes on in those that count on nothing would be kept out for what the others count on.
+        let [d, e] = [6, 7].map(|word| Unit {
+            low: [0, 1 << 3],
+            ..at(word, 64)
+        });
+        let four = [&c, &d, &a, &e].map(|unit| image(unit, &words));
+        let apart = joined(&four);
+        assert_eq!(entries(&apart), [[0, 1], [6, 7]]);
+        let low = |image: &Image| image.view().notes().low;
+        assert_eq!([low(&apart[0]), low(&apart[1])], [[0; 2], [0, 1 << 3]]);
         // What has no words any more is as it was.
         let again = joined(&all);
         assert!(

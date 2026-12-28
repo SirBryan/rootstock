@@ -255,6 +255,7 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
         rows,
         maps: &maps,
         trail: &trail,
+        low: unit.low,
         entries: &entries,
         exits: &exits,
         relocs: &relocs,
@@ -279,6 +280,8 @@ pub struct Parts<'a> {
     pub maps: &'a [Homes],
     /// The rows and maps of a region, which has none of the others.
     pub trail: &'a [u8],
+    /// [`Unit::low`].
+    pub low: [u32; 2],
     pub entries: &'a [[u8; 8]],
     pub exits: &'a [[u8; 8]],
     pub relocs: &'a [[u8; RELOC]],
@@ -294,7 +297,12 @@ impl Parts<'_> {
         source::pack(bytes, self.used, self.kept, self.words);
         self.rows.finish(bytes);
         maps::pack(bytes, self.maps.iter().copied());
-        varint(bytes, self.trail.len() as u32);
+        // Few units have the masks, so for the others that takes no byte.
+        let has_low = self.low != [0; 2];
+        varint(bytes, (self.trail.len() as u32) << 1 | u32::from(has_low));
+        if has_low {
+            bytes.extend(self.low.map(u32::to_le_bytes).as_flattened());
+        }
         bytes.extend(self.trail);
         let mut last = 0;
         for reloc in self.relocs.iter().filter(|reloc| reloc[0] == GUEST_PC) {
@@ -481,6 +489,8 @@ pub struct Notes<'a> {
     pub maps: Maps<'a>,
     /// The rows if it is a region: it has none in `side`.
     pub trail: Trail<'a>,
+    /// [`Unit::low`].
+    pub low: [u32; 2],
     /// How far each is behind the one before: [`varint`].
     pcs: &'a [u8],
 }
@@ -508,11 +518,21 @@ impl<'a> Notes<'a> {
         #[cfg(debug_assertions)]
         UNPACKED.fetch_add(1, Relaxed);
         let mut read = Reader(bytes);
+        let source = Source::read(&mut read)?;
+        let side = Side::read(&mut read)?;
+        let maps = Maps::read(&mut read)?;
+        let len = read.varint()?;
+        let low = if len & 1 != 0 {
+            [read.u32()?, read.u32()?]
+        } else {
+            [0; 2]
+        };
         Ok(Notes {
-            source: Source::read(&mut read)?,
-            side: Side::read(&mut read)?,
-            maps: Maps::read(&mut read)?,
-            trail: Trail::read(&mut read)?,
+            source,
+            side,
+            maps,
+            trail: Trail(read.bytes(len as usize >> 1)?),
+            low,
             pcs: read.0,
         })
     }
@@ -603,8 +623,12 @@ fn is_exact(unit: &Unit, words: &[u32], bytes: &[u8]) -> bool {
         side,
         maps,
         trail,
+        low,
         ..
     } = view.notes();
+    if low != unit.low {
+        return false;
+    }
     if unit.is_region {
         // The same map may have several numbers, and is given one.
         fn of<'a>(maps: &'a [RegisterMap]) -> impl Fn(&Row) -> (Row, Option<&'a RegisterMap>) {
@@ -668,6 +692,7 @@ pub fn unpack(view: &View<'_>) -> Option<Unit> {
         exits: listed(exits.len(), exits)?,
         relocs: listed(view.relocs.len(), view.relocs().flatten())?,
         is_region: notes.trail.is_region(),
+        low: notes.low,
     })
 }
 

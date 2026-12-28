@@ -29,6 +29,7 @@ mod branch;
 mod emit;
 mod fp;
 mod integer;
+mod lone;
 mod maker;
 mod maps;
 mod memory;

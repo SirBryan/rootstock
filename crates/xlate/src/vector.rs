@@ -19,6 +19,7 @@ use a64::{Lanes, Size, V};
 
 use crate::asm::{Mem, Off, Vm, Vop, Xmm};
 use crate::emit::Emitter;
+use crate::lone::Lows;
 use crate::memory::above;
 use crate::vop::*;
 
@@ -121,6 +122,8 @@ fn covered(lanes: Lanes, esz: Size) -> u128 {
 pub(crate) struct Zeros {
     from_32: u32,
     from_64: u32,
+    /// Of these, those that are so by all the ways to the last place where some meet, and not written since.
+    met: Lows,
     /// Two registers with the same value: the last copy that was made, if neither has changed.
     same: Option<(V, V)>,
     /// The state of SHA-256 in these two, abcd and efgh, is in the second and the third scratch register as
@@ -148,11 +151,23 @@ pub(crate) struct Spread {
 }
 
 impl Zeros {
+    /// Where ways meet of which this is known, or nothing.
+    pub(crate) fn where_ways_meet(low: Option<&Lows>) -> Zeros {
+        let met = low.copied().unwrap_or_default();
+        Zeros {
+            from_32: met[0],
+            from_64: met[1],
+            met,
+            ..Zeros::default()
+        }
+    }
+
     /// Asked for each row, so it takes the bytes of `numbers` eight at a time.
     pub(crate) fn is_any(&self) -> bool {
         let Zeros {
             from_32,
             from_64,
+            met,
             same,
             rounds,
             spread,
@@ -163,7 +178,8 @@ impl Zeros {
         let numbers = numbers
             .iter()
             .fold(0, |all, &of| all | u64::from_ne_bytes(of));
-        from_32 | from_64 != 0
+        // What is so by the ways here is told for the whole unit.
+        from_32 & !met[0] | from_64 & !met[1] != 0
             || numbers != 0
             || same.is_some()
             || rounds.is_some()
@@ -228,12 +244,23 @@ impl Emitter<'_> {
 
     /// Whether all bits from `size` on, S or D, are known to be zero.
     pub(crate) fn vector_is_low(&self, register: V, size: Size) -> bool {
-        let known = match size {
-            Size::S => self.zeros.from_32,
-            Size::D => self.zeros.from_64,
-            _ => 0,
+        let Zeros {
+            from_32,
+            from_64,
+            met,
+            ..
+        } = self.zeros;
+        let (known, met, from) = match size {
+            Size::S => (from_32, met[0], 0),
+            Size::D => (from_64, met[1], 1),
+            _ => return false,
         };
-        self.counted_on(known >> register.0 & 1 != 0)
+        let bit = 1 << register.0;
+        if met & bit != 0 {
+            self.count_on_ways(register, from);
+            return true;
+        }
+        self.counted_on(known & bit != 0)
     }
 
     /// From here on `to`, which was just written, has all that `from` has.
@@ -336,6 +363,7 @@ impl Emitter<'_> {
         self.zeros.numbers[usize::from(register.0)] = 0;
         self.zeros.from_32 &= !bit;
         self.zeros.from_64 &= !bit;
+        self.zeros.met = self.zeros.met.map(|met| met & !bit);
         if size <= Size::S {
             self.zeros.from_32 |= bit;
         }

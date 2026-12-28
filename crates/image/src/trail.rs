@@ -17,7 +17,7 @@ use crate::reader::{Reader, Short, varint};
 /// - its `commit` plus 1, or 0 if that is `u16::MAX`,
 /// - how many homes have changed, and which, and what each is now.
 #[derive(Clone, Copy)]
-pub struct Trail<'a>(&'a [u8]);
+pub struct Trail<'a>(pub &'a [u8]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum At {
@@ -252,11 +252,6 @@ pub fn pack(to: &mut Vec<u8>, rows: &[Row], maps: &[RegisterMap]) -> Result<(), 
 }
 
 impl<'a> Trail<'a> {
-    pub fn read(read: &mut Reader<'a>) -> Result<Trail<'a>, Short> {
-        let len = read.varint()?;
-        read.bytes(len as usize).map(Trail)
-    }
-
     pub fn is_region(self) -> bool {
         !self.0.is_empty()
     }

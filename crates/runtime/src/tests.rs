@@ -269,6 +269,8 @@ struct Translator {
     maps: bool,
     /// All rows but a unit's first have NZCV in EFLAGS, as after an instruction that leaves C and V clear.
     logic: bool,
+    /// [`Unit::low`] of its units.
+    low: [u32; 2],
     /// What lies behind a [`LOAD`]'s code in its unit.
     behind: Follows,
     /// The context of each unit, and the ways that it was told of.
@@ -327,6 +329,7 @@ impl Translate for Translator {
         assert!(peek.read(-16, &mut found));
         assert_eq!(u64::from_le_bytes(found), memory(PAGE - 16));
         assert_eq!(ctx.has(Ctx::FP_ONE_NAN), entry > FPCR_AT, "at {entry}");
+        out.low = self.low;
         out.entries.push(EntryPoint {
             word: entry,
             host: 0,
@@ -1489,6 +1492,7 @@ fn ready<T>(
         enters: false,
         maps: false,
         logic: false,
+        low: [0; 2],
         behind: Follows::Next,
         words: 0,
         ways: Vec::new(),
@@ -2255,6 +2259,39 @@ fn a_vcpu_that_goes_on_in_the_middle_of_a_unit_has_the_flags_it_came_with() {
         });
     }
     assert!(returns > 5, "{returns}");
+}
+
+/// A unit may count on zeros in a vector register that a vCPU has only if it came by the unit's own ways.
+#[test]
+fn a_vcpu_goes_on_in_the_middle_of_a_unit_only_with_the_zeros_that_the_unit_counts_on() {
+    let setup = Setup {
+        device: false,
+        ..DEVICE
+    };
+    for (low, full, zeros) in [
+        ([0, 1 << 3], [0, 1], [u64::MAX, 0]),
+        ([1 << 3, 0], [1 << 32, 0], [u32::MAX.into(), 0]),
+    ] {
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            (translator.enters, translator.low) = (true, low);
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            let (pc, x) = machine.expected[2];
+            let mut comes = |value| {
+                *vcpu = Vcpu::RESET;
+                (vcpu.cpu.pc, machine.written) = (pc, None);
+                vcpu.cpu.x[..20].copy_from_slice(&x);
+                vcpu.cpu.v = [[u64::MAX; 2]; 32];
+                vcpu.cpu.v[3] = value;
+                let before = translator.made;
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                translator.made - before
+            };
+            assert_eq!(comes(zeros), 0, "nothing is in the way");
+            assert_eq!(comes(zeros), 0, "nor at a place that it knows");
+            assert!(comes(full) > 0, "it goes on where it is counted on");
+        });
+    }
 }
 
 /// The runtime is not to be asked each time.

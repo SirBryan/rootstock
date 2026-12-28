@@ -220,6 +220,8 @@ pub struct Origin {
     pub start: u64,
     /// Where the registers are at the row's start; `None`: where the plan puts them.
     pub map: Option<Homes>,
+    /// [`unit::Unit::low`]: a vCPU that goes on at the row's start has zeros there.
+    pub low: [u32; 2],
     /// If the unit is a [region](unit::Unit::is_region): whoever has taken the registers from there goes on in other code.
     pub region: Option<InRegion>,
     /// The ARM instruction's address, and its word. `None` for integer arithmetic and branches: they are always

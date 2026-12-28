@@ -379,6 +379,7 @@ impl Shared {
             row,
             start: self.areas[level(unit.ctx)].run + u64::from(unit.at + row.host),
             map,
+            low: notes.low,
             region: made.map(|made| InRegion {
                 first: unit.va_page,
                 made,

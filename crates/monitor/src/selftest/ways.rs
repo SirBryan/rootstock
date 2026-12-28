@@ -193,6 +193,7 @@ pub(super) fn run(number: u32) -> ! {
             ("floating point", float),
             ("steps", steps),
             ("scratch registers", scratch),
+            ("vector registers", |_| vectors()),
             ("return stack", return_stack),
             ("full stack", full_stack),
             ("interruptions at once", interruptions_at_once),
@@ -620,6 +621,28 @@ fn scratch(b: &mut Bench) {
     }
     assert_eq!(b.enter(&mut frame), Left::Stub(Stub::DsbIsh));
     assert_eq!(frame.v, expected);
+}
+
+/// Whoever takes a vCPU to the middle of a unit looks at what is in the CPU, as no code of the monitor's changes it.
+fn vectors() {
+    let of = |register: u64| [register << 32 | 1, !register];
+    let mut values: [[u64; 2]; 32] = core::array::from_fn(|register| of(register as u64));
+    let wide = features().has(Features::AVX512);
+    // SAFETY: the monitor's own code uses no vector registers, and all of `values` can be read.
+    unsafe {
+        asm!(".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15", "vmovups xmm\\n, [{from} + \\n * 16]", ".endr",
+            from = in(reg) &raw const values, options(readonly, nostack, preserves_flags));
+    }
+    if wide {
+        // SAFETY: the same, and this CPU has them.
+        unsafe {
+            asm!(".irp n, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31", "vmovdqu64 xmm\\n, [{from} + \\n * 16]", ".endr",
+                from = in(reg) &raw const values, options(readonly, nostack, preserves_flags));
+        }
+    } else {
+        values[16..].fill([0; 2]);
+    }
+    assert_eq!(me().way.vectors(), values);
 }
 
 /// The trap flag lets one instruction run, in a unit and in a stub.

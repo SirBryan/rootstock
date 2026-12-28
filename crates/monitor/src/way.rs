@@ -150,6 +150,35 @@ impl Way {
         unsafe { wrmsr(MSR_EFER, efer | EFER_SCE) };
     }
 
+    /// What the vector registers have, `xmm0` to `xmm15`, and on to 31 where the CPU has them: all are the ARM program's, as the
+    /// monitor uses none.
+    pub(crate) fn vectors(&self) -> [[u64; 2]; 32] {
+        let mut now = [[0; 2]; 32];
+        // SAFETY: there is room for 16 of 16 bytes each, and nothing else changes.
+        unsafe {
+            core::arch::asm!(
+                ".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
+                "vmovups [{to} + \\n * 16], xmm\\n",
+                ".endr",
+                to = in(reg) &raw mut now,
+                options(nostack, preserves_flags),
+            );
+        }
+        if self.wide.get() != 0 {
+            // SAFETY: the same for the other 16, which this CPU has.
+            unsafe {
+                core::arch::asm!(
+                    ".irp n, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31",
+                    "vmovdqu64 [{to} + \\n * 16], xmm\\n",
+                    ".endr",
+                    to = in(reg) &raw mut now,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        now
+    }
+
     /// Whether `SVC` and `ERET` take the short way. That is for an ARM system with a kernel, whose
     /// exceptions go to its vectors.
     pub(crate) fn take_short(&self, on: bool) {
