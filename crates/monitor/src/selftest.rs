@@ -17,6 +17,7 @@ use crate::rest::Cpu;
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
 use crate::{apic, heap, hearing, hot, idle, log, patience, start, system, x86};
+use alloc::vec::Vec;
 use cache::Key;
 use core::arch::asm;
 use core::mem::offset_of;
@@ -49,13 +50,24 @@ pub(crate) fn run(number: u32, test: u64) -> ! {
     }
 }
 
-/// Lets nobody on before all are here.
+/// Lets nobody on before all are here. If somebody never comes, the test ends and says who.
 fn meet() {
+    /// In seconds. Longer than a full host has made anybody wait.
+    const MOST: u64 = 100;
     static HERE: AtomicU32 = AtomicU32::new(0);
+    static CAME: [AtomicU32; abi::MAX_CPUS as usize] =
+        [const { AtomicU32::new(0) }; abi::MAX_CPUS as usize];
     let cpus = start::boot().cpus;
+    CAME[percpu::number() as usize].fetch_add(1, Relaxed);
     let round = HERE.fetch_add(1, AcqRel) / cpus;
+    let since = x86::rdtsc();
     while HERE.load(Acquire) / cpus == round {
         core::hint::spin_loop();
+        if x86::rdtsc().saturating_sub(since) / start::boot().tsc_hz >= MOST {
+            let late = |cpu: &u32| CAME[*cpu as usize].load(Relaxed) <= round;
+            let late: Vec<u32> = (0..cpus).filter(late).collect();
+            log::crash(format_args!("waited {MOST} s for vCPUs {late:?}"));
+        }
     }
 }
 
