@@ -1048,10 +1048,12 @@ mod on {
         // FZ and DN.
         let modes = (cpu.fpcr >> 24 & 3) as u8;
         let by_exception = matches!(mine().now.get().what, What::FloatFault);
-        numbers | modes << 4 | u8::from(by_exception) << 6
+        // FZ16 and AHP, with either of which Rust does everything on halves.
+        let is_half_otherwise = cpu.fpcr & (1 << 19 | 1 << 26) != 0;
+        numbers | modes << 4 | u8::from(by_exception) << 6 | u8::from(is_half_otherwise) << 7
     }
 
-    const MET: [&str; 7] = [
+    const MET: [&str; 8] = [
         "denormal",
         "smallest",
         "infinity",
@@ -1059,6 +1061,7 @@ mod on {
         "FZ",
         "DN",
         "by exception",
+        "FZ16 or AHP",
     ];
 
     /// Runs what Rust does for the instruction `word`.
