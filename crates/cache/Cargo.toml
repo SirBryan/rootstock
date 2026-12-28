@@ -13,6 +13,8 @@ repository.workspace = true
 orders = []
 # For a monitor that compares what a vCPU may enter with ARM's tables.
 checks = ["image/checks"]
+# Says of each wait for a lock where it was and who had the lock.
+counts = ["regret/counts"]
 
 [dependencies]
 image.workspace = true

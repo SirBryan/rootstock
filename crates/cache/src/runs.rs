@@ -1090,6 +1090,7 @@ impl Runs {
     }
 
     /// Takes one of the locks. Each is held for a few reads and writes, but for the last of [`TRIES`].
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
     fn have<'a, T>(&self, lock: &'a Lock<T>) -> Guard<'a, T> {
         #[cfg(test)]
         crate::tests::LOCKED.with(|locked| locked.set(locked.get() + 1));
@@ -1097,10 +1098,13 @@ impl Runs {
     }
 
     /// `None`: there never was one with that number.
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
     fn run(&self, number: u32) -> Option<Guard<'_, Run>> {
-        self.all.get(number).map(|run| self.have(run))
+        let run = self.all.get(number)?;
+        Some(self.have(run))
     }
 
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
     fn vcpu(&self, cpu: usize) -> Guard<'_, Vcpu> {
         self.have(&self.vcpus[cpu])
     }

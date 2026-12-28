@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod audit;
+pub mod locks;
 #[cfg(any(test, feature = "counts"))]
 mod memory;
 

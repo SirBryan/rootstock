@@ -18,6 +18,7 @@ pub(crate) fn step() {
 pub(crate) struct Lock<T> {
     /// Its holder's [`patience::name`], or 0.
     holder: AtomicU32,
+    place: regret::locks::Holder,
     value: UnsafeCell<T>,
 }
 
@@ -30,16 +31,21 @@ impl<T> Lock<T> {
     pub(crate) const fn new(value: T) -> Self {
         Lock {
             holder: AtomicU32::new(0),
+            place: regret::locks::Holder::new(),
             value: UnsafeCell::new(value),
         }
     }
 
+    #[cfg_attr(feature = "counts", track_caller)]
     pub(crate) fn lock(&self) -> Held<'_, T> {
         let me = patience::name();
         step();
         if !self.take(me) {
+            let wait = self.place.waits();
             self.wait(me);
+            wait.ends();
         }
+        self.place.takes();
         Held(self)
     }
 

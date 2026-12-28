@@ -151,6 +151,7 @@ dependencies = [
  "gic",
  "inplace",
  "mmu",
+ "regret",
  "run-vm",
  "runtime",
  "state",

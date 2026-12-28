@@ -1,0 +1,187 @@
+//! Who waits for which lock, for how long, and who had it. The place that takes a lock names it, and the holder's says in which step he was.
+//! Without the feature `counts` nothing here has a size, and every call is empty.
+#[cfg(any(test, feature = "counts"))]
+use core::panic::Location;
+#[cfg(any(test, feature = "counts"))]
+use core::ptr::null_mut;
+#[cfg(any(test, feature = "counts"))]
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
+
+/// The place where a lock was taken last: a part of the lock.
+pub struct Holder {
+    #[cfg(any(test, feature = "counts"))]
+    at: AtomicPtr<Location<'static>>,
+}
+
+/// A wait that goes on.
+#[must_use]
+pub struct Wait {
+    #[cfg(any(test, feature = "counts"))]
+    here: &'static Location<'static>,
+    #[cfg(any(test, feature = "counts"))]
+    holder: *mut Location<'static>,
+    #[cfg(any(test, feature = "counts"))]
+    since: u64,
+}
+
+impl Holder {
+    #[must_use]
+    #[expect(clippy::new_without_default, reason = "a lock is made in a constant")]
+    pub const fn new() -> Holder {
+        Holder {
+            #[cfg(any(test, feature = "counts"))]
+            at: AtomicPtr::new(null_mut()),
+        }
+    }
+
+    /// The caller has the lock now.
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    #[inline(always)]
+    pub fn takes(&self) {
+        #[cfg(any(test, feature = "counts"))]
+        self.at
+            .store(core::ptr::from_ref(Location::caller()).cast_mut(), Relaxed);
+    }
+
+    /// The caller begins to wait for it. Who has it then may be one that has just taken it, and is still said to be the one before.
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    #[inline(always)]
+    pub fn waits(&self) -> Wait {
+        Wait {
+            #[cfg(any(test, feature = "counts"))]
+            here: Location::caller(),
+            #[cfg(any(test, feature = "counts"))]
+            holder: self.at.load(Relaxed),
+            #[cfg(any(test, feature = "counts"))]
+            since: crate::now(),
+        }
+    }
+}
+
+impl Wait {
+    /// It is over.
+    #[inline(always)]
+    pub fn ends(self) {
+        #[cfg(any(test, feature = "counts"))]
+        note(&self, crate::now().wrapping_sub(self.since));
+    }
+}
+
+/// All waits of one place for another one.
+#[cfg(any(test, feature = "counts"))]
+struct Row {
+    /// Whose it is, or 0.
+    name: AtomicU64,
+    here: AtomicPtr<Location<'static>>,
+    holder: AtomicPtr<Location<'static>>,
+    times: AtomicU64,
+    cycles: AtomicU64,
+    longest: AtomicU64,
+}
+
+/// More pairs than have been met. What finds no row is in the last one.
+#[cfg(any(test, feature = "counts"))]
+static ROWS: [Row; 1024] = [const {
+    Row {
+        name: AtomicU64::new(0),
+        here: AtomicPtr::new(null_mut()),
+        holder: AtomicPtr::new(null_mut()),
+        times: AtomicU64::new(0),
+        cycles: AtomicU64::new(0),
+        longest: AtomicU64::new(0),
+    }
+}; 1024];
+
+#[cfg(any(test, feature = "counts"))]
+fn note(wait: &Wait, cycles: u64) {
+    let here = core::ptr::from_ref(wait.here).cast_mut();
+    let name = crate::hash(&[here.addr() as u64, wait.holder.addr() as u64]) | 1;
+    let (last, first) = (ROWS.len() - 1, name as usize % ROWS.len());
+    let mut rows = (first..last).chain(0..first);
+    let is_its = |row: &Row| match row.name.compare_exchange(0, name, Relaxed, Relaxed) {
+        Ok(_) => {
+            row.here.store(here, Relaxed);
+            row.holder.store(wait.holder, Relaxed);
+            true
+        }
+        Err(its) => its == name,
+    };
+    let row = &ROWS[rows.find(|&n| is_its(&ROWS[n])).unwrap_or(last)];
+    row.times.fetch_add(1, Relaxed);
+    row.cycles.fetch_add(cycles, Relaxed);
+    row.longest.fetch_max(cycles, Relaxed);
+}
+
+/// What the waits of one place for another one came to, in cycles of the CPU's clock.
+#[cfg(any(test, feature = "counts"))]
+#[derive(Clone, Copy, Debug)]
+pub struct Waited {
+    /// Where the lock was asked for. `None`: these are the waits that found no row.
+    pub here: Option<&'static Location<'static>>,
+    /// Where he took it who had it as the wait began. Others may have had it after him.
+    pub holder: Option<&'static Location<'static>>,
+    pub times: u64,
+    pub cycles: u64,
+    pub longest: u64,
+}
+
+/// Each pair of places, in no order.
+#[cfg(any(test, feature = "counts"))]
+pub fn told() -> impl Iterator<Item = Waited> {
+    let of = |at: &AtomicPtr<Location<'static>>| {
+        // SAFETY: it is null or was made from a reference that lives for ever.
+        unsafe { at.load(Relaxed).as_ref() }
+    };
+    let rows = ROWS.iter().filter(|row| row.times.load(Relaxed) > 0);
+    rows.map(move |row| Waited {
+        here: of(&row.here),
+        holder: of(&row.holder),
+        times: row.times.load(Relaxed),
+        cycles: row.cycles.load(Relaxed),
+        longest: row.longest.load(Relaxed),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_is_counted_for_the_place_that_waits_and_the_one_that_had_the_lock() {
+        let lock = Holder::new();
+        let its = |line: u32| {
+            told().find(|its| {
+                let here = its.here.filter(|here| here.file() == file!());
+                here.is_some_and(|here| here.line() == line)
+            })
+        };
+        lock.takes();
+        let holder = line!() - 1;
+        let mut waits = 0;
+        let mut last = 0;
+        for _ in 0..3 {
+            let wait = lock.waits();
+            last = line!() - 1;
+            wait.ends();
+            waits += 1;
+        }
+        let told = its(last).unwrap();
+        assert_eq!((told.times, told.holder.unwrap().line()), (waits, holder));
+        assert!(told.longest <= told.cycles);
+        // Another one has it, and the same place waits for him: a row of its own.
+        lock.takes();
+        for n in 0..2 {
+            if n == 1 {
+                lock.takes();
+            }
+            lock.waits().ends();
+        }
+        let of_file = told_here();
+        assert_eq!(of_file, 5);
+    }
+
+    fn told_here() -> u64 {
+        let own = |its: &Waited| its.here.is_some_and(|here| here.file() == file!());
+        told().filter(own).map(|its| its.times).sum()
+    }
+}

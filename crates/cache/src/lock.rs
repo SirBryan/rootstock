@@ -8,6 +8,8 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use regret::locks::{Holder, Wait};
+
 use crate::orders::step;
 
 /// How vCPUs wait for each other.
@@ -35,6 +37,7 @@ pub(crate) struct Lock<T> {
     waiting: Line<AtomicU32>,
     had: AtomicU32,
     waits: Waits,
+    holder: Holder,
     #[cfg(test)]
     pub(crate) watch: watch::Watch,
     value: UnsafeCell<T>,
@@ -123,6 +126,7 @@ impl<T> Lock<T> {
             waiting: Line(AtomicU32::new(0)),
             had: AtomicU32::new(0),
             waits: Waits::SPINNING,
+            holder: Holder::new(),
             #[cfg(test)]
             watch: watch::Watch::new(),
             value: UnsafeCell::new(value),
@@ -149,28 +153,36 @@ impl<T> Lock<T> {
     }
 
     /// `None`: somebody has it.
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
     pub(crate) fn try_lock(&self) -> Option<Guard<'_, T>> {
         step();
         let free = self.held.0.load(Ordering::Relaxed) == 0;
-        (free && self.take(self.waits)).then(|| Guard(self))
+        if !free || !self.take(self.waits) {
+            return None;
+        }
+        self.holder.takes();
+        Some(Guard(self))
     }
 
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
     pub(crate) fn lock(&self) -> Guard<'_, T> {
         self.lock_by(self.waits)
     }
 
     /// The same for whoever knows better than the lock how vCPUs wait.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
     pub(crate) fn lock_by(&self, waits: Waits) -> Guard<'_, T> {
         step();
         if !self.take(waits) {
             #[cfg(test)]
             let since = std::time::Instant::now();
+            let wait = self.holder.waits();
             self.wait(waits);
+            wait.ends();
             #[cfg(test)]
             self.watch.waited(since);
         }
+        self.holder.takes();
         #[cfg(test)]
         self.watch.taken();
         Guard(self)
@@ -185,6 +197,11 @@ impl<T> Lock<T> {
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> u32 {
         self.waiting.0.load(Ordering::Relaxed)
+    }
+
+    /// A wait until others have had it. By its own place here, not that of whoever [gives way](Guard::give_way).
+    fn leaves(&self) -> Wait {
+        self.holder.waits()
     }
 
     fn wait(&self, waits: Waits) {
@@ -209,11 +226,12 @@ impl<'a, T> Guard<'a, T> {
     /// Lets one of those have the lock who wait for it, if any do. Giving it up for a moment would not do that: the
     /// CPU that had it is nearly always the first to have it again, and one that naps between two looks at it
     /// never sees it free.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
     pub(crate) fn give_way(self) -> Guard<'a, T> {
         let lock = self.0;
         let had = lock.had.load(Ordering::Relaxed);
         drop(self);
+        let wait = lock.leaves();
         for _ in 0..LEFT {
             if lock.waiting.0.load(Ordering::Relaxed) == 0
                 || lock.had.load(Ordering::Relaxed) != had
@@ -222,6 +240,7 @@ impl<'a, T> Guard<'a, T> {
             }
             (lock.waits.pause)(lock.held.0.load(Ordering::Relaxed));
         }
+        wait.ends();
         // What others do in between is what the tests are about.
         #[cfg(test)]
         std::thread::yield_now();

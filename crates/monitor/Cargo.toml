@@ -15,7 +15,7 @@ workspace = true
 # Tests of the monitor's own machinery, which run-vm's tests start.
 selftest = []
 # Counts what leaves translated code, and how long that takes.
-counts = ["regret/counts"]
+counts = ["cache/counts", "regret/counts"]
 # Units count the ARM instructions they do, and the log says where the host finds the numbers.
 work = ["xlate/work"]
 # Compares what vCPUs may enter with ARM's tables.

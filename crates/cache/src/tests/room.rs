@@ -239,6 +239,20 @@ fn eight_vcpus_throw_out_no_more_than_they_place() {
     );
     say("hold of the lock for eight", held);
     say("wait for the lock", waited);
+    #[cfg(feature = "counts")]
+    {
+        let mut waits: Vec<_> = regret::locks::told().collect();
+        waits.sort_unstable_by_key(|its| core::cmp::Reverse(its.cycles));
+        for its in waits.iter().take(12) {
+            let [here, holder] = [its.here, its.holder].map(|at| at.map(|at| std::format!("{at}")));
+            std::println!(
+                "{} waits, {} cycles, {} at most: {here:?} for {holder:?}",
+                its.times,
+                its.cycles,
+                its.longest
+            );
+        }
+    }
     assert!(went < 2 * asked, "{went} bytes went for {asked}");
     // One is enough, as what it makes is held for it, unless another vCPU has a unit of the same page and length placed there meanwhile.
     // For what is kept about units nothing is held.

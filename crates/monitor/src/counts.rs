@@ -924,6 +924,7 @@ mod on {
         exits::tell();
         samples::tell();
         regret::told(|name, told| log::log!("counts: regret {name} {told}"));
+        tell_locks(mhz);
         log::log!("counts: units {:?}", host::kept().tally());
         log::log!(
             "counts: of the translation file {:?}",
@@ -1010,6 +1011,32 @@ mod on {
                 cycles as f64 * 100.0 / total as f64,
                 cycles * 1000 / times / mhz.max(1),
                 a64::decode(word as u32)
+            );
+        }
+    }
+
+    /// The pairs of places that waited for longest for each other's locks. What a line says is a part of what vCPUs waited for a lock.
+    fn tell_locks(mhz: u64) {
+        type Place = Option<&'static core::panic::Location<'static>>;
+        let mut all: Vec<_> = regret::locks::told().collect();
+        all.sort_unstable_by_key(|its| core::cmp::Reverse(its.cycles));
+        let (times, cycles) = all.iter().fold((0, 0), |(times, cycles), its| {
+            (times + its.times, cycles + its.cycles)
+        });
+        let mhz = mhz.max(1);
+        log::log!(
+            "counts: locks: {times} waits, {} us, {} pairs of places",
+            cycles / mhz,
+            all.len()
+        );
+        let line = |at: Place| at.map_or(("nobody", 0), |at| (at.file(), at.line()));
+        for its in all.iter().take(TOLD) {
+            let ((here, its_line), (holder, of_holder)) = (line(its.here), line(its.holder));
+            log::log!(
+                "counts: locks: {:>10} us, {:>10} times, {:>7} us at most: {here}:{its_line} for {holder}:{of_holder}",
+                its.cycles / mhz,
+                its.times,
+                its.longest / mhz
             );
         }
     }
