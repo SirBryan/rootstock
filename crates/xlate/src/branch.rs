@@ -16,6 +16,19 @@ use crate::emit::{Away, Done, Emitter, Test, Uncovered};
 use crate::region::is_call;
 use crate::system::DC_ZVA;
 
+/// The register that an instruction signs or authenticates a pointer with. As that gives the pointer itself, nobody reads the
+/// register, and a MOVK in front of it counts on that: signing in earnest takes the instruction out of this list.
+pub(crate) fn unread_modifier(inst: &Inst) -> Option<Reg> {
+    match *inst {
+        Inst::Pac { modifier, .. }
+        | Inst::BranchReg {
+            auth: Auth::With { modifier, .. },
+            ..
+        } => Some(modifier),
+        _ => None,
+    }
+}
+
 impl Emitter<'_> {
     /// The instructions of this module.
     pub(crate) fn branch(&mut self, inst: &Inst) -> Done {
@@ -109,7 +122,7 @@ impl Emitter<'_> {
                 // The others may be taken for NOP, those without a name included.
                 _ => {}
             },
-            // Signing a pointer gives the pointer too.
+            // Signing a pointer gives the pointer too. What it is signed with is [`unread_modifier`].
             Inst::Pac { .. } => {}
             Inst::Barrier { op, option } => match op {
                 // x86 keeps the order of loads, and of stores: only a store before a load needs help.

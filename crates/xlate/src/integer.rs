@@ -6,7 +6,9 @@ use a64::{
 };
 
 use crate::asm::{Alu, Cc, Count, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Short, Wide, Width};
+use crate::branch::unread_modifier;
 use crate::emit::{Done, Emitter, Form, Test, Uncovered, saved};
+use crate::region::Kind;
 
 const fn width(sf: bool) -> Width {
     if sf { Width::B64 } else { Width::B32 }
@@ -625,7 +627,7 @@ impl Emitter<'_> {
 
     fn logic_constant(&mut self, w: Width, op: LogicOp, rd: Reg, rn: Reg, value: u64) {
         if op == LogicOp::Orr && rn == Reg::ZR {
-            return self.write_constant(rd, value);
+            return self.whole_constant(w, rd, value);
         }
         let s = op == LogicOp::Ands;
         let and = matches!(op, LogicOp::And | LogicOp::Ands);
@@ -730,22 +732,27 @@ impl Emitter<'_> {
         self.write(rd, to);
     }
 
-    /// With the MOVKs that follow, it is one constant.
     fn move_wide(&mut self, sf: bool, op: MovOp, rd: Reg, imm: u16, shift: u8) {
         let w = width(sf);
         let to = self.dest(rd, RAX);
         if op == MovOp::Movk {
-            if let (Rm::Mem(mut slot), true) = (self.operand(rd, RAX), sf) {
+            let old = self.operand(rd, RAX);
+            // A load that is wider than the store before it waits until that is in the cache, and with it all that was stored
+            // earlier. So a part alone is stored only where nobody reads the whole soon.
+            if let (Rm::Mem(mut slot), true, false) = (old, sf, self.is_read_soon(rd)) {
                 slot.disp += i32::from(shift / 8);
                 return self.asm.store_imm(Width::B16, slot, i32::from(imm));
             }
-            self.copy_to(w, to, rd);
-            if !sf {
-                self.asm.mov(w, to, to);
+            if let (Rm::Mem(_), Some((value, since))) = (old, self.constant_before(rd)) {
+                // Whoever was stopped in between may come back with another value there, and then gets another unit.
+                self.count_on_since(since);
+                let value = value & !(0xffff << shift) | u64::from(imm) << shift;
+                let bits = if sf { u64::MAX } else { u32::MAX.into() };
+                return self.write_constant(rd, value & bits);
             }
             // Rotations bring its bits to the bottom and back, and leave EFLAGS alone.
-            if shift != 0 {
-                self.asm.rorx(w, to, to, shift);
+            if shift != 0 || !sf || old != Rm::Reg(to) {
+                self.rotate(w, to, old, shift);
             }
             self.asm.insert16(to, imm);
             if shift != 0 {
@@ -757,6 +764,79 @@ impl Emitter<'_> {
         if op == MovOp::Movn {
             value = !value;
         }
+        self.whole_constant(w, rd, value);
+    }
+
+    /// Whether one of the next few instructions reads this register, which this one changes a part of. Another MOVK of it is none, nor is
+    /// one that signs a pointer with it, which reads nothing, as pointers aren't signed.
+    fn is_read_soon(&self, register: Reg) -> bool {
+        const NEXT: usize = 6;
+        let bit = 1_u32.checked_shl(register.0.into()).unwrap_or(0);
+        let (steps, here) = (self.steps(), self.here());
+        for (step, before) in steps[here + 1..].iter().zip(&steps[here..]).take(NEXT) {
+            if !before.next || step.word != before.word + 1 {
+                return false;
+            }
+            if step.uses.x & bit != 0 && unread_modifier(&step.inst) != Some(register) {
+                return !matches!(step.inst, Inst::MovWide { rd, op: MovOp::Movk, .. } if rd == register);
+            }
+            if step.defs.x & bit != 0 {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// The constant that the last few instructions have made in a register of 64 bits, if they have, and the word of the first of them.
+    fn constant_before(&self, register: Reg) -> Option<(u64, u32)> {
+        const LAST: usize = 12;
+        let bit = 1_u32.checked_shl(register.0.into())?;
+        let (steps, here) = (self.steps(), self.here());
+        // What the MOVKs since then have put there: the bits, and which those are.
+        let (mut put, mut mask) = (0, 0);
+        for at in (here.saturating_sub(LAST)..here).rev() {
+            let (step, behind) = (&steps[at], &steps[at + 1]);
+            if step.kind != Kind::Next || behind.leader || behind.word != step.word + 1 {
+                return None;
+            }
+            if step.defs.x & bit == 0 {
+                continue;
+            }
+            let first = match step.inst {
+                Inst::MovWide {
+                    sf: true,
+                    op,
+                    imm,
+                    shift,
+                    ..
+                } => {
+                    let field = u64::from(imm) << shift;
+                    match op {
+                        MovOp::Movk => {
+                            put |= field & !mask;
+                            mask |= 0xffff << shift;
+                            continue;
+                        }
+                        MovOp::Movz => field,
+                        MovOp::Movn => !field,
+                    }
+                }
+                Inst::LogicImm {
+                    sf: true,
+                    op: LogicOp::Orr,
+                    rn: Reg::ZR,
+                    imm,
+                    ..
+                } => imm,
+                _ => return None,
+            };
+            return Some((first & !mask | put, step.word));
+        }
+        None
+    }
+
+    /// The register = `value`, as the MOVKs that follow change it.
+    fn whole_constant(&mut self, w: Width, rd: Reg, mut value: u64) {
         while let Some(Inst::MovWide {
             sf: same,
             op: MovOp::Movk,
@@ -764,12 +844,12 @@ impl Emitter<'_> {
             imm,
             shift,
         }) = self.next()
-            && (same, again) == (sf, rd)
+            && (width(same), again) == (w, rd)
         {
             value = value & !(0xffff << shift) | u64::from(imm) << shift;
             self.fuse();
         }
-        if !sf {
+        if w == Width::B32 {
             value &= 0xffff_ffff;
         }
         self.write_constant(rd, value);

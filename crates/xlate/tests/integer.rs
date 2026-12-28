@@ -7,7 +7,10 @@ use a64_tests::random::Random;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use by_hand::Translator;
 use run_user::{Error, Tester};
+use runtime::NoPeek;
 use state::{Features, Plan};
+use unit::{Ctx, Unit};
+use xlate::{Request, translate};
 
 /// The first four have homes in the plan, the next two have none; 31 is SP or ZR.
 const REGISTERS: [u32; 7] = [0, 1, 19, 20, 5, 17, 31];
@@ -549,6 +552,157 @@ fn whatever_the_registers_an_instruction_does_what_the_model_does() {
             }
         }
         assert!(done > 500, "{name}: {done} that are not reserved");
+    }
+}
+
+#[test]
+fn a_constant_made_in_parts_is_what_the_model_makes() {
+    // A MOV of a mask, a MOVZ or a MOVN; then one that changes a part.
+    const FIRST: [(u32, u32); 3] = [
+        (0x3200_03e0, 0x807f_fc00),
+        (0x5280_0000, 0x807f_ffe0),
+        (0x1280_0000, 0x807f_ffe0),
+    ];
+    const PART: (u32, u32) = (0x7280_0000, 0x807f_ffe0);
+    let mut both = Both::new().unwrap();
+    let mut random = Random(3);
+    let (mut done, mut entered) = (0, 0);
+    for _ in 0..20000 {
+        let from = start(&mut random);
+        let mut to = from;
+        let rd = register(&mut random);
+        let wide = random.word() & 1 << 31;
+        let mut words = Vec::new();
+        for at in 0..1 + random.below(4) {
+            let (fixed, free) = match FIRST.get(random.below(4) as usize) {
+                Some(&first) if at == 0 => first,
+                _ => PART,
+            };
+            let mut word = fixed | random.word() & free;
+            // Now and then of the other width, or into another register.
+            if random.below(8) != 0 {
+                word = word & !(1 << 31) | wide;
+            }
+            let to = if random.below(8) != 0 {
+                rd
+            } else {
+                register(&mut random)
+            };
+            words.push(word | to);
+        }
+        // Now and then a branch goes to one of them, by the lowest bit of X0.
+        let first = match random.below(3) {
+            0 => random.below(words.len() as u64) as usize,
+            _ => 0,
+        };
+        let runs = if from.x[0] & 1 == 0 { first } else { 0 };
+        if words[runs..].iter().all(|&word| to.step(&decode(word))) {
+            if first != 0 {
+                words.insert(0, 0x3600_0000 | (first as u32 + 1) << 5); // tbz x0, #0
+                entered += u32::from(runs != 0);
+            }
+            both.check(&words, &from, &to);
+            done += 1;
+        }
+    }
+    assert!(done > 5000, "{done} that are not reserved");
+    assert!(entered > 200, "{entered} that begin at a part");
+}
+
+/// The unit that begins with these words.
+fn unit(words: &[u32]) -> Unit {
+    let plan = Plan::new(Features::default());
+    let request = Request {
+        words,
+        entry: 0,
+        ctx: Ctx(0),
+        tagged: &[],
+        ends: &unit::Words::NONE,
+        splits: &unit::Words::NONE,
+        ways: None,
+        plan: &plan,
+        limit: 512,
+    };
+    let mut unit = Unit::default();
+    translate(&request, &mut NoPeek, &mut unit);
+    unit
+}
+
+/// How many instructions there store 16 bits of a constant into a register's place.
+fn parts_stored(words: &[u32]) -> usize {
+    // mov word ptr [rbp + a byte], imm16
+    let store = [0x66, 0xc7, 0x45];
+    let code = unit(words).code;
+    code.windows(3).filter(|&bytes| bytes == store).count()
+}
+
+const RET: u32 = 0xd65f_03c0;
+
+/// What signs, authenticates or calls the pointer in X0 with this register.
+fn signers(with: u32) -> impl Iterator<Item = u32> {
+    // PACIA, PACIB, PACDA, PACDB, AUTIA, AUTIB, AUTDA and AUTDB.
+    let in_place = (0..8).map(move |which| 0xdac1_0000 | which << 10 | with << 5);
+    // BRAA, BRAB, BLRAA and BLRAB.
+    let branches = [0xd71f_0800, 0xd71f_0c00, 0xd73f_0800, 0xd73f_0c00];
+    in_place.chain(branches.map(|word| word | with))
+}
+
+/// A load of the whole would have to wait for such a store.
+#[test]
+fn a_part_of_a_register_in_memory_is_stored_alone_only_where_nobody_reads_the_whole_soon() {
+    const NOP: u32 = 0xd503_201f;
+    let place = REGISTERS[4];
+    let mask = 0xb200_f3e0 | place; // mov x, #0x5555555555555555
+    let copy = 0xaa00_03e0 | place; // mov x, x0
+    let read = 0x8b00_0000 | place << 5; // add x0, x, x0
+    for at in 0..4 {
+        let part = 0xf280_0020 | at << 21 | place; // movk x, #1, lsl #(16 * at)
+        for words in [
+            &[mask, part, read, RET][..],
+            &[mask, NOP, part, read, RET],
+            &[copy, part, NOP, NOP, read, RET],
+            &[mask, NOP, part, NOP, part ^ 0x40, read, RET],
+        ] {
+            let last = words.len() - 3;
+            assert_eq!(parts_stored(&words[last..]), 0, "part {at}");
+            assert!(parts_stored(words) < 2, "part {at}");
+        }
+        assert_eq!(parts_stored(&[copy, part, copy, read, RET]), 1, "part {at}");
+        assert_eq!(parts_stored(&[copy, part, RET]), 1, "part {at}");
+        for sign in signers(place) {
+            let words = [copy, part, sign, RET];
+            assert_eq!(parts_stored(&words), 1, "part {at}, {}", decode(sign));
+        }
+    }
+}
+
+/// A debugger may write the register between the two, and an `eret` then goes on at the second.
+#[test]
+fn a_constant_that_an_earlier_instruction_began_is_not_entered_at_its_second_part() {
+    const NOP: u32 = 0xd503_201f;
+    let place = REGISTERS[4];
+    let words = [
+        0xb200_f3e0 | place,      // mov x, #0x5555555555555555
+        NOP,                      // nop
+        0xf280_0020 | place,      // movk x, #1
+        0x8b00_0000 | place << 5, // add x0, x, x0
+        RET,
+    ];
+    let unit = unit(&words);
+    let may_enter = |word| unit.side.iter().any(|row| row.word == word && row.enter);
+    assert!(may_enter(0) && may_enter(3));
+    assert!(!may_enter(2));
+}
+
+/// Who signs in earnest has to take the instruction out of `unread_modifier`, which the test above is about.
+#[test]
+fn what_a_pointer_is_signed_with_is_not_read() {
+    for (one, other) in signers(REGISTERS[4]).zip(signers(REGISTERS[5])) {
+        assert!(
+            unit(&[one, RET]).code == unit(&[other, RET]).code,
+            "{}",
+            decode(one)
+        );
     }
 }
 
