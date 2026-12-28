@@ -366,7 +366,7 @@ pub(crate) fn run_next(cpu: usize) {
 }
 
 /// Whether the host has too few CPUs for its vCPUs: they waited for one for more than an eighth of the time lately. For work that nobody
-/// waits for. [`lacks_a_cpu`] is no rule for that: KVM marks a vCPU as well while the VMM does something for it, and with a few thousand
+/// waits for, and for a wait that is longer on a host that has enough. [`lacks_a_cpu`] is no rule for these: KVM marks a vCPU as well while the VMM does something for it, and with a few thousand
 /// such exits a second, as a desktop's devices have, some look finds one marked every few microseconds, though half of the CPUs are idle.
 pub(crate) fn is_crowded() -> bool {
     /// When to look again, when the last look was, what it saw of the time without a CPU, and whether that was much.

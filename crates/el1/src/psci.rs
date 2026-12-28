@@ -40,7 +40,7 @@ pub enum Call {
         entry: u64,
         context: u64,
     },
-    /// Wait for a [`Call::Kick`] of this vCPU, also one that came before, or for what ends a `wfi`. It may end at any
+    /// Wait for a [`Call::Kick`] of this vCPU, also one that came before, or for an interrupt that it would take. It may end at any
     /// other time too: the kernel looks at its lock again. The answer is in X0.
     AwaitKick,
     /// Wake vCPU `cpu` from [`Call::AwaitKick`], or its next one ends at once. The answer is in X0.

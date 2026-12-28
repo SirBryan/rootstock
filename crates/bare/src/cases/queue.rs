@@ -8,6 +8,8 @@
 //! There is a part with one lock for all, as macOS's scheduler has it, and one with a lock each for clusters of 5 vCPUs, for what fewer who want
 //! the same one would be worth, in both of which waiters sleep until they are [kicked](super::lock). In a third part all
 //! have one lock again, and its waiters never sleep. In a fourth 4 pieces at a time go from one vCPU to the next, each of whom sleeps until it has one.
+//! The fifth is the shape that macOS has: the first one, with a timer for each vCPU that comes due while it waits. Its kernel masks interrupts there, so the
+//! timer can't be taken before the lock, and must not end the sleep either.
 use super::common::{Line, together};
 use super::lock::{Lock, join, micros, sleep, work};
 use super::now;
@@ -32,36 +34,49 @@ struct Part {
     cluster: usize,
     /// Whether the pieces go from one vCPU to the next, which sleeps until it has one.
     hands_on: bool,
+    /// Whether each take of the lock has a timer that is due [`DUE_US`] later.
+    timer_is_due: bool,
     locks: [Lock; 3],
 }
 
-static PARTS: [Part; 4] = [
+static PARTS: [Part; 5] = [
     Part {
         name: "one lock for all",
         cluster: usize::MAX,
         hands_on: false,
+        timer_is_due: false,
         locks: [const { Lock::new(true) }; 3],
     },
     Part {
         name: "a lock for each cluster",
         cluster: 5,
         hands_on: false,
+        timer_is_due: false,
         locks: [const { Lock::new(true) }; 3],
     },
     Part {
         name: "one lock, and nobody sleeps for it",
         cluster: usize::MAX,
         hands_on: false,
+        timer_is_due: false,
         locks: [const { Lock::new(false) }; 3],
     },
     Part {
         name: "one lock, and work that wakes the next",
         cluster: usize::MAX,
         hands_on: true,
+        timer_is_due: false,
+        locks: [const { Lock::new(true) }; 3],
+    },
+    Part {
+        name: "one lock, and a timer due meanwhile",
+        cluster: usize::MAX,
+        hands_on: false,
+        timer_is_due: true,
         locks: [const { Lock::new(true) }; 3],
     },
 ];
-/// The round's number times 4, and the part's; [`OVER`] at the end.
+/// The round's number times 8, and the part's; [`OVER`] at the end.
 static ROUND: Line = Line::new();
 const OVER: u64 = u64::MAX;
 /// The pieces that nobody has begun, and how many of the others are through with the round.
@@ -78,6 +93,7 @@ static HANDED_MOST: Line = Line::new();
 /// What holders had the lock for that had no CPU meanwhile, as the work under it took over so many us.
 static LOST: Line = Line::new();
 const LOST_US: u64 = 50;
+const DUE_US: u64 = 50;
 
 fn round(part: &Part) {
     if part.hands_on {
@@ -94,6 +110,10 @@ fn under(part: &Part) {
     let which = number() / part.cluster;
     let (lock, let_go) = (&part.locks[which], &LET_GO[which]);
     let from = now();
+    if part.timer_is_due {
+        set!("cntv_cval_el0", from + micros(DUE_US));
+        set!("cntv_ctl_el0", 1);
+    }
     let turn = lock.take(|_| ());
     let has = now();
     if turn.waited {
@@ -111,6 +131,9 @@ fn under(part: &Part) {
     }
     let_go.set(now());
     lock.give(&turn);
+    if part.timer_is_due {
+        set!("cntv_ctl_el0", 0);
+    }
 }
 
 /// A piece for each vCPU, and how many go round at once.
@@ -188,7 +211,7 @@ pub(crate) fn run(cpus: u64) {
             ENDED.set(0);
             count += 1;
             let begun = now();
-            ROUND.set(count << 2 | which);
+            ROUND.set(count << 3 | which);
             send(1, (1 << cpus) - 2);
             round(part);
             while THROUGH.get() != cpus - 1 {
@@ -243,7 +266,7 @@ pub(crate) fn other() -> ! {
             continue;
         }
         last = this;
-        round(&PARTS[(this & 3) as usize]);
+        round(&PARTS[(this & 7) as usize]);
         THROUGH.add(1);
         send(1, 1);
     }

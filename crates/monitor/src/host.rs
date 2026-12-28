@@ -1070,11 +1070,13 @@ impl Monitor {
     }
 
     /// Sleeps until `found` has something: it is asked now, and after every interrupt. An ARM interrupt may be due then.
+    /// With a `limit`, a value of the time-stamp counter, it is asked then too, and may leave an ARM interrupt waiting.
     /// `after` is what the vCPU does behind it, in a machine that is saved meanwhile and goes on in another monitor, which begins with the end of the sleep.
     fn sleep<T>(
         &mut self,
         vcpu: &mut Vcpu,
         after: After,
+        limit: Option<u64>,
         found: impl Fn(&System, &mut Vcpu) -> Option<T>,
     ) -> T {
         // Whoever wants a dropped unit's memory need not wait for a sleeper.
@@ -1098,9 +1100,10 @@ impl Monitor {
             );
             #[cfg(feature = "counts")]
             if is_on {
-                self.system.check(vcpu);
+                self.system.check(vcpu, limit.is_some());
             }
             let due = self.system.deadline(vcpu);
+            let due = limit.map_or(due, |limit| if due == 0 { limit } else { limit.min(due) });
             rest.begins(due);
             Err(due)
         };
@@ -1173,31 +1176,48 @@ impl Monitor {
             // whoever sends a single one can't see whether it is there before the sleep is.
             let heard = &crate::selftest::HEARD[self.here.number];
             let before = heard.load(Relaxed);
-            let now = self.sleep(vcpu, after, |_, _| {
+            let now = self.sleep(vcpu, after, None, |_, _| {
                 let now = percpu::taken_all();
                 (now != before).then_some(now)
             });
             heard.store(now, Relaxed);
             return;
         }
-        self.sleep(vcpu, after, |system, vcpu| system.wakes(vcpu).then_some(()));
+        self.sleep(vcpu, after, None, |system, vcpu| {
+            system.wakes(vcpu).then_some(())
+        });
     }
 
     /// The kernel has spun for a while for a lock whose holder, or another waiter before this one, may have no CPU. Now
     /// this vCPU sleeps until it is kicked.
+    ///
+    /// macOS waits with its interrupts masked, so one that comes is nothing for it to do. Ending the sleep for that had the kernel
+    /// begin anew with its `wfe`s, and as the timer's stays, no later sleep was one: a third of all that a login on a full host waited in `wfe`.
+    /// So the sleep goes on, as Apple's hypervisor has it. There it has no end but the kick, here it has one, whatever the kernel does.
+    ///
+    /// Not where the host has CPUs enough: there a waiter that looks again and again has the lock 3 us after it was let go, and one that is woken 10.
     fn await_kick(&mut self, vcpu: &mut Vcpu) {
         let kick = &KICKS[self.here.number];
+        // Tests have it always, as their host may never be full.
+        let is_full = cfg!(any(feature = "checks", feature = "selftest")) || patience::is_crowded();
+        let limit =
+            (is_full && el1::masks_all(vcpu)).then(|| x86::rdtsc() + start::boot().tsc_hz / 200);
         if kick
             .compare_exchange(NOTHING, SLEEPS, SeqCst, SeqCst)
             .is_ok()
         {
             patience::woken(|| {
-                self.sleep(vcpu, After::Next, |system, vcpu| {
-                    (kick.load(SeqCst) == KICKED || system.wakes(vcpu)).then_some(())
+                self.sleep(vcpu, After::Next, limit, |system, vcpu| {
+                    // Asked in any case: it also tells the ARM system of a timer that is due, which then sets no deadline any more.
+                    let wakes = system.wakes(vcpu);
+                    let ends = limit.map_or(wakes, |limit| x86::rdtsc() >= limit);
+                    (kick.load(SeqCst) == KICKED || ends).then_some(())
                 });
             });
         }
         kick.store(NOTHING, SeqCst);
+        // The next `wfe`s are the first ones of a row again.
+        self.row = Row::default();
     }
 
     /// Drops mappings, `all` vCPUs' or this one's, and the code that was reached by them.
@@ -1452,7 +1472,7 @@ impl Monitor {
             Call::Off => {
                 let own = &power[self.here.number];
                 own.set_off();
-                let (pc, x0) = self.sleep(vcpu, After::Next, |_, _| own.orders());
+                let (pc, x0) = self.sleep(vcpu, After::Next, None, |_, _| own.orders());
                 return self.start(vcpu, pc, x0);
             }
             Call::SystemSuspend { entry, context } => {

@@ -43,10 +43,11 @@ impl Lock {
     pub(super) fn take(&self, mut looked: impl FnMut(bool)) -> Turn {
         const SPINS: u32 = 100;
         let ticket = self.next.fetch_add(1, SeqCst);
-        let mut spins = 0;
+        let (mut spins, mut waited) = (0, false);
         while !comes(&self.now, ticket) {
             looked(false);
             spins += 1;
+            waited = true;
             if self.kicks && spins >= SPINS {
                 let own = &AWAITS[number()];
                 own.set(self.name(ticket));
@@ -54,13 +55,12 @@ impl Lock {
                     call(0xc300_0005, [0; 3]);
                 }
                 own.set(0);
+                // From the beginning, as macOS does.
+                spins = 0;
                 looked(true);
             }
         }
-        Turn {
-            ticket,
-            waited: spins != 0,
-        }
+        Turn { ticket, waited }
     }
 
     pub(super) fn give(&self, turn: &Turn) {

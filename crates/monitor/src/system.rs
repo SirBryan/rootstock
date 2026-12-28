@@ -299,10 +299,10 @@ impl System {
         SHARED.get().gic.waits(self.number)
     }
 
-    /// Has [`late`] check what must hold when the vCPU has found nothing to do.
+    /// Has [`late`] check what must hold when the vCPU has found nothing to do. An interrupt `may_wait` all the same.
     #[cfg(feature = "counts")]
-    pub(crate) fn check(&self, vcpu: &Vcpu) {
-        late::check(self.waits());
+    pub(crate) fn check(&self, vcpu: &Vcpu, may_wait: bool) {
+        late::check(self.waits() && !may_wait);
         quiet::check(vcpu, self.deadline(vcpu));
     }
 
