@@ -74,6 +74,7 @@ impl Bench {
         for &(at, value) in registers {
             self.vcpu.cpu.x[at] = value;
         }
+        super::HEARD[self.number as usize].store(percpu::taken_all(), Relaxed);
         host::run(&mut self.host, self.vcpu, &mut self.translator)
     }
 

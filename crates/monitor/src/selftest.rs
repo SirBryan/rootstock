@@ -5,7 +5,7 @@ pub(crate) mod beside;
 mod cases;
 mod pages;
 mod programs;
-mod sharing;
+pub(crate) mod sharing;
 mod units;
 mod ways;
 
@@ -21,7 +21,8 @@ use alloc::vec::Vec;
 use cache::Key;
 use core::arch::asm;
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicU32, Ordering::*};
+use core::ptr::{self, null_mut};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use state::Vcpu;
 use unit::Ctx;
 
@@ -50,14 +51,22 @@ pub(crate) fn run(number: u32, test: u64) -> ! {
     }
 }
 
-/// Lets nobody on before all are here. If somebody never comes, the test ends and says who.
+/// How many interrupts each vCPU had taken as a program without an ARM kernel last looked whether one ends its `wfi`, or as it began.
+pub(crate) static HEARD: [AtomicU64; abi::MAX_CPUS as usize] =
+    [const { AtomicU64::new(0) }; abi::MAX_CPUS as usize];
+
+/// Lets nobody on before all are here. If somebody never comes, the test ends and says who, and how many interrupts those have taken. If one
+/// of them sleeps in a `wfi` and has taken more than as it last looked, the monitor slept on over one. If not, none has reached it.
 fn meet() {
     /// In seconds. Longer than a full host has made anybody wait.
     const MOST: u64 = 100;
     static HERE: AtomicU32 = AtomicU32::new(0);
     static CAME: [AtomicU32; abi::MAX_CPUS as usize] =
         [const { AtomicU32::new(0) }; abi::MAX_CPUS as usize];
+    static AREAS: [AtomicPtr<percpu::PerCpu>; abi::MAX_CPUS as usize] =
+        [const { AtomicPtr::new(null_mut()) }; abi::MAX_CPUS as usize];
     let cpus = start::boot().cpus;
+    AREAS[percpu::number() as usize].store(ptr::from_ref(me()).cast_mut(), Relaxed);
     CAME[percpu::number() as usize].fetch_add(1, Relaxed);
     let round = HERE.fetch_add(1, AcqRel) / cpus;
     let since = x86::rdtsc();
@@ -66,6 +75,23 @@ fn meet() {
         if x86::rdtsc().saturating_sub(since) / start::boot().tsc_hz >= MOST {
             let late = |cpu: &u32| CAME[*cpu as usize].load(Relaxed) <= round;
             let late: Vec<u32> = (0..cpus).filter(late).collect();
+            for &cpu in &late {
+                let area = AREAS[cpu as usize].load(Relaxed);
+                if area.is_null() {
+                    continue;
+                }
+                // SAFETY: an area stays, and these are counts that anybody may read at any time.
+                let taken = unsafe { &(*area).taken };
+                let taken: u64 = taken.iter().map(|taken| taken.load(Relaxed)).sum();
+                // SAFETY: the field lies in that area.
+                let marks = unsafe { &raw const (*area).marks };
+                // SAFETY: a cell is as its value. That may be changing, and whatever is read is only told.
+                let marks = unsafe { marks.cast::<u32>().read_volatile() };
+                let heard = HEARD[cpu as usize].load(Relaxed);
+                log::log!(
+                    "vCPU {cpu} has taken {taken} interrupts, {heard} of them as it last looked for a wfi, and has the marks {marks:#x}"
+                );
+            }
             log::crash(format_args!("waited {MOST} s for vCPUs {late:?}"));
         }
     }

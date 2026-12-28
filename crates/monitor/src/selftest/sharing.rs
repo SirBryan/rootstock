@@ -1,6 +1,6 @@
 //! Memory and address spaces that change hands: a page is used for something else as soon as the DSB
 //! after its TLBI is done, and no vCPU's load or store may reach it any more by the old address.
-use core::sync::atomic::Ordering::SeqCst;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use runtime::Stopped;
 
@@ -535,9 +535,33 @@ pub(super) fn rights_from_afar(t: &Test, b: &mut Bench) {
     }
 }
 
+/// The sleepers of [`devices_memory`] are to be told right before their first sleep, and how many have come there.
+static IS_EARLY: AtomicBool = AtomicBool::new(false);
+static THERE: AtomicU64 = AtomicU64::new(0);
+
+/// For the vCPU of a program without an ARM kernel that comes to a `wfi`. Interrupts are off, but come in here if the test wants that.
+pub(crate) fn a_sleep_begins() {
+    if IS_EARLY.load(SeqCst) {
+        THERE.fetch_add(1, SeqCst);
+        while IS_EARLY.load(SeqCst) {
+            x86::interrupts_for_a_moment();
+        }
+        x86::interrupts_for_a_moment();
+    }
+}
+
 /// Memory that a device has is mapped only where the VMM says so, and until it says otherwise: then whoever sleeps and
 /// whoever is in the middle of a loop finds what ARM's tables have, before its next access.
 pub(super) fn devices_memory(t: &Test, b: &mut Bench) {
+    for is_early in [false, true] {
+        meet();
+        IS_EARLY.store(is_early, SeqCst);
+        meet();
+        comes_and_goes(t, b);
+    }
+}
+
+fn comes_and_goes(t: &Test, b: &mut Bench) {
     let form = t.form;
     let first = b.number == 0;
     let cpus = u64::from(start::boot().cpus);
@@ -603,12 +627,20 @@ pub(super) fn devices_memory(t: &Test, b: &mut Bench) {
     at(entry).store(0, SeqCst);
     come_by(1000);
     assert!(allowed(t, b, ldr(2, 0, 8), own));
-    // One interrupt has to wake each that sleeps. If it came between the store and the sleep, nobody would send another.
-    for cpu in (1..cpus as usize).step_by(2) {
-        while !patience::is_asleep(cpu) {
+    if IS_EARLY.load(SeqCst) {
+        while THERE.load(SeqCst) != cpus / 2 {
             core::hint::spin_loop();
+        }
+    } else {
+        // One interrupt is to wake them out of a sleep, and mostly does: a vCPU that naps for a lock counts as asleep too.
+        for cpu in (1..cpus as usize).step_by(2) {
+            while !patience::is_asleep(cpu) {
+                core::hint::spin_loop();
+            }
         }
     }
     tell([0; 2]);
+    THERE.store(0, SeqCst);
+    IS_EARLY.store(false, SeqCst);
     assert!(!allowed(t, b, ldr(2, 0, 8), own));
 }

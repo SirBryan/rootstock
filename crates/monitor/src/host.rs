@@ -1120,14 +1120,21 @@ impl Monitor {
     }
 
     fn sleep_until_interrupted(&mut self, vcpu: &mut Vcpu, after: After) {
+        #[cfg(feature = "selftest")]
         if self.is_alone() {
-            let before = percpu::taken_all();
-            self.sleep(vcpu, after, |_, _| {
-                (percpu::taken_all() != before).then_some(())
+            crate::selftest::sharing::a_sleep_begins();
+            // Nobody keeps an interrupt for this vCPU, as the ARM system does. So one that came since the last sleep ends this one at once:
+            // whoever sends a single one can't see whether it is there before the sleep is.
+            let heard = &crate::selftest::HEARD[self.here.number];
+            let before = heard.load(Relaxed);
+            let now = self.sleep(vcpu, after, |_, _| {
+                let now = percpu::taken_all();
+                (now != before).then_some(now)
             });
-        } else {
-            self.sleep(vcpu, after, |system, vcpu| system.wakes(vcpu).then_some(()));
+            heard.store(now, Relaxed);
+            return;
         }
+        self.sleep(vcpu, after, |system, vcpu| system.wakes(vcpu).then_some(()));
     }
 
     /// The kernel has spun for a while for a lock whose holder, or another waiter before this one, may have no CPU. Now
