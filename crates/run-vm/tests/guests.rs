@@ -2,7 +2,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[cfg(test)]
 mod tests {
-    use abi::Span;
+    use abi::{Registers, Span};
     use bare::{
         CASES, COMPARED, ENGINE, LOAD, PROGRAMS, Program, RAM, RAM_LEN, RESTS_AT, differences,
     };
@@ -864,11 +864,15 @@ mod tests {
         assert!(log.contains("no state of a machine"), "{log}");
     }
 
-    /// Runs a program given by its words as in [`runs_to_its_end`], which is suspended after 50 ms and has to switch the machine off once it goes on.
-    fn goes_on_to_its_end(parts: &[(u64, &[u32])]) {
+    /// Runs a program given by its words as in [`runs_to_its_end`], which is suspended where `is_there` finds its vCPU, and has to switch the
+    /// machine off once it goes on. `is_there` has the program's address as well.
+    fn goes_on_to_its_end(parts: &[(u64, &[u32])], is_there: impl Fn(&Registers, u64) -> bool) {
+        const TRIES: u32 = 20;
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let machine = || {
             let mut machine = Machine::new(monitor.clone());
+            // None needs more than half a second of its own.
+            machine.limit = Duration::from_secs(20);
             machine.arm_entry = machine.ram.at + 0x8000;
             for &(at, words) in parts {
                 let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -876,9 +880,16 @@ mod tests {
             }
             machine
         };
-        let mut first = machine();
-        first.suspend = Some(Duration::from_millis(50));
-        let first = first.run().unwrap();
+        let first = || {
+            let machine = machine();
+            let entry = machine.arm_entry;
+            let first = machine.suspend_where(|vcpus| is_there(&vcpus[0], entry));
+            first.run().unwrap()
+        };
+        // Where the host looks too late, the program is past that place and has ended.
+        let mut tries = (0..TRIES).map(|_| first());
+        let first = tries.find(|first| first.end != End::Off);
+        let first = first.expect("it was never found there");
         assert_eq!(first.end, End::Suspended, "{}\n{}", first.log, first.cpus);
         let mut second = machine();
         second.from = first.saved;
@@ -886,7 +897,8 @@ mod tests {
         assert_eq!(second.end, End::Off, "{}\n{}", second.log, second.cpus);
     }
 
-    /// Nothing wakes this one. In the machine that goes on it starts anew, as PSCI lets it at any time, and not behind its call.
+    /// Nothing wakes this one. In the machine that goes on it starts anew, as PSCI lets it at any time, and not behind its call. Before that call
+    /// is made there is nothing to go on from: the next machine would make it, and sleep for good.
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn a_suspended_machine_that_slept_by_system_suspend_starts_at_its_orders() {
@@ -906,7 +918,7 @@ mod tests {
             0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
             0xd400_0002,     // hvc #0
         ];
-        goes_on_to_its_end(&[(0, &program)]);
+        goes_on_to_its_end(&[(0, &program)], |vcpu, _| vcpu.on == 0);
     }
 
     /// A vCPU that is kicked before it waits doesn't wait. With the kick lost it would sleep for good.
@@ -931,7 +943,10 @@ mod tests {
             0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
             0xd400_0002,     // hvc #0
         ];
-        goes_on_to_its_end(&[(0, &program)]);
+        // Behind the kick, and before the wait.
+        goes_on_to_its_end(&[(0, &program)], |vcpu, entry| {
+            (entry + 4 * 7..entry + 4 * 10).contains(&vcpu.pc)
+        });
     }
 
     /// The vCPU remembers where an interrupt stopped it in the middle of a unit, with where the registers were there. The machine that goes on
@@ -996,7 +1011,10 @@ mod tests {
             0xd518_cc29,     // msr icc_eoir1_el1, x9
             0xd69f_03e0,     // eret
         ];
-        goes_on_to_its_end(&[(0, &program), (0xa80, &interrupt)]);
+        // In the handler's loop.
+        goes_on_to_its_end(&[(0, &program), (0xa80, &interrupt)], |vcpu, entry| {
+            (entry + 0xa80 + 4 * 5..entry + 0xa80 + 4 * 8).contains(&vcpu.pc)
+        });
     }
 
     /// Runs a program given by its words, each part at its place behind the first instruction.

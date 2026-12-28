@@ -33,6 +33,9 @@ const LOW_BASE: u64 = 1 << 38;
 
 pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 type Look<'a> = Box<dyn FnMut(&[Registers]) + 'a>;
+type IsThere<'a> = Box<dyn FnMut(&[Registers]) -> bool + 'a>;
+/// So much is between two looks whether a machine is where it is to be [suspended](Machine::suspend_where).
+const TRIES: Duration = Duration::from_millis(1);
 /// All vCPUs have stopped for a look by then, or never will.
 const PARKING: Duration = Duration::from_secs(2);
 /// Whatever has run for so long hangs. A machine that needs 9 s of a CPU on a quiet host has needed 100 on a full one whose cores were shared
@@ -130,6 +133,7 @@ pub struct Machine<'a> {
     pub from: Option<Saved>,
     /// It is suspended when it has been ready for so long, if it runs so long. That ends it here, by [`End::Suspended`].
     pub suspend: Option<Duration>,
+    pub(crate) is_there: Option<IsThere<'a>>,
     pub(crate) linux: Option<Linux>,
     pub(crate) monitor: Vec<u8>,
     pub(crate) watcher: Watcher<'a>,
@@ -663,11 +667,24 @@ impl Common<'_> {
         None
     }
 
-    /// Stops the machine for good, whole, or finds out why it ended before.
-    fn suspend(&self, cpus: u32) {
-        if self.park(cpus).is_some() {
-            self.end(End::Suspended);
+    /// Stops the machine for good, whole, if it is where it is to be, or finds out why it ended before. Gives the panic of `is_there`, if
+    /// there was one.
+    fn suspend(&self, cpus: u32, is_there: Option<&mut IsThere>) -> Option<Box<dyn Any + Send>> {
+        let all = self.park(cpus)?;
+        let is_there = is_there.map_or(Ok(true), |is_there| {
+            catch_unwind(AssertUnwindSafe(|| is_there(&all)))
+        });
+        match is_there {
+            Ok(true) => self.end(End::Suspended),
+            // Nobody waits until they have gone on: the next park has another number.
+            Ok(false) => self.low.shared().park.store(0, SeqCst),
+            Err(panic) => {
+                // The other threads end first, or nobody ever hears of it.
+                self.end(End::Broken("a look at the registers panicked".to_owned()));
+                return Some(panic);
+            }
         }
+        None
     }
 
     /// The monitor's part of a machine that is suspended.
@@ -772,6 +789,7 @@ impl<'a> Machine<'a> {
             look: None,
             from: None,
             suspend: None,
+            is_there: None,
         }
     }
 
@@ -802,6 +820,16 @@ impl<'a> Machine<'a> {
     #[must_use]
     pub fn look(mut self, every: Duration, look: impl FnMut(&[Registers]) + 'a) -> Machine<'a> {
         self.look = Some((every, Box::new(look)));
+        self
+    }
+
+    /// Has it suspended once `is_there` says so of its vCPUs' registers, which it is asked every millisecond from the first ARM instruction on.
+    /// A time alone doesn't say what a machine is doing: on a full host it may not have begun. A vCPU that is off, or that sleeps by
+    /// `SYSTEM_SUSPEND` and would start anew, is not `on`.
+    #[must_use]
+    pub fn suspend_where(mut self, is_there: impl FnMut(&[Registers]) -> bool + 'a) -> Machine<'a> {
+        self.suspend = Some(Duration::ZERO);
+        self.is_there = Some(Box::new(is_there));
         self
     }
 
@@ -949,6 +977,7 @@ impl<'a> Machine<'a> {
             self.limit,
             self.look,
             self.suspend,
+            self.is_there,
             self.forgets,
         );
         let took = started.elapsed();
@@ -1225,7 +1254,8 @@ fn run_all(
     vcpus: &[Fd],
     limit: Duration,
     mut look: Option<(Duration, Look)>,
-    suspend: Option<Duration>,
+    mut suspend: Option<Duration>,
+    mut is_there: Option<IsThere>,
     forgets: Option<Duration>,
 ) -> End {
     extern "C" fn nothing(_: libc::c_int) {}
@@ -1292,7 +1322,8 @@ fn run_all(
                 continue;
             }
             if is_first {
-                common.suspend(vcpus.len() as u32);
+                panicked = common.suspend(vcpus.len() as u32, is_there.as_mut());
+                suspend = is_ready.map(|since| since.elapsed() + TRIES);
                 continue;
             }
             match &mut look {
