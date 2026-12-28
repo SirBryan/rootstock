@@ -3,7 +3,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::take;
-use core::ops::Range;
 
 use a64::{ExcOp, Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
 use unit::{Ctx, Peek, Words};
@@ -49,32 +48,6 @@ impl Few {
     fn add(&mut self, word: u32) {
         self.all.add(word);
         self.pieces |= 1 << (word / 64);
-    }
-
-    /// Takes some words out.
-    fn remove(&mut self, words: Range<u32>) {
-        let (first, last) = (words.start as usize, words.end as usize);
-        for piece in members(self.pieces) {
-            let at = piece * 64;
-            if first < at + 64 && at < last {
-                let start = !0 << first.saturating_sub(at);
-                let end = u64::MAX >> (at + 64).saturating_sub(last);
-                let all = &mut self.all.0[piece];
-                *all &= !(start & end);
-                self.pieces &= !(u64::from(*all == 0) << piece);
-            }
-        }
-    }
-
-    /// Those that are in the other set too.
-    fn both(&self, other: &Words) -> Few {
-        let mut both = Few::default();
-        for piece in members(self.pieces) {
-            let all = self.all.0[piece] & other.0[piece];
-            both.all.0[piece] = all;
-            both.pieces |= u64::from(all != 0) << piece;
-        }
-        both
     }
 
     /// In their order.
@@ -574,8 +547,6 @@ pub(crate) struct Buffers {
     steps: Vec<Step>,
     /// Words to go on from.
     open: Vec<u32>,
-    /// The branches backwards, from and to.
-    back: Vec<(u32, u32)>,
     /// Two sets without a word: to clear one of all pages' words takes longer than most units' way through them.
     places: Option<Box<Places>>,
     leaders: Option<Box<Few>>,
@@ -609,8 +580,8 @@ struct Start<'a> {
     sure: bool,
 }
 
-/// All that is reached from the entry, `limit` words at most, but for the words in `ends` and what is reached from
-/// those alone. Those of the second set end a loop as well.
+/// All that is reached from the entry, `limit` words at most, without going through a word of `ends`: another unit begins
+/// there. Loops that go around the entry end at it if the second set has it.
 fn reached(
     from: Start<'_>,
     limit: u32,
@@ -627,7 +598,7 @@ fn reached(
     let mut places = buffers.places.take().unwrap_or_default();
     let mut leaders = buffers.leaders.take().unwrap_or_default();
     let seen = &mut places.words;
-    let Buffers { open, back, .. } = buffers;
+    let open = &mut buffers.open;
     let inside = |word: i64| {
         u32::try_from(word)
             .ok()
@@ -638,12 +609,18 @@ fn reached(
     let mut pointers = Vec::new();
     open.clear();
     open.push(entry);
-    back.clear();
+    let [ends, splits] = ends;
+    // What is in front of an entry that is left when somebody comes back to it would go on into it.
+    let is_left = splits.has(entry);
+    let is_end = |word: u32| {
+        word != entry && (ends.has(word) || splits.has(word) || is_left && word < entry)
+    };
     let mut count = 0;
     while let Some(start) = open.pop() {
         let mut word = start;
         while let Some(&raw) = words.get(word as usize)
             && !seen.has(word)
+            && !is_end(word)
             && count < limit
         {
             seen.add(word);
@@ -662,9 +639,6 @@ fn reached(
             if let Some(target) = after.jump.and_then(inside) {
                 leaders.add(target);
                 open.push(target);
-                if target < word {
-                    back.push((word, target));
-                }
             }
             if !after.next {
                 break;
@@ -680,83 +654,12 @@ fn reached(
             }
         }
     }
-    let [ends, splits] = ends;
-    let is_end = |piece: usize| seen.all.0[piece] & (ends.0[piece] | splits.0[piece]) != 0;
-    if members(seen.pieces).any(is_end) {
-        let mut stops = seen.both(ends);
-        stops.remove(entry..entry + 1);
-        // A word in the middle of a loop ends nothing, or the loop would be in two units, unless the entry is in the
-        // middle of it too: then this is only the way back to it.
-        for &mut (from, to) in back {
-            if seen.has(to) && !(to < entry && entry <= from) {
-                stops.remove(to + 1..from + 1);
-            }
-        }
-        // What is in front of an entry that is left when somebody comes back to it would go on into it.
-        let is_left = splits.has(entry);
-        let again = seen.iter().take_while(|&word| is_left && word < entry);
-        for word in again.chain(seen.both(splits).iter()) {
-            if word != entry {
-                stops.add(word);
-            }
-        }
-        if stops.pieces != 0 {
-            let all = take(seen);
-            leaders.clear();
-            cut(from, [&all, &stops], &switches, [seen, &mut leaders], open);
-        }
-    }
     places.number();
     Reached {
         seen: places,
         leaders,
         switches,
         pointers,
-    }
-}
-
-/// Has the words of `all` and the leaders among them that are left if none of `stops` is gone through.
-fn cut(
-    from: Start<'_>,
-    [all, stops]: [&Few; 2],
-    switches: &[(u32, Vec<u32>)],
-    [seen, leaders]: [&mut Few; 2],
-    open: &mut Vec<u32>,
-) {
-    let Start {
-        words,
-        entry,
-        ctx,
-        sure,
-    } = from;
-    leaders.add(entry);
-    open.clear();
-    open.push(entry);
-    while let Some(mut word) = open.pop() {
-        while all.has(word)
-            && !seen.has(word)
-            && !stops.has(word)
-            && let Some(&raw) = words.get(word as usize)
-        {
-            seen.add(word);
-            let (after, kind) = ways(raw, word, ctx, sure);
-            let own = switches.iter().find(|_| kind == Kind::JumpReg);
-            let own = own.and_then(|_| switches.iter().find(|(at, _)| *at == word));
-            let targets = own.map_or(&[][..], |(_, targets)| targets);
-            let jump = after.jump.and_then(|to| u32::try_from(to).ok());
-            // Those that are not in `all` say nothing, and need not be the page's.
-            for &to in targets.iter().chain(&jump).filter(|&&to| all.has(to)) {
-                leaders.add(to);
-                open.push(to);
-            }
-            if !after.next {
-                break;
-            }
-            word += 1;
-            if kind == Kind::Call && all.has(word) {
-                leaders.add(word);
-            }
-        }
     }
 }
 
@@ -980,31 +883,17 @@ mod tests {
     fn words_by_pieces_are_the_same_words() {
         const MOST: u32 = Words::MOST as u32;
         let (mut few, mut all) = (Few::default(), Words::NONE);
-        let others = Words(core::array::from_fn(|at| {
-            (at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        }));
         let mut at = 7;
-        for step in 0..2000 {
+        for step in 0..500 {
             at = (at * 1103 + 12345) % MOST;
-            if step % 9 == 8 {
-                let words = at..(at + 1 + at % 200).min(MOST);
-                few.remove(words.clone());
-                let has = |word: &u32| all.has(*word) && !words.contains(word);
-                let left: Vec<u32> = (0..MOST).filter(has).collect();
-                all = Words::NONE;
-                left.iter().for_each(|&word| all.add(word));
-            } else {
-                few.add(at);
-                all.add(at);
-            }
+            few.add(at);
+            all.add(at);
             let is_there = |piece: usize| few.pieces >> piece & 1 != 0;
             assert_eq!(few.all, all, "step {step}");
             assert!((0..64).all(|piece| is_there(piece) == (all.0[piece] != 0)));
         }
         let its = |of: &dyn Fn(u32) -> bool| (0..MOST).filter(|&word| of(word)).collect::<Vec<_>>();
         assert_eq!(few.iter().collect::<Vec<_>>(), its(&|word| all.has(word)));
-        let both = few.both(&others).iter().collect::<Vec<_>>();
-        assert_eq!(both, its(&|word| all.has(word) && others.has(word)));
         let mut places = Places {
             words: few,
             ..Places::default()
@@ -1128,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_stays_whole() {
+    fn a_loop_ends_where_another_unit_begins() {
         //          0    1    2    3         4
         let code = [NOP, CMP, NOP, b_eq(-2), RET];
         let some = |ends: &[u32]| {
@@ -1155,15 +1044,15 @@ mod tests {
             let (words, leaders, _) = of(entry, ends, &[]);
             (words, leaders)
         };
-        // Others go to the middle of it.
-        assert_eq!(reach(0, &[2]), (vec![0, 1, 2, 3, 4], vec![0, 1]));
-        assert_eq!(reach(1, &[2, 3, 4]), (vec![1, 2, 3], vec![1]));
+        // The one that begins in the middle of it has all of it.
+        assert_eq!(reach(0, &[2]), (vec![0, 1], vec![0]));
+        assert_eq!(reach(1, &[2, 3, 4]), (vec![1], vec![1]));
         // It is theirs.
         assert_eq!(reach(0, &[1]), (vec![0], vec![0]));
         // The way back to it, from its middle.
         assert_eq!(reach(2, &[1]), (vec![2, 3, 4], vec![2]));
         assert_eq!(reach(2, &[1, 3, 4]), (vec![2], vec![2]));
-        // But not where a second version begins.
+        // Where a second version begins, its own unit is left too.
         assert_eq!(of(0, &[], &[2]), (vec![0, 1], vec![0], 0));
         assert_eq!(of(1, &[1], &[1]), (vec![1, 2, 3, 4], vec![1], 1));
         assert_eq!(of(2, &[], &[2]), (vec![2, 3, 4], vec![2], 1));

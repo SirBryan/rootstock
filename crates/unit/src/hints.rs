@@ -38,10 +38,10 @@ pub struct Hints<'a> {
     /// The words, in order, that have met addresses with a tag, which x86 has no pages for. In a context with
     /// [`Ctx::TBI`](crate::Ctx::TBI) the unit is to take the tag out itself there, or the runtime does the instruction each time.
     pub tagged: &'a [u16],
-    /// Where units of the page are entered already. This one is to leave what follows to them, but for a loop that it
-    /// has the way into: that is to be in one unit, whoever begins in the middle of it.
+    /// Where units of the page are entered already. This one ends in front of these and leaves what follows to them, in the
+    /// middle of a loop too: the unit that is entered there has all of the loop, if nobody was before it.
     pub ends: &'a Words,
-    /// Where a second version of the code is to be entered: the unit ends in front of these wherever they are, in the middle of a loop too,
+    /// Where a second version of the code is to be entered: the unit ends in front of these as well,
     /// and a branch to its own first word leaves it if that is one of them.
     pub splits: &'a Words,
     /// Which ways the page's conditional branches have been seen to take, a bit for each: on to the next word, and to where

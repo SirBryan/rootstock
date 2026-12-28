@@ -104,6 +104,19 @@ pub const fn is_conditional(word: u32) -> bool {
     word >> 24 == 0x54 || matches!(word >> 25 & 0x3f, 0x1a | 0x1b)
 }
 
+/// How many words further a conditional branch or a `b` jumps, if it does and the word is one.
+#[must_use]
+pub const fn jumps_by(word: u32) -> Option<i32> {
+    let (bits, from) = match word >> 24 {
+        0x14..=0x17 => (26, 0),
+        0x36 | 0x37 | 0xb6 | 0xb7 => (14, 5),
+        _ if is_conditional(word) => (19, 5),
+        _ => return None,
+    };
+    let above = 32 - bits;
+    Some((word >> from << above).cast_signed() >> above)
+}
+
 impl Notes {
     /// So many of [`Notes::refused`] are kept.
     pub const REFUSED: usize = 24;
@@ -389,6 +402,24 @@ mod tests {
             NOP,
         ];
         assert!(!others.into_iter().any(is_conditional));
+    }
+
+    #[test]
+    fn a_branch_says_how_far_it_jumps() {
+        for (word, by) in [
+            (0x1400_0002, Some(2)),
+            (0x17ff_fffe, Some(-2)),
+            (0x5400_0041, Some(2)),
+            (0x54ff_ffc1, Some(-2)),
+            (0xb5ff_ffa2, Some(-3)), // cbnz
+            (0x3600_0042, Some(2)),  // tbz
+            (0xb7ff_ffe2, Some(-1)), // tbnz of bit 63
+            (0x9400_0002, None),     // bl
+            (0xd65f_03c0, None),     // ret
+            (0x9100_0484, None),     // add
+        ] {
+            assert_eq!(jumps_by(word), by, "{word:#x}");
+        }
     }
 
     #[test]

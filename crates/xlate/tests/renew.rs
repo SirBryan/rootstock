@@ -123,6 +123,25 @@ fn a_page_made_again_has_its_entries_and_what_never_ran_behind_the_rest() {
 }
 
 #[test]
+fn a_loop_made_again_is_whole_whoever_began_in_its_middle() {
+    // sub x0, x0, #1; cbz x1, to the ret; add x2, x2, #1; cbnz x0, to 0; ret
+    let words = page(&[0xd100_0400, 0xb400_0061, 0x9100_0442, 0xb5ff_ffa0, RET]);
+    let file = InMemory::new(1 << 24);
+    let kept = open(&file);
+    keep(&kept, &words, 2, &[], &mut NoPeek).unwrap();
+    let old = keep(&kept, &words, 0, &[2], &mut NoPeek).unwrap();
+    assert!(!old.uses(2) && !old.uses(3));
+    assert_eq!(again(&kept, &words, [&[1], &[]]), Renewed::Units(2));
+    let unit = |word| kept.unit(PageDigest::of(&words), Ctx(0), word, &words);
+    let new = unit(0).unwrap();
+    assert!((0..4).all(|word| new.uses(word)));
+    let exits = new.unit().unwrap().exits;
+    assert!(!exits.iter().any(|exit| exit.target < 4 * 4), "{exits:?}");
+    // Its middle is entered still.
+    assert!(unit(2).unwrap().entry(2).is_some());
+}
+
+#[test]
 fn a_loop_made_again_is_left_where_a_region_is_entered() {
     // sub x0, x0, #1; cbz x1, to the ret; cbnz x0, to 0; ret
     let words = page(&[0xd100_0400, 0xb400_0041, 0xb5ff_ffc0, RET]);

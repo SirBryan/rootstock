@@ -1,8 +1,10 @@
 //! Making a page's units once more, with what is known of how its code runs, for whoever has time for it.
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
 use cache::Image;
 use cache::store::{Kept, PageDigest};
+use unit::notes::jumps_by;
 use unit::{Ctx, Unit, Words};
 
 use crate::{Hints, Peek, Translate};
@@ -108,9 +110,15 @@ pub fn renew(
                 return Renewed::Full;
             };
             // What it goes over without a way in there began another unit, so this one ended there. Those that it has ways into
-            // are its own.
+            // are its own. And a loop that it comes to from outside stays whole, whoever began in the middle of it, or each turn
+            // would pay for the border, in every start from now on.
+            let loops: Vec<_> = turns(page.words, &image)
+                .filter(|turn| !turn.contains(&entry))
+                .collect();
             let begins = |&&word: &&u32| {
-                word != entry && !ends.has(word) && image.uses(word) && image.entry(word).is_none()
+                let is_in_loop = || loops.iter().any(|turn| turn.contains(&word));
+                let is_over = image.uses(word) && image.entry(word).is_none();
+                word != entry && !ends.has(word) && is_over && !is_in_loop()
             };
             let others: Vec<u32> = entries.iter().filter(begins).copied().collect();
             if others.is_empty() {
@@ -131,6 +139,15 @@ pub fn renew(
     } else {
         Renewed::Full
     }
+}
+
+/// For each branch backwards in a unit, the words from behind the one that it leads to, as far as itself.
+fn turns(words: &[u32], image: &Image) -> impl Iterator<Item = RangeInclusive<u32>> {
+    let own = (0..).zip(words).filter(|&(word, _)| image.uses(word));
+    own.filter_map(|(word, &branch)| {
+        let to = word.checked_add_signed(jumps_by(branch)?)?;
+        (to < word && image.uses(to)).then_some(to + 1..=word)
+    })
 }
 
 /// The page alone.
