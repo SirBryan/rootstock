@@ -215,7 +215,7 @@ impl Inner {
         let gate = to
             .zip(self.exit(level, exit).map(|(.., pc)| pc))
             .and_then(|(slot, pc)| {
-                let key = self.placed.of(slot).key;
+                let key = self.placed.of(slot).key();
                 let host = self.host_of(level, self.start_of(slot, pc)?);
                 let generation = self.placed.generation(slot);
                 let unit = UnitId { slot, generation };
@@ -287,8 +287,8 @@ impl Inner {
         let at = displacement_of(&self.code[level].area, exit) - unit.at;
         let word = unit.notes().side.locate(at)?.word;
         Some(regret::hash(&[
-            unit.key.va_page + 4 * u64::from(word),
-            unit.key.ctx.0.into(),
+            unit.va_page + 4 * u64::from(word),
+            unit.ctx.0.into(),
             pc,
         ]))
     }
@@ -311,7 +311,7 @@ impl Inner {
         let level = level(key.ctx);
         for exit in self.exits_of(slot) {
             let link = self.link_of(level, exit);
-            if link.is_some_and(|link| self.placed.of(link.to()).key != *key) {
+            if link.is_some_and(|link| self.placed.of(link.to()).key() != *key) {
                 self.ask_again(level, exit, Bound::LinkAsleep);
             }
         }
@@ -333,7 +333,7 @@ impl Inner {
                 while linked != NONE {
                     let Link { exit, after, .. } = *self.links.get(linked);
                     let from = self.placed.whose_exit(level, exit);
-                    if from.is_none_or(|(_, unit)| unit.key != *key) {
+                    if from.is_none_or(|(_, unit)| unit.key() != *key) {
                         if done == most {
                             return true;
                         }
@@ -358,7 +358,7 @@ impl Inner {
         for exit in self.linked_to(slot) {
             let stays = but.is_some_and(|but| {
                 let from = self.placed.whose_exit(level, exit);
-                from.is_some_and(|(_, unit)| unit.key == *but)
+                from.is_some_and(|(_, unit)| unit.key() == *but)
             });
             if !stays {
                 self.ask_again(level, exit, why);

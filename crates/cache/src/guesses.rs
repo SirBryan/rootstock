@@ -117,7 +117,7 @@ impl Cache {
 impl Inner {
     fn guess(&mut self, level: usize, at: u32, pc: u64, addresses: &dyn Addresses) -> Option<u32> {
         let (slot, unit) = self.placed.whose_exit(level, at)?;
-        let (key, start) = (unit.key, unit.at);
+        let (key, start) = (unit.key(), unit.at);
         if !self.slots[slot].live || !self.sites_of(slot).any(|site| site == at) {
             return None;
         }
@@ -231,7 +231,7 @@ impl Inner {
     /// Where the branches of a unit go that have guesses: the place of each in the unit's code, the exit, and the address.
     pub(crate) fn guessed(&self, slot: u32) -> Vec<(u32, u32, u64)> {
         let unit = self.placed.of(slot);
-        let area = &self.code[level(unit.key.ctx)].area;
+        let area = &self.code[level(unit.ctx)].area;
         let mut found = Vec::new();
         for at in self.sites_of(slot) {
             let id = area.load(at + EXIT_LINK);
@@ -250,7 +250,7 @@ impl Inner {
 
     /// Of those that asked, their numbers.
     fn asked(&self, slot: u32) -> impl Iterator<Item = u32> {
-        let area = &self.code[level(self.placed.of(slot).key.ctx)].area;
+        let area = &self.code[level(self.placed.of(slot).ctx)].area;
         let numbers = self.sites_of(slot).map(|at| area.load(at + EXIT_LINK));
         numbers.filter(|&id| id != NO_LINK)
     }
@@ -267,7 +267,7 @@ impl Inner {
     #[cfg(feature = "checks")]
     pub(crate) fn guesses_in_memory(&self, slot: u32) -> Result<Vec<(u32, u64)>, u64> {
         let unit = self.placed.of(slot);
-        let area = &self.code[level(unit.key.ctx)].area;
+        let area = &self.code[level(unit.ctx)].area;
         let mut found = Vec::new();
         for (at, (place, lookup)) in self.sites_of(slot).zip(unit.image.view().sites()) {
             let mut from = unit.at + place;
@@ -331,7 +331,7 @@ impl Inner {
     /// Frees what is known of a unit's sites, and their guesses, once nobody is in it any more. Returns the bytes of code that came
     /// free.
     pub(crate) fn free_sites_of(&mut self, slot: u32) -> u32 {
-        let level = level(self.placed.of(slot).key.ctx);
+        let level = level(self.placed.of(slot).ctx);
         let mut bytes = 0;
         let asked: Vec<u32> = self.asked(slot).collect();
         for id in asked {

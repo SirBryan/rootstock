@@ -159,7 +159,7 @@ impl Cache {
     ) -> Option<(UnitId, Key, Option<Flaw>)> {
         let inner = self.inner.lock();
         let (_, slot) = inner.placed.whose(host)?;
-        let key = inner.placed.of(slot).key;
+        let key = inner.placed.of(slot).key();
         Some((inner.id(slot), key, inner.flaw(slot, addresses, words)))
     }
 
@@ -195,7 +195,7 @@ impl Cache {
     pub fn image(&self, unit: UnitId) -> Option<(Key, Image)> {
         let inner = self.inner.lock();
         let placed = inner.placed(unit)?;
-        Some((placed.key, placed.image.clone()))
+        Some((placed.key(), placed.image.clone()))
     }
 
     /// Has the next vCPU that comes to a stub's jump in this unit stop there: at an `int3`, for which it calls [`Cache::pass_jump`].
@@ -208,7 +208,7 @@ impl Cache {
         };
         let view = placed.image.view();
         for at in jumps_of(view.code, view.relocs().flatten()) {
-            self.codes[level(placed.key.ctx)].store_byte(placed.at + at, INT3);
+            self.codes[level(placed.ctx)].store_byte(placed.at + at, INT3);
         }
     }
 
@@ -240,7 +240,7 @@ impl Cache {
     pub fn look_over_all(&self, addresses: &dyn Addresses) -> Option<(Key, Flaw)> {
         let inner = self.inner.lock();
         (0..inner.slots.len() as u32).find_map(|slot| {
-            let key = inner.placed.get(slot)?.key;
+            let key = inner.placed.get(slot)?.key();
             Some((key, inner.flaw_in_memory(slot, addresses)?))
         })
     }
@@ -312,14 +312,14 @@ impl Inner {
     ) -> Option<Flaw> {
         self.flaw_in_memory(slot, addresses).or_else(|| {
             let unit = self.placed.of(slot);
-            let is_awake = self.pages.get(&unit.key).is_some_and(|page| !page.asleep);
-            let is_known = self.changed.contains_key(&unit.key.frame);
+            let is_awake = self.pages.get(&unit.key()).is_some_and(|page| !page.asleep);
+            let is_known = self.changed.contains_key(&unit.frame);
             // A region has words of other pages as well.
             let is_asked = self.slots[slot].live && is_awake && !is_known && unit.region.is_none();
             if !is_asked {
                 return None;
             }
-            let words = words(&unit.key);
+            let words = words(&unit.key());
             if unit.notes().source.is_of(words) {
                 return None;
             }
@@ -342,7 +342,7 @@ impl Inner {
 
     fn flaw_in_code(&self, slot: u32, addresses: &dyn Addresses) -> Option<Flaw> {
         let unit = self.placed.of(slot);
-        let area = &self.code[level(unit.key.ctx)].area;
+        let area = &self.code[level(unit.ctx)].area;
         let view = unit.image.view();
         let is = area.bytes(unit.at, view.code.len());
         let mut was = view.code.to_vec();
@@ -352,12 +352,12 @@ impl Inner {
         for reloc in view.relocs().flatten() {
             let (at, to) = match reloc {
                 Reloc::GuestPc { at, add } => {
-                    let pc = unit.key.va_page.wrapping_add_signed(add);
+                    let pc = unit.va_page.wrapping_add_signed(add);
                     put(at, &pc.to_le_bytes());
                     continue;
                 }
-                Reloc::Stub { at, id } => (at, addresses.stub(id, unit.key.ctx)),
-                Reloc::Known { at, id } => (at, addresses.known(id, unit.key.ctx)),
+                Reloc::Stub { at, id } => (at, addresses.stub(id, unit.ctx)),
+                Reloc::Known { at, id } => (at, addresses.known(id, unit.ctx)),
                 // As those of exits: where it leads is looked at with them.
                 Reloc::Site { at } => {
                     put(at, &is[at as usize..][..4]);
@@ -393,7 +393,7 @@ impl Inner {
             return None;
         }
         let unit = self.placed.of(slot);
-        let level = level(unit.key.ctx);
+        let level = level(unit.ctx);
         let area = &self.code[level].area;
         let guessed = match self.guesses_in_memory(slot) {
             Ok(guessed) => guessed,
@@ -415,12 +415,14 @@ impl Inner {
                     return Some(self.is_way_to_region(to, pc, host));
                 }
                 let (start, target) = (self.start_of(to, pc)?, self.placed.of(to));
-                let page = self.pages.get(&target.key)?;
-                let is_same = target.key == unit.key;
-                if page.asleep && !is_same || target.key.ctx != unit.key.ctx {
+                let page = self.pages.get(&target.key())?;
+                let is_same = target.key() == unit.key();
+                if page.asleep && !is_same || target.ctx != unit.ctx {
                     return None;
                 }
-                let is_straight = is_same || target.run() == unit.run() || page.number.is_none();
+                let is_straight = is_same
+                    || self.placed.run(to) == self.placed.run(slot)
+                    || page.number.is_none();
                 let goes_straight = host == self.host_of(level, start);
                 let goes_by_gate = start.way().is_err_and(|Gate(gate)| host == area.run(gate));
                 let is_listed = link.is_straight() == goes_straight;
@@ -433,20 +435,20 @@ impl Inner {
 
     fn flaw_in_gates(&self, slot: u32) -> Option<Flaw> {
         let unit = self.placed.of(slot);
-        let level = level(unit.key.ctx);
+        let level = level(unit.ctx);
         if let Some(region) = &unit.region {
             let is_right = !self.slots[slot].live || self.is_gate_right(slot) == Some(true);
             let (pc, host) = (region.pc, self.way_to_region(slot));
             return (!is_right).then_some(Flaw::Gate { pc, host });
         }
-        let (area, page) = (&self.code[level].area, self.pages.get(&unit.key)?);
+        let (area, page) = (&self.code[level].area, self.pages.get(&unit.key())?);
         let view = unit.image.view();
         let starts = page.starts.entries();
         starts
             .all()
             .filter(|start| start.slot == slot)
             .find_map(|start| {
-                let pc = unit.key.pc(start.word);
+                let pc = unit.key().pc(start.word);
                 let entry = view.entries().find(|entry| entry.word == start.word);
                 let host = entry.map(|entry| unit.at + entry.host);
                 let is_right = |host: u32| {
@@ -468,7 +470,7 @@ impl Inner {
                     Some(area.bytes(gate, made.len()) == made)
                 };
                 // One that is asleep still has the number of before, and gets another one as it wakes.
-                let is_same = page.asleep || page.number == unit.run();
+                let is_same = page.asleep || page.number == self.placed.run(slot);
                 let is_right = is_same && host.and_then(is_right) == Some(true);
                 let at = start.way().unwrap_or_else(|Gate(gate)| gate);
                 let host = area.run(at);

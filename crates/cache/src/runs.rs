@@ -2827,12 +2827,13 @@ impl Inner {
                 if !is_straight && !goes {
                     continue;
                 }
-                let from = self.exit(level, exit).map(|(_, from, _)| from);
-                let from = from.filter(|from| from.key != *key && from.run() == Some(number));
+                let from = self.exit(level, exit).filter(|(slot, from, _)| {
+                    from.key() != *key && self.placed.run(*slot) == Some(number)
+                });
                 assert!(
                     from.is_none(),
                     "a link leads to {key:x?} as it leaves the run: from {:x?}",
-                    from.map(|from| from.key)
+                    from.map(|(_, from, _)| from.key())
                 );
             }
             if !goes {
@@ -2884,9 +2885,8 @@ impl Inner {
         for &slot in &slots_of(&starts) {
             for exit in self.exits_of(slot) {
                 let link = self.link_of(level, exit);
-                let across = |link: &Link| {
-                    link.is_straight() && self.placed.of(link.to()).run() == Some(from)
-                };
+                let across =
+                    |link: &Link| link.is_straight() && self.placed.run(link.to()) == Some(from);
                 if link.is_some_and(across) {
                     self.bend(level, exit);
                 }

@@ -15,12 +15,12 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicU32;
 
 use image::GRAIN;
 use unit::Words;
 
 use crate::area::Entry;
+use crate::placed::Bytes;
 use crate::x86::{EXIT_LEN, REGION_FRONT, region_gate};
 use crate::{
     Addresses, Cache, Front, Image, Inner, Key, Moment, NONE, PAGE, PlaceError, Placed, Ready,
@@ -283,11 +283,12 @@ impl Inner {
             self.free_slots = core::mem::replace(&mut self.slots[slot], state).next;
         }
         let placed = Placed {
-            key: first,
+            frame: first.frame,
+            va_page: first.va_page,
+            ctx: first.ctx,
             at,
             code_len: view.code.len() as u32,
-            notes,
-            number: AtomicU32::new(run),
+            notes: Bytes::new(notes),
             region: Some(Box::new(Region {
                 pages: pages.into(),
                 pc,
@@ -300,7 +301,8 @@ impl Inner {
             since: core::sync::atomic::AtomicU64::new(u64::MAX),
         };
         let memory = at - REGION_FRONT;
-        self.placed.put(slot, memory..memory + len, placed);
+        self.placed
+            .put(slot, memory..memory + len, Some(run), placed);
         for key in pages {
             if let Some(page) = self.pages.get_mut(key) {
                 page.regions.push(slot);
@@ -374,7 +376,7 @@ impl Inner {
     pub(crate) fn way_to_region(&self, slot: u32) -> u64 {
         let unit = self.placed.of(slot);
         let gate = unit.region.as_ref().map_or(unit.at, |region| region.gate);
-        self.code[level(unit.key.ctx)].area.run(gate)
+        self.code[level(unit.ctx)].area.run(gate)
     }
 
     /// Has an exit go to a region by its gate. False if that is out of reach.
@@ -394,7 +396,7 @@ impl Inner {
         let regions = &self.pages.get(key)?.regions;
         let is_there = |&slot: &u32| {
             let unit = self.placed.of(slot);
-            unit.key == *key && unit.region.as_ref().is_some_and(|region| region.pc == pc)
+            unit.key() == *key && unit.region.as_ref().is_some_and(|region| region.pc == pc)
         };
         regions.iter().copied().find(is_there)
     }
@@ -444,7 +446,7 @@ impl Inner {
         for region in regions.unwrap_or_default() {
             let its = self.placed.of(region);
             let pc = its.region.as_ref().map(|region| region.pc);
-            if its.key == *key && pc.is_some_and(|pc| self.start_of(unit, pc).is_some()) {
+            if its.key() == *key && pc.is_some_and(|pc| self.start_of(unit, pc).is_some()) {
                 self.cut_region(region);
             }
         }
@@ -499,11 +501,11 @@ impl Inner {
 
     pub(crate) fn cut_region(&mut self, slot: u32) {
         let unit = self.placed.of(slot);
-        let level = level(unit.key.ctx);
+        let level = level(unit.ctx);
         let Some(region) = &unit.region else {
             unreachable!("a page has a unit in its list of regions that is none");
         };
-        let (first, pc, keys) = (unit.key, region.pc, region.pages.clone());
+        let (first, pc, keys) = (unit.key(), region.pc, region.pages.clone());
         let host = self.way_to_region(slot);
         self.cut_links(level, slot, None);
         for exit in self.exits_of(slot) {
@@ -548,7 +550,7 @@ impl Inner {
     #[cfg(feature = "checks")]
     pub(crate) fn is_gate_right(&self, slot: u32) -> Option<bool> {
         let unit = self.placed.of(slot);
-        let level = level(unit.key.ctx);
+        let level = level(unit.ctx);
         let (region, area) = (unit.region.as_ref()?, &self.code[level].area);
         let mut marks = Vec::new();
         for key in &region.pages {
@@ -556,8 +558,8 @@ impl Inner {
         }
         marks.sort_unstable();
         marks.dedup();
-        let page = self.pages.get(&unit.key)?;
-        let word = ((region.pc - unit.key.va_page) / 4) as u32;
+        let page = self.pages.get(&unit.key())?;
+        let word = ((region.pc - unit.va_page) / 4) as u32;
         let is_right = |start: &crate::Start| {
             let Err(crate::Gate(gate)) = start.way() else {
                 return false;

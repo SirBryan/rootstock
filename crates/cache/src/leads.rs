@@ -67,7 +67,7 @@ impl Cache {
     pub fn entered(&self, host: u64) -> Option<(Key, u16)> {
         let inner = self.inner.lock();
         let slot = inner.placed.find_host(host)?.0.slot;
-        let key = inner.placed.of(slot).key;
+        let key = inner.placed.of(slot).key();
         let level = level(key.ctx);
         let starts = inner.pages.get(&key)?.starts.entries().all();
         let its = starts.filter(|start| start.slot == slot);
@@ -96,7 +96,7 @@ impl Inner {
             else {
                 continue;
             };
-            let its = self.placed.of(link.to()).key;
+            let its = self.placed.of(link.to()).key();
             // Of instructions that are one row, the last is the branch.
             let from = row.word + u32::from(row.len) - 1;
             to.push(Lead {

@@ -61,7 +61,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use unit::{Ctx, EntryPoint, JMP, Row, Stub, Words};
 
@@ -87,7 +87,7 @@ pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use pages::{Code, Gate, Number, Pages, Start, Starts};
 use parts::{Counted, Parts};
-use placed::{Left, Placed, Units};
+use placed::{Bytes, Left, Placed, Units};
 use queue::Queue;
 use regions::{Cut, Region};
 pub use runs::{Asked, Look, Mapping, OfTable, Said, Says, Sender, Walks};
@@ -1698,7 +1698,7 @@ impl Cache {
         // SAFETY: the area lives as long as the cache, and the stub was written before anybody knew of the unit.
         let word = unsafe { self.codes[level].word(at + EXIT_WORD) };
         let since = regret::now();
-        let (ctx, pc) = (unit.key.ctx, unit.address(word.cast_signed()));
+        let (ctx, pc) = (unit.ctx, unit.address(word.cast_signed()));
         // SAFETY: it is in a unit.
         if let Some(to) = unsafe { self.left.known(ctx, pc, self.may(cpu)) }
             .or_else(|| self.at_address(cpu, ctx, pc))
@@ -1978,13 +1978,13 @@ impl Cache {
                     let (source, since) = (unit.notes().source, self.moments.now());
                     let read = source.ranges().all(|(start, end)| {
                         let words = page.get_mut(start as usize..end as usize);
-                        words.is_some_and(|words| read(&unit.key, start, words))
+                        words.is_some_and(|words| read(&unit.key(), start, words))
                     });
                     let is_changed = !read || !source.is_of(&page);
                     if !is_changed {
                         unit.is_right(since);
                     }
-                    is_changed.then_some(unit.key)
+                    is_changed.then_some(unit.key())
                 });
                 if let Some(key) = changed {
                     self.cut(&mut inner, key, Some(slot), Why::Changed);
@@ -2525,7 +2525,7 @@ impl Cache {
     /// What a unit was made from.
     #[must_use]
     pub fn key(&self, id: UnitId) -> Option<Key> {
-        self.inner.lock().placed(id).map(|unit| unit.key)
+        self.inner.lock().placed(id).map(Placed::key)
     }
 }
 
@@ -2784,11 +2784,12 @@ impl Inner {
             self.free_slots = core::mem::replace(&mut self.slots[slot], state).next;
         }
         let placed = Placed {
-            key,
+            frame: key.frame,
+            va_page: key.va_page,
+            ctx: key.ctx,
             at,
             code_len,
-            notes,
-            number: AtomicU32::new(number.unwrap_or(NONE)),
+            notes: Bytes::new(notes),
             region: None,
             #[cfg(feature = "checks")]
             image: image.clone(),
@@ -2797,7 +2798,7 @@ impl Inner {
             since: AtomicU64::new(u64::MAX),
         };
         let memory = at / GRAIN * GRAIN;
-        self.placed.put(slot, memory..memory + len, placed);
+        self.placed.put(slot, memory..memory + len, number, placed);
         if is_new {
             self.places.parts.add(key.va_page);
             // One that needs marks is for nobody yet: `find` lets the first in.
@@ -2869,7 +2870,7 @@ impl Inner {
 
     /// Notes where a vCPU goes. What is only linked beforehand is not noted: it would take the place of what runs.
     fn know(&mut self, to: Found, since: u64) {
-        if let Some(key) = self.live(to.unit).map(|unit| unit.key) {
+        if let Some(key) = self.live(to.unit).map(Placed::key) {
             self.placed.know(&key, to, since);
         }
     }
@@ -2895,8 +2896,8 @@ impl Inner {
             return false;
         };
         let straight = self.may_go_straight((slot, from), (to.unit.slot, target), moments);
-        let (from_run, target_run) = (from.run(), target.run());
-        let (from, target) = (from.key, target.key);
+        let (from_run, target_run) = (self.placed.run(slot), self.placed.run(to.unit.slot));
+        let (from, target) = (from.key(), target.key());
         // One context is one level, so both are in one area.
         if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx {
             self.linking[GONE] += 1;
@@ -2956,8 +2957,8 @@ impl Inner {
         let Some(run) = self
             .placed
             .get(slot)
-            .filter(|unit| unit.key == *key)
-            .map(Placed::run)
+            .filter(|unit| unit.key() == *key)
+            .map(|_| self.placed.run(slot))
         else {
             return;
         };
@@ -2992,13 +2993,14 @@ impl Inner {
         (to_slot, to): (u32, &Placed),
         moments: &Moments,
     ) -> bool {
+        let to_run = self.placed.run(to_slot);
         let has_come = |slot| {
             let code = self.record_of(slot);
             code.is_some_and(|code| moments.passed(code.came()))
         };
-        to.run().is_none()
-            || from.key == to.key
-            || from.run() == to.run() && has_come(from_slot) && has_come(to_slot)
+        to_run.is_none()
+            || from.key() == to.key()
+            || self.placed.run(from_slot) == to_run && has_come(from_slot) && has_come(to_slot)
     }
 
     /// Has the links from a page to others of its run go there straight, if they may, and if `all` those to it as well.
@@ -3045,7 +3047,7 @@ impl Inner {
 
     /// The entry of a unit at an address.
     fn start_of(&self, slot: u32, pc: u64) -> Option<&Start> {
-        let key = self.placed.of(slot).key;
+        let key = self.placed.of(slot).key();
         let word = (pc.wrapping_sub(key.va_page) / 4) as u32;
         let starts = &self.pages.get(&key)?.starts;
         let mut of_word = starts.entries().of(word);
@@ -3288,7 +3290,7 @@ impl Inner {
     /// the first to come has made: of a unit's first entry right there, of the others in a [`Block`]. `None`: there is no room.
     fn way_to(&mut self, key: &Key, to: Found) -> Option<u64> {
         let unit = self.placed.of(to.unit.slot);
-        let Some(number) = unit.run() else {
+        let Some(number) = self.placed.run(to.unit.slot) else {
             return Some(to.host);
         };
         let (level, at) = (level(key.ctx), unit.at);
@@ -3356,7 +3358,7 @@ impl Inner {
 
     /// Writes a jump into a table. It was asked for at `since`, by [`regret::now`].
     fn enter(&mut self, table: Table, to: Found, since: u64) -> bool {
-        let Some(key) = self.live(to.unit).map(|unit| unit.key) else {
+        let Some(key) = self.live(to.unit).map(Placed::key) else {
             return false;
         };
         if key.ctx != table.ctx {
@@ -3609,7 +3611,7 @@ impl Inner {
                 continue;
             };
             self.stops.forget(slot);
-            let level = level(unit.key.ctx);
+            let level = level(unit.ctx);
             self.unfreed[level] -= guesses;
             let gates: Vec<u32> = self.blocks(level, slot).collect();
             for block in gates {

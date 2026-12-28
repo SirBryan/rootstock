@@ -2741,7 +2741,7 @@ fn a_unit_whose_page_comes_to_another_run_as_it_is_written_gets_a_gate_of_that_o
             let now = b.cache.now();
             b.cache.place(PLACE, now, None, &image(unit), at).unwrap().0
         };
-        let number = |unit: UnitId| b.cache.inner.lock().placed.of(unit.slot).run();
+        let number = |unit: UnitId| b.cache.inner.lock().placed.run(unit.slot);
         let first = place(&piece(0, 0), &b.at);
         assert!(find(&b, 0, true).is_some());
         let before = number(first);
@@ -2762,7 +2762,7 @@ fn a_unit_whose_page_comes_to_another_run_as_it_is_written_gets_a_gate_of_that_o
 fn a_page_that_moves_gets_gates_anew_and_a_run_gives_its_number_back_last() {
     let (b, marks) = marking();
     b.cache.away(1);
-    let number = |found: Found| b.cache.inner.lock().placed.of(found.unit.slot).run();
+    let number = |found: Found| b.cache.inner.lock().placed.run(found.unit.slot);
     let other = b.place(key(3, FAR), &piece(0, 0)).unwrap();
     let mut unit = piece(0, 0);
     unit.code.extend([0; 8]);
