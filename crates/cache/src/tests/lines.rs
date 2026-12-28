@@ -66,6 +66,20 @@ fn only_a_unit_goes_that_was_made_from_other_words_in_a_line_that_was_named() {
     assert_eq!(there(), [false; 4]);
 }
 
+/// As one that goes on behind a branch forwards, or has the function that it calls in it.
+#[test]
+fn a_unit_goes_whichever_of_its_parts_a_line_has() {
+    for word in [0, 32, 64] {
+        let b = bench();
+        let page = key(FRAME, A);
+        let mut unit = piece(0, 0);
+        unit.used = [0..2, 32..34, 64..66].into_iter().collect();
+        b.place(page, &unit).unwrap();
+        b.cache.drop_lines(&line_of(word), but_for(&[word + 1]));
+        assert_eq!(b.find(&page, 0), None, "{word}");
+    }
+}
+
 #[test]
 fn lines_are_of_one_page_and_each_by_itself() {
     let mut lines = Lines::of(FRAME + PAGE - 1);
