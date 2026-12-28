@@ -603,7 +603,8 @@ mod tests {
     fn a_second_start_makes_next_to_no_unit_though_its_libraries_moved() {
         let path = new_path("moved");
         let number = CASES.iter().position(|of| of.name == "imports").unwrap();
-        // Units made, and the stubs in libraries and in programs that lead far away.
+        // Units made, the stubs in libraries and in programs that lead far away, and of the units those made while the file was late with their
+        // page: no vCPU waits for it, and a full host may be late at any time.
         let start = || {
             let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
             machine.ram = Span {
@@ -618,21 +619,26 @@ mod tests {
                 end, console, log, ..
             } = machine.run().unwrap();
             assert_eq!(end, End::Off, "{console}\n{log}");
-            let behind = |what: &str| {
-                let (_, told) = log.rsplit_once(what).unwrap();
+            let behind = |text: &str, what: &str| {
+                let (_, told) = text.rsplit_once(what).unwrap();
                 let number = told.split(|c: char| !c.is_ascii_digit()).next().unwrap();
                 number.parse::<u64>().unwrap()
             };
             let far = "stubs that lead over 2 GiB away: ";
             let own = " in libraries, which go straight there, ";
-            ["made: ", far, own].map(behind)
+            let (_, file) = log.rsplit_once("of the translation file: ").unwrap();
+            let file = file.lines().next().unwrap();
+            let (_, why) = file.split_once("why: ").unwrap();
+            let [made, library, program] = ["made: ", far, own].map(|what| behind(&log, what));
+            let told = [made, library, program, behind(why, "late: ")];
+            println!("units made, far stubs of libraries and of programs, late: {told:?} {file}");
+            told
         };
         let [first, second] = [start(), start()];
-        println!("units made, far stubs of libraries and of programs: {first:?}, {second:?}");
         // 1024 stubs of a program, and 1024 and 8192 of libraries.
         assert!(first[1] >= 9 << 10 && first[2] >= 1 << 10, "{first:?}");
         assert!(first[0] > 20 << 10, "{first:?}");
-        assert!(second[0] < 200, "{second:?}");
+        assert!(second[0] < 200 + second[3], "{second:?}");
         std::fs::remove_file(path).unwrap();
     }
 
