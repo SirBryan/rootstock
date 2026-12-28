@@ -143,7 +143,7 @@ fn machinery(number: u32) -> ! {
     watches(number);
     meet();
     timer();
-    naps();
+    naps(number);
     meet();
     beside::beside(number);
     meet();
@@ -372,9 +372,9 @@ fn timer() {
     }
 }
 
-/// A nap, of a vCPU whose timer is to come before it, in it, at its end or after it, neither loses that nor tells of its
-/// own. One whose timer comes before it has fallen asleep ends as well, and the vCPU lets interrupts in behind it if it did before.
-fn naps() {
+/// A nap ends though the vCPU's timer comes before it has fallen asleep, and the vCPU lets interrupts in behind it if it did before. It loses no
+/// [timer](naps_over_timers), also not where another vCPU's call comes at about its end.
+fn naps(number: u32) {
     apic::deadline(0);
     patience::GAP.store(5 * Own.moment() / 2, Relaxed);
     for lets_in in [false, true] {
@@ -391,31 +391,83 @@ fn naps() {
     // The others are through as well.
     meet();
     patience::GAP.store(0, Relaxed);
+    naps_over_timers(|| ());
+    meet();
+    /// When vCPU 0 began its last nap. The last word is that there are no more.
+    static NAP: AtomicU64 = AtomicU64::new(0);
+    if number == 0 {
+        let early = naps_over_timers(|| NAP.store(x86::rdtsc(), Relaxed));
+        NAP.store(u64::MAX, Relaxed);
+        log::log!("{early} naps with a call at their end were told of too early");
+    } else if number == 1 {
+        let (mut last, mut round) = (0, 0);
+        while last != u64::MAX {
+            let nap = NAP.load(Relaxed);
+            if nap == last || nap == u64::MAX {
+                last = nap;
+                core::hint::spin_loop();
+                continue;
+            }
+            (last, round) = (nap, round + 1);
+            let at = nap + Own.moment() / 2 + round * 7919 % (3 * Own.moment() / 4);
+            while x86::rdtsc() < at {
+                core::hint::spin_loop();
+            }
+            apic::send(0, apic::LOOK);
+        }
+    }
+    meet();
+    nothing_waits();
+}
 
+/// Neither the timer nor an interrupt that has come is left for what follows.
+fn nothing_waits() {
+    apic::deadline(0);
+    x86::interrupts_for_a_moment();
+    me().marks.set(0);
+}
+
+/// Naps of a vCPU whose timer is to come before each, in it, at its end or after it: it always comes. `begins` runs right before each.
+///
+/// If another interrupt comes at about the nap's end, the vCPU may be told of its timer too early: the nap's own is taken beside that one, or comes
+/// just behind the nap. Whoever is told goes by the clock and asks again, so that costs a look and no more. How many were is returned. Without
+/// another interrupt nobody is.
+fn naps_over_timers(begins: impl Fn()) -> u64 {
     let marked = || me().marks.take() >> (apic::TIMER - 0xe0) & 1 != 0;
-    marked();
+    let others = || percpu::taken_all() - taken(apic::TIMER);
+    let mut early = 0;
     for step in 0..2000 {
+        nothing_waits();
+        let before = others();
         let at = x86::rdtsc() + step * 7919 % (3 * Own.moment());
         apic::deadline(at);
         // Some have come before the nap, and wait to be taken.
         while step % 4 == 0 && x86::rdtsc() < at {
             core::hint::spin_loop();
         }
+        begins();
         patience::nap();
-        let mut told = marked();
-        if told && x86::rdtsc() < at {
-            log::crash(format_args!("told of a nap's own end"));
-        }
-        while !told {
-            // Asked before the look, as the host may take the CPU away in between for as long as it likes.
-            let is_late = x86::rdtsc() > at + start::boot().tsc_hz;
-            x86::interrupts_for_a_moment();
-            told = marked();
-            if is_late && !told {
+        let mut is_late = false;
+        loop {
+            let told = marked();
+            if told && x86::rdtsc() >= at {
+                break;
+            }
+            if told {
+                if others() == before {
+                    log::crash(format_args!("told of a nap's own end"));
+                }
+                early += 1;
+                apic::deadline(at);
+            } else if is_late {
                 log::crash(format_args!("a nap lost the timer"));
             }
+            // Asked before the look, as the host may take the CPU away in between for as long as it likes.
+            is_late = x86::rdtsc() > at + start::boot().tsc_hz;
+            x86::interrupts_for_a_moment();
         }
     }
+    early
 }
 
 /// vCPUs that sleep count the samples that all write, each on from where the last one was stopped by an interrupt, and nothing is lost or counted twice.

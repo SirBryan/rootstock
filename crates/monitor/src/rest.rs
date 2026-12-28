@@ -254,6 +254,9 @@ pub(crate) fn deadline_by(cpu: &impl Cpu, at: u64) {
 
 /// Leaves the CPU to others for a moment, or until an interrupt comes. The timer still comes when it was to. Interrupts are off
 /// before and after, or the nap's own could come before its sleep.
+///
+/// Where another interrupt comes at about its end, the vCPU may be told of the timer before that is due, by the nap's own: taken beside
+/// the other one, or waiting behind the nap. As with [`deadline_by`], whoever is told looks at the clock, and asks again.
 pub(crate) fn nap(cpu: &impl Cpu) {
     let until = cpu.now() + cpu.moment();
     let before = cpu.timer();

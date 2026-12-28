@@ -11,6 +11,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::boxed::Box;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::thread_local;
 use std::vec::Vec;
 
 use super::{Cpu, Word, call, deadline_by, nap, next, rest, without_need};
@@ -44,6 +45,11 @@ enum Do {
     Spare(u64),
 }
 use Do::{Nap, Off, Rest, Run, Spare, Tell, Timer};
+
+thread_local! {
+    /// How often a vCPU was told of its timer before that was to come.
+    static EARLY: Cell<u64> = const { Cell::new(0) };
+}
 
 /// What others see of a vCPU.
 struct Seen {
@@ -161,6 +167,9 @@ impl Vcpu<'_> {
         let marks = self.marks.replace(0);
         if marks & TIMER != 0 {
             self.update();
+            if self.arm.get() != 0 {
+                EARLY.set(EARLY.get() + 1);
+            }
             self.arms();
         }
         marks & LOOK != 0
@@ -460,6 +469,26 @@ fn a_timer_that_is_put_off_taken_back_or_napped_over_still_comes() {
             ];
             all_orders(1, &[&does, &[Run(20), Nap]]);
         }
+    }
+}
+
+/// Another vCPU's interrupt ends the nap when its own is about to come. That one is then told as well, or comes behind the nap, and in both
+/// cases before the vCPU's timer is due. It costs a look at the clock, and neither that timer nor the call is lost by it.
+#[test]
+fn a_call_at_the_end_of_a_nap_takes_no_timer_away() {
+    let then: [&[Do]; 2] = [&[Run(500), Run(500)], &[Rest, Timer(5), Rest, Run(9)]];
+    for (naps, then) in [&[Nap][..], &[Nap, Nap]]
+        .iter()
+        .flat_map(|naps| then.map(|then| (naps, then)))
+    {
+        let before = EARLY.get();
+        for timer in [MOMENT + 5, 2 * MOMENT + 5, 400] {
+            let does = [&[Timer(timer)], *naps, then].concat();
+            for at in MOMENT / 2..MOMENT + 10 {
+                all_orders(1, &[&does, &[Run(at), Tell(1)]]);
+            }
+        }
+        assert!(EARLY.get() > before, "never early: {naps:?}, {then:?}");
     }
 }
 
