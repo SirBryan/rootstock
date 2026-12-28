@@ -4088,6 +4088,53 @@ fn code_of_el1_goes_with_a_tlbi_for_the_table_of_any_of_its_pages() {
     }
 }
 
+/// As a kernel gives up code that it needed at its start: first all entries go, and one `TLBI` for them comes behind. Whoever looks at the
+/// run meanwhile, or behind it, has the others all the same, and those that are gone fall asleep. One comes back as it was and wakes. Then
+/// the same goes once more, and it comes back as another page.
+#[test]
+fn pages_of_el1_whose_entries_are_gone_before_the_tlbi_for_them_are_left() {
+    let calls = [Call(0), Call(PART), Call(PART + PAGE), Call(0)];
+    let again = [Call(0), Call(PART), Call(0)];
+    for global in [false, GLOBAL] {
+        for count in [2, PAGES] {
+            let named = Drop::Pages {
+                va: PART,
+                count,
+                asid: None,
+            };
+            let goes = |to: u64| {
+                let gone = (0..count).map(|n| Write(last(1) + n * 8, 0));
+                let behind = [
+                    Dsb,
+                    Tlbi(named, EVERYWHERE),
+                    Dsb,
+                    Write(last(1), page(frame(to), global)),
+                    Dsb,
+                    Tell,
+                ];
+                gone.chain(behind).collect::<Vec<_>>()
+            };
+            let changes = [&[Await(1)][..], &goes(PAGES), &[Await(3)], &goes(9)].concat();
+            let runs = [
+                &calls[..],
+                &[Tell, Await(2)],
+                &again,
+                &[Tell, Await(4)],
+                &again,
+            ]
+            .concat();
+            hold_without(
+                &[Event::Overtaken],
+                &History {
+                    words: tables(&[&[Some(0), Some(1)], &[None], &[None]], global),
+                    cpus: vec![(A, runs), (C, changes), (A, vec![Call(0); 4])],
+                    units: 32,
+                },
+            );
+        }
+    }
+}
+
 /// EL1 comes to code of the low half by a gate that is shut for it alone: another vCPU has made that code. Another program has another
 /// page there.
 #[test]
