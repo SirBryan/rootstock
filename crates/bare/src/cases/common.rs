@@ -179,6 +179,16 @@ impl Line {
     pub(crate) fn most(&self, value: u64) {
         self.0.fetch_max(value, SeqCst);
     }
+    /// One more, and how many that are.
+    pub(crate) fn add_one(&self) -> u64 {
+        self.0.fetch_add(1, SeqCst) + 1
+    }
+    /// One less, if there is any. Whether there was.
+    pub(crate) fn take_one(&self) -> bool {
+        (self.0)
+            .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+    }
     pub(crate) fn wait_for(&self, is_it: impl Fn(u64) -> bool) -> u64 {
         loop {
             let value = self.get();

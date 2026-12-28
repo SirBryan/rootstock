@@ -5,18 +5,13 @@
 //! What counts is how long after its beat a picture is done. Where the host takes a CPU away, three things make that late: the chain's
 //! own vCPU had none, or a vCPU that has a lock or a piece of the picture had none. Nobody in the machine can see that a vCPU has no CPU,
 //! but the holder of a lock can see that a microsecond's work under it took a millisecond.
-//!
-//! macOS's kernel waits for its locks in two ways. Those that know of a hypervisor's service do some 100 `wfe` and sleep until the
-//! holder kicks them. All others go on with `wfe`, and in a login these are most.
-use core::arch::asm;
 use core::cell::UnsafeCell;
-use core::hint::black_box;
-use core::sync::atomic::{AtomicU32, Ordering::*};
 
 use super::common::{Line, together};
+use super::lock::{Lock, join, micros, sleep, work};
 use super::now;
-use crate::gic::{self, NONE, VIRTUAL, acknowledge, end, send};
-use crate::psci::{call, cpu_off};
+use crate::gic::{self, send};
+use crate::psci::cpu_off;
 use crate::start::number;
 
 const CPUS: usize = 8;
@@ -38,9 +33,12 @@ const PIECE: u64 = 60_000;
 const LOST_US: u64 = 50;
 
 /// The first is one that is kicked for.
-static LOCKS: [Lock; 4] = [const { Lock::new() }; 4];
-/// What each vCPU waits to be [kicked](kick) for, or 0.
-static AWAITS: [Line; CPUS] = [const { Line::new() }; CPUS];
+static LOCKS: [Lock; 4] = [
+    Lock::new(true),
+    Lock::new(false),
+    Lock::new(false),
+    Lock::new(false),
+];
 /// A piece of the picture for a vCPU: the picture's number and the step, and 1. And the last one that it has done.
 static PIECES: [Line; CPUS] = [const { Line::new() }; CPUS];
 static DONE: [Line; CPUS] = [const { Line::new() }; CPUS];
@@ -55,117 +53,32 @@ static FIRST_WAITED: Line = Line::new();
 /// The rounds that the others did.
 static ROUNDS: Line = Line::new();
 
-#[repr(C, align(128))]
-struct Lock {
-    next: AtomicU32,
-    now: AtomicU32,
-}
-
-impl Lock {
-    const fn new() -> Lock {
-        Lock {
-            next: AtomicU32::new(0),
-            now: AtomicU32::new(0),
-        }
-    }
-}
-
 /// Does a little under lock `which`.
 fn under(which: usize) {
-    const WAITS_FOR_A_KICK: usize = 0;
-    const SPINS: u32 = 100;
     let lock = &LOCKS[which];
-    let me = number();
-    let ticket = lock.next.fetch_add(1, SeqCst);
     let from = now();
-    let (mut spins, mut last) = (0, from);
-    while !comes(&lock.now, ticket) {
+    let mut last = from;
+    let turn = lock.take(|slept| {
         // Without an interrupt or a store a `wfe` ends soon on this machine, so this vCPU had no CPU.
         let at = now();
-        if at - last > micros(LOST_US) {
+        if !slept && at - last > micros(LOST_US) {
             AWAY.add(at - last);
         }
         last = at;
-        spins += 1;
-        if which == WAITS_FOR_A_KICK && spins >= SPINS {
-            AWAITS[me].set(kick(ticket, which));
-            if lock.now.load(SeqCst) != ticket {
-                call(0xc300_0005, [0; 3]);
-            }
-            AWAITS[me].set(0);
-            last = now();
-        }
-    }
+    });
     let begun = now();
     work(HELD);
     let took = now() - begun;
-    let next = ticket.wrapping_add(1);
-    lock.now.store(next, SeqCst);
-    if which == WAITS_FOR_A_KICK {
-        let wanted = kick(next, which);
-        for (cpu, _) in (0..).zip(&AWAITS).filter(|(_, its)| its.get() == wanted) {
-            call(0xc300_0006, [cpu, 0, 0]);
-        }
-    }
-    if spins != 0 {
+    lock.give(&turn);
+    if turn.waited {
         WAITED.add(begun - from);
-        if me == 0 {
+        if number() == 0 {
             FIRST_WAITED.add(begun - from);
         }
     }
     if took > micros(LOST_US) {
         LOST.add(took);
     }
-}
-
-/// What a vCPU waits to be kicked for, which is never 0.
-fn kick(ticket: u32, which: usize) -> u64 {
-    u64::from(ticket) << 8 | (which as u64 + 1)
-}
-
-/// Looks once whether it is this ticket's turn, and waits a `wfe` if not.
-fn comes(now: &AtomicU32, ticket: u32) -> bool {
-    let is: u32;
-    // SAFETY: reads a word that `now` borrows, and waits for no longer than a machine lets a `wfe` last.
-    unsafe {
-        asm!("ldaxr {is:w}, [{at}]", "cmp {is:w}, {ticket:w}", "b.eq 2f", "wfe", "2:", "clrex",
-            is = out(reg) is, at = in(reg) now.as_ptr(), ticket = in(reg) ticket, options(nostack))
-    };
-    is == ticket
-}
-
-/// So many turns that each wait for the one before.
-fn work(turns: u64) {
-    let mut x = turns | 1;
-    for _ in 0..turns {
-        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d) ^ 1;
-    }
-    black_box(x);
-}
-
-fn micros(us: u64) -> u64 {
-    us * read!("cntfrq_el0") / 1_000_000
-}
-
-/// Sleeps until there is an interrupt, `until` at the latest, and ends those that wait.
-fn sleep(until: u64) {
-    set!("cntv_cval_el0", until);
-    set!("cntv_ctl_el0", 1);
-    // SAFETY: interrupts are masked, so one that waits only ends it.
-    unsafe { asm!("dsb sy", "wfi") };
-    set!("cntv_ctl_el0", 0);
-    loop {
-        let taken = acknowledge();
-        if taken >= NONE {
-            return;
-        }
-        end(taken);
-    }
-}
-
-fn join() {
-    gic::join();
-    gic::mark(gic::ENABLE, VIRTUAL);
 }
 
 /// How late each picture of a part was.

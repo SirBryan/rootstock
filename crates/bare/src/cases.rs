@@ -35,9 +35,11 @@ mod jit;
 mod kernel_calls;
 mod kernel_code;
 mod kicks;
+mod lock;
 mod lookup;
 mod own_page;
 mod page;
+mod queue;
 mod range;
 mod relay;
 mod send;
@@ -101,6 +103,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "switch" => switch::run(),
         "page" => page::run(),
         "tiny" => tiny::run(),
+        "queue" => queue::run(14),
+        "queue-of-8" => queue::run(8),
         "range" => range::run(),
         "relay" => relay::run(),
         "fill" => fill::run(),
@@ -134,6 +138,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "page" => page::other(),
         "slept" => slept::other(),
         "slide" => slide::other(number),
+        "queue" | "queue-of-8" => queue::other(),
         "range" => range::other(),
         "relay" => relay::other(),
         "fill" => fill::other(number),
