@@ -88,6 +88,8 @@ struct Shared {
     rate: [u64; 2],
     power: Vec<Power>,
     ids: Vec<u64>,
+    /// How many there are.
+    made: usize,
     end: Option<End>,
 }
 
@@ -108,6 +110,7 @@ fn run(image: &[u8], number: usize, cpus: u32) -> Result<(String, End), Error> {
         rate: [0; 2],
         power,
         ids: vec![0; cpus],
+        made: 0,
         end: None,
     };
     let machine = Machine {
@@ -152,10 +155,20 @@ impl Machine {
     }
 
     fn vcpu(&self, n: usize, ready: &Barrier) -> Result<(), Error> {
-        let made = Vcpu::new(&self.vm);
-        if let Ok(vcpu) = &made {
-            self.lock().ids[n] = vcpu.id;
-        }
+        // One by one: the framework gives them their parts of the interrupt controller in the order in which they are made.
+        let turn = |s: &mut Shared| s.made != n;
+        let made = {
+            let shared = self.lock();
+            let mut shared =
+                (self.changed.wait_while(shared, turn)).unwrap_or_else(PoisonError::into_inner);
+            let made = Vcpu::new(&self.vm);
+            if let Ok(vcpu) = &made {
+                shared.ids[n] = vcpu.id;
+            }
+            shared.made += 1;
+            made
+        };
+        self.changed.notify_all();
         // The framework wants to know every vCPU's affinity before the first one runs.
         let set = made.and_then(|vcpu| {
             vcpu.set_system(hv::MPIDR_EL1, 1 << 31 | n as u64)?;
