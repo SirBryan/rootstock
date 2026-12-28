@@ -224,7 +224,7 @@ To read it while the VMM still starts, a starter makes the memory and hands it o
 
 ### 2.6 When the host sleeps
 
-Open: QEMU doesn't know of it yet, and no host was put to sleep to see. By the documents the guest's counter jumps by the whole time that a laptop's lid was closed, at least in one of the two ways to sleep:
+Open: no host was put to sleep to see. By the documents the guest's counter jumps by the whole time that a laptop's lid was closed, at least in one of the two ways to sleep:
 
 - **Suspend to idle**, which Linux can always do: the CPUs stay in their deepest idle states ([sleep states](https://docs.kernel.org/admin-guide/pm/sleep-states.html)), and a time-stamp counter that the CPU calls invariant runs on in those. A vCPU's counter is the host's plus an offset
   ([KVM_VCPU_TSC_OFFSET](https://docs.kernel.org/virt/kvm/devices/vcpu.html)), so it runs on as well.
@@ -242,8 +242,8 @@ Where there is no logind, a VMM sees only afterwards that the host slept: CLOCK_
 
 **What there is**: `run-vm` does steps 2 and 3 (`src/sleep.rs`), in a test that needs no sleep: no vCPU runs for 0.3 s, and the offsets are moved as if the host's counter had run on by three minutes, or gone back by as many. Two vCPUs that read the counter all the time see neither a jump nor a step back,
 between them too, and the timer comes when it is due. QEMU does steps 1 to 3, and 2 and 3 at every stop of the machine, so that a pause of any kind is no time for the counter; its tests stop the machine for seconds, and play logind's part to it. It is off unless `x-counter-stands=on` is given,
-until the guest's graphics driver sets the time: a guest that is hours late after a night is worse than a page that may lose its picture. **What is left**: macOS stopped for 30 s with a WebGL page open in Safari,
-and one sleep of a real laptop, 3 minutes with the same page.
+until the guest's graphics driver sets the time: a guest that is hours late after a night is worse than a page that may lose its picture. With the switch on, a WebGL page in Safari kept its picture and went on through four stops of macOS 27.3 of 20 to 60 s (28 December 2026), and the time of day was behind by all of them together.
+**What is left**: one sleep of a real laptop, 3 minutes with the same page.
 
 ## 3. How it is tested
 
