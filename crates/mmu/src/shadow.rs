@@ -113,6 +113,9 @@ pub trait Hardware: Tables {
         false
     }
 
+    /// The high half is about to go, as it has too many of the frames. For whoever counts.
+    fn gives_up_high(&self) {}
+
     /// Where the machine has an ARM physical address.
     fn guest_physical(&self, pa: u64) -> u64;
     /// Whether ARM physical `pa` is ordinary memory.
@@ -475,6 +478,8 @@ pub struct Shadow {
     /// A frame whose upper half is what every root's should be, and the frames below it.
     high_root: usize,
     high_frames: u64,
+    /// How many those are.
+    high_count: usize,
     high_time: u64,
     /// The high half holds mappings that are not global: those of this address space, the one in use.
     high_private: Option<u16>,
@@ -582,6 +587,7 @@ impl Shadow {
             fresh: 1,
             high_root: 0,
             high_frames: NONE,
+            high_count: 0,
             high_time: 1,
             high_private: None,
             reserved,
@@ -648,6 +654,7 @@ impl Shadow {
     fn take_for<H: Hardware>(&mut self, h: &H, high: bool) -> Result<usize, NoFrame> {
         let new = self.take(h)?;
         let list = if high {
+            self.high_count += 1;
             &mut self.high_frames
         } else {
             &mut self.sets[self.now].frames
@@ -757,6 +764,7 @@ impl Shadow {
         }
         self.watch.dropped(None);
         let list = core::mem::replace(&mut self.high_frames, NONE);
+        self.high_count = 0;
         self.release_all(h, list);
         h.forget_all();
     }
@@ -842,8 +850,18 @@ impl Shadow {
         self.sets[set].stale = true;
     }
 
-    /// Frees frames, the dearest last: another set, the set in use, the high half.
+    /// Frees frames, the dearest last: another set, the set in use, the high half. But that goes first if it has more than half of all,
+    /// which no start of macOS has come near. A kernel may come to more and more of it, so whatever else goes would go again and again
+    /// for what it leaves. And it may leave one or two, which are too few for a page of the low half: that needs a table of each
+    /// level, so whoever asked would take them and have them taken back for ever. With at most half, the low half always finds enough
+    /// once all else is gone.
     fn make_room<H: Hardware>(&mut self, h: &H) -> Result<(), Failed> {
+        if self.high_count > self.shape.frames / 2 {
+            self.regret(h, Bound::Frames, None);
+            h.gives_up_high();
+            self.drop_high(h);
+            return Ok(());
+        }
         let oldest = (0..self.shape.sets)
             .filter(|&n| n != self.now && self.sets[n].key.is_some())
             .min_by_key(|&n| self.sets[n].used);
@@ -853,9 +871,6 @@ impl Shadow {
         } else if self.sets[self.now].frames != NONE {
             self.regret(h, Bound::Frames, Some(self.now));
             self.drop_low(h);
-        } else if self.high_frames != NONE {
-            self.regret(h, Bound::Frames, None);
-            self.drop_high(h);
         } else {
             return Err(Failed::Frames);
         }

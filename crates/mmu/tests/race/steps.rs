@@ -275,16 +275,8 @@ fn a_private_page_of_the_high_half_stays_private_when_frames_run_out() {
     for before in 0..12 {
         let (machine, shape) = machine(false, 16);
         let mut one = One::new(&machine, shape);
-        // Each takes a table of its own in the high half, until none is left at some point.
-        let own_tables = (0..before).map(|n| KERNEL + (n << 30));
-        for va in own_tables {
-            let mut w = machine.world();
-            let at = w.guest.entry_of(0, KERNEL);
-            let up = (at & !(PAGE - 1)) | 3;
-            let kernel = w.guest.table_above(0, KERNEL);
-            w.tables.insert(kernel + (va >> 25 & 0x7ff) * 8, up);
-            w.tables.insert(at, MEMORY | OPEN);
-            drop(w);
+        // At some point none is left.
+        for va in tables_of_the_kernel(&one, before) {
             one.touch(va);
         }
         one.set(PRIVATE + 3 * PAGE, (MEMORY + PAGE) | OPEN | NOT_GLOBAL);
@@ -292,6 +284,84 @@ fn a_private_page_of_the_high_half_stays_private_when_frames_run_out() {
         one.enter(1);
         assert_eq!(one.reach(PRIVATE + 3 * PAGE), None, "after {before} others");
     }
+}
+
+/// The kernel's part of the frames grows for as long as nobody says a `TLBI` of all. The last one or two that it left are too few
+/// for a program's page: `fill` took them, gave them back and took them again, for ever and with interrupts off.
+#[test]
+fn a_page_of_a_program_finds_room_whatever_the_high_half_has() {
+    for frames in [16, 17, 40] {
+        for before in 0..frames {
+            let (machine, shape) = machine(false, frames);
+            let mut one = One::new(&machine, shape);
+            for va in tables_of_the_kernel(&one, before) {
+                one.touch(va);
+            }
+            for va in [NEAR, FAR] {
+                one.set(va, (MEMORY + PAGE) | OPEN | NOT_GLOBAL);
+                one.touch(va);
+            }
+        }
+    }
+}
+
+/// The kernel comes to more and more of its half, more than there are frames for, and two programs go round the same few pages. Most of
+/// the time these stay: as long as the kernel's part grew at their cost, each of their faults took all that the others had brought. And
+/// the kernel's goes seldom.
+#[test]
+fn programs_keep_their_pages_while_the_kernel_comes_to_new_ones() {
+    const ROUNDS: usize = 400;
+    const FRAMES: usize = 40;
+    let (machine, shape) = machine(false, FRAMES);
+    let mut one = One::new(&machine, shape);
+    // Each has a table of the last level for itself.
+    let program = [0, 1, 2].map(|n| NEAR + (n << 21));
+    for space in [1, 0] {
+        one.enter(space);
+        for va in program {
+            one.set(va, (MEMORY + PAGE) | OPEN | NOT_GLOBAL);
+        }
+    }
+    let kernel = tables_of_the_kernel(&one, 60);
+    let touch = |one: &mut One<'_>, va| {
+        let faults = one.reach(va).is_none();
+        if faults {
+            one.touch(va);
+        }
+        usize::from(faults)
+    };
+    let [mut of_programs, mut of_kernel] = [0; 2];
+    for round in 0..ROUNDS {
+        machine.world().steps = 0;
+        for space in [0, 1] {
+            // Also if the kernel's half has gone since this one was in use.
+            one.enter(space);
+            of_kernel += touch(&mut one, kernel[round % kernel.len()]);
+            of_programs += program.map(|va| touch(&mut one, va)).iter().sum::<usize>();
+        }
+    }
+    let accesses = ROUNDS * 2 * program.len();
+    assert!(of_programs * 4 < accesses, "{of_programs} of {accesses}");
+    // Each time it had more than half of all, and a page takes a table of each level at most.
+    let given_up = machine.world().given_up;
+    assert!(
+        given_up > 0 && given_up * FRAMES / 2 < of_kernel * 3,
+        "{given_up} for {of_kernel}"
+    );
+}
+
+/// Pages of the high half, each with x86 tables of its own there but for the first level.
+fn tables_of_the_kernel(one: &One<'_>, count: usize) -> Vec<u64> {
+    let mut w = one.on.machine.world();
+    let at = w.guest.entry_of(0, KERNEL);
+    let up = (at & !(PAGE - 1)) | 3;
+    let kernel = w.guest.table_above(0, KERNEL);
+    w.tables.insert(at, MEMORY | OPEN);
+    let all: Vec<u64> = (0..count as u64).map(|n| KERNEL + (n << 30)).collect();
+    for va in &all {
+        w.tables.insert(kernel + (va >> 25 & 0x7ff) * 8, up);
+    }
+    all
 }
 
 #[test]

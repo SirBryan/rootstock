@@ -172,6 +172,8 @@ pub(crate) struct World {
     pub(crate) steps: u64,
     /// Words of ARM's tables that were read.
     pub(crate) reads: u64,
+    /// How often a high half went as it had too many frames.
+    pub(crate) given_up: usize,
     pub(crate) failed: Option<String>,
     /// Whether [`Machine::run`] will tell what went wrong.
     is_run: bool,
@@ -248,6 +250,7 @@ impl Machine {
                 turn: 0,
                 through: 0,
                 steps: 0,
+                given_up: 0,
                 reads: 0,
                 failed: None,
                 is_run: false,
@@ -724,6 +727,10 @@ impl Hardware for On<'_> {
         if w.broken != Broken::Fence {
             w.barrier(self.cpu);
         }
+    }
+
+    fn gives_up_high(&self) {
+        self.step().given_up += 1;
     }
 
     fn frame(&self, word: usize) -> u64 {

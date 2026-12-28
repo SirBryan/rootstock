@@ -143,6 +143,9 @@ impl Watched for Here {
     }
 }
 
+/// How often a vCPU has given up the kernel's half of its tables for want of frames, all together. Each time takes it thousands of new ones.
+pub(crate) static KERNELS_GIVEN_UP: AtomicU64 = AtomicU64::new(0);
+
 impl Hardware for Here {
     fn load(&self, word: usize) -> u64 {
         at(word).load(Acquire)
@@ -218,6 +221,10 @@ impl Hardware for Here {
 
     fn is_held(&self, cpu: usize) -> bool {
         patience::is_held(cpu)
+    }
+
+    fn gives_up_high(&self) {
+        KERNELS_GIVEN_UP.fetch_add(1, Relaxed);
     }
 
     fn guest_physical(&self, pa: u64) -> u64 {
