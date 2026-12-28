@@ -742,6 +742,35 @@ mod tests {
         assert!(is_enough(least), "it takes {least} of each");
     }
 
+    /// Which of ARM's registers are always in one of the CPU's: those that macOS's programs use most, or Linux's, and more on a CPU with
+    /// AVX-512. All units are made for one of these four, and what is right with one may be wrong with another.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Homes {
+        MacOs,
+        MacOsWithoutAvx512,
+        Linux,
+    }
+
+    impl Homes {
+        /// Those to run the programs with. What users run has macOS's, so these come with the monitor that is theirs or most like it.
+        fn to_try() -> &'static [Homes] {
+            let checks = std::env::var("ROOTSTOCK_CHECKS").is_ok_and(|its| !its.is_empty());
+            match (has_other_machines(), checks) {
+                (false, _) => &[Homes::Linux],
+                (true, false) => &[Homes::MacOs],
+                (true, true) => &[Homes::MacOsWithoutAvx512, Homes::Linux],
+            }
+        }
+
+        fn set(self, machine: &mut Machine<'_>) {
+            // The monitor takes a machine for macOS's by where its firmware is.
+            if self != Homes::Linux {
+                machine.firmware = (1 << 20, vec![0; 1 << 16]);
+            }
+            machine.without_avx512 = self == Homes::MacOsWithoutAvx512;
+        }
+    }
+
     /// The programs that take longest, in parts. A test runs one part, and the last one all other programs, or a whole run waits for
     /// a single test at its end.
     const LONGEST: [&[&str]; 16] = [
@@ -789,22 +818,27 @@ mod tests {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
         let effort = number("BARE_EFFORT", 1);
-        let harder = |machine: &mut Machine<'_>| {
+        let harder = |machine: &mut Machine<'_>, registers: Homes| {
             machine.arm_x0 |= u64::from(effort) << 32;
             machine.limit *= effort;
+            registers.set(machine);
         };
         let mut failed = Vec::new();
-        for (number, program) in part(which) {
+        let each = |(number, program)| {
+            (Homes::to_try().iter()).map(move |&registers| (number, program, registers))
+        };
+        for (number, program, registers) in part(which).flat_map(each) {
             let name = program.name;
+            let set = |machine: &mut Machine<'_>| harder(machine, registers);
             match (
-                run(&monitor, &programs, number, program, harder),
+                run(&monitor, &programs, number, program, set),
                 NOT_YET.contains(&name),
             ) {
                 (None, false) => (),
                 (None, true) => println!("{name} is right now: take it off the list"),
                 (Some(why), true) => println!("{name}, not yet:\n{why}"),
                 (Some(why), false) => {
-                    println!("{name} FAILED:\n{why}");
+                    println!("{name} FAILED with the registers of {registers:?}:\n{why}");
                     failed.push(name);
                 }
             }
@@ -816,7 +850,8 @@ mod tests {
             if is_enough(least) || !failed.is_empty() {
                 break;
             }
-            if let Some(why) = run(&monitor, &programs, number, program, harder) {
+            let set = |machine: &mut Machine<'_>| harder(machine, Homes::to_try()[0]);
+            if let Some(why) = run(&monitor, &programs, number, program, set) {
                 println!("hot FAILED:\n{why}");
                 failed.push("hot");
             }

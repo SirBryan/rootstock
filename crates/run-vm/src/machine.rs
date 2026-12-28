@@ -124,6 +124,8 @@ pub struct Machine<'a> {
     pub count: Vec<u64>,
     /// The CPU says that it has no instructions for SHA.
     pub without_sha: bool,
+    /// The CPU says that it has nothing of AVX-512, as many PCs' CPUs don't.
+    pub without_avx512: bool,
     /// KVM doesn't tell the monitor which vCPUs are off their CPUs. Whoever waits for one has only what the monitor itself knows of it.
     pub without_steal_time: bool,
     /// The host has small pages for the ARM memory, as one whose free memory is in pieces.
@@ -794,6 +796,7 @@ impl<'a> Machine<'a> {
             forgets: None,
             count: Vec::new(),
             without_sha: false,
+            without_avx512: false,
             without_steal_time: false,
             small_pages: false,
             waits_inside: true,
@@ -953,6 +956,18 @@ impl<'a> Machine<'a> {
                 own_cpuid(entry, n, vcpus.len() as u32);
                 if self.without_sha && (entry.function, entry.index) == (7, 0) {
                     entry.ebx &= !(1 << 29);
+                }
+                if self.without_avx512 {
+                    match (entry.function, entry.index) {
+                        // F, DQ, IFMA, CD, BW, VL; and VBMI, VBMI2, VNNI, BITALG, VPOPCNTDQ.
+                        (7, 0) => {
+                            entry.ebx &= !(1 << 16 | 1 << 17 | 1 << 21 | 1 << 28 | 3 << 30);
+                            entry.ecx &= !(1 << 1 | 1 << 6 | 1 << 11 | 1 << 12 | 1 << 14);
+                        }
+                        // The mask registers, and what it adds to the vector registers.
+                        (0xd, 0) => entry.eax &= !(7 << 5),
+                        _ => (),
+                    }
                 }
                 if self.without_steal_time && entry.function == 0x4000_0001 {
                     entry.eax &= !(1 << 5);
