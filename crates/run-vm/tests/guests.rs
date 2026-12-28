@@ -1736,6 +1736,14 @@ mod tests {
         kernels.iter().flat_map(with).collect()
     }
 
+    /// Every fourth of them from `first` on. As every second one, one half had all with four vCPUs, which take longest.
+    fn quarter(kernels: &[PathBuf], first: usize) -> impl Iterator<Item = (PathBuf, u32)> {
+        each(kernels, &cpus("1,4"))
+            .into_iter()
+            .skip(first)
+            .step_by(4)
+    }
+
     /// A machine that starts `kernel`. `ROOTSTOCK_STORE` names a directory for the translation files, one for each
     /// kernel; without it there is none.
     fn start(
@@ -1800,18 +1808,13 @@ mod tests {
         ran_in_regions(3);
     }
 
-    /// Every second guest from `half` on.
-    fn linux_suspended(half: usize) {
+    fn linux_suspended(first: usize) {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let mut state = seed();
         let mut failed = Vec::new();
-        let path = new_path(&format!("suspended-{half}"));
-        for guest in each(&kernels, &cpus("1,4"))
-            .into_iter()
-            .skip(half)
-            .step_by(2)
-        {
+        let path = new_path(&format!("suspended-{first}"));
+        for guest in quarter(&kernels, first) {
             let machine = || {
                 let mut machine = start(&monitor, &guest, &initramfs, "");
                 machine.store = Some(path.clone());
@@ -1823,17 +1826,14 @@ mod tests {
             assert!(has_left_all(&whole.log), "{guest:?}\n{}", whole.log);
             let ran = whole.ran;
             let mut file = Translated::default();
-            let (first, _) = file.read(&path);
-            assert!(
-                first > 1 << 20,
-                "{first} bytes of units: is it another form?"
-            );
+            let (had, _) = file.read(&path);
+            assert!(had > 1 << 20, "{had} bytes of units: is it another form?");
             let (outcome, hops) = hop(machine, ran, &mut state, |_| ());
             // Each monitor that goes on takes its code from there. A slow host has it run code that didn't run before, so what counts is
             // what the file had already.
             let (added, again) = file.read(&path);
             println!(
-                "{guest:?} ran {ran:?}; suspended {hops} times, {:?}, {added} bytes of translations added to {first}, {again} units again",
+                "{guest:?} ran {ran:?}; suspended {hops} times, {:?}, {added} bytes of translations added to {had}, {again} units again",
                 outcome.end
             );
             assert!(
@@ -1851,8 +1851,10 @@ mod tests {
     }
 
     in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm" linux_suspended:
-        linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_1_of_2 0
-        linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_2_of_2 1
+        linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_1_of_4 0
+        linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_2_of_4 1
+        linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_3_of_4 2
+        linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_4_of_4 3
     }
 
     /// Kernels of one source that were built in other ways have many functions in common, and other words around them. So have
@@ -1945,16 +1947,11 @@ mod tests {
     }
 
     /// The monitor has much less memory here than it is given elsewhere, and keeps translations too.
-    /// Every second guest from `half` on.
-    fn little_memory(half: usize) {
+    fn little_memory(first: usize) {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
-        let path = new_path(&format!("little-{half}"));
-        for guest in each(&kernels, &cpus("1,4"))
-            .into_iter()
-            .skip(half)
-            .step_by(2)
-        {
+        let path = new_path(&format!("little-{first}"));
+        for guest in quarter(&kernels, first) {
             for start_number in [1, 2] {
                 let mut machine = start(&monitor, &guest, &initramfs, "");
                 machine.heap = 24 << 20;
@@ -1970,8 +1967,10 @@ mod tests {
     }
 
     in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm" little_memory:
-        linux_runs_with_little_memory_for_the_monitor_1_of_2 0
-        linux_runs_with_little_memory_for_the_monitor_2_of_2 1
+        linux_runs_with_little_memory_for_the_monitor_1_of_4 0
+        linux_runs_with_little_memory_for_the_monitor_2_of_4 1
+        linux_runs_with_little_memory_for_the_monitor_3_of_4 2
+        linux_runs_with_little_memory_for_the_monitor_4_of_4 3
     }
 
     /// How often Linux has taken the serial port's interrupt, from that line of `/proc/interrupts`: the interrupt's
