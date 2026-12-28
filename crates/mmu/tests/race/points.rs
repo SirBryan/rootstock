@@ -1005,3 +1005,88 @@ fn a_store_is_found_while_a_block_is_made_whole_and_another_begins_to_watch_ther
     }
     assert!(made_whole > 0);
 }
+
+/// Another vCPU asks at one step after another whether this one is out, with none, one or all of its stores there by then. How often it had
+/// no need to wait, and how often it had.
+fn asked_at_every_point(during: impl Fn(&mut Vcpu<'_>)) -> (usize, usize) {
+    let (mut free, mut waited) = (0, 0);
+    for out in [0, 1, usize::MAX] {
+        for point in 0.. {
+            let (machine, shape) = machine_of(1, true, 24, 2);
+            let on = |cpu| On {
+                machine: &machine,
+                cpu,
+            };
+            let asks = Watched {
+                on: on(0),
+                before: &|waits| {
+                    if waits {
+                        resume_unwind(Box::new(Waits));
+                    }
+                },
+            };
+            let other = Shadow::new(&asks, shape, 0, Some(RESERVED));
+            let (left, gone, fired) = (Cell::new(None), Cell::new(false), Cell::new(false));
+            let watch = |_| {
+                match left.get() {
+                    Some(0) => left.set(None),
+                    Some(n) => return left.set(Some(n - 1)),
+                    None => return,
+                }
+                fired.set(true);
+                machine.world().drain(1, out);
+                let done = catch_unwind(AssertUnwindSafe(|| other.wait_until_alone(&asks)));
+                gone.set(done.is_ok());
+            };
+            let h = Watched {
+                on: on(1),
+                before: &watch,
+            };
+            let mut v = Vcpu {
+                shadow: Shadow::new(&h, shape, 1, Some(RESERVED)),
+                h,
+                gone: &gone,
+            };
+            v.enter(0);
+            v.shadow.sleep(&v.h);
+            v.h.fence();
+            left.set(Some(point));
+            during(&mut v);
+            left.set(None);
+            if !fired.get() {
+                break;
+            }
+            *if gone.get() { &mut free } else { &mut waited } += 1;
+        }
+    }
+    (free, waited)
+}
+
+/// For a pair of exclusives that something comes between. Who comes in later sees that he is to stay out, and nobody asks him here.
+#[test]
+fn whoever_is_to_be_alone_waits_for_code_and_for_what_is_done_by_hand() {
+    let is_there = |v: &Vcpu<'_>| {
+        let before = v.gone.get();
+        // What it does there, and a moment before it.
+        (v.h.before)(false);
+        assert_eq!(before, v.gone.get(), "the other thinks that it is alone");
+    };
+    let (free, waited) = asked_at_every_point(|v| {
+        v.shadow.wake(&v.h);
+        is_there(v);
+        v.shadow.sleep(&v.h);
+        v.h.fence();
+    });
+    assert!(free > 0 && waited > 0, "in code: {free} {waited}");
+    let (free, waited) = asked_at_every_point(|v| {
+        let gone = v.gone;
+        v.shadow.by_hand(&v.h, |h| {
+            let before = gone.get();
+            h.is_memory(0);
+            (h.before)(false);
+            assert_eq!(before, gone.get(), "the other thinks that it is alone");
+        });
+        v.h.fence();
+    });
+    assert!(free > 0 && waited > 0, "by hand: {free} {waited}");
+}
