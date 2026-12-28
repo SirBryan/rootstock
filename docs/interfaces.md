@@ -334,6 +334,31 @@ that has done the next one's work. It is false also for whatever is no start of 
 | `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does |
 | `Mem(n)` | A rare memory form: does its accesses through `Memory::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
 
+### What a unit may rely on
+
+A unit runs again and again, in later starts and other programs, after everything that it was made by may have changed. **So whatever its code relies on is compared, by the cache or by the code itself.** Whoever adds a
+read to the translator adds it here, with what compares it. There are three kinds:
+
+- **Its own words**: in `Unit.used`, which the cache compares. A word that was only looked at belongs there too, if the code would be wrong with another one.
+- **What the code tests each time that it gets there**, with a way out for any other answer.
+- **What only gives the unit its form**: how far it goes, what stands next to what. The code is right whatever the answer was, so nothing compares it. A test shows that, by changing what was read: `tables` in `crates/bare` does for the first three below.
+
+| what is looked at beside `Unit.used` | what for | what compares it |
+|---|---|---|
+| the word behind a call | whether the unit goes on there | nothing: form only. A return goes where its address says |
+| a switch's words before the branch, its table, and the word before each case | which cases are in the unit | the branch tests the address that it computed, and looks up one that it doesn't know. The cases' own words are in `used` |
+| the pointer of a stub between libraries | the way out behind it | the code compares the pointer that it loaded |
+| `tagged`, `ends`, `splits`, `ways` | where a tag is taken off, where the unit ends, what stands aside | nothing: form only |
+| whether a load of SHA-512's rounds could fault | the rounds as one instruction | the load itself, which faults if it can't be done |
+| `Ctx`, the page size, what the CPU can do | the code | they are part of the key, and of the number that the translation file is for |
+| *regions only:* the words behind it that write the flags | flags that are not made | they are in `used` |
+| *regions only:* the path that was seen | which way is followed | each branch on it is done, and leaves the region if it goes another way |
+| *regions only:* where a branch to a register, or a return, led | the way on | the code compares the address, unless the region itself did the call |
+| *regions only:* that memory still has a value that the region loaded or stored, how an address is aligned, whether a pointer is signed | what is left out behind it | the code tests it, and again each turn of a loop |
+| *regions only:* its other pages, their distance, and that they may be executed | code of several pages in one | the marks at its gate (section 7) |
+
+What a register holds is never known when a unit is made: it begins with none. Whether data may be read or written is up to the MMU, at each access.
+
 ## 6. What a host gives (`Host`)
 
 The monitor, `run-user` and `run-vm`'s test monitor each implement this, so the loop around units is written once, in `runtime`. It keeps the ARM registers in `Vcpu` whenever it asks the host
@@ -791,7 +816,7 @@ and over an indirect branch to its usual target, behind a comparison of the addr
 - **Words of up to 8 pages.** `Unit.used`, `entries` and `Row.word` count them through these pages, 4,096 for each, wherever they are: word 4,096 is the first one of the second page. So a word has 16 bits there as in every unit, and `Image::new` takes the copies of the pages one after the other. The first page is the one that the region is entered in. What
   is counted in bytes, `Exit.target` and `Reloc::GuestPc`, is real, from the start of the first page. The image names each further page: its distance and its `PageDigest`, by which it is looked for. It is good only where all of them are at these distances
   and have the words it was made from, by one SHA-256 digest of these words of all its pages, as each unit has one of its own.
-- **Every word that its code relies on is in `Unit.used`**, whether it does the instruction or only looked at it: the words behind its end too, if they are why some flags are not made. No region relies on one that isn't there. A word may choose the region's form without that, if the code is right whatever the word says later.
+- **Every word that its code relies on is in `Unit.used`**, those behind its end too if they are why some flags are not made ([what a unit may rely on](#what-a-unit-may-rely-on)).
 - **It is entered through its gate only**, which tests, with one jump, the marks of all runs that its pages belong to. No link goes straight to it, not from its own page or run either. None is looked at inside: whatever takes a mark for all has its `dsb` wait until no vCPU is in translated code that it has not asked, and one that is
   asked leaves its unit at the next row (section 9, rules 5 and 7).
 - **These marks also say that its pages are the right ones in this space.** From the moment it is placed it is tied to the pages as the cache knows them, by number and life, and so to their frames, and never to "the page at that distance". Another program may have the first page's frame and another page behind it: its vCPUs have walked to
