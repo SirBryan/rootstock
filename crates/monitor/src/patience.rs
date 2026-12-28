@@ -22,7 +22,7 @@ use crate::rest::{self, Cpu, Word};
 use crate::start::{boot, physical};
 use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
-use crate::{apic, hot, idle};
+use crate::{apic, hearing, hot, idle};
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
 const TURNS: u32 = 16;
@@ -39,7 +39,6 @@ struct StealTime {
 }
 
 /// For how many ns the host had no CPU for this vCPU so far.
-#[cfg(feature = "counts")]
 pub(crate) fn stolen() -> u64 {
     own().kvm.stolen.load(Relaxed)
 }
@@ -93,6 +92,11 @@ static ALL: [Seen; abi::MAX_CPUS as usize] = [const {
         word: Word::new(),
     }
 }; abi::MAX_CPUS as usize];
+
+/// Whether a vCPU waits for work.
+pub(crate) fn is_asleep(cpu: usize) -> bool {
+    ALL[cpu].asleep.load(Relaxed)
+}
 
 /// Has KVM mark this vCPU whenever it does not run, and let it sleep at once when it halts: [`rest()`] has waited by then.
 pub(crate) fn init() {
@@ -327,7 +331,8 @@ pub(crate) fn is_crowded() -> bool {
 /// Waits until `look` has found something: [`rest::rest`]. `spare` does a little of what can wait, and says whether there was any.
 pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>, mut spare: impl FnMut() -> bool) -> T {
     let found = rest::rest(&Own, &own().word, look, || {
-        if spare() {
+        hearing::say();
+        if hearing::during(hearing::What::Spare, &mut spare) {
             x86::interrupts_for_a_moment();
             return true;
         }

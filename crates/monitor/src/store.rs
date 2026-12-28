@@ -13,7 +13,7 @@ use crate::counts::{self, What};
 use crate::layout::PAGE;
 use crate::lock::Lock;
 use crate::shares::Shares;
-use crate::{heap, log, noted, start, x86};
+use crate::{heap, hearing, log, noted, start, x86};
 
 /// Of the file no more than this is used.
 const STORE_MAX: u64 = 64 << 30;
@@ -212,7 +212,9 @@ impl Host for Disk {
                 Disk::read(parts, some);
             }
         };
-        counts::part(What::Stored, read);
+        counts::part(What::Stored, || {
+            hearing::during(hearing::What::File, read);
+        });
     }
 
     fn pause(&self, until: u64) {

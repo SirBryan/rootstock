@@ -10,7 +10,7 @@ use runtime::PAGE_WORDS;
 use crate::counts::{self, Exit};
 use crate::layout::{self, GIB, Layout};
 use crate::paging::{DATA, Error, map};
-use crate::{aes, log, percpu, start, system, x86};
+use crate::{aes, hearing, log, percpu, start, system, x86};
 
 /// The ARM system's memory in pieces that the VM has whole. The first 4 GiB of ARM-physical addresses lie
 /// apart from the rest, so the RAM may have one on each side.
@@ -131,7 +131,7 @@ pub(crate) fn device(pa: u64, bytes: usize, value: Option<u64>) -> u64 {
     // What the AES engine is given may be a key, which nobody is to find anywhere.
     counts::device(pa, value.map(|value| if aes::has(pa) { 0 } else { value }));
     let at = window(pa);
-    counts::exit(Exit::Device, || {
+    let access = || {
         if let Some(value) = value {
             // SAFETY: the window has the page, and what a device does is the ARM system's affair.
             unsafe { x86::store(at, bytes, value) };
@@ -140,6 +140,9 @@ pub(crate) fn device(pa: u64, bytes: usize, value: Option<u64>) -> u64 {
             // SAFETY: as above.
             unsafe { x86::load(at, bytes) }
         }
+    };
+    counts::exit(Exit::Device, || {
+        hearing::during(hearing::What::Device, access)
     })
 }
 

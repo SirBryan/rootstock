@@ -38,8 +38,8 @@ use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
-    aes, apic, better, code, codes, counts, guest, heap, hot, idle, log, noted, patience, percpu,
-    start, store, way, x86,
+    aes, apic, better, code, codes, counts, guest, heap, hearing, hot, idle, log, noted, patience,
+    percpu, start, store, way, x86,
 };
 
 /// What all vCPUs share.
@@ -250,7 +250,7 @@ fn park(number: u32, how: Parked<'_>) {
         // SAFETY: this vCPU's own, before the call.
         unsafe { vcpus::show(number, park, vcpu) };
         suspend::stopped(number, park, how);
-        x86::call_vmm(abi::Call::Parked);
+        hearing::stopped(|| x86::call_vmm(abi::Call::Parked));
     }
 }
 
@@ -1256,6 +1256,7 @@ impl Monitor {
         store::finish(&MACHINE.get().kept);
         noted::tell();
         better::tell_all();
+        hearing::tell_all();
         #[cfg(feature = "selftest")]
         percpu::stacks();
         x86::call_vmm(call);

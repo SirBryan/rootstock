@@ -382,6 +382,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     if number == 0 {
         #[cfg(feature = "counts")]
         crate::timeline::init();
+        crate::hearing::begin();
         let b = boot();
         log::log!(
             "monitor: {} vCPUs, {} MiB of heap left, waits by {}",

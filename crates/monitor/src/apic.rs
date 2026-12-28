@@ -9,6 +9,7 @@ use core::arch::asm;
 use core::sync::atomic::AtomicU32;
 
 use crate::counts::{self, Exit, Them, What};
+use crate::hearing;
 use crate::percpu::me;
 use crate::x86::{self, MSR_APIC_BASE, MSR_TSC_DEADLINE, rdmsr, wrmsr};
 
@@ -173,6 +174,7 @@ pub(crate) fn ticks(on: bool) {
 /// Asks for [`TIMER`] when the time-stamp counter reaches `at`; 0 takes the wish back. It leaves the machine.
 pub(crate) fn deadline(at: u64) {
     me().timer.set(at);
+    hearing::set();
     // SAFETY: the register takes any value.
     counts::exit(Exit::Timer, || unsafe { wrmsr(MSR_TSC_DEADLINE, at) });
 }

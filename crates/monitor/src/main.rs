@@ -20,8 +20,8 @@
 //! - `idle`: what is done while a vCPU has no work. `hot`: samples of where vCPUs are. `calls`: who calls whom, by these samples.
 //!   `follow`: asks the pages with the most samples which ways their code takes. `walk`: goes along these. `path`: makes one path of that.
 //!   `better`: has a second version of the code made along it, and puts it in place.
-//! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes. `late`:
-//!   what a halted vCPU saw late. `quiet`: what stands when no vCPU has had work for seconds. `exits`: what leaving the
+//! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes. `hearing`:
+//!   for how long a vCPU let no interrupt in. `late`: what a halted vCPU saw late. `quiet`: what stands when no vCPU has had work for seconds. `exits`: what leaving the
 //!   virtual machine costs.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
@@ -82,6 +82,8 @@ mod follow;
 mod guest;
 #[cfg(target_os = "none")]
 mod heap;
+#[cfg(target_os = "none")]
+mod hearing;
 #[cfg(target_os = "none")]
 mod host;
 #[cfg(target_os = "none")]

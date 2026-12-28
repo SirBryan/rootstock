@@ -16,7 +16,7 @@ use crate::percpu::{self, me, taken};
 use crate::rest::Cpu;
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
-use crate::{apic, heap, hot, idle, log, patience, start, system, x86};
+use crate::{apic, heap, hearing, hot, idle, log, patience, start, system, x86};
 use cache::Key;
 use core::arch::asm;
 use core::mem::offset_of;
@@ -105,6 +105,10 @@ fn machinery(number: u32) -> ! {
     beside::beside(number);
     meet();
     samples(number);
+    meet();
+    if number == 0 {
+        deaf();
+    }
     meet();
     from_the_vmm(number);
     end(number)
@@ -361,6 +365,28 @@ fn samples(number: u32) {
     }
     meet();
     same!(hot::counted(&key) + hot::waits(), written);
+}
+
+/// A vCPU that lets nothing in is told of, whether it does what is known to take long or not, and once.
+fn deaf() {
+    let ms = start::boot().tsc_hz / 1000;
+    let wait = |time: u64| {
+        let until = x86::rdtsc() + time * ms;
+        while x86::rdtsc() < until {
+            core::hint::spin_loop();
+        }
+    };
+    apic::deadline(x86::rdtsc() + ms);
+    hearing::during(hearing::What::Spare, || wait(110));
+    x86::interrupts_for_a_moment();
+    // The first ones were told as what they were in; this is in nothing.
+    apic::deadline(x86::rdtsc() + ms);
+    wait(130);
+    x86::interrupts_for_a_moment();
+    hearing::say();
+    hearing::say();
+    hearing::tell_all();
+    me().marks.set(0);
 }
 
 /// The VMM raises a line; the vCPU it is sent to finds the bit.

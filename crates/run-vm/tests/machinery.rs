@@ -45,6 +45,15 @@ mod tests {
             }
             assert!(lines.contains(&"line 70 is up".to_owned()), "{lines:?}");
             assert_eq!(lines.last().unwrap(), "all well");
+            for what in ["in spare work", "in something else"] {
+                let told = |line: &String| {
+                    line.starts_with("monitor: vCPU 0 heard nothing for ") && line.contains(what)
+                };
+                assert!(lines.iter().any(told), "{what}: {lines:?}");
+                let all =
+                    |line: &String| line.contains(" times over 20 ms ") && line.contains(what);
+                assert!(lines.iter().any(all), "{what}: {lines:?}");
+            }
             println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
         }
     }
