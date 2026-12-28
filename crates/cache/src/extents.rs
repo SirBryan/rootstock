@@ -161,6 +161,12 @@ impl Extents {
         self.insert(at, len);
     }
 
+    /// The free ranges, each with its length, in order.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn all(&self) -> impl Iterator<Item = (u32, u32)> {
+        self.by_offset.iter().map(|(&at, &len)| (at, len))
+    }
+
     fn insert(&mut self, at: u32, len: u32) {
         self.by_offset.insert(at, len);
         self.by_len.insert((len, at));

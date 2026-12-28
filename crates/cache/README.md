@@ -57,7 +57,9 @@ It says how many rows either table has, and prints lengths and flags of instruct
 
 ## Tests and speed
 
-`src/model.rs` runs random calls from several threads against a plain model. `src/tests/growth.rs` does each thing in a cache
+`src/model.rs` runs random calls from several threads against a plain model: in a cache for some tens of units, and in ones that stay
+full of units of all sizes. Now and then all threads stand still, and `src/books.rs` compares what the cache keeps about its memory with
+what lies there. `src/tests/growth.rs` does each thing in a cache
 with 64 others and in one with 512, and fails if it takes more than half as many steps again: the CPU's count of this
 thread's instructions, so it needs Linux and a machine that lets it count. Whatever new is done to a cache gets a line there. Speed, with the amount of code that a
 macOS start has:

@@ -574,6 +574,15 @@ impl Units {
         }
     }
 
+    /// All that vCPUs find so.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn all_known(&self) -> impl Iterator<Item = Entry> {
+        let all = self.shared.known.0.iter();
+        // SAFETY: an entry of the box, which is aligned.
+        let all = all.map(|entry| unsafe { load_16(NonNull::from(entry).cast()) });
+        all.filter(|entry| *entry != EMPTY)
+    }
+
     /// Whether vCPUs find this by the address.
     pub(crate) fn knows(&self, ctx: Ctx, pc: u64, host: u64) -> bool {
         self.shared.known.get(ctx, pc) == Entry { pc, host }

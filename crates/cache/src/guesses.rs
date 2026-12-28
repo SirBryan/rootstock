@@ -332,6 +332,13 @@ impl Inner {
         }
     }
 
+    /// The blocks of a unit's guesses.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn blocks_of_sites(&self, slot: u32) -> Vec<u32> {
+        let sites = self.asked(slot).map(|id| &self.sites.all[id]);
+        sites.flat_map(Site::blocks).collect()
+    }
+
     /// Frees what is known of a unit's sites, and their guesses, once nobody is in it any more. Returns the bytes of code that came
     /// free.
     pub(crate) fn free_sites_of(&mut self, slot: u32) -> u32 {

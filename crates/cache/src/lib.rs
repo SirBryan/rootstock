@@ -22,6 +22,8 @@
 extern crate alloc;
 
 mod area;
+#[cfg(all(test, not(feature = "orders")))]
+mod books;
 #[cfg(feature = "checks")]
 mod checks;
 mod chunks;

@@ -235,7 +235,24 @@ impl Space {
 
     /// Gives back what was [kept](Room::keep), once no CPU can be there any more.
     pub(crate) fn give(&self, at: u32, len: u32) {
+        #[cfg(all(test, not(feature = "orders")))]
+        self.spoil(at, len);
         self.change(|free| free.give(at, len));
+    }
+
+    /// Fills room that is about to be free with `int3`, so that a test sees who still goes by what was there.
+    #[cfg(all(test, not(feature = "orders")))]
+    fn spoil(&self, at: u32, len: u32) {
+        // SAFETY: inside the area, as `take` gave it out.
+        let from = unsafe { self.write.add(at as usize) };
+        // SAFETY: the same, and by the caller's word no CPU is there any more.
+        unsafe { from.write_bytes(crate::x86::INT3, len as usize) };
+    }
+
+    /// The free ranges, each with its length, in order.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn ranges(&self) -> alloc::vec::Vec<(u32, u32)> {
+        self.free.extents.lock().all().collect()
     }
 
     fn change<T>(&self, how: impl FnOnce(&mut Extents) -> T) -> T {
