@@ -19,6 +19,9 @@ use crate::{BITE, Block, Cache, GRAIN, Inner, Key, Moment, Why};
 const LOOKED: usize = 1 << 12;
 /// So often a stretch is looked for of which nobody takes a piece while it is found.
 const TAKEN: usize = 8;
+/// So many bytes get free at once at least, or a 64th of the area if that is less. Before any can be used all vCPUs have to let go, which takes
+/// as long for one unit of the usual 1,300 as for all these. More would take the lock for longer, and throw out what others still use.
+const WIDE: u32 = 32 << 10;
 /// The search goes on so far behind a place that somebody is about to use.
 const FURTHER: u32 = 4096;
 
@@ -39,7 +42,9 @@ impl Cache {
         let enough = u64::from(self.codes[level].len() >> BITE);
         let lacks = |inner: &Inner, _| space.free() + u64::from(inner.unfreed[level]) < enough;
         inner = self.cut_oldest(inner, level..level + 1, Why::Code, lacks);
-        let Some(Range { start, end }) = self.hold_stretch(&mut inner, level, key, len) else {
+        let wide = WIDE.min(enough as u32);
+        let Some(Range { start, end }) = self.hold_stretch(&mut inner, level, key, (len, wide))
+        else {
             return Err(inner);
         };
         // Those of a page go together, or it would get a new list of its entries for each.
@@ -67,12 +72,14 @@ impl Cache {
         inner: &mut Inner,
         level: usize,
         key: &Key,
-        len: u32,
+        (len, wide): (u32, u32),
     ) -> Option<Range<u32>> {
         let space = &self.spaces[level];
         space.let_go(Some((key, len)));
         for _ in 0..TAKEN {
-            let stretch = inner.next_stretch(level, len).or_else(|| {
+            let stretch = inner.next_stretch(level, len.max(wide));
+            let stretch = stretch.or_else(|| inner.next_stretch(level, len));
+            let stretch = stretch.or_else(|| {
                 // It may all be held for some who never came.
                 space.let_go(None);
                 inner.next_stretch(level, len)

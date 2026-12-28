@@ -365,6 +365,8 @@ pub struct Cache {
     put_off: PutOff,
     /// Something is to do for [`Cache::make_room_ahead`].
     is_short: AtomicBool,
+    /// A vCPU without work makes some. One at a time does, as all of it takes the lock: more would stand in the way of those that have work.
+    has_helper: AtomicBool,
     /// Frames that `inner` knows no tags of, and no change.
     not_tagged: Absent,
     not_split: Absent,
@@ -935,6 +937,8 @@ const LINKS_AT_ONCE: usize = if cfg!(feature = "orders") { 1 } else { 32 };
 /// On a Zen 4 a link takes 0.09 us, a page that only slept 0.2, an old list or number up to 0.5 and a unit up to 1. So this is some 100 us
 /// at most. A page can have thousands of links, and of units: it is no unit of work.
 const AT_ONCE: usize = 64;
+/// So many pages a vCPU without work drops or frees before it looks for work again: some 50 microseconds.
+const PAGES_AHEAD: usize = 4;
 
 /// How much more may be gone through in one piece.
 struct Frees {
@@ -1003,6 +1007,7 @@ impl Cache {
             busy: AtomicU64::new(0),
             put_off: PutOff::new(),
             is_short: AtomicBool::new(false),
+            has_helper: AtomicBool::new(false),
             not_tagged: tagged.absent(),
             not_split: splits.absent(),
             none_made_room: made_room.absent(),
@@ -2176,24 +2181,35 @@ impl Cache {
         self.drop_oldest(inner, level..level + 1, Why::Code, lacks)
     }
 
-    /// Drops one page if less than a 32nd of the room is left, or frees a little of what went. Whether there was any. For a vCPU
-    /// without work, so that those that have some find room.
+    /// Drops some pages if less than a 32nd of the room is left, or frees some of what went. Whether there was any. For a vCPU
+    /// without work, so that those that have some find room. While one does, others are told that there is none.
     pub fn make_room_ahead(&self) -> bool {
-        if !self.is_short.load(Ordering::Relaxed) {
+        if !self.is_short.load(Ordering::Relaxed) || self.has_helper.swap(true, Ordering::Relaxed) {
             return false;
         }
-        let mut inner = self.inner.lock();
-        if self.reclaim(&mut inner) {
-            return true;
-        }
-        for level in [0, 1] {
-            self.tire(&mut inner, level);
-            if self.drop_ahead(&mut inner, level, BITE - 1, 1) {
-                return true;
+        let (mut inner, mut did) = (self.inner.lock(), false);
+        for _ in 0..PAGES_AHEAD {
+            if did {
+                inner = inner.give_way();
             }
+            if !self.make_a_little_room(&mut inner) {
+                self.is_short.store(false, Ordering::Relaxed);
+                break;
+            }
+            did = true;
         }
-        self.is_short.store(false, Ordering::Relaxed);
-        false
+        drop(inner);
+        self.has_helper.store(false, Ordering::Relaxed);
+        did
+    }
+
+    /// Whether there was any to make.
+    fn make_a_little_room(&self, inner: &mut Inner) -> bool {
+        self.reclaim(inner)
+            || [0, 1].into_iter().any(|level| {
+                self.tire(inner, level);
+                self.drop_ahead(inner, level, BITE - 1, 1)
+            })
     }
 
     /// Drops up to so many pages that sleep, as long as there is less room left for those of this level than one share of two to a power.
@@ -2478,16 +2494,29 @@ impl Cache {
     }
 
     /// The same for whoever cannot go on without, and calls it again until there is enough: `frees` is for all of these calls. No interrupt
-    /// reaches the vCPU meanwhile. `len` is what [`PlaceError::Full`] says if there is nothing more.
+    /// reaches the vCPU meanwhile. `len` is what [`PlaceError::Full`] says if there is nothing more, and as many bytes are freed at once if so
+    /// many wait: what lies in the way of a long unit is of nearly as many pages as units, and the lock would be asked for once for each.
     fn free_more(&self, inner: &mut Inner, frees: &mut Frees, len: u32) -> Result<(), PlaceError> {
         if frees.is_over {
             return Err(PlaceError::Later);
         }
-        match self.free_some(inner, frees) {
-            Freed::Some => {}
-            Freed::Nothing => return Err(PlaceError::Full(len)),
-            // Maybe that was enough.
-            Freed::Little => frees.is_over = true,
+        let before = inner.unfreed;
+        let mut has_freed = false;
+        loop {
+            match self.free_some(inner, frees) {
+                Freed::Some => has_freed = true,
+                Freed::Nothing if has_freed => break,
+                Freed::Nothing => return Err(PlaceError::Full(len)),
+                // Maybe that was enough.
+                Freed::Little => {
+                    frees.is_over = true;
+                    break;
+                }
+            }
+            let of_level = |level: usize| before[level].saturating_sub(inner.unfreed[level]);
+            if of_level(0) + of_level(1) >= len {
+                break;
+            }
         }
         Ok(())
     }

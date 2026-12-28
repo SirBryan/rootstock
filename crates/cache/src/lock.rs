@@ -47,7 +47,7 @@ pub(crate) struct Lock<T> {
 #[cfg(test)]
 pub(crate) mod watch {
     use core::panic::Location;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::std::sync::Mutex;
     use super::std::time::{Duration, Instant};
@@ -58,6 +58,7 @@ pub(crate) mod watch {
         is_on: AtomicBool,
         now: Mutex<Option<(Instant, &'static Location<'static>)>>,
         longest: Mutex<[Longest; 2]>,
+        times: AtomicU64,
     }
 
     impl Watch {
@@ -66,6 +67,7 @@ pub(crate) mod watch {
                 is_on: AtomicBool::new(false),
                 now: Mutex::new(None),
                 longest: Mutex::new([(Duration::ZERO, None); 2]),
+                times: AtomicU64::new(0),
             }
         }
 
@@ -78,6 +80,11 @@ pub(crate) mod watch {
             self.is_on.store(false, Ordering::Relaxed);
             let [held, waited] = *self.longest.lock().unwrap();
             (held, waited)
+        }
+
+        /// How often somebody has had the lock.
+        pub(crate) fn times(&self) -> u64 {
+            self.times.load(Ordering::Relaxed)
         }
 
         fn note(&self, which: usize, since: Instant, at: &'static Location<'static>) {
@@ -99,6 +106,7 @@ pub(crate) mod watch {
         pub(super) fn taken(&self) {
             let (is_on, now) = (self.is_on.load(Ordering::Relaxed), Instant::now());
             *self.now.lock().unwrap() = is_on.then_some((now, Location::caller()));
+            self.times.fetch_add(1, Ordering::Relaxed);
         }
 
         pub(super) fn given(&self) {

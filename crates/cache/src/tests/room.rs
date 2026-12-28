@@ -195,6 +195,52 @@ fn a_large_unit_throws_out_little_more_than_it_needs() {
     say("hold of the lock for one vCPU", held);
 }
 
+/// To make room all vCPUs have to let go, and whoever needs it waits for them. What old pages leave is mostly too short for a unit
+/// that is a little longer than most.
+#[test]
+fn room_that_is_made_for_one_unit_is_enough_for_those_behind_it() {
+    const UNITS: u32 = 200;
+    let full = Full::new();
+    let waits: u32 = (0..UNITS).map(|_| full.large(0, 3 << 10).for_code).sum();
+    std::println!("{waits} waits for room for {UNITS} units");
+    assert!(waits > 0, "there was room for all");
+    assert!(waits < UNITS / 4, "{waits} waits for {UNITS} units");
+}
+
+/// Others wait for the lock each time, and what lies in the way of one unit is of nearly as many pages as units.
+#[test]
+fn what_went_for_a_large_unit_is_freed_with_few_takes_of_the_lock() {
+    const LEN: usize = 64 << 10;
+    let full = Full::new();
+    let cache = &full.b.cache;
+    let mut unit = piece(0, 0);
+    unit.code.resize(LEN, 0x90);
+    let image = image(&unit);
+    let place = |key| cache.place(key, cache.now(), None, &image, &full.b.at);
+    let (key, missing) = loop {
+        let key = page(full.pages.fetch_add(1, Ordering::Relaxed));
+        match place(key) {
+            Ok(_) | Err(PlaceError::Later) => cache.quiet(0),
+            Err(PlaceError::Full(missing @ 1..)) => break (key, missing),
+            Err(error) => panic!("{error:?}"),
+        }
+    };
+    let before = full.gone();
+    let moment = cache.make_room(&key, missing, 0);
+    let went = full.gone() - before;
+    while !cache.passed(moment) {
+        cache.quiet(0);
+    }
+    let first = cache.inner.watch.times();
+    while let Err(error) = place(key) {
+        assert!(matches!(error, PlaceError::Later), "{error:?}");
+    }
+    let times = cache.inner.watch.times() - first;
+    std::println!("{went} units went, and the lock was taken {times} times to place one");
+    assert!(went > 20, "{went} units went");
+    assert!(times < went / 4, "{times} times for {went} units");
+}
+
 #[test]
 fn eight_vcpus_throw_out_no_more_than_they_place() {
     let full = Full::new();

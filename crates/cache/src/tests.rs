@@ -4492,6 +4492,30 @@ fn the_pages_that_came_first_make_room() {
 }
 
 #[test]
+fn one_vcpu_without_work_waits_for_the_lock_to_make_room_and_no_other_beside_it() {
+    let b = bench();
+    let cache = &b.cache;
+    cache.is_short.store(true, Ordering::Relaxed);
+    let held = cache.inner.lock();
+    std::thread::scope(|scope| {
+        scope.spawn(|| cache.make_room_ahead());
+        while cache.inner.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        let second = scope.spawn(|| cache.make_room_ahead());
+        while !second.is_finished() && cache.inner.waiting() == 1 {
+            std::thread::yield_now();
+        }
+        let waits = cache.inner.waiting();
+        drop(held);
+        assert_eq!((waits, second.join().unwrap()), (1, false));
+    });
+    // The first one is through, so the next has its turn: it finds that there is enough.
+    cache.is_short.store(true, Ordering::Relaxed);
+    assert!(!cache.make_room_ahead() && !cache.is_short.load(Ordering::Relaxed));
+}
+
+#[test]
 fn pages_that_sleep_make_room_before_all_others() {
     let b = bench();
     let pages: Vec<Key> = (0..6).map(|n| key(n, A + n * PAGE)).collect();
