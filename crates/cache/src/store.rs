@@ -78,9 +78,14 @@ pub enum Miss {
     Gone,
 }
 
-/// They come later: [`Miss::Late`]. What can't be had at all is as if it had never been written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Late;
+/// Why they come later. What can't be had at all is as if it had never been written. Of two reasons the larger one is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Late {
+    /// There was no memory for them. If they are more than there ever is, they don't come.
+    Short,
+    /// They come from a disk: [`Miss::Late`]. Or so much was read of late that they are made anew meanwhile.
+    Away,
+}
 
 /// The bytes of a record. `None` if it isn't there any more, or damaged.
 type Given = Result<Option<Vec<u8>>, Late>;
@@ -734,7 +739,7 @@ impl Store {
     }
 
     /// The bytes of these records, each with where its batch lies in the file. `None` if one isn't as it was written, or there is another now.
-    /// One for which there is no memory just now is [`Late`], and is found another time.
+    /// One for which there is no memory just now is [`Late::Short`], and is found another time.
     fn read(&self, file: &dyn File, records: &[(usize, &Record)]) -> Vec<Given> {
         let mut parts = Vec::with_capacity(records.len());
         let mut are_short = Vec::with_capacity(records.len());
@@ -758,11 +763,11 @@ impl Store {
         }
         let check = |((part, is_short), (_, record)): ((Part, bool), &(usize, &Record))| {
             if is_short {
-                return Err(Late);
+                return Err(Late::Short);
             }
             match part.had {
                 Ok(()) => {}
-                Err(Miss::Late) => return Err(Late),
+                Err(Miss::Late) => return Err(Late::Away),
                 Err(Miss::Gone) => return Ok(None),
             }
             let place = self.places[usize::from(record.is_profile())];

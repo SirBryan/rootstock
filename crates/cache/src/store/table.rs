@@ -122,7 +122,7 @@ impl Shape {
             let len = (slots.end - slots.start) as usize * ALIGN;
             let bytes = match file.one(self.at(slots.start), len) {
                 Ok(bytes) => bytes,
-                Err(Miss::Late) => return Err(Late),
+                Err(Miss::Late) => return Err(Late::Away),
                 Err(Miss::Gone) => break,
             };
             let blocks = slots.clone().zip(bytes.as_chunks().0);
