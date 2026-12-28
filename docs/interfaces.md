@@ -375,6 +375,7 @@ pub trait Host: Memory {
     fn synchronize(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;                      // dsb, isb
     fn wait(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;                             // wfi, wfe, sev, yield
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next;
+    fn breathe(&mut self, vcpu: &mut Vcpu) -> Option<Next>;                             // between two parts of something long that the runtime does: what `interrupted` would say if something has come, else None, and it goes on
     fn call_others(&mut self);                                                          // every other vCPU leaves translated code; does not wait for it
 }
 pub enum Undone { Fault(Access), Unaligned(Access), Unknown }                           // why an instruction was not done by hand
