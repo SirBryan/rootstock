@@ -332,11 +332,12 @@ unsafe impl Sync for Memory {}
 
 impl Memory {
     pub(crate) fn new(len: u64) -> Result<Memory, Error> {
-        // They make the tests quicker and change nothing else.
-        Memory::with(len, libc::MADV_HUGEPAGE)
+        // As QEMU, which doesn't ask for large pages for what the monitor writes first. Where the host has few free ones it looks for them at that
+        // very write, which stopped a vCPU for up to 145 ms.
+        Memory::with(len, libc::MADV_NORMAL)
     }
 
-    /// `pages`: `MADV_HUGEPAGE` or `MADV_NOHUGEPAGE`.
+    /// `pages`: `MADV_NORMAL`, for what the host does by itself, `MADV_HUGEPAGE` or `MADV_NOHUGEPAGE`.
     fn with(len: u64, pages: i32) -> Result<Memory, Error> {
         let len = len as usize;
         let (access, flags) = (
