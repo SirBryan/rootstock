@@ -133,22 +133,20 @@ fn order(l: Layout) -> usize {
     pages(l).next_power_of_two().ilog2() as usize
 }
 
-// SAFETY: a block is free or with one caller, never both; its size covers the layout's size, and it is aligned as
-// `sizes` says, or to a frame.
-unsafe impl GlobalAlloc for Heap {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+impl Heap {
+    /// Memory for the layout. `None`: there is none.
+    fn block(&self, l: Layout) -> Option<*mut u8> {
         let Some(class) = class(l) else {
             if l.align() as u64 > FRAME {
-                return null_mut();
+                return None;
             }
             let block = || Some(reach(FRAMES.lock().take(order(l), reach)?));
             let joined = || apart::take(pages(l));
-            let found = if apart::is_first() {
+            return if apart::is_first() {
                 joined().or_else(block)
             } else {
                 block().or_else(joined)
             };
-            return found.unwrap_or(null_mut());
         };
         let mut small = self.small[class].lock();
         let block = small.take(reach).or_else(|| {
@@ -165,7 +163,19 @@ unsafe impl GlobalAlloc for Heap {
         drop(small);
         // Of these sizes one takes two frames.
         let joined = || (l.size() as u64 > FRAME).then(|| apart::take(pages(l)))?;
-        block.map(reach).or_else(joined).unwrap_or(null_mut())
+        block.map(reach).or_else(joined)
+    }
+}
+
+// SAFETY: a block is free or with one caller, never both; its size covers the layout's size, and it is aligned as
+// `sizes` says, or to a frame.
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        self.block(l).unwrap_or_else(|| {
+            // With no lock held, as it may not come back.
+            apart::has_none();
+            null_mut()
+        })
     }
 
     unsafe fn dealloc(&self, block: *mut u8, l: Layout) {

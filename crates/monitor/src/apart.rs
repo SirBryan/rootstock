@@ -10,7 +10,7 @@ use crate::joined::{self, Flushes, Pieces};
 use crate::layout::{self, LARGE};
 use crate::lock::Lock;
 use crate::paging::{self, DATA};
-use crate::{apic, patience, percpu, start, x86};
+use crate::{apic, idle, patience, percpu, start, x86};
 
 static JOINED: Lock<Pieces> = Lock::new(Pieces::NONE);
 static FLUSHES: Flushes<{ abi::MAX_CPUS as usize }> = Flushes::new();
@@ -152,6 +152,11 @@ pub(crate) fn is_first() -> bool {
 #[cfg(not(feature = "checks"))]
 pub(crate) const fn is_first() -> bool {
     false
+}
+
+/// There is no memory for whoever asked just now. If that is work that can be left, this doesn't come back.
+pub(crate) fn has_none() {
+    idle::give_up();
 }
 
 /// Runs this while the heap has half its frames, but no two of them in one block. Nobody else may ask for memory meanwhile.

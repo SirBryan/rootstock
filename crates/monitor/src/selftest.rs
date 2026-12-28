@@ -459,6 +459,14 @@ fn samples(number: u32) {
     }
     meet();
     same!(hot::counted(&key) + hot::waits(), written);
+    meet();
+    if number == 0 {
+        assert!(
+            idle::test::asks_for_too_much(),
+            "work goes on that had no memory"
+        );
+    }
+    meet();
 }
 
 /// Where a vCPU looks for interrupts between two pieces of its work, each piece is counted by itself.

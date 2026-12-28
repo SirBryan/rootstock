@@ -46,6 +46,8 @@ struct Idle {
     until: Cell<u64>,
     /// Some vCPU does it.
     taken: AtomicBool,
+    /// The work is at something that it may [leave for good](give_up).
+    may_end: Cell<bool>,
 }
 // SAFETY: whoever has set `taken` has the rest to itself until it clears it.
 unsafe impl Sync for Idle {}
@@ -55,6 +57,7 @@ static IDLE: Idle = Idle {
     vcpu: Cell::new(0),
     until: Cell::new(0),
     taken: AtomicBool::new(false),
+    may_end: Cell::new(false),
 };
 
 /// How many vCPUs [make a unit](Hurried) now.
@@ -191,6 +194,10 @@ static MIDDLE: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn has_work() -> bool {
+    #[cfg(feature = "selftest")]
+    if test::is_asked() {
+        return true;
+    }
     let next = next_work();
     MIDDLE.load(Relaxed) || has_new() || next != 0 && x86::rdtsc() >= next
 }
@@ -263,6 +270,8 @@ extern "C" fn work() -> ! {
     MIDDLE.store(true, Relaxed);
     loop {
         x86::interrupts_on();
+        #[cfg(feature = "selftest")]
+        test::run();
         hot::work();
         if noted::is_due() {
             noted::go_over();
@@ -292,6 +301,72 @@ pub(crate) fn breathe() {
     }
     // One that comes from here on is seen at the next breath.
     counts::listens(What::Spare);
+}
+
+/// Runs a part of the work that nothing hangs on, which changes nothing that outlives it and holds no lock: if there is no memory for it, it
+/// ends there, and with it all second versions.
+///
+/// It asks for memory at some hundred places, in ways that can't be refused. How much it takes hangs on what programs do, and others take from the
+/// heap meanwhile. So whether there is enough can be asked before, but not be promised.
+pub(crate) fn or_give_up<T>(run: impl FnOnce() -> T) -> T {
+    IDLE.may_end.set(true);
+    let result = run();
+    IDLE.may_end.set(false);
+    result
+}
+
+/// The heap had nothing for whoever asked just now. If that is [such a part](or_give_up), this does not come back: the vCPU goes on with its own,
+/// and the next one that has nothing to do begins the work anew. What the part had in memory stays taken, once and never again.
+pub(crate) fn give_up() {
+    let here = 0u8;
+    let at = &raw const here as usize;
+    let stack = IDLE.stack.get() as usize;
+    let is_work = (stack..stack + size_of::<Stack>()).contains(&at);
+    if !is_work || !IDLE.may_end.replace(false) {
+        return;
+    }
+    better::end();
+    let mut nowhere = 0;
+    x86::interrupts_off();
+    IDLE.work.set(0);
+    // SAFETY: as in `leave`. Nobody goes on with what is left here: what ran borrowed nothing that others use, by the word of `or_give_up`'s
+    // caller, and the stack begins anew.
+    unsafe { switch(&raw mut nowhere, IDLE.vcpu.get()) };
+}
+
+#[cfg(feature = "selftest")]
+pub(crate) mod test {
+    use alloc::vec::Vec;
+    use core::hint::black_box;
+
+    use super::{AtomicBool, IDLE, Relaxed, go_on, or_give_up};
+    use crate::percpu;
+
+    static ASKED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn is_asked() -> bool {
+        ASKED.load(Relaxed)
+    }
+
+    pub(super) fn run() {
+        if ASKED.swap(false, Relaxed) {
+            // Unseen by the compiler, or it may leave the asking out, as nobody uses the memory, and say that there was enough.
+            let all = or_give_up(|| black_box(Vec::<u8>::with_capacity(1 << 40)));
+            assert!(all.capacity() == 0, "more memory than any CPU has");
+        }
+    }
+
+    /// Has the work ask for more memory than there is. Whether it has ended there, and begins anew.
+    pub(crate) fn asks_for_too_much() -> bool {
+        ASKED.store(true, Relaxed);
+        while is_asked() {
+            go_on();
+            percpu::me().way.take_noted();
+        }
+        let has_ended = IDLE.work.get() == 0 && !IDLE.may_end.get();
+        go_on();
+        has_ended
+    }
 }
 
 fn leave() {

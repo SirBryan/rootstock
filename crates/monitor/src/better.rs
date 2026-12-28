@@ -34,11 +34,17 @@ pub(crate) struct Way {
     pub(crate) words: Vec<u16>,
 }
 
-/// Whether the heap has room for the work, which nobody can tell that there is none once it has begun. It takes 3.3 MiB for a moment
-/// for the way of 1,700 words that takes the most in the tests of Linux, and before that 20 KiB for each page that the walks go through.
+/// Whether the heap has room for the work: 20 KiB for each page that the walks go through, and what [`has_room_for`] a path of 2,000 steps.
 pub(crate) fn has_room() -> bool {
     const NEEDS: u64 = 8 << 20;
-    store::leaves(NEEDS)
+    !HAS_ENDED.load(Relaxed) && store::leaves(NEEDS)
+}
+
+/// The same for the optimizer, for a path of so many steps. The one that took the most in the tests of Linux had 1,700, and took 3.3 MiB for a
+/// moment. This asks for twice as much for each. Others may take of it meanwhile: then it [gives up](idle::or_give_up).
+fn has_room_for(steps: usize) -> bool {
+    const A_STEP: u64 = 4 << 10;
+    store::leaves(A_STEP * steps as u64)
 }
 /// Whether any is made, and whether samples are taken at all. Off for users until macOS is measured to gain by it.
 const IS_ON: bool = IS_FORCED;
@@ -47,6 +53,13 @@ pub(crate) fn is_on() -> bool {
     IS_ON && HAS_MEMORY.load(Relaxed)
 }
 static HAS_MEMORY: AtomicBool = AtomicBool::new(false);
+static HAS_ENDED: AtomicBool = AtomicBool::new(false);
+/// There was none for some path: no second version is made from here on. Those that are there stay.
+pub(crate) fn end() {
+    HAS_MEMORY.store(false, Relaxed);
+    HAS_ENDED.store(true, Relaxed);
+    log::log!("better: none any more, as the heap has no memory for it");
+}
 /// Before any vCPU runs ARM code: the heap has so many bytes behind the page tables.
 pub(crate) fn begin(rest: u64) {
     HAS_MEMORY.store(shares::has_better(rest), Relaxed);
@@ -518,11 +531,12 @@ fn improve(words: &[u32], pages: &[Key], path: &[u16], loops: bool) -> Result<Im
         must_pay: !IS_FORCED,
         breathe: &idle::breathe,
     };
-    if !has_room() {
+    if !has_room_for(path.len()) {
         return Err(Fate::NoRoom);
     }
     let mut unit = Unit::default();
-    match xlate::better::improve(&asked, &mut unit) {
+    let improved = idle::or_give_up(|| xlate::better::improve(&asked, &mut unit));
+    match improved {
         Ok(()) => Image::new(&unit, words).map_err(|_| Fate::OtherNo),
         Err(no) => {
             if TELLS {
