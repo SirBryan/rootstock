@@ -1,11 +1,15 @@
 //! Whether each of a vCPU's frames is where it can be found again, for tests: at any moment between two calls of its [`Shadow`].
 //!
-//! A frame that is on no list is lost until the machine ends. Nothing goes wrong by that at once: there is less and less room, and after days
-//! the vCPU does nothing but make some.
-use super::{Box, GROUPS, LINK, NONE, Shadow};
+//! A frame that is on no list is lost until the machine ends, and a table that no entry leads to until all others of its half go. Nothing
+//! goes wrong by either at once: there is less and less room, and after days the vCPU does nothing but make some.
+use super::{
+    ADDRESS, Box, FILLED, GROUPS, LARGE, LINE, LINK, NONE, PAGE_BITS, PRESENT, SEEN, Shadow, TOP,
+    WORDS, ones,
+};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 
 /// Whose a frame is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +43,86 @@ impl Shadow {
     /// # Errors
     /// What is wrong.
     pub fn check_frames(&self, load: impl Fn(usize) -> u64) -> Result<(), String> {
+        self.owners(&load).map(|_| ())
+    }
+
+    /// Which of the tables are [for the next ones of their half](super::Set::spare), so that no entry leads to them.
+    fn spares(&self, owners: &Owners, load: &impl Fn(usize) -> u64) -> Result<Vec<bool>, String> {
+        let mut spares = vec![false; self.shape.frames];
+        let sets = self.sets.iter().enumerate();
+        let sets = sets.map(|(n, set)| (set.spare, Some(n)));
+        for (mut list, whose) in sets.chain([(self.high_spare, None)]) {
+            while list != NONE {
+                let frame = list as usize;
+                let its = owners.0.get(frame).copied().flatten();
+                // A list that comes to one of its own again ends here too.
+                if its != Some(Whose::Table(whose)) || core::mem::replace(&mut spares[frame], true)
+                {
+                    return Err(format!(
+                        "{frame} is spare for {whose:?} for the second time, or {its:?}"
+                    ));
+                }
+                list = load(self.about(frame, SEEN));
+            }
+        }
+        Ok(spares)
+    }
+
+    /// The same, and whether one entry leads to each table, and no entry to anything else. `first` is the physical address of
+    /// the vCPU's first frame.
+    ///
+    /// # Errors
+    /// What is wrong.
+    pub fn check_tables(&self, first: u64, load: impl Fn(usize) -> u64) -> Result<(), String> {
+        let owners = self.owners(&load)?;
+        let mut led = vec![false; owners.0.len()];
+        let sets = self.sets.iter().enumerate();
+        let sets = sets.filter(|(_, set)| set.key.is_some());
+        let sets = sets.map(|(n, set)| (set.root, Some(n)));
+        for (root, whose) in sets.chain([(self.high_root, None)]) {
+            let mut tables = vec![(root, TOP)];
+            while let Some((table, level)) = tables.pop() {
+                for line in ones(load(self.about(table, FILLED))) {
+                    for index in line * LINE..(line + 1) * LINE {
+                        let entry = load(self.word(table, index));
+                        // A set's root has copies of what the high half has.
+                        let is_others = level == TOP && (index >= WORDS / 2) != whose.is_none();
+                        let is_reserved = level == TOP
+                            && self.reserved.is_some_and(|(reserved, _)| index == reserved);
+                        if is_others || is_reserved || entry & PRESENT == 0 || entry & LARGE != 0 {
+                            continue;
+                        }
+                        let to = (entry & ADDRESS).wrapping_sub(first) >> PAGE_BITS;
+                        let its = owners.0.get(to as usize).copied().flatten();
+                        let at = format!("entry {index} of frame {table}, level {level}");
+                        if its != Some(Whose::Table(whose)) {
+                            return Err(format!("{at}, of {whose:?}, leads to {to}: {its:?}"));
+                        }
+                        if core::mem::replace(&mut led[to as usize], true) {
+                            return Err(format!("{at} is the second one that leads to frame {to}"));
+                        }
+                        if level > 2 {
+                            tables.push((to as usize, level - 1));
+                        }
+                    }
+                }
+            }
+        }
+        let spares = self.spares(&owners, &load)?;
+        for (frame, (whose, (led, spare))) in
+            owners.0.iter().zip(led.into_iter().zip(spares)).enumerate()
+        {
+            let is_table = matches!(whose, Some(Whose::Table(_)));
+            if is_table && led == spare || spare && !is_table {
+                return Err(format!(
+                    "frame {frame} is {whose:?}, spare: {spare}, an entry leads there: {led}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn owners(&self, load: &impl Fn(usize) -> u64) -> Result<Owners, String> {
         let mut owners = Owners(vec![None; self.shape.frames].into());
         let mut all = |mut list: u64, whose: Whose| {
             // A list that comes to one of its own again ends here too.
@@ -70,7 +154,7 @@ impl Shadow {
             ));
         }
         match owners.0.iter().position(Option::is_none) {
-            None => Ok(()),
+            None => Ok(owners),
             Some(frame) => Err(format!("frame {frame} is on no list")),
         }
     }

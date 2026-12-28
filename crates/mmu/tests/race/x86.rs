@@ -586,6 +586,11 @@ impl World {
         }
     }
 
+    /// The physical address of a CPU's first frame.
+    pub(crate) fn frames_at(&self, cpu: usize) -> u64 {
+        WORDS_AT + self.shape.pool(cpu) as u64 * 8
+    }
+
     /// The words of a CPU's own frames.
     fn pool(&self, cpu: usize) -> std::ops::Range<usize> {
         let start = self.shape.pool(cpu);

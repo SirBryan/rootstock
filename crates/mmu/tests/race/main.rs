@@ -678,7 +678,11 @@ mod tests {
         /// Whether each of its frames can be found again. No moment passes.
         fn look_at_books(&self) {
             let mut w = self.on.machine.world();
-            let books = self.shadow.check_frames(|word| w.load(self.on.cpu, word));
+            let books = {
+                let cpu = self.on.cpu;
+                self.shadow
+                    .check_tables(w.frames_at(cpu), |word| w.load(cpu, word))
+            };
             if let Err(wrong) = books {
                 w.fail(&wrong);
             }

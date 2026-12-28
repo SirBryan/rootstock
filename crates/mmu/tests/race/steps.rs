@@ -179,7 +179,9 @@ impl Drop for One<'_> {
             return;
         }
         let w = self.on.machine.world();
-        let books = self.shadow.check_frames(|word| w.load(0, word));
+        let books = self
+            .shadow
+            .check_tables(w.frames_at(0), |word| w.load(0, word));
         drop(w);
         assert_eq!(books, Ok(()));
     }
