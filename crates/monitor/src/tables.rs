@@ -244,6 +244,10 @@ impl Hardware for Here {
         (page < m.shape.pages).then_some(page)
     }
 
+    fn address(&self, page: usize) -> u64 {
+        MEMORY.get().ram + page as u64 * FRAME
+    }
+
     fn is_plain(&self, pa: u64, len: u64) -> bool {
         guest::is_plain(pa, len)
     }

@@ -6,9 +6,12 @@
 //!   table in it sooner or later.
 //! - **`one-block`**: it is the same block each time, and a `TLBI` for an address in it is said in between. Nothing here is new after the
 //!   first time, so it may take no more tables for being done often.
+//!
+//! And **`left-blocks`**: what the kernel's reads cost from anywhere in 64 MiB by such blocks, before there was a table in them, with one in each
+//! 2 MiB, and after something else has come in their place.
 use crate::cases::common::{PAGE, RUN, TEXT};
 use crate::cases::{Samples, now};
-use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, Tables, climb, fresh, use_low};
+use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, TABLE, Tables, VALID, climb, fresh, use_low};
 
 /// Where a page of the kernel is, and behind it its windows to the 32 MiB of memory that have the table of that page.
 const NEAR: u64 = HIGH + (1 << 36);
@@ -25,6 +28,93 @@ pub(crate) fn many() -> ! {
 
 pub(crate) fn one() -> ! {
     climb(Granule::K16, by_one)
+}
+
+/// The memory that is read, and what an x86 table is for.
+const WIDE: u64 = 64 << 20;
+const LARGE: u64 = 2 << 20;
+/// By that window, behind those above.
+const WIDE_AT: u64 = NEAR + (1 << 36);
+/// Pages by the tables there, and by those of later.
+const BY_TABLES: u64 = WIDE_AT + (1 << 36);
+const LATER: u64 = BY_TABLES + (1 << 36);
+const LOADS: u64 = 1 << 17;
+
+pub(crate) fn left() -> ! {
+    climb(Granule::K16, by_left)
+}
+
+/// Reads from anywhere there, each only when the one before is there.
+fn read_wide() {
+    let mut x = 0x9e37_u64;
+    for _ in 0..LOADS {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        // SAFETY: memory of ours that nobody writes meanwhile.
+        x = x.wrapping_add(
+            unsafe { ((WIDE_AT + (x % WIDE / 8 * 8)) as *const u64).read_volatile() } & 1,
+        );
+    }
+}
+
+extern "C" fn by_left() {
+    let kernel = Tables {
+        granule: Granule::K16,
+        root: read!("ttbr1_el1") & 0xffff_ffff_f000,
+    };
+    let memory = fresh(WIDE / PAGE);
+    for n in 0..WIDE / RUN {
+        kernel.map(WIDE_AT + n * RUN, 2, memory + n * RUN, MEMORY);
+    }
+    let page = fresh(1);
+    let look = |from: u64, count: u64| {
+        for _ in 0..LOOKS {
+            (0..count).for_each(|n| touch(from + n * RUN));
+            maintain!("tlbi vmalle1");
+        }
+    };
+    let measure = |name| {
+        read_wide();
+        let mut samples = Samples::begin(name);
+        for _ in 0..16 {
+            let since = now();
+            read_wide();
+            samples.add(now() - since, LOADS);
+        }
+        samples.tell();
+    };
+    measure("64 MiB by blocks");
+    // A table in the middle of each 2 MiB, by which one page is mapped. It is known for long, and then written.
+    let count = WIDE / LARGE;
+    let table = |n: u64| n * LARGE + LARGE / 2;
+    let entry = |n: u64| (WIDE_AT + table(n)) as *mut u64;
+    for n in 0..count {
+        // SAFETY: memory of ours, a table of the case's from now on.
+        unsafe { entry(n).write_volatile(page | MEMORY | TABLE) };
+        kernel.set(BY_TABLES + n * RUN, 2, (memory + table(n)) | VALID | TABLE);
+    }
+    look(BY_TABLES, count);
+    for n in 0..count {
+        // SAFETY: as above. It stays what it is.
+        unsafe { entry(n).write_volatile(page | MEMORY | TABLE) };
+    }
+    look(BY_TABLES, count);
+    measure("the same with a table in each 2 MiB");
+    for n in 0..count {
+        kernel.set(BY_TABLES + n * RUN, 2, 0);
+    }
+    maintain!("tlbi vmalle1is");
+    for n in 0..count {
+        // SAFETY: as above, and no table any more.
+        unsafe { entry(n).write_volatile(0x7478_6574_7478_6575) };
+    }
+    // Others come elsewhere.
+    for n in 0..count {
+        kernel.map(LATER + n * RUN, 3, page, MEMORY);
+    }
+    look(LATER, count);
+    measure("the same once other things are there");
 }
 
 extern "C" fn by_many() {

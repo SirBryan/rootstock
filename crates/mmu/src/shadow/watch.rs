@@ -24,16 +24,24 @@
 //! 5. **A pass goes in slices**, as the vCPU hears no interrupt meanwhile: one at each `TLBI` of all, change of tables or sleep. From
 //!    its beginning new entries are withheld from its pages. Not before it has been through all tables and the TLB is empty are
 //!    they kept, and until then nobody counts on them.
+//! 6. **What is a table no more isn't kept for ever.** A page that a table was in soon has something else, and nobody says so. A
+//!    block of 2 MiB with a page that is to be kept has a table of its own, and macOS had tables sooner or later in most of its
+//!    memory: of 1,886 blocks 378 still had one after 16 minutes. So a page isn't taken up unless it [has a table](has_table) then, and a pass looks at
+//!    those that are to be kept before it goes through the vCPU's tables: without one they are not to be any more. A block without any becomes
+//!    [whole again](Shadow::make_whole). To take a page out is never wrong: a vCPU stops to keep it first, as before a write, and if it is a
+//!    table after all, it is compared each time until somebody asks for it again.
 //!
 //! **Devices** are not seen when they write. A table that something leads to is written by a CPU alone. What a device has
 //! written before that is no matter: nothing here has been compared with it.
 use super::{
-    ABOUT, ADDRESS, ARM_GLOBAL, Hardware, LARGE, LARGE_BITS, LINE, LINK, NONE, NoFrame, PAGE_BITS,
-    PART_OF, PRESENT, SEEN, SPLIT, STATE, Shadow, TOP, USED, USER, View, WORDS, WRITE, is_high,
-    many, ones, size,
+    ABOUT, ADDRESS, ARM_ADDRESS, ARM_GLOBAL, HIGH, Hardware, LARGE, LARGE_BITS, LINE, LINK, NONE,
+    NoFrame, PAGE_BITS, PART_OF, PRESENT, SEEN, SPLIT, STATE, Shadow, TOP, USED, USER, View, WORDS,
+    WRITE, is_high, many, now, ones, size,
 };
-use crate::walk::LastTable;
+use crate::regime::Regime;
+use crate::walk::{LastTable, Walker};
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 
 /// Ours, in an x86 entry: ARM lets it be written, and the CPU is to ask first.
@@ -60,6 +68,10 @@ const COMPARED: u64 = 128;
 /// Pages that this vCPU has let go of and can take up again without a pass, and mappings that write to each.
 const LET_GO: usize = 32;
 const MAPS: usize = 4;
+/// So many blocks at most become whole again at one `TLBI`: a walk for each, and this vCPU hears no interrupt meanwhile.
+const WHOLE: usize = 128;
+/// A block whose pages were taken out too early rests for at most 2 to the power of this many passes.
+const LONGEST: u8 = 6;
 /// Pages, and bits of a word, in 2 MiB.
 const PAGES: usize = 1 << (LARGE_BITS - PAGE_BITS);
 const BITS: usize = u64::BITS as usize;
@@ -90,6 +102,8 @@ struct Open {
 struct Pass {
     /// Sorted. None: no pass is under way. There is room for all from the start, as nobody may wait for the heap here.
     pages: Vec<u32>,
+    /// The next page to be looked at, of all: those that are to be kept come before the tables.
+    page: usize,
     /// The high half's next frame and those behind it in their list. New ones come in front of it, and have nothing to look at.
     high: u64,
     /// Then the same of the set of that number, and all of the sets above it.
@@ -126,6 +140,25 @@ impl LetGo {
     };
 }
 
+/// How long the pages of 2 MiB are left alone after some of them were taken out.
+#[derive(Clone, Copy, Debug)]
+struct Rest {
+    /// The pass that did it.
+    last: u32,
+    /// 2 to the power of so many passes later they are looked at again. If one is asked for soon after they were taken out, that was too early.
+    times: u8,
+}
+
+impl Rest {
+    fn is_over(self, pass: u32) -> bool {
+        pass == self.last || pass >= self.last + (1 << self.times)
+    }
+
+    fn is_long_ago(self, pass: u32) -> bool {
+        pass > self.last + (4 << self.times)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Watch {
     /// Where the vCPU's bits begin, the pages' words, and the shared log.
@@ -146,6 +179,12 @@ pub(super) struct Watch {
     /// How many `TLBI`s of all there were.
     turns: u64,
     pass: Pass,
+    /// How many passes there were.
+    passes: u32,
+    /// For each 2 MiB.
+    rests: Box<[Rest]>,
+    /// Some 2 MiB have no page any more that is to be kept, and may still be split.
+    is_loose: bool,
     /// A pass has withheld mappings that the TLB may still have as they were.
     is_behind: bool,
     /// How many lines the last one looked at.
@@ -175,11 +214,16 @@ impl Watch {
             turns: 0,
             pass: Pass {
                 pages: Vec::with_capacity(IN_PASS),
+                page: 0,
                 high: NONE,
                 set: 0,
                 low: NONE,
                 lines: 0,
             },
+            // As if all had rested long ago.
+            passes: 8 << LONGEST,
+            rests: vec![Rest { last: 0, times: 0 }; shape.pages / PAGES].into(),
+            is_loose: false,
             is_behind: false,
             price: 0,
             let_go: many(LetGo::FREE),
@@ -359,7 +403,46 @@ impl Watch {
         let whole = (page / PAGES * PAGES, PAGES);
         if self.which(h, whole, Watch::wanted).next().is_none() {
             set(h, self.large(page), false);
+            self.is_loose = true;
         }
+    }
+
+    /// The first page from this one on that is to be kept, in the same 64 pieces of 2 MiB. If there is none, where the next ones begin.
+    fn next_wanted<H: Hardware>(&self, h: &H, page: usize) -> Result<usize, usize> {
+        let piece = page / PAGES;
+        let word = self.large(page).0;
+        let left = h.load(word) >> (piece % BITS);
+        if left == 0 {
+            return Err((piece / BITS + 1) * BITS * PAGES);
+        }
+        let from = match left.trailing_zeros() as usize {
+            0 => page,
+            more => (piece + more) * PAGES,
+        };
+        let part = (from, PAGES - from % PAGES);
+        let first = self.which(h, part, Watch::wanted).next();
+        first.ok_or((from / PAGES + 1) * PAGES)
+    }
+
+    /// Somebody asks for a page that isn't to be kept yet.
+    fn want<H: Hardware>(&mut self, h: &H, page: usize) {
+        set(h, self.wanted(page), true);
+        set(h, self.large(page), true);
+        let rest = &mut self.rests[page / PAGES];
+        if !rest.is_long_ago(self.passes) {
+            rest.times = (rest.times + 1).min(LONGEST);
+        }
+    }
+
+    /// Something is in a page that is to be kept, and is no table.
+    fn take_out<H: Hardware>(&mut self, h: &H, page: usize) {
+        self.stop(h, page, 1);
+        self.forget(h, page);
+        let rest = &mut self.rests[page / PAGES];
+        if rest.is_long_ago(self.passes) {
+            rest.times = 0;
+        }
+        rest.last = self.passes;
     }
 
     /// No table has a mapping any more that writes to a page, so it is kept. `all`: as for [`Shadow::keep_again`].
@@ -437,6 +520,32 @@ fn set<H: Hardware>(h: &H, (word, bit): (usize, u64), to: bool) {
     h.store(word, if to { old | bit } else { old & !bit });
 }
 
+/// Whether a page may have a table of ARM's: something in it is an entry that ARM would go by, and nothing before that can be none. `lines` gets
+/// how many lines were read for it. An answer that is wrong costs time and nothing else, so it needn't be right: a table can be
+/// empty, and numbers can look like entries.
+fn has_table<H: Hardware>(h: &H, page: usize, lines: &mut u64) -> bool {
+    let at = h.address(page);
+    for line in 0..WORDS / LINE {
+        *lines += 1;
+        let words = (line * LINE..(line + 1) * LINE).map(|n| h.read(at + n as u64 * 8));
+        // Without its lowest bit an entry says nothing.
+        let mut entries = words.flatten().filter(|word| word & 1 != 0).peekable();
+        if entries.peek().is_some() {
+            return entries.all(|entry| is_entry(h, entry));
+        }
+    }
+    false
+}
+
+/// Whether a word with its lowest bit may be an entry of ARM's: it leads to memory, or is a page or a block that was used, for a device.
+fn is_entry<H: Hardware>(h: &H, word: u64) -> bool {
+    const PAGE: u64 = 1 << 1;
+    const WAS_USED: u64 = 1 << 10;
+    let to = word & ARM_ADDRESS;
+    let is_whole = word & PAGE != 0 || to.is_multiple_of(1 << LARGE_BITS);
+    h.is_memory(to) || word & WAS_USED != 0 && is_whole && to != 0 && to >> 40 == 0
+}
+
 /// An entry that writes, as one that asks first.
 pub(super) fn withheld(entry: u64) -> u64 {
     entry & !WRITE | WITHHELD
@@ -496,13 +605,55 @@ impl Compared {
 impl Shadow {
     /// A `TLBI` of all for this vCPU alone begins: what was written since the last one is kept again, and more pages
     /// now and then.
-    pub(super) fn watch_again<H: Hardware>(&mut self, h: &H) {
+    pub(super) fn watch_again<H: Hardware>(&mut self, h: &H, regime: &Regime) {
         self.watch.turns += 1;
         self.keep_again(h, true);
         if self.watch.has_pass() {
             self.go_on_with_pass(h);
         } else {
             self.keep_more(h);
+        }
+        // Not at each slice of a pass that still finds more.
+        if self.watch.is_loose
+            && !(self.watch.has_pass() && self.watch.pass.page < self.watch.pages)
+        {
+            self.make_whole(h, regime);
+        }
+    }
+
+    /// Blocks of the high half that are split for no page any more become one entry each again, which spares the CPU a level when it walks,
+    /// and their tables are free for others. ARM's tables say what that entry is. If they no longer say what
+    /// the pages do, the block stays as it is, for the `TLBI` that will come. Programs seldom have blocks, and lose theirs with the rest.
+    fn make_whole<H: Hardware>(&mut self, h: &H, regime: &Regime) {
+        let (view, mut walker) = (self.view(h), Walker::new(h, regime));
+        let mut now = now(h, &mut walker);
+        let (mut count, mut lost, mut more) = (0, NONE, false);
+        let root = (self.high_root, TOP);
+        view.visit(h, root, 2, HIGH, &mut |word, entry, at| {
+            if entry & SPLIT == 0 {
+                return;
+            }
+            let first = h.load(self.about(view.next(entry), STATE)) as usize;
+            if is_set(h, self.watch.large(first)) {
+                return;
+            }
+            if count == WHOLE {
+                more = true;
+                return;
+            }
+            count += 1;
+            if let Some(whole) = now(at, LARGE_BITS)
+                && whole == view.allowed(h, entry)
+            {
+                h.store(word, whole);
+                view.link(h, &mut lost, entry);
+            }
+        });
+        self.watch.is_loose = more;
+        if lost != NONE {
+            // The CPU may still go by the tables, and has their pages one by one.
+            h.forget_all();
+            self.hand_over(h, None, lost);
         }
     }
 
@@ -619,8 +770,9 @@ impl Shadow {
         }
         let from = self.watch.read.max(head.saturating_sub(WANTED as u64));
         self.watch.read = head;
+        let mut lines = 0;
         for number in from..head {
-            if self.watch.pass.pages.len() == IN_PASS {
+            if self.watch.pass.pages.len() == IN_PASS || lines >= self.shape.slice {
                 self.watch.read = number;
                 break;
             }
@@ -629,16 +781,17 @@ impl Shadow {
             let Some(page) = (page as usize).checked_sub(1) else {
                 continue;
             };
-            if !is_set(h, self.watch.wanted(page)) {
-                set(h, self.watch.wanted(page), true);
-                set(h, self.watch.large(page), true);
+            // It may be long ago that somebody asked for it, and most have something else by then: 307 of 333 did.
+            if !is_set(h, self.watch.wanted(page)) && has_table(h, page, &mut lines) {
+                self.watch.want(h, page);
                 self.watch.pass.pages.push(page as u32);
             }
         }
         let pass = &mut self.watch.pass;
         pass.pages.sort_unstable();
         (pass.high, pass.set, pass.low) = (self.high_frames, 0, self.sets[0].frames);
-        pass.lines = 0;
+        (pass.page, pass.lines) = (0, 0);
+        self.watch.passes += 1;
         self.go_on_with_pass(h);
     }
 
@@ -649,6 +802,10 @@ impl Shadow {
         }
         let until = self.watch.pass.lines + self.shape.slice;
         while self.watch.pass.lines < until {
+            if self.watch.pass.page < self.watch.pages {
+                self.look_at(h);
+                continue;
+            }
             let pass = &mut self.watch.pass;
             let next = if pass.high == NONE {
                 &mut pass.low
@@ -666,6 +823,27 @@ impl Shadow {
                 self.end_pass(h);
                 return;
             }
+        }
+    }
+
+    /// Takes the pass's next page out if it has no table.
+    fn look_at<H: Hardware>(&mut self, h: &H) {
+        let page = match self.watch.next_wanted(h, self.watch.pass.page) {
+            Ok(page) => page,
+            Err(next) => {
+                self.watch.pass.lines += 1;
+                self.watch.pass.page = next;
+                return;
+            }
+        };
+        self.watch.pass.page = page + 1;
+        let rest = self.watch.rests[page / PAGES];
+        if !rest.is_over(self.watch.passes) || self.watch.is_in_pass(page as u32) {
+            self.watch.pass.lines += 1;
+            return;
+        }
+        if !has_table(h, page, &mut self.watch.pass.lines) {
+            self.watch.take_out(h, page);
         }
     }
 
@@ -748,6 +926,7 @@ impl Shadow {
             }
         }
         h.store(self.filled(table), !0);
+        h.store(self.about(table, STATE), first as u64);
         let ours = PRESENT | WRITE | USER | USED | SPLIT;
         let same = entry & (ARM_GLOBAL | 63 << PART_OF);
         Ok(self.physical(h, table) | ours | same)

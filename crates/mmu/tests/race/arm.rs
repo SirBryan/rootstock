@@ -52,10 +52,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 const PAGE: u64 = 0x4000;
 const TABLES: u64 = 0x1000_0000;
 const TABLES_END: u64 = TABLES + 64 * PAGE;
-pub(crate) const PAGES_OF_TABLES: usize = 512;
+pub(crate) const PAGES_OF_TABLES: usize = 1024;
 /// Room for a table that [`Guest`] leaves alone. There is no other: a walk that leads out of these
 /// tables ends in an external abort.
 pub(crate) const SPARE_TABLE: u64 = TABLES_END - PAGE;
+/// Room for one more, by itself in the next 2 MiB.
+pub(crate) const LONELY_TABLE: u64 = TABLES + (2 << 20) + 9 * PAGE;
 const PAGE_BITS: u32 = 14;
 /// 128 pages that say of themselves that they are one mapping.
 const RUN_BITS: u32 = 21;
@@ -74,12 +76,12 @@ pub(crate) const MEMORY_ENDS: u64 = 0x10_0000_0000;
 
 /// A word of ARM's page tables, if there is memory.
 pub(crate) fn read(tables: &HashMap<u64, u64>, at: u64) -> Option<u64> {
-    (TABLES..TABLES_END)
-        .contains(&at)
+    let is_table = (TABLES..TABLES_END).contains(&at);
+    (is_table || (LONELY_TABLE..LONELY_TABLE + PAGE).contains(&at))
         .then(|| tables.get(&at).copied().unwrap_or(0))
 }
 
-/// Which 4 KiB of the tables, and of what is behind them up to 2 MiB, are at an ARM physical address.
+/// Which 4 KiB of the tables, and of what is behind them up to 4 MiB, are at an ARM physical address.
 pub(crate) fn page_of_tables(at: u64) -> Option<usize> {
     let page = at.checked_sub(TABLES)? >> 12;
     (page < PAGES_OF_TABLES as u64).then_some(page as usize)

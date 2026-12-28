@@ -1,7 +1,7 @@
 //! `shadow` step by step on one CPU: what is seldom enough, or exact enough, to be spelled out.
 use crate::arm::{
-    Guest, MEMORY_ENDS, MEMORY_MOVED, PAGES_OF_TABLES, SPARE_TABLE, Space, TABLES_AT, WINDOWS,
-    is_plain,
+    Guest, LONELY_TABLE, MEMORY_ENDS, MEMORY_MOVED, PAGES_OF_TABLES, SPARE_TABLE, Space, TABLES_AT,
+    WINDOWS, is_plain,
 };
 use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
 use mmu::{
@@ -164,6 +164,16 @@ impl<'a> One<'a> {
         self.shadow.finish(&self.on, 0);
     }
 
+    /// How many blocks of 2 MiB are split.
+    fn split(&self) -> usize {
+        let w = self.on.machine.world();
+        let books = self
+            .shadow
+            .check_tables(w.frames_at(0), |word| w.load(0, word));
+        drop(w);
+        books.unwrap()
+    }
+
     /// `TLBI` and `dsb`.
     fn invalidate(&mut self, asid: Option<u16>, va: u64, len: u64) {
         self.shadow
@@ -178,12 +188,7 @@ impl Drop for One<'_> {
         if std::thread::panicking() {
             return;
         }
-        let w = self.on.machine.world();
-        let books = self
-            .shadow
-            .check_tables(w.frames_at(0), |word| w.load(0, word));
-        drop(w);
-        assert_eq!(books, Ok(()));
+        self.split();
     }
 }
 
@@ -2287,6 +2292,277 @@ fn a_pass_finds_all_tables_though_the_one_that_it_stands_at_goes() {
         one.look();
         assert_ne!(one.reach(page), Some(MEMORY), "after {looks}");
     }
+}
+
+/// Where the kernel has pages by [`LONELY_TABLE`], once its entry leads there.
+const LONELY: u64 = KERNEL + (5 << 25);
+/// What no table has: a text.
+const TEXT: u64 = 0x7478_6574_7478_6575;
+
+/// The entry that leads to [`LONELY_TABLE`].
+fn link_of_lonely(one: &One<'_>) -> u64 {
+    one.on.machine.world().guest.table_above(0, KERNEL) + (LONELY >> 25 & 0x7ff) * 8
+}
+
+/// The first entries of the lonely table's four pages of 4 KiB.
+fn lonely_entries() -> impl Iterator<Item = u64> {
+    (0..4).map(|n| LONELY_TABLE + n * 4096)
+}
+
+/// The lonely table is kept and written, so that its 2 MiB of the window are pages. `one` has the kernel's page and nothing else.
+fn use_lonely(one: &mut One<'_>) {
+    let link = link_of_lonely(one);
+    one.write_at(None, link, LONELY_TABLE | 3);
+    for at in lonely_entries() {
+        one.write_at(Some(WINDOWS[0]), at, MEMORY | OPEN);
+        one.touch(LONELY + (at - LONELY_TABLE) / 8 * PAGE);
+    }
+    one.settle();
+    for at in lonely_entries() {
+        one.write_at(Some(WINDOWS[0]), at, MEMORY | OPEN);
+    }
+}
+
+/// Then a text comes there.
+fn leave_lonely(one: &mut One<'_>) {
+    one.write_at(None, link_of_lonely(one), 0);
+    one.invalidate(None, LONELY, 1 << 25);
+    for at in lonely_entries() {
+        one.write_at(Some(WINDOWS[0]), at, TEXT);
+    }
+}
+
+/// Has a pass begin: a table that nobody has asked for yet is found the same some times.
+fn begin_a_pass(one: &mut One<'_>) {
+    one.set(PRIVATE + 3 * PAGE, MEMORY | OPEN);
+    one.touch(PRIVATE + 3 * PAGE);
+    one.settle();
+}
+
+#[test]
+fn a_block_is_whole_again_once_a_pass_has_seen_that_its_tables_are_gone() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    use_lonely(&mut one);
+    assert_eq!((one.split(), machine.world().keepers(LONELY_TABLE)), (1, 0));
+    leave_lonely(&mut one);
+    one.settle();
+    // Nobody knows yet.
+    assert_eq!((one.split(), machine.world().keepers(LONELY_TABLE)), (1, 1));
+    begin_a_pass(&mut one);
+    assert_eq!((one.split(), machine.world().keepers(LONELY_TABLE)), (0, 0));
+    for _ in 0..20 {
+        assert_eq!(one.write_at(Some(WINDOWS[0]), LONELY_TABLE, TEXT), 0);
+        assert_eq!(one.write_at(Some(WINDOWS[0]), LONELY_TABLE + PAGE, TEXT), 0);
+        one.look();
+    }
+    // And it is a table again.
+    use_lonely(&mut one);
+    assert_eq!(one.split(), 1);
+    one.settle();
+    assert_eq!(machine.world().keepers(LONELY_TABLE), 1);
+    one.write_at(Some(WINDOWS[0]), LONELY_TABLE, 0);
+    one.look();
+    assert_eq!(one.reach(LONELY), None);
+}
+
+/// The kernel's own table is watched by another block of the window.
+#[test]
+fn a_block_with_a_table_stays_split_when_another_is_whole_again() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    use_lonely(&mut one);
+    one.settle();
+    one.write(Some(WINDOWS[0]), KERNEL, MEMORY | OPEN);
+    leave_lonely(&mut one);
+    begin_a_pass(&mut one);
+    assert_eq!((one.split(), machine.world().keepers(LONELY_TABLE)), (1, 0));
+    for n in 1..6 {
+        let page = MEMORY + n * PAGE;
+        one.write(Some(WINDOWS[0]), KERNEL, page | OPEN);
+        one.look();
+        assert!([None, Some(page)].contains(&one.reach(KERNEL)));
+        one.touch(KERNEL);
+        one.settle();
+    }
+}
+
+/// The CPU walks from the table that the block had, as it keeps where that is, and by now it is another's.
+#[test]
+fn a_block_that_is_whole_again_is_found_where_it_was() {
+    let (machine, mut shape) = machine(true, 60);
+    // The pass, which has the TLB emptied at its end, is far from that yet.
+    shape.slice = 8;
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    use_lonely(&mut one);
+    leave_lonely(&mut one);
+    let block = LONELY_TABLE & !((2 << 20) - 1);
+    let everywhere = || (0..128).map(|n| (n * PAGE, WINDOWS[0] + (block - TABLES_AT) + n * PAGE));
+    one.set(PRIVATE + 3 * PAGE, MEMORY | OPEN);
+    one.touch(PRIVATE + 3 * PAGE);
+    while one.split() != 0 {
+        everywhere().for_each(|(_, va)| one.touch(va));
+        one.look();
+    }
+    for (at, va) in everywhere() {
+        let new = KERNEL + (2 << 20) + at;
+        one.set(new, MEMORY | OPEN);
+        one.touch(new);
+        assert_eq!(one.reach(va), Some(block + at));
+    }
+}
+
+/// Not each entry of a table leads to memory.
+#[test]
+fn a_table_with_blocks_of_a_device_is_watched_for_good() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    let above = machine.world().guest.table_above(0, KERNEL);
+    // In the first line that has anything, or before it.
+    one.write_at(None, above, MEMORY_ENDS | OPEN & !2);
+    for n in 0..4 {
+        let asked = PRIVATE + (n * 512 + 3) * PAGE;
+        one.set(asked, MEMORY | OPEN);
+        one.touch(asked);
+        one.settle();
+        assert_eq!(machine.world().keepers(above), 1);
+    }
+}
+
+/// Somebody asks for a table that has something else as a pass would take it up, so it is left out. Once it is a table again, whoever compares
+/// it counts anew and asks once more: `Watch::found`.
+#[test]
+fn a_page_that_was_no_table_when_it_was_asked_for_is_asked_for_again() {
+    // The text is there for one look, after so many of the table.
+    for before in 0..10 {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        one.touch_kernel();
+        one.settle();
+        let link = link_of_lonely(&one);
+        let is_table = |one: &mut One<'_>, is_one: bool| {
+            one.write_at(None, link, if is_one { LONELY_TABLE | 3 } else { 0 });
+            for at in lonely_entries() {
+                let entry = if is_one { MEMORY | OPEN } else { TEXT };
+                one.write_at(Some(WINDOWS[0]), at, entry);
+            }
+        };
+        is_table(&mut one, true);
+        one.touch(LONELY);
+        for _ in 0..before {
+            one.look();
+        }
+        is_table(&mut one, false);
+        one.look();
+        is_table(&mut one, true);
+        one.touch(LONELY);
+        one.settle();
+        assert_eq!(machine.world().keepers(LONELY_TABLE), 1, "after {before}");
+        one.write_at(Some(WINDOWS[0]), LONELY_TABLE, 0);
+        one.look();
+        assert_eq!(one.reach(LONELY), None, "after {before}");
+    }
+}
+
+/// A page is taken out while this vCPU still has an x86 table that was made from it, and is a table again with other entries. For those there is
+/// no `TLBI`, as nothing was valid there. Whatever it had before is in reach at no time, and what changes later is found.
+#[test]
+fn a_page_that_is_a_table_again_brings_back_nothing_that_it_had() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    let link = link_of_lonely(&one);
+    let mut passes = 0;
+    for round in 1..3 {
+        let new = |n: u64| (MEMORY + (3 * round + n) * PAGE) | OPEN;
+        use_lonely(&mut one);
+        leave_lonely(&mut one);
+        // A pass for another page of the table each time. The second round takes some, as the block rests.
+        while machine.world().keepers(LONELY_TABLE) != 0 {
+            let asked = PRIVATE + (passes * 512 + 3) * PAGE;
+            passes += 1;
+            one.set(asked, MEMORY | OPEN);
+            one.touch(asked);
+            one.settle();
+        }
+        // First the entries, then the one that leads to them.
+        for at in lonely_entries() {
+            one.write_at(Some(WINDOWS[0]), at, new(0));
+        }
+        one.write_at(None, link, LONELY_TABLE | 3);
+        assert_eq!(one.reach(LONELY), None);
+        one.touch(LONELY);
+        assert_eq!(one.reach(LONELY), Some(new(0) & !(PAGE - 1)));
+        for looks in 0..8 {
+            let entry = new(1 + looks % 2);
+            one.write_at(Some(WINDOWS[0]), LONELY_TABLE, entry);
+            one.look();
+            assert!([None, Some(entry & !(PAGE - 1))].contains(&one.reach(LONELY)));
+            one.touch(LONELY);
+            (0..looks).for_each(|_| {
+                one.look();
+            });
+        }
+    }
+}
+
+/// The kernel has the block elsewhere or with other rights by now, and hasn't told yet.
+#[test]
+fn a_block_that_arm_has_changed_is_not_made_whole() {
+    for change in [0x40, 1 << 25] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        one.touch_kernel();
+        use_lonely(&mut one);
+        leave_lonely(&mut one);
+        one.settle();
+        let window = WINDOWS[0] + (LONELY_TABLE - TABLES_AT);
+        assert_eq!(one.reach(window), Some(LONELY_TABLE));
+        // A look goes by the tables above the last level too: the entry changes behind the last one before the block would be whole.
+        let link = machine.world().guest.table_above(0, KERNEL) + (WINDOWS[0] >> 25 & 0x7ff) * 8;
+        one.set(PRIVATE + 3 * PAGE, MEMORY | OPEN);
+        one.touch(PRIVATE + 3 * PAGE);
+        let block = machine.world().tables[&link];
+        while one.split() != 0 {
+            one.write_at(None, link, block ^ change);
+            one.look();
+            let reached = one.reach(window);
+            assert!([None, Some(LONELY_TABLE ^ (change & !0x40))].contains(&reached));
+            one.write_at(None, link, block);
+            one.look();
+            one.write_at(Some(WINDOWS[0]), LONELY_TABLE + PAGE, TEXT);
+        }
+    }
+}
+
+/// A page has a table and something else by turns, and a pass comes each time.
+#[test]
+fn a_block_that_was_made_whole_too_early_rests_for_longer_each_time() {
+    const ROUNDS: usize = 120;
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    let (mut wholes, mut last) = (0, 0);
+    for _ in 0..ROUNDS {
+        machine.world().steps = 0;
+        use_lonely(&mut one);
+        wholes += usize::from(last == 0 && one.split() == 1);
+        leave_lonely(&mut one);
+        // So that somebody asks for a page, and a pass begins.
+        begin_a_pass(&mut one);
+        one.set(PRIVATE + 3 * PAGE, TEXT & !1);
+        one.invalidate(None, PRIVATE, 1 << 25);
+        one.settle();
+        last = one.split();
+    }
+    assert!(
+        (2..ROUNDS / 4).contains(&wholes),
+        "{wholes} times in {ROUNDS}"
+    );
 }
 
 #[test]

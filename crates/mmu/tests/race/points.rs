@@ -3,7 +3,7 @@
 //! is out of use: no older store to it is still under way, and nothing leads to it afterwards.
 //!
 //! The random runs meet most of these moments and not all: some are two steps wide.
-use crate::arm::{MEMORY_MOVED, SPARE_TABLE, Space, TABLES_AT, WINDOWS};
+use crate::arm::{LONELY_TABLE, MEMORY_MOVED, SPARE_TABLE, Space, TABLES_AT, WINDOWS};
 use crate::steps::{FAR, KERNEL, MEMORY, NEAR, NOT_GLOBAL, OPEN, PAGE, PRIVATE, machine_of};
 use crate::x86::{Machine, On, Pending, RESERVED};
 use mmu::{Access, Filled, Hardware, Op, Shadow, Tables, walk};
@@ -77,6 +77,9 @@ impl Hardware for Watched<'_> {
     }
     fn page(&self, at: u64) -> Option<usize> {
         self.on.page(at)
+    }
+    fn address(&self, page: usize) -> u64 {
+        self.on.address(page)
     }
     fn is_plain(&self, pa: u64, len: u64) -> bool {
         self.on.is_plain(pa, len)
@@ -842,4 +845,163 @@ fn finds_a_store(level: u32) {
         }
     }
     assert!(found.iter().all(|n| n.get() > 0), "{found:?}");
+}
+
+/// Pages of the kernel's by [`LONELY_TABLE`].
+const LONELY: u64 = KERNEL + (5 << 25);
+
+/// A page has no entry any more, and a pass of one vCPU takes it out of those that it keeps and makes its block whole. Meanwhile it is a table
+/// again: another vCPU writes an entry there, and a third one has the page behind it and begins to keep the table. One of
+/// the three stops at each of its steps, and the other two do all of theirs. Whoever writes there later, any of them finds it at its next `TLBI`.
+#[test]
+fn a_store_is_found_while_a_block_is_made_whole_and_another_begins_to_watch_there() {
+    /// Of the first one, so that its pass comes to an end.
+    const LOOKS: usize = 4;
+    /// All of them take minutes. What is written in one go is a line of eight entries at least.
+    const STEPS: usize = 5;
+    let new = |n: u64| (MEMORY + n * PAGE) | OPEN;
+    let mut made_whole = 0;
+    for (stops, first, out) in (0..3).flat_map(|n| {
+        [0, 1]
+            .into_iter()
+            .flat_map(move |first| [(n, first, 0), (n, first, usize::MAX)])
+    }) {
+        for point in (first..).step_by(STEPS) {
+            let (machine, shape) = machine_of(1, true, 60, 3);
+            map(&machine, 0, KERNEL, MEMORY | OPEN);
+            map(&machine, 0, PRIVATE + 3 * PAGE, MEMORY | OPEN);
+            let link = machine.world().guest.table_above(0, KERNEL) + (LONELY >> 25 & 0x7ff) * 8;
+            machine
+                .world()
+                .tables
+                .extend([(link, LONELY_TABLE | 3), (LONELY_TABLE, new(0))]);
+            let regime = machine.world().guest.spaces[0].regime;
+            let nothing = |_| {};
+            let plain = |cpu| Watched {
+                on: On {
+                    machine: &machine,
+                    cpu,
+                },
+                before: &nothing,
+            };
+            let shadows: Vec<_> = (0..3)
+                .map(|cpu| {
+                    let mut shadow = Shadow::new(&plain(cpu), shape, cpu, Some(RESERVED));
+                    let Space { key, regime } = machine.world().guest.spaces[0];
+                    assert_eq!(shadow.enter(&plain(cpu), &regime, key), Ok(()));
+                    RefCell::new(shadow)
+                })
+                .collect();
+            let look = |h: &Watched<'_>| {
+                let mut shadow = shadows[h.on.cpu].borrow_mut();
+                shadow.invalidate_here(h, &regime, Op::All);
+            };
+            let read = |h: &Watched<'_>, va: u64| {
+                let mut shadow = shadows[h.on.cpu].borrow_mut();
+                let _ = shadow.fill(h, &regime, va, Access::Read, false, false);
+            };
+            let write = |h: &Watched<'_>, value: u64| {
+                let (cpu, va) = (h.on.cpu, WINDOWS[0] + (LONELY_TABLE - TABLES_AT));
+                let mut shadow = shadows[cpu].borrow_mut();
+                while (machine.world().translate(cpu, va, true, false, true)).is_none() {
+                    let filled = shadow.fill(h, &regime, va, Access::Write, false, false);
+                    assert_eq!(filled, Ok(Filled::Mapped));
+                }
+                h.step();
+                h.on.step().push(cpu, Pending::Table(LONELY_TABLE, value));
+            };
+            let all_look = |times: usize| {
+                for cpu in (0..times).flat_map(|_| 0..3) {
+                    look(&plain(cpu));
+                    machine.world().drain(cpu, usize::MAX);
+                }
+            };
+            let split = |cpu: usize| {
+                let w = machine.world();
+                let load = |word| w.load(cpu, word);
+                shadows[cpu]
+                    .borrow()
+                    .check_tables(w.frames_at(cpu), load)
+                    .unwrap()
+            };
+            // All three have their block split for a table that all keep, which then has no entry.
+            for cpu in 0..3 {
+                read(&plain(cpu), KERNEL);
+                read(&plain(cpu), LONELY);
+            }
+            all_look(12);
+            for cpu in 0..3 {
+                write(&plain(cpu), new(0));
+                machine.world().drain(cpu, usize::MAX);
+            }
+            all_look(6);
+            write(&plain(2), 0);
+            machine.world().drain(2, usize::MAX);
+            all_look(6);
+            assert_eq!(machine.world().keepers(LONELY_TABLE), 3);
+            assert_eq!([0, 1, 2].map(split), [1; 3]);
+            // Somebody asks for another table, so that the first one begins a pass.
+            read(&plain(1), PRIVATE + 3 * PAGE);
+            for _ in 0..3 {
+                look(&plain(1));
+            }
+            machine.world().drain(1, usize::MAX);
+
+            let act = |h: &Watched<'_>| match h.on.cpu {
+                0 => (0..LOOKS).for_each(|_| look(h)),
+                1 => {
+                    read(h, LONELY);
+                    (0..3).for_each(|_| look(h));
+                }
+                _ => write(h, new(1)),
+            };
+            let (left, fired) = (Cell::new(Some(point)), Cell::new(false));
+            let meanwhile = |_| {
+                match left.get() {
+                    Some(0) => left.set(None),
+                    Some(n) => return left.set(Some(n - 1)),
+                    None => return,
+                }
+                fired.set(true);
+                machine.world().drain(stops, out);
+                let others = [(stops + 1 + first) % 3, (stops + 2 - first) % 3];
+                for cpu in others {
+                    act(&plain(cpu));
+                    machine.world().drain(cpu, out);
+                }
+            };
+            act(&Watched {
+                on: plain(stops).on,
+                before: &meanwhile,
+            });
+            left.set(None);
+            if !fired.get() {
+                break;
+            }
+            (0..3).for_each(|cpu| machine.world().drain(cpu, usize::MAX));
+            made_whole += usize::from(split(0) == 0);
+            // Whether they keep it already, are about to or not yet.
+            let mut entry = 1;
+            for times in [0, 1, 1, 6] {
+                all_look(times);
+                for writer in 0..3 {
+                    (0..3).for_each(|cpu| read(&plain(cpu), LONELY));
+                    let old = MEMORY + entry * PAGE;
+                    entry += 1;
+                    write(&plain(writer), new(entry));
+                    machine.world().drain(writer, usize::MAX);
+                    for cpu in 0..3 {
+                        look(&plain(cpu));
+                        let reached = machine.world().translate(cpu, LONELY, false, false, true);
+                        assert_ne!(
+                            reached,
+                            Some(old + MEMORY_MOVED),
+                            "{stops} stopped at {point}, {writer} wrote, and {cpu} didn't see it"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(made_whole > 0);
 }

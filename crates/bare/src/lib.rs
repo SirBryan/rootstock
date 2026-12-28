@@ -213,6 +213,7 @@ pub const CASES: &[Case] = cases! {
     "drag" 4
     "blocks" 1
     "one-block" 1
+    "left-blocks" 1
 };
 
 /// The first line in which two answers differ.

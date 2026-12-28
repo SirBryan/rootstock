@@ -123,6 +123,8 @@ pub trait Hardware: Tables {
     fn is_memory(&self, pa: u64) -> bool;
     /// Which of [`Shape::pages`] is at physical `at`, if one is. Those of 2 MiB at a multiple of that lie side by side.
     fn page(&self, at: u64) -> Option<usize>;
+    /// The ARM physical address of one of [`Shape::pages`].
+    fn address(&self, page: usize) -> u64;
     /// Whether all `len` bytes at ARM physical `pa` are a device's, and plain memory for the machine all the same.
     fn is_plain(&self, _pa: u64, _len: u64) -> bool {
         false
@@ -187,7 +189,9 @@ const LINK: usize = 0;
 /// 4 KiB for a few. All others are 0, in free frames too.
 const FILLED: usize = 1;
 /// Of a table of the last level: [`LastTable::packed`] of ARM's that all its entries were compared with, or 0; and
-/// what was known then of the page that has it, as [`watch`] says. Of a [spare](Set::spare) one the first is the next spare one.
+/// what was known then of the page that has it, as [`watch`] says. Of a [spare](Set::spare) one the first is the next spare one. Of
+/// one that a block of 2 MiB is [`SPLIT`] by the second is the first of its pages, by their numbers: it is never compared with a table of
+/// ARM's, which would write over that.
 const SEEN: usize = 2;
 const STATE: usize = 3;
 const ABOUT: usize = 4;
@@ -364,20 +368,23 @@ fn differs<H: Hardware>(
     view: &View,
     walker: &mut Walker<'_, H>,
 ) -> impl FnMut(u64, u64) -> bool {
+    let mut now = now(h, walker);
+    move |entry, at| now(at, size(entry)) != Some(view.allowed(h, entry))
+}
+
+/// What ARM's tables say now of the page of so many address bits at an address, as the entry for it, if they have one that large or larger
+/// there. For addresses in order.
+fn now<H: Hardware>(h: &H, walker: &mut Walker<'_, H>) -> impl FnMut(u64, u32) -> Option<u64> {
     // The last mapping found: x86's entries for one lie side by side.
     let mut known: Option<Leaf> = None;
-    move |entry, at| {
-        let own = size(entry);
+    move |at, own| {
         let leaf = match known {
             Some(leaf) if (at ^ leaf.va) >> leaf.bits == 0 => Ok(leaf),
             _ => walker.walk(at, false).map(|leaf| largest_part(leaf, at)),
         };
         known = leaf.ok();
-        !leaf.is_ok_and(|leaf| {
-            leaf.bits >= own
-                && !is_device(h, &leaf)
-                && view.allowed(h, entry) == value(h, &leaf, at, own)
-        })
+        let leaf = known.filter(|leaf| leaf.bits >= own && !is_device(h, leaf))?;
+        Some(value(h, &leaf, at, own))
     }
 }
 
@@ -1079,7 +1086,7 @@ impl Shadow {
     /// for nothing that has changed.
     pub fn invalidate_here<H: Hardware>(&mut self, h: &H, regime: &Regime, op: Op) {
         if op == Op::All {
-            self.watch_again(h);
+            self.watch_again(h, regime);
         }
         let (low, high) = match op {
             Op::All | Op::Space(_) => (Some(LOW), Some(HIGH)),
@@ -1696,6 +1703,16 @@ impl Shadow {
         }
     }
 
+    /// These tables, linked as the spare ones, are spare from now on: the CPU has forgotten them.
+    fn hand_over<H: Hardware>(&mut self, h: &H, whose: Option<usize>, mut lost: u64) {
+        while lost != NONE {
+            let next = self.about(lost as usize, SEEN);
+            let after = h.load(next);
+            h.store(next, core::mem::replace(self.spare(whose), lost));
+            lost = after;
+        }
+    }
+
     /// Writes the entries of one ARM mapping, or of the part of it that one x86 page covers where
     /// it is a run of entries, for an access to `va`. `of`: ARM's table of the last level that says so, as
     /// [`LastTable::packed`] gives it, or 0.
@@ -1822,12 +1839,7 @@ impl Shadow {
             }
         }
         // Not before: another block that was split above would have got one that the CPU still finds for these addresses.
-        while lost != NONE {
-            let next = self.about(lost as usize, SEEN);
-            let after = h.load(next);
-            h.store(next, core::mem::replace(self.spare(self.whose(va)), lost));
-            lost = after;
-        }
+        self.hand_over(h, self.whose(va), lost);
         Ok(())
     }
 

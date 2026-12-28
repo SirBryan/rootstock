@@ -64,6 +64,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "back" => back::run(),
         "blocks" => blocks::many(),
         "one-block" => blocks::one(),
+        "left-blocks" => blocks::left(),
         "branches" => branches::run(),
         "busy" => busy::run(false),
         "starved" => busy::run(true),

@@ -850,6 +850,10 @@ impl Hardware for On<'_> {
         crate::arm::page_of_tables(at.wrapping_sub(crate::arm::MEMORY_MOVED))
     }
 
+    fn address(&self, page: usize) -> u64 {
+        crate::arm::TABLES_AT + ((page as u64) << 12)
+    }
+
     fn is_plain(&self, pa: u64, len: u64) -> bool {
         crate::arm::is_plain(pa, len)
     }

@@ -147,6 +147,9 @@ impl Hardware for Machine {
     fn page(&self, at: u64) -> Option<usize> {
         (at < MEMORY).then_some((at >> 12) as usize)
     }
+    fn address(&self, page: usize) -> u64 {
+        (page as u64) << 12
+    }
 }
 
 /// The same numbers each time.

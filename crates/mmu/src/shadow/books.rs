@@ -3,8 +3,8 @@
 //! A frame that is on no list is lost until the machine ends, and a table that no entry leads to until all others of its half go. Nothing
 //! goes wrong by either at once: there is less and less room, and after days the vCPU does nothing but make some.
 use super::{
-    ADDRESS, Box, FILLED, GROUPS, LARGE, LINE, LINK, NONE, PAGE_BITS, PRESENT, SEEN, Shadow, TOP,
-    WORDS, ones,
+    ADDRESS, Box, FILLED, GROUPS, LARGE, LINE, LINK, NONE, PAGE_BITS, PRESENT, SEEN, SPLIT, Shadow,
+    TOP, WORDS, ones,
 };
 use alloc::format;
 use alloc::string::String;
@@ -69,11 +69,12 @@ impl Shadow {
     }
 
     /// The same, and whether one entry leads to each table, and no entry to anything else. `first` is the physical address of
-    /// the vCPU's first frame.
+    /// the vCPU's first frame. How many blocks of 2 MiB are split.
     ///
     /// # Errors
     /// What is wrong.
-    pub fn check_tables(&self, first: u64, load: impl Fn(usize) -> u64) -> Result<(), String> {
+    pub fn check_tables(&self, first: u64, load: impl Fn(usize) -> u64) -> Result<usize, String> {
+        let mut split = 0;
         let owners = self.owners(&load)?;
         let mut led = vec![false; owners.0.len()];
         let sets = self.sets.iter().enumerate();
@@ -101,6 +102,7 @@ impl Shadow {
                         if core::mem::replace(&mut led[to as usize], true) {
                             return Err(format!("{at} is the second one that leads to frame {to}"));
                         }
+                        split += usize::from(entry & SPLIT != 0);
                         if level > 2 {
                             tables.push((to as usize, level - 1));
                         }
@@ -119,7 +121,7 @@ impl Shadow {
                 ));
             }
         }
-        Ok(())
+        Ok(split)
     }
 
     fn owners(&self, load: &impl Fn(usize) -> u64) -> Result<Owners, String> {
