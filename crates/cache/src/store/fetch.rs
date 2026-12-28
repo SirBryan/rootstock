@@ -113,6 +113,8 @@ pub struct Counts {
     pub unasked: u64,
     /// And so often one of the parts had been late before.
     pub again: u64,
+    /// So many parts nobody looked for, as there was no memory for them. They are in none of the other numbers.
+    pub short: u64,
 }
 
 /// Why something isn't there.
@@ -195,6 +197,7 @@ impl<H: Host> Fetched<H> {
                 written: 0,
                 unasked: 0,
                 again: 0,
+                short: 0,
             },
         };
         Fetched {
@@ -322,7 +325,11 @@ impl<H: Host> File for Fetched<H> {
     }
 
     fn memory(&self, len: usize) -> Option<Vec<u8>> {
-        self.host.memory(len)
+        let bytes = self.host.memory(len);
+        if bytes.is_none() {
+            self.has.lock().counts.short += 1;
+        }
+        bytes
     }
 }
 
@@ -375,6 +382,8 @@ mod tests {
         /// What it has in memory, by where the parts begin, and what it was asked for besides.
         there: Mutex<BTreeSet<usize>>,
         asked: Mutex<BTreeSet<usize>>,
+        /// There is no memory for what is read.
+        is_short: AtomicBool,
         list: Mutex<Vec<Act>>,
         now: AtomicU64,
         /// It has all of it in memory.
@@ -413,6 +422,9 @@ mod tests {
     impl Host for Slow {
         fn size(&self) -> usize {
             SIZE
+        }
+        fn memory(&self, len: usize) -> Option<Vec<u8>> {
+            (!self.is_short.load(Relaxed)).then(|| zeros(len)).flatten()
         }
         fn fetch(&self, parts: &mut [Part]) -> bool {
             for part in parts.iter_mut().filter(|part| part.is_late()) {
@@ -473,6 +485,16 @@ mod tests {
         let its = &file.host.file.lock().unwrap()[at..at + len];
         assert_eq!(parts[0].bytes, its);
         Ok(())
+    }
+
+    #[test]
+    fn what_there_is_no_memory_for_is_counted_by_itself() {
+        let file = Fetched::new(Slow::default());
+        assert!(file.memory(ALIGN).is_some());
+        file.host.is_short.store(true, Relaxed);
+        assert!(file.memory(ALIGN).is_none());
+        let counts = file.counts();
+        assert_eq!((counts.short, counts.looks, counts.late), (1, 0, 0));
     }
 
     #[test]
