@@ -5550,6 +5550,10 @@ fn a_table_is_read_again_only_where_somebody_may_have_written() {
     let copy = its.clone();
     assert_eq!(ask(&copy, words, &entries), (true, all));
     assert_eq!(ask(&its, words, &entries), (true, vec![]));
+    // Nor of what it says once that is changed in place, as where nobody else has it.
+    let mut its = its;
+    its.entries_mut()[1].1 = 0;
+    assert_eq!(ask(&its, words, &entries), (false, vec![3, 7]));
 }
 
 /// One with pages of 64 KiB, which a guest can ask for though it is told that there are none.

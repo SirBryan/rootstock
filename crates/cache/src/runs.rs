@@ -383,7 +383,7 @@ impl OfTable {
     }
 
     /// The same, to change them.
-    fn entries_mut(&mut self) -> &mut Vec<(u16, u64)> {
+    pub(crate) fn entries_mut(&mut self) -> &mut Vec<(u16, u64)> {
         self.unwritten = Default::default();
         &mut self.entries
     }
