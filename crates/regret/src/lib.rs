@@ -19,7 +19,7 @@ macro_rules! bounds {
         /// The name of each, in the same order.
         pub const NAMES: &[&str] = &[$($name),*];
 
-        /// The constants that say how much each may have, by file and name.
+        /// The constants and shares that say how much each may have, by file and name.
         #[cfg(test)]
         const CONSTANTS: &[&[&str]] = &[$(&$of),*];
     };
@@ -27,14 +27,16 @@ macro_rules! bounds {
 
 bounds! {
     /// There were more units at hand than may be.
-    AtHand "units at hand" [],
+    AtHand "units at hand" [
+        "cache/store/kept.rs at_hand", "cache/store/kept.rs bytes", "cache/store/kept.rs half", "cache/store/kept.rs most", "cache/store/kept.rs most"
+    ],
     /// There were more units that this run has added to the file than are noted.
     Added "units that the file got" ["cache/store/table.rs ROWS"],
     /// Where an address leads by the last lookup table that translated code looks at. Another address took its place. The cost is from
     /// where the runtime looks for the code on, without the way out of the code and back.
     Jumps "jumps in the lookup tables" [],
     /// Where an address leads that a vCPU left the code for. The cost is the same.
-    Known "code that a way out leads to" [],
+    Known "code that a way out leads to" ["cache/placed.rs places"],
     /// A large piece of memory whose frames don't lie together, as the heap had no such block. Nothing is lost by that, but the memory is
     /// slower.
     Joined "large pieces of single frames" ["monitor/joined.rs PAGES"],
@@ -45,14 +47,14 @@ bounds! {
     /// The same, and the page of one came to another run.
     LinkRun "links as a page changed its run" [],
     /// There were more profiles of pages at hand than may be.
-    Profiles "profiles at hand" [],
+    Profiles "profiles at hand" ["cache/store/kept.rs profiles"],
     /// The same of units of several pages.
-    Regions "units of several pages at hand" [],
+    Regions "units of several pages at hand" ["cache/store/kept.rs regions"],
     /// A page in a vCPU's x86 tables, whose program's tables went for another program's. The cost is that of the fault that has it
     /// again, from the walk of ARM's tables on.
     Spaces "pages of programs beyond those with tables" ["mmu/shadow.rs SETS"],
     /// The same, and it went as the vCPU had no frames left for tables.
-    Frames "pages for want of frames for tables" ["monitor/shares.rs MOST"],
+    Frames "pages for want of frames for tables" ["monitor/shares.rs MOST", "monitor/shares.rs frames"],
     /// The same, and it went as its program had missed too many `TLBI`s to follow them all.
     Missed "pages of programs that missed too many TLBIs" ["mmu/shadow.rs RECENT", "monitor/tables.rs LOG"],
     /// The walk to a device's page, which another one's took the place of. The cost is that of the next walk there.
@@ -73,7 +75,7 @@ bounds! {
     /// known.
     Parts "parts of the kernel's half" ["mmu/shadow/places.rs MOST"],
     /// The digest of a page whose units went. All go at once. The cost is that of reading the page again.
-    Digests "digests of pages that made room" ["cache/lib.rs REMEMBERED"],
+    Digests "digests of pages that made room" ["cache/lib.rs REMEMBERED", "cache/lib.rs most_notes"],
     /// A page of code has a number. If none is left, the pages used longest ago go.
     Numbered "pages of code with a number" ["cache/pages.rs MOST"],
     /// The same for the runs that pages are in, each of which has a mark.

@@ -21,7 +21,9 @@ A monitor with the feature `counts` turns this on, and tells one line for each n
 A `?` is not 0: nobody has said it. Without that feature nothing here has a size, and every call is empty.
 
 `src/audit.rs` is the test that no bound is forgotten: it looks through the sources of `cache`, `mmu`, `runtime` and `monitor` for constants
-that something is as long as, and each has to be in `bounds!`, or in `OTHERS` with the reason why it throws nothing away. Those that
-throw something away and don't say so yet are in `NOT_YET`. It can't see a bound that is no constant.
+that something is as long as, is cut to, or is compared with by more or less, and for shares: lines that divide a size by a number, or end it
+at some MiB. A share has the name of the field or variable that it is for. Each has to be in `bounds!`, or in `OTHERS` with the reason why it
+throws nothing away. Those that throw something away and don't say so yet are in `NOT_YET`. It can't see a bound that is a bare number
+elsewhere, as in `.take(8)`.
 
 The tests of this crate count, `cargo nextest run -p regret`. What the owners say is tested where they are, with `--features regret/counts`.

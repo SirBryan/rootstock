@@ -1,7 +1,8 @@
 //! Looks for bounds that nobody counts, in the sources of the crates that have any.
 //!
-//! A constant is taken for a bound if a list or a table is as long as it, by how it is used: see [`is_length`]. Code for tests, and what
-//! is there only to look at the rest, has none that matter.
+//! A constant is taken for a bound if a list or a table is as long as it, or if something stops, goes or begins there, by how it is used: see
+//! [`is_length`] and [`is_limit`]. Of a bound that is no constant but a share of something, as a room is divided, the line is taken where
+//! it is divided: see [`share`]. Code for tests, and what is there only to look at the rest, has none that matter.
 extern crate std;
 
 use std::collections::BTreeMap;
@@ -39,15 +40,45 @@ const NOT_YET: &[&str] = &[
     "cache/lib.rs MOST",
     // The cache's tally has the units of such a page with those that made room for notes.
     "cache/lib.rs MOST_STARTS",
+    // How much goes at once for room, and from when on. What comes back of it is in the cache's tally, but not what another share would cost.
+    "cache/lib.rs BITE",
+    "cache/lib.rs LAST",
+    "cache/trial.rs LAST",
+    // A page gets no more of its units from the file at once if so little is free: they come one by one.
+    "cache/lib.rs has_spare",
+    "cache/lib.rs is_much",
+    // A drop of more than so much takes the cache's lock, whether there is code or not.
+    "cache/parts.rs FEW",
+    "cache/parts.rs FEW_PAGES",
     "cache/runs.rs LOG",
     "cache/runs.rs MANY",
     // Without its table's word a run is walked to, page by page, and the asks count those.
     "cache/runs.rs TABLES",
     // What was late before is waited for once more.
     "cache/store/fetch.rs LATE",
+    // Who doesn't wait for the file makes the unit, which is in it.
+    "cache/store/fetch.rs VAIN",
     "cache/store/kept.rs FOR_A_WORD",
     "cache/store/kept.rs OUTDATED",
     "cache/store/kept.rs REFUSED",
+    // What has no place on the way to the file is lost for the next start. The file's tally has how many units, but not what they cost there.
+    "cache/store/kept.rs waiting",
+    "cache/store/kept.rs has_room",
+    "cache/store/kept.rs has_room",
+    "cache/store/kept.rs most_waiting",
+    "cache/store/kept.rs most_waiting",
+    "cache/store/kept.rs most_waiting",
+    // Of a page with more than this only what is asked for is read, and none of its new units goes to the file.
+    "cache/store/kept.rs is_all",
+    // What the file has where is read once more.
+    "cache/store/kept.rs table",
+    // It leaves the file, and is made again.
+    "cache/store/kept.rs STARTS",
+    // What a start doesn't read ahead it waits for, and what nobody wants is read in vain.
+    "cache/store/kept.rs AHEAD",
+    "cache/store/last.rs RANGES",
+    // A register map that is there already is noted once more.
+    "image/join.rs LAST",
     // A page that has no place there, or that is written by more mappings, takes a look at all tables to be watched again.
     "mmu/shadow/watch.rs LET_GO",
     "mmu/shadow/watch.rs MAPS",
@@ -57,10 +88,22 @@ const NOT_YET: &[&str] = &[
     "monitor/codes.rs MOST",
     // Of hot code: whoever wants the ways of a page that went asks it again, and what is met often is met again.
     "monitor/better.rs WAITING",
+    "monitor/better.rs TRIES",
+    "monitor/follow.rs WAITS",
     "monitor/follow.rs MOST",
     "monitor/hot.rs PAGES",
     "monitor/hot.rs ROOM",
     "monitor/spaces.rs MOST",
+    // Who has how much of the monitor's memory. What goes for want of each is counted, but not what another division would have cost.
+    "monitor/shares.rs code",
+    "monitor/shares.rs kept",
+    "monitor/shares.rs least",
+    "monitor/shares.rs part",
+    "monitor/shares.rs part",
+    "monitor/shares.rs part",
+    "monitor/shares.rs part",
+    "monitor/shares.rs rest",
+    "monitor/shares.rs tables",
 ];
 
 /// Constants that something is as long as, but nothing is thrown away for want of more, with the reason.
@@ -140,6 +183,14 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/way.rs LOOK_UP_LEN",
             "monitor/way.rs SHUT_LEN",
             "runtime/host.rs PAGE_WORDS",
+            "cache/lib.rs PAGE_NOTES",
+            "cache/pages/record.rs OPEN",
+            "cache/parts.rs PART",
+            "monitor/code.rs RARE",
+            "monitor/code.rs STUBS",
+            "monitor/codes.rs KNOWN",
+            "monitor/tables.rs LARGE",
+            "runtime/lib.rs LOW_END",
         ],
     ),
     (
@@ -198,6 +249,11 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/walk.rs GOES",
             "monitor/walk.rs LONGEST",
             "monitor/walk.rs PAGES",
+            "cache/lib.rs TURNS",
+            "cache/runs.rs TRIES",
+            "cache/store.rs MOST_RECORDS",
+            "cache/store/kept.rs SAVED",
+            "runtime/lib.rs TRIES",
         ],
     ),
     (
@@ -212,6 +268,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/store/table.rs LINES",
             "mmu/shadow.rs GROUPS",
             "mmu/shadow.rs PIECES",
+            "cache/pages/index.rs EACH",
         ],
     ),
     (
@@ -223,6 +280,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/sizes.rs CLASSES",
             "monitor/sizes.rs MOST",
             "monitor/slabs.rs LARGE",
+            "monitor/sizes.rs LEAST",
         ],
     ),
     (
@@ -230,8 +288,12 @@ const OTHERS: &[(&str, &[&str])] = &[
         &["cache/guesses.rs BLOCKS"],
     ),
     (
-        "The machine does not start with more",
-        &["monitor/store.rs STORE_MAX"],
+        "The machine does not start with more, or ends there",
+        &[
+            "monitor/layout.rs RAM_END",
+            "monitor/percpu.rs len",
+            "monitor/store.rs STORE_MAX",
+        ],
     ),
     (
         "Whoever makes a region ends it there, and goes on from it by a jump",
@@ -246,10 +308,163 @@ const OTHERS: &[(&str, &[&str])] = &[
         &["cache/runs.rs MOST"],
     ),
     (
+        "From so much on something is worth its work, or is due. Until then it waits or stays as it is, and nothing goes",
+        &[
+            "cache/pages/starts.rs most",
+            "cache/store/kept.rs held",
+            "cache/store/kept.rs held",
+            "cache/store/kept.rs held",
+            "cache/store/kept.rs index",
+            "cache/store/kept.rs is_much",
+            "monitor/follow.rs ENOUGH",
+            "monitor/follow.rs FEW",
+            "monitor/hearing.rs LONG",
+            "monitor/hearing.rs RESTED",
+            "monitor/hearing.rs TELL",
+            "monitor/hot.rs ENOUGH",
+            "monitor/hot.rs FEW",
+            "monitor/hot.rs HOT",
+            "monitor/hot.rs part",
+            "monitor/joined.rs MANY",
+            "monitor/noted.rs STOPS",
+            "monitor/path.rs TURNS",
+            "monitor/rest.rs length",
+            "monitor/shares.rs BETTER",
+            "runtime/lib.rs OFTEN",
+        ],
+    ),
+    (
+        "The log says no more of them, and counts them all the same",
+        &["monitor/hearing.rs TOLD"],
+    ),
+    (
+        "The file is another one, or begins anew",
+        &["cache/store/ring.rs FEWEST", "cache/store/ring.rs LAST"],
+    ),
+    (
+        "Of a fault that is planted for a test",
+        &["monitor/plant.rs LATE", "monitor/plant.rs MOST"],
+    ),
+    (
+        "No share: one unit of measure made into another, or two numbers in one word",
+        &[
+            "cache/marks.rs free",
+            "cache/store/last.rs is_wanted",
+            "cache/store/last.rs part",
+            "image/side.rs count",
+            "image/trail.rs code",
+            "image/trail.rs how",
+            "monitor/calls.rs to",
+            "monitor/hot.rs bytes",
+            "monitor/percpu.rs left",
+            "monitor/start.rs left",
+            "monitor/tables.rs of_pages",
+            "monitor/walk.rs to",
+            "monitor/walk.rs to",
+        ],
+    ),
+    (
         "After so many TLBIs a table counts as settled",
         &["monitor/tables.rs SETTLED"],
     ),
 ];
+
+/// Names of what has a size that somebody may have a share of.
+const SIZES: [&str; 24] = [
+    "all",
+    "at_hand",
+    "bytes",
+    "code",
+    "count",
+    "frames",
+    "free",
+    "heap",
+    "held",
+    "left",
+    "len",
+    "length",
+    "most",
+    "most_notes",
+    "most_waiting",
+    "notes",
+    "pages",
+    "part",
+    "rest",
+    "room",
+    "size",
+    "tables",
+    "total",
+    "waiting",
+];
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Which of [`SIZES`] the text in front of a division ends with, as `self.most` or `u64::from(all.len())`.
+fn size_before(before: &str) -> Option<&str> {
+    let before = before.trim_end_matches([')', '(']);
+    let name = &before[before.trim_end_matches(is_word).len()..];
+    SIZES.contains(&name).then_some(name)
+}
+
+/// The name of the share that a line takes of something: that of the field or the variable that it is for, or of what is divided.
+fn share(line: &str) -> Option<&str> {
+    let code = line.split("//").next().unwrap_or_default();
+    let divides = [" / ", " >> "].iter().flat_map(|by| code.match_indices(by));
+    let is_number = |text: &str| text.starts_with(|c: char| c.is_ascii_digit());
+    let mut divided = divides.filter_map(|(at, by)| {
+        size_before(&code[..at]).filter(|_| is_number(&code[at + by.len()..]))
+    });
+    // `(2 * part).min(256 * MIB)`
+    let ends = [".min(", ".clamp("]
+        .iter()
+        .find_map(|end| code.split_once(end));
+    let ends = ends.filter(|(_, most)| {
+        most.split(')')
+            .next()
+            .is_some_and(|most| most.contains(" * MIB"))
+    });
+    let ended = ends.and_then(|(before, _)| size_before(before));
+    let divided = divided.next().or(ended)?;
+    let code = code.trim_start();
+    let code = code.strip_prefix("let ").unwrap_or(code);
+    let code = code.strip_prefix("mut ").unwrap_or(code);
+    let (name, rest) = code.split_at(code.find(|c| !is_word(c)).unwrap_or(code.len()));
+    let is_for = !name.is_empty() && (rest.starts_with(": ") || rest.starts_with(" = "));
+    Some(if is_for { name } else { divided })
+}
+
+/// Whether something ends, goes or begins at a constant, by what stands in front of its name and behind it: it is compared by more or less,
+/// a list is cut to it, or a size is divided by it. What the compiler looks at is no bound.
+fn is_limit(before: &str, after: &str) -> bool {
+    let statement = before.rsplit([';', '{', '}']).next().unwrap_or_default();
+    if statement.contains("assert") {
+        return false;
+    }
+    // `Self::MOST` is `MOST`.
+    let before = if before.ends_with("::") {
+        before.trim_end_matches(|c| is_word(c) || c == ':')
+    } else {
+        before
+    };
+    let after = [" as u32", " as u64", " as usize"]
+        .iter()
+        .find_map(|kind| after.strip_prefix(kind))
+        .unwrap_or(after);
+    let than = [" >= ", " > ", " <= ", " < "];
+    let cuts = ["drain", "saturating_sub", "split_off", "truncate"];
+    let divided = [" / ", " >> "]
+        .iter()
+        .find_map(|by| before.strip_suffix(by));
+    than.iter()
+        .any(|than| before.ends_with(than) || after.starts_with(than))
+        || before.ends_with('(') && {
+            let call = before.trim_end_matches('(');
+            cuts.iter().any(|cut| call.ends_with(cut))
+        }
+        || divided.is_some_and(|before| size_before(before).is_some())
+}
 
 /// Whether a list or a table is as long as a constant, by what stands in front of its name and behind it.
 fn is_length(before: &str, after: &str) -> bool {
@@ -296,18 +511,20 @@ fn is_length(before: &str, after: &str) -> bool {
 
 /// The places in `text` where a word stands by itself.
 fn uses<'a>(text: &'a str, word: &str) -> Vec<(&'a str, &'a str)> {
-    let is_part = |c: char| c.is_alphanumeric() || c == '_';
     let all = text
         .match_indices(word)
         .map(|(at, _)| (&text[..at], &text[at + word.len()..]));
-    all.filter(|(before, after)| !before.ends_with(is_part) && !after.starts_with(is_part))
+    all.filter(|(before, after)| !before.ends_with(is_word) && !after.starts_with(is_word))
         .collect()
 }
 
-/// The constants that something is as long as, by file and name, and how many of that name.
+/// The constants that something is as long as or ends at, and the shares, by file and name, and how many of that name.
 fn found(sources: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
     let mut all = BTreeMap::new();
     for (file, text) in sources {
+        for name in text.lines().filter_map(share) {
+            *all.entry(format!("{file} {name}")).or_default() += 1;
+        }
         for (before, rest) in uses(text, "const") {
             let Some((name, rest)) = rest.trim_start().split_once(": ") else {
                 continue;
@@ -327,7 +544,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
                 *other == file || line.contains("pub") && other.starts_with(&format!("{krate}/"))
             });
             let mut places = places.flat_map(|(_, text)| uses(text, name));
-            if places.any(|(before, after)| is_length(before, after)) {
+            if places.any(|(before, after)| is_length(before, after) || is_limit(before, after)) {
                 *all.entry(format!("{file} {name}")).or_default() += 1;
             }
         }
@@ -404,4 +621,45 @@ fn a_bound_is_known_by_how_it_is_used() {
         names,
         ["LOG", "MOST", "PLACES", "RING"].map(|name| format!("cache/a.rs {name}"))
     );
+}
+
+#[test]
+fn a_bound_is_known_by_what_ends_or_begins_there() {
+    let text = "
+        const RANGES: usize = 48;
+        const AHEAD: usize = 4 << 30;
+        const BITE: u32 = 6;
+        const TIMES: u32 = 3;
+        const FITS: usize = 7;
+        const STEP: usize = 9;
+        fn a() { gaps.truncate((gaps.len() + 1).saturating_sub(RANGES)); end.saturating_sub((AHEAD / ALIGN) as u64); }
+        fn b() { while tries < TIMES {} let much = inner.most_notes >> BITE; assert!(FITS < 8); at + STEP; }";
+    let sources = [("cache/a.rs".to_string(), text.to_string())].into();
+    let names: Vec<String> = found(&sources).into_keys().collect();
+    assert_eq!(
+        names,
+        ["AHEAD", "BITE", "RANGES", "TIMES"].map(|name| format!("cache/a.rs {name}"))
+    );
+}
+
+#[test]
+fn a_share_has_the_name_of_what_it_is_for() {
+    let names = [
+        ("    profiles: bytes / 32,", Some("profiles")),
+        ("let mut half = self.at_hand.most / 2;", Some("half")),
+        ("if size > self.most / 2 {", Some("most")),
+        ("let left = u64::from(area.len()) / 4;", Some("left")),
+        ("let kept = (2 * part).min(256 * MIB);", Some("kept")),
+        (
+            "(work, lost) = (part.clamp(UNIT, 32 * MIB), part);",
+            Some("part"),
+        ),
+        // What is no size, or is not divided by a number.
+        ("let word = pc / 4;", None),
+        ("let grain = bytes / GRAIN;", None),
+        ("// bytes / 32", None),
+    ];
+    for (line, name) in names {
+        assert_eq!(share(line), name, "{line}");
+    }
 }
