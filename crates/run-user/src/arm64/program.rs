@@ -85,6 +85,10 @@ impl Memory for Patched {
         self.guest.write(address, from).map_err(|_| Fault)
     }
 
+    fn bytes(&mut self, address: u64, length: usize) -> Option<&mut [u8]> {
+        self.guest.bytes(address, length)
+    }
+
     fn map(&mut self, range: Range<u64>, rights: Rights) -> Result<(), Refused> {
         self.guest.map(range.clone(), rights).map_err(|_| Refused)?;
         self.patches.forget(range);

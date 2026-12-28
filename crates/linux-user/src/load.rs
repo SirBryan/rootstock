@@ -111,6 +111,8 @@ pub struct Process {
     pub(crate) closing: BTreeSet<i32>,
     /// What is left to tell of each directory that is being read, by its descriptor.
     pub(crate) listings: BTreeMap<i32, VecDeque<Entry>>,
+    /// What the last calls that moved bytes left. It stays, as new memory for each such call costs more than the copy.
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl Process {
@@ -161,6 +163,7 @@ impl Process {
             alarm: None,
             closing: BTreeSet::new(),
             listings: BTreeMap::new(),
+            bytes: Vec::new(),
         };
         for segment in &image.segments {
             let first = page.floor(segment.range.start);

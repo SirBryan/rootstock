@@ -147,6 +147,15 @@ impl Guest {
         Ok(())
     }
 
+    /// The bytes themselves, if the guest may write them all. It doesn't run while they are borrowed.
+    pub(crate) fn bytes(&mut self, va: u64, len: usize) -> Option<&mut [u8]> {
+        self.check(va, len, |rights| rights.write).ok()?;
+        let at = NonNull::new(va as *mut u8)?;
+        // SAFETY: mapped to be written, as was just checked, and new pages are zeroed. Nobody else accesses them: a guest
+        // has one thread, which is this one, and every other access here borrows `self`.
+        Some(unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), len) })
+    }
+
     /// Stores the lowest `bytes` of `new` if memory has those of `old`, in one step. Returns what it had.
     /// All of them lie inside 16 aligned ones.
     ///
@@ -285,6 +294,10 @@ impl Memory for Translated<'_> {
         self.guest.write(address, from).map_err(|_| Fault)
     }
 
+    fn bytes(&mut self, address: u64, length: usize) -> Option<&mut [u8]> {
+        self.guest.bytes(address, length)
+    }
+
     fn map(&mut self, range: Range<u64>, rights: Rights) -> Result<(), Refused> {
         self.guest.map(range.clone(), rights).map_err(|_| Refused)?;
         self.changed(&range);
@@ -375,6 +388,10 @@ pub(crate) mod tests {
         let mut last = [9; 2];
         guest.read(at + 0x1ffe, &mut last).unwrap();
         assert_eq!(last, [0; 2], "nothing was written");
+        assert!(guest.bytes(at + 0x1ffe, 4).is_none());
+        guest.bytes(at + 0x1ffe, 2).unwrap().fill(7);
+        guest.read(at + 0x1ffe, &mut last).unwrap();
+        assert_eq!(last, [7; 2]);
     }
 
     #[cfg(target_arch = "x86_64")]

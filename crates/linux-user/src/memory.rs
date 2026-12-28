@@ -22,6 +22,12 @@ pub trait Memory {
     /// Some byte can't be written; the others may have been.
     fn write(&mut self, address: u64, from: &[u8]) -> Result<(), Fault>;
 
+    /// The bytes themselves, where the guest may write them and they are this process's memory as well: what is read
+    /// from a file needs no second copy then.
+    fn bytes(&mut self, _address: u64, _length: usize) -> Option<&mut [u8]> {
+        None
+    }
+
     /// Puts zeroed pages at `range`, in place of any the guest had there.
     ///
     /// # Errors

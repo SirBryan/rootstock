@@ -267,7 +267,7 @@ impl Process {
 
     /// Reads from the byte `at` of a file, or from where it is, which moves on then.
     fn read(
-        &self,
+        &mut self,
         memory: &mut impl Memory,
         os: &mut impl Os,
         fd: i32,
@@ -275,11 +275,20 @@ impl Process {
         at: Option<u64>,
     ) -> Result<u64, Errno> {
         let mut buffers = self.usable(buffers, |r| r.write)?;
-        let mut bytes = vec![0; buffers.total.min(CHUNK) as usize];
+        if let [(address, length)] = *buffers.list.make_contiguous()
+            && length <= CHUNK
+            && let Some(bytes) = memory.bytes(address, length as usize)
+        {
+            let got = match at {
+                Some(at) => os.read_at(fd, bytes, at),
+                None => os.read(fd, bytes),
+            };
+            return got.map(|got| got as u64);
+        }
         let mut done = 0;
         loop {
             let want = buffers.total.min(CHUNK) as usize;
-            let bytes = &mut bytes[..want];
+            let bytes = room(&mut self.bytes, want);
             let got = match at {
                 Some(at) => os.read_at(fd, bytes, at.saturating_add(done)),
                 None => os.read(fd, bytes),
@@ -311,16 +320,17 @@ impl Process {
         buffers: Buffers,
     ) -> Result<u64, Errno> {
         let mut buffers = self.usable(buffers, |r| r.read)?;
-        let mut bytes = Vec::new();
         let mut done = 0;
         loop {
-            bytes.clear();
+            let bytes = room(&mut self.bytes, buffers.total.min(CHUNK) as usize);
+            let mut rest = &mut *bytes;
             for (address, length) in buffers.take(CHUNK) {
-                let start = bytes.len();
-                bytes.resize(start + length as usize, 0);
-                memory.read(address, &mut bytes[start..])?;
+                let (part, after) = rest.split_at_mut(length as usize);
+                memory.read(address, part)?;
+                rest = after;
             }
-            let put = match os.write(fd, &bytes) {
+            let len = bytes.len();
+            let put = match os.write(fd, bytes) {
                 Ok(put) => put,
                 Err(error) => {
                     if error == Errno::EPIPE {
@@ -331,7 +341,7 @@ impl Process {
                 }
             };
             done += put as u64;
-            if put < bytes.len() || buffers.total == 0 {
+            if put < len || buffers.total == 0 {
                 return Ok(done);
             }
         }
@@ -1048,6 +1058,14 @@ impl Process {
 fn unsupported(os: &mut impl Os, what: fmt::Arguments<'_>) -> Result<u64, Errno> {
     os.unsupported(what);
     Err(Errno::ENOSYS)
+}
+
+/// `length` bytes of `bytes`, which gets longer if it has to. What is in them is of no meaning.
+fn room(bytes: &mut Vec<u8>, length: usize) -> &mut [u8] {
+    if bytes.len() < length {
+        bytes.resize(length, 0);
+    }
+    &mut bytes[..length]
 }
 
 /// The places of a transfer, in order, as addresses and lengths.

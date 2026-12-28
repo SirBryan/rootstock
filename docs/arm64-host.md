@@ -323,19 +323,19 @@ Seconds of the CPU's time, best of three, `dist`:
 | gzip | 2.77 | 2.80 | 2.80 | 99 % |
 | awk | 7.15 | 7.30 | 7.20 | 99 % |
 | sqlite | 4.89 | 4.98 | 5.03 | 97 % |
-| sha3 | 1.56 | 1.62 | 1.62 | 96 % |
-| tcc | 2.13 | 2.19 | 2.24 | 95 % |
-| sha256, busybox | 1.66 | 1.77 | 1.77 | 94 % |
-| sha256, OpenSSL | 1.70 | 1.84 | 1.84 | 93 % |
-| sort | 2.36 | 2.48 | 2.55 | 93 % |
-| sha512, OpenSSL | 0.63 | 0.72 | 0.72 | 87 % |
+| sha3 | 1.54 | 1.60 | 1.60 | 96 % |
+| tcc | 2.13 | 2.17 | 2.23 | 95 % |
+| sha256, busybox | 1.66 | 1.74 | 1.74 | 96 % |
+| sha256, OpenSSL | 1.70 | 1.82 | 1.82 | 94 % |
+| sort | 2.35 | 2.45 | 2.53 | 93 % |
+| sha512, OpenSSL | 0.63 | 0.71 | 0.71 | 89 % |
 | python | 2.92 | 3.24 | 3.42 | 85 % |
 
-Signing costs 0 to 5 %.
+Signing costs 0 to 5 %. What sha512 and python lose beyond is for the most part their start, 0.06 s for a file of 13 MB and 0.19 for one of 45, as all of it is read, copied and looked through first.
 
 **A system call** raises SIGSYS where the program first makes it, and that way in and out, by two signals, took 10.8 µs for a `getpid` that `linux-user` answers without the kernel. So `SVC` is replaced as well: its stub borrows two
 registers and goes to `run-user` directly, which comes back to the stub (`inplace::call`, `src/arm64/cpu.rs`). That `getpid` takes 0.38 µs, for 0.47 of the kernel's own by a plain program. A `read` of one byte, which does go on to the kernel, takes
-1.59 µs for 0.60: 1.0 of ours, 0.05 of it for the filter that catches first calls. By signals it was 12.4. A signal in the middle of the stub finds the program before the call or behind it, and no call is lost or done twice.
+1.46 µs for 0.60: 0.9 of ours, 0.05 of it for the filter that catches first calls. By signals it was 12.4. A signal in the middle of the stub finds the program before the call or behind it, and no call is lost or done twice.
 
 A block grows by `mremap`: its pages move to a free place by the host's own. Refused, as a kernel may, the C library copied it: `sort` took 94,665 page faults in place of 7,010 and 0.5 s more.
 
