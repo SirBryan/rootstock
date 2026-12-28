@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 # Tests of the monitor's own machinery, which run-vm's tests start.
-selftest = []
+selftest = ["dep:bare"]
 # Counts what leaves translated code, and how long that takes.
 counts = ["cache/counts", "regret/counts"]
 # Units count the ARM instructions they do, and the log says where the host finds the numbers.
@@ -26,6 +26,8 @@ better = ["checks"]
 [target.'cfg(target_os = "none")'.dependencies]
 a64.workspace = true
 abi.workspace = true
+# The programs that the self-tests do as an x86-64 kernel.
+bare = { workspace = true, optional = true }
 by-hand.workspace = true
 cache.workspace = true
 el1.workspace = true

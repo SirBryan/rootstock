@@ -17,6 +17,8 @@ extern crate std;
 
 use core::fmt;
 
+pub mod relay;
+
 /// Where everything is in a machine.
 struct Board {
     ram: u64,
@@ -197,6 +199,7 @@ pub const CASES: &[Case] = cases! {
     "send" 1
     "switch" 1
     "range" 2
+    "relay" 2 x86 18
     "page" 4
     "fill" 4
     "ends" 4

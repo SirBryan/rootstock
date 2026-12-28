@@ -66,8 +66,8 @@ cargo xtask case wake --x86                   # beside what an x86-64 kernel pay
 ```
 
 That needs Linux on x86-64 with `/dev/kvm`, and takes seconds. Each case is started 5 times on each monitor, by turns.
-The table has the middle time of the 5, and the least and the most. With `--x86` nothing is counted: a guest with counters
-pays some microseconds more for each way out of the machine and back, which would be most of what is compared there.
+The table has the middle time of the 5, and the least and the most. With `--x86` nothing is counted but in `relay`: a guest
+with counters pays some microseconds more for each way out of the machine and back, which would be most of what is compared there.
 
 Something is slow because the CPU had more to do, or because it did nothing for a while. Below the times stands what it
 counted for each of what was measured, in the vCPU that tells of it: cycles and instructions; slots for operations that
@@ -136,13 +136,14 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `slept` | A vCPU sleeps for 20 or 100 ms while three others do 15,000 `TLBI`s a second for a page that nobody has, and goes on in its program of 512 pages, which are as they were |
 | `blocks`, `one-block` | A kernel writes to a page table through a large block that it maps memory by, for which a monitor that watches the tables gives the block an x86 table of its own, and a program that was forgotten by its ASID comes to its page again. In the first there are 9,000 such blocks, more than a vCPU has tables. In the second it is the same one each time, with a `TLBI` for it in between. A monitor that finds no table for the program stands there for good, so `cargo xtask vm` runs both too |
 | `left-blocks` | The kernel reads from anywhere in 64 MiB by its blocks of 32 MiB: before there was a page table in them, with one in each 2 MiB, and once something else has come in its place |
+| `relay` | 50 programs hand on to each other, and then 100, as when an application is opened. Each has code and numbers of its own, calls a library of all, and runs for 320 to 128,000 calls before the kernel, which has work for each change too. Beside each, a program that hands on to itself. An x86-64 kernel runs the same programs |
 | `slide` | A program of 32 pages begins again and again at other addresses, on one vCPU and on four at once: its code is the same memory each time |
 | `tiny` | Two rows of numbers made into one, by a weight for each, with FPCR.FZ: ordinary numbers, denormal ones, the least normal ones, and NaNs |
 | `stops` | The timer's interrupt somewhere in a long run of the kernel's, at another place each time, with warm and with cold caches |
 | `inside` | Three calls, one in the other, and in the last one something that the monitor does: a register read or written, TTBR0 written, a `TLBI` |
 
 The x86-64 kernel is in the monitor's self-tests, `src/selftest/cases.rs` of [`monitor`](../monitor), and has the parts of
-`timer`, `wake`, `events` and `hash` under the same names. `cargo xtask referee NAME`, on an ARM Mac, runs a case on that Mac's
+`timer`, `wake`, `events`, `hash` and `relay` under the same names. `cargo xtask referee NAME`, on an ARM Mac, runs a case on that Mac's
 chip and says what it takes there.
 
 What some of them cost, by `cargo xtask case --x86` with `dist` on a Zen 4 with load 18 to 30, 27 December 2026, each the

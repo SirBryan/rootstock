@@ -126,6 +126,7 @@ dependencies = [
  "a64",
  "abi",
  "aes",
+ "bare",
  "by-hand",
  "cache",
  "el1",

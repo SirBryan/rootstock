@@ -1,15 +1,18 @@
 //! What an ordinary x86-64 kernel pays, as a guest of the same host, for what the measuring programs `timer`, `wake`,
-//! `events` and `hash` of `bare` do on ARM: `cargo xtask case` shows both. The parts have the same names, and are written alike.
+//! `events`, `hash` and `relay` of `bare` do on ARM: `cargo xtask case` shows both. The parts have the same names, and are written alike.
 //!
 //! It is a kernel of its own as far as that matters: its gates, its handlers, which do no more than they must, and an end
 //! of the interrupt in memory, as systems do it on KVM.
 use core::arch::{asm, global_asm};
+use core::fmt::{self, Write as _};
 use core::hint::{black_box, spin_loop};
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
+use bare::relay;
+
 use super::{end, meet};
-use crate::paging::{ADDRESS, DATA, GLOBAL, USER_TEXT, entry, map};
+use crate::paging::{ADDRESS, DATA, GLOBAL, TEXT, USER_DATA, USER_TEXT, entry, map};
 use crate::percpu::{KERNEL_CODE, PerCpu, Pointer, me, number, taken, window};
 use crate::x86::{self, invlpg, rdtsc, sleep};
 use crate::{apic, heap, layout::PAGE, log, start};
@@ -20,14 +23,15 @@ const CACHES: u64 = 4 << 20;
 /// The flags of the serial port that `run-vm` has.
 const FLAGS: u64 = 0x0900_0018;
 
-fn say(name: &str, all: &mut [u64; SAMPLES], times: u64) {
+fn say(name: &str, all: &mut [u64], times: u64) {
     all.sort_unstable();
-    let [least, middle, most] = [0, SAMPLES / 2, SAMPLES - 1].map(|n| {
+    let count = all.len();
+    let [least, middle, most] = [0, count / 2, count - 1].map(|n| {
         let ps = u128::from(all[n]) * 1_000_000_000_000 / u128::from(start::boot().tsc_hz * times);
         (ps / 1000, ps % 1000 / 100)
     });
     log::log!(
-        "{name}: {}.{} ns, {}.{} to {}.{}, of {SAMPLES}",
+        "{name}: {}.{} ns, {}.{} to {}.{}, of {count}",
         middle.0,
         middle.1,
         least.0,
@@ -631,5 +635,265 @@ pub(super) fn hash(number: u32) -> ! {
             hash((1 << 14) / 64);
         }
     });
+    end(number)
+}
+
+/// Of `run-vm`'s serial port, which whoever counts hears.
+const SERIAL: u64 = 0x0900_0000;
+
+/// A part whose lines are told where the ARM programs tell theirs, for what the CPU counts between them.
+struct Part {
+    name: &'static str,
+    all: [u64; SAMPLES],
+    count: usize,
+    times: u64,
+    since: (u64, u64),
+}
+
+impl Part {
+    fn begin(name: &'static str, times: u64) -> Part {
+        let part = Part {
+            name,
+            all: [0; SAMPLES],
+            count: 0,
+            times,
+            since: (0, 0),
+        };
+        part.tell(format_args!("begin {name}"));
+        part
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "only a part has something to tell there"
+    )]
+    fn tell(&self, line: fmt::Arguments<'_>) {
+        struct Port(*mut u32);
+        impl fmt::Write for Port {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                for byte in s.bytes() {
+                    // SAFETY: the register that takes what is sent.
+                    unsafe { self.0.write_volatile(byte.into()) };
+                }
+                Ok(())
+            }
+        }
+        let mut port = Port(window(start::boot().guest_physical(SERIAL)).cast());
+        // It takes everything.
+        _ = writeln!(port, "{line}");
+    }
+
+    fn add(&mut self, took: u64) {
+        if let Some(place) = self.all.get_mut(self.count) {
+            *place = took;
+            self.count += 1;
+        }
+        self.since = (self.since.0 + self.times, self.since.1 + took);
+        if self.since.1 >= start::boot().tsc_hz / 200 {
+            self.tell(format_args!("turn {}", self.since.0));
+            self.since = (0, 0);
+        }
+    }
+
+    fn end(mut self) {
+        self.tell(format_args!("end {}", self.since.0));
+        say(self.name, &mut self.all[..self.count], self.times);
+    }
+}
+
+// The end of a program of the relay: back to who entered it.
+global_asm!(".globl case_over", "case_over:", "mov rsp, r13", "jmp r12");
+unsafe extern "C" {
+    static case_over: [u8; 0];
+}
+
+/// The programs' stack, a page behind their numbers.
+const STACK: u64 = relay::DATA + relay::DATA_PAGES * RELAY_PAGE;
+/// ARM's.
+const RELAY_PAGE: u64 = 1 << 14;
+
+fn frames(len: u64) -> u64 {
+    match heap::zeroed(len.div_ceil(PAGE).next_power_of_two().ilog2() as usize) {
+        Some(at) => at,
+        None => log::crash(format_args!("no memory")),
+    }
+}
+
+/// Maps so many bytes by small pages, as systems do with what is in files.
+fn pages(root: u64, va: u64, frame: u64, len: u64, flags: u64) {
+    for at in (0..len).step_by(PAGE as usize) {
+        // SAFETY: tables of the case's own, in which nothing is there yet.
+        let done = unsafe { map(root, va + at, frame + at, PAGE, flags) };
+        if let Err(error) = done {
+            log::crash(format_args!("no page for the relay: {error:?}"));
+        }
+    }
+}
+
+/// Writes code that is for `at` and on to the frames from `frame` on.
+fn put(at: u64, frame: u64) -> impl FnMut(u64, &[u8]) {
+    move |to, bytes| {
+        let place = heap::reach(frame + (to - at));
+        // SAFETY: frames of the case's own, and as much as is mapped of them.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), place, bytes.len()) };
+    }
+}
+
+/// Tables of the kernel's half and a program's own low one.
+fn relay_program(n: usize, kernel: u64, library: u64) -> u64 {
+    let root = frames(PAGE);
+    // SAFETY: a table of ours, and a frame of ours.
+    unsafe {
+        ptr::copy_nonoverlapping(heap::reach(kernel), heap::reach(root), PAGE as usize);
+    };
+    // SAFETY: the low half's first entry of that frame.
+    unsafe { heap::reach(root).cast::<u64>().write(0) };
+    let (code, data) = (
+        frames(relay::OWN_PAGES * RELAY_PAGE),
+        frames(relay::DATA_PAGES * RELAY_PAGE),
+    );
+    relay::program(relay::Cpu::X86, n, &mut put(relay::OWN, code));
+    let (text, numbers) = (USER_TEXT & !GLOBAL, USER_DATA & !GLOBAL);
+    for (va, frame, count, flags) in [
+        (relay::OWN, code, relay::OWN_PAGES, text),
+        (relay::LIBRARY, library, relay::LIBRARY_PAGES, text),
+        (relay::DATA, data, relay::DATA_PAGES, numbers),
+    ] {
+        pages(root, va, frame, count * RELAY_PAGE, flags);
+    }
+    pages(root, STACK, frames(PAGE), PAGE, numbers);
+    root
+}
+
+/// One turn of a program: the kernel's work before it, then its own.
+fn turn(n: usize, root: u64, calls: usize, has_tags: bool) {
+    let way = relay::kernel_way(place(RELAY_AT), n % relay::WAYS as usize);
+    // SAFETY: the kernel's code there is a function that changes no register but those that any may.
+    unsafe {
+        asm!("call {}", in(reg) way, out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _, out("r10") _);
+    };
+    // Six numbers for programs' translations, as Linux has them, so what is known of the last fifty goes.
+    let tag = if has_tags { 0x701 + n as u64 % 6 } else { 0 };
+    // SAFETY: the kernel's half is the same.
+    unsafe { x86::write_cr3(root | tag) };
+    // SAFETY: the code changes these registers alone, and has a stack of its own. The handler of its last call comes back here, in ring 0
+    // and with this stack. Interrupts stay off.
+    unsafe {
+        asm!("mov r13, rsp", "lea r12, [rip + 2f]", "mov rsp, r8", "sysretq", "2:",
+            in("r8") STACK + PAGE, inout("rcx") relay::DRIVER => _, inout("r11") 2u64 => _,
+            inout("rdi") calls as u64 => _, out("rax") _, out("rdx") _, out("rsi") _, out("r10") _,
+            out("r12") _, out("r13") _)
+    };
+}
+
+/// The kernel's part of the relay, in pages of [`place`].
+const RELAY_AT: u64 = 1024;
+
+pub(super) fn relay(number: u32) -> ! {
+    use relay::{Cpu, KERNEL_PAGES, LIBRARY, LIBRARY_PAGES, MANY, PROGRAMS, RUNS};
+    const NAMES: [[&str; 2]; RUNS.len()] = [
+        ["a turn of 320 calls", "320 calls, the same program again"],
+        ["a turn of 1280 calls", "1280 calls, the same program again"],
+        ["a turn of 2560 calls", "2560 calls, the same program again"],
+        ["a turn of 7680 calls", "7680 calls, the same program again"],
+        [
+            "a turn of 25600 calls",
+            "25600 calls, the same program again",
+        ],
+        [
+            "a turn of 128000 calls",
+            "128000 calls, the same program again",
+        ],
+    ];
+    const EFFORT: usize = 8_000_000;
+    /// The programs' tables, once the other vCPU may have them.
+    static ROOTS: [AtomicU64; PROGRAMS + MANY] = [const { AtomicU64::new(0) }; PROGRAMS + MANY];
+    let own = x86::read_cr3();
+    // Once, as a hypervisor may want to be asked each time.
+    let has_tags = x86::read_cr4() & x86::CR4_PCIDE != 0;
+    let round = |roots: &[u64], from: usize, calls: usize| {
+        let since = now();
+        for (n, &root) in roots.iter().enumerate() {
+            turn(from + n, root, calls, has_tags);
+        }
+        now() - since
+    };
+    let first = |name, roots: &[u64], from, calls| {
+        let mut part = Part::begin(name, roots.len() as u64);
+        part.add(round(roots, from, calls));
+        part.end();
+    };
+    if number > 0 {
+        meet();
+        // SAFETY: the register takes any address in this half, and nobody else uses it any more.
+        unsafe { x86::wrmsr(x86::MSR_LSTAR, &raw const case_over as u64) };
+        let roots = ROOTS.each_ref().map(|root| root.load(SeqCst));
+        let (few, many) = roots.split_at(PROGRAMS);
+        first(
+            "the first turn on another vCPU, of 2560 calls",
+            few,
+            0,
+            2560,
+        );
+        first("the first turn on another vCPU, of 320 calls", many, 0, 320);
+        // SAFETY: what it was.
+        unsafe { x86::write_cr3(own) };
+        end(number)
+    }
+    let kernel = own & ADDRESS;
+    let (code, library) = (
+        frames(KERNEL_PAGES * RELAY_PAGE),
+        frames(LIBRARY_PAGES * RELAY_PAGE),
+    );
+    let at = place(RELAY_AT);
+    relay::kernel(Cpu::X86, at, &mut put(at, code));
+    let numbers = (KERNEL_PAGES - 1) * RELAY_PAGE;
+    pages(kernel, at, code, numbers, TEXT);
+    pages(kernel, at + numbers, code + numbers, RELAY_PAGE, DATA);
+    relay::library(Cpu::X86, &mut put(LIBRARY, library));
+    let mut roots = [0; PROGRAMS + MANY];
+    for (n, root) in roots.iter_mut().enumerate() {
+        *root = relay_program(n + 1, kernel, library);
+    }
+    let (few, many) = roots.split_at(PROGRAMS);
+    // SAFETY: the register takes any address in this half, and is put back below.
+    let call = unsafe { x86::rdmsr(x86::MSR_LSTAR) };
+    // SAFETY: as above.
+    unsafe { x86::wrmsr(x86::MSR_LSTAR, &raw const case_over as u64) };
+    let rounds = |name, roots: &[u64], from, calls| {
+        round(roots, from, calls);
+        let mut part = Part::begin(name, roots.len() as u64);
+        for _ in 0..(EFFORT / calls / roots.len()).clamp(4, 200) {
+            part.add(round(roots, from, calls));
+        }
+        part.end();
+    };
+    first("the first turn, of 2560 calls", few, 0, 2560);
+    for (&calls, [name, again]) in RUNS.iter().zip(NAMES) {
+        rounds(name, few, 0, calls);
+        let times = (EFFORT / 4 / calls / 5).clamp(4, 1000);
+        let mut part = Part::begin(again, times as u64);
+        for (n, &root) in few.iter().enumerate().take(5) {
+            (0..2).for_each(|_| turn(n, root, calls, has_tags));
+            if part.since == (0, 0) {
+                part.tell(format_args!("skip 0"));
+            }
+            let since = now();
+            (0..times).for_each(|_| turn(n, root, calls, has_tags));
+            part.add(now() - since);
+        }
+        part.end();
+    }
+    first("the first turn, of 320 calls", many, 0, 320);
+    rounds("a turn of 320 calls, 100 programs", many, 0, 320);
+    rounds("a turn of 2560 calls, 100 programs", many, 0, 2560);
+    // SAFETY: what it was.
+    unsafe { x86::wrmsr(x86::MSR_LSTAR, call) };
+    // SAFETY: what it was.
+    unsafe { x86::write_cr3(own) };
+    for (place, &root) in ROOTS.iter().zip(&roots) {
+        place.store(root, SeqCst);
+    }
+    meet();
     end(number)
 }

@@ -39,6 +39,7 @@ mod lookup;
 mod own_page;
 mod page;
 mod range;
+mod relay;
 mod send;
 mod slept;
 mod slide;
@@ -101,6 +102,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "page" => page::run(),
         "tiny" => tiny::run(),
         "range" => range::run(),
+        "relay" => relay::run(),
         "fill" => fill::run(),
         "begin" => begin::run(),
         "ends" => ends::run(),
@@ -133,6 +135,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "slept" => slept::other(),
         "slide" => slide::other(number),
         "range" => range::other(),
+        "relay" => relay::other(),
         "fill" => fill::other(number),
         "aged" => aged::other(number),
         "begin" => begin::other(number),

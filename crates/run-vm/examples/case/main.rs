@@ -29,6 +29,9 @@ mod on_kvm {
     /// What a case writes for this program alone.
     const MARKS: [&str; 4] = ["begin ", "skip ", "turn ", "end "];
 
+    /// Cases that leave the machine only between their parts.
+    const STAYS: [&str; 1] = ["relay"];
+
     /// For an event that is to count in ARM's code alone.
     const RING_3: u64 = 1 << 16;
     /// Always counted.
@@ -115,7 +118,8 @@ mod on_kvm {
         };
         let (counts, small) = (how == "--counts", how == "--small-pages");
         let rings = if how == "--code" { RING_3 } else { 0 };
-        // With it nothing is counted: a guest with counters pays some microseconds more for each way out of the machine and back.
+        // With it nothing is counted, but for a case that leaves the machine only between its parts: a guest with counters pays some
+        // microseconds more for each way out of the machine and back.
         let kernel = match files {
             [_, "--x86", kernel, ..] => Some(monitor(kernel)?),
             _ => None,
@@ -257,8 +261,15 @@ mod on_kvm {
                             forgotten: false,
                         });
                     }
-                    let look = |turn| kernel.as_ref().map_or(Look::Cpu(turn), |_| Look::Times);
-                    let told = compare(&names, &places, kernel.is_none(), |place, turn| {
+                    let counted = kernel.is_none() || STAYS.contains(&case.name);
+                    let look = |turn| {
+                        if counted {
+                            Look::Cpu(turn)
+                        } else {
+                            Look::Times
+                        }
+                    };
+                    let told = compare(&names, &places, counted, |place, turn| {
                         run(place, &programs, number, case, look(turn), rings)
                     });
                     for store in stores.iter().filter(|store| store.exists()) {
