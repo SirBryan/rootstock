@@ -65,14 +65,14 @@ struct Patched {
 }
 
 impl Patched {
-    /// Code at `range` may be new: what was replaced there counts no more, unless it is still there.
-    fn new_code(&mut self, range: Range<u64>, rights: Rights) -> Result<(), Refused> {
-        if rights.execute {
-            self.patches.changed(range).map_err(|_| Refused)?;
+    /// The pages at `range` have other rights now.
+    fn turned(&mut self, range: Range<u64>, rights: Rights) -> Result<(), Refused> {
+        let turned = if rights.execute {
+            self.patches.runs(range)
         } else {
-            self.patches.no_code(range);
-        }
-        Ok(())
+            self.patches.rests(range)
+        };
+        turned.map_err(|_| Refused)
     }
 }
 
@@ -101,7 +101,16 @@ impl Memory for Patched {
         self.guest
             .protect(range.clone(), rights)
             .map_err(|_| Refused)?;
-        self.new_code(range, rights)
+        self.turned(range, rights)
+    }
+
+    fn relocate(&mut self, from: Range<u64>, to: Range<u64>) -> Result<(), Refused> {
+        self.guest
+            .relocate(from.clone(), to.clone())
+            .map_err(|_| Refused)?;
+        self.patches.forget(from);
+        self.patches.forget(to);
+        Ok(())
     }
 }
 
@@ -244,7 +253,8 @@ fn until_the_end(
                     Inst::Sys { op, rt } if op.op1() == 3 && op.crn() == 7 => {
                         let line = get(state, rt) & !(LINE - 1);
                         state.pc += 4;
-                        if op.crm() == 5 {
+                        // Of what doesn't run yet this is asked once it does.
+                        if op.crm() == 5 && memory.guest.runs(line) {
                             memory.patches.changed(line..line + LINE)?;
                             fetch_again(line, LINE);
                         }

@@ -90,6 +90,13 @@ impl Space {
         at - address
     }
 
+    /// The rights to `range`, if all of it is mapped and has the same ones.
+    #[must_use]
+    pub fn rights(&self, range: &Range<u64>) -> Option<Rights> {
+        let (_, area) = self.areas.range(..=range.start).next_back()?;
+        (area.end >= range.end).then_some(area.rights)
+    }
+
     /// The highest free `length` bytes inside `within`.
     pub(crate) fn gap(&self, within: &Range<u64>, length: u64) -> Option<u64> {
         let mut end = within.end;

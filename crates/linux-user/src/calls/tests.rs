@@ -961,7 +961,7 @@ fn the_stack_for_handlers_reads_back() {
 }
 
 #[test]
-fn a_mapping_shrinks_in_place_and_never_grows() {
+fn a_mapping_shrinks_in_place() {
     let mut guest = Guest::new();
     let at = guest.map(3 * PAGE, 3);
     assert_eq!(
@@ -970,12 +970,89 @@ fn a_mapping_shrinks_in_place_and_never_grows() {
     );
     assert_eq!(guest.ram.rights(at + PAGE), Some(Rights::READ_WRITE));
     assert_eq!(guest.ram.rights(at + 2 * PAGE), None);
-    assert_eq!(
-        guest.call(number::MREMAP, &[at, 2 * PAGE, 5 * PAGE, 1]),
-        ENOMEM
-    );
     assert_eq!(guest.call(number::MREMAP, &[at, 3 * PAGE, PAGE, 1]), EFAULT);
     assert_eq!(guest.call(number::MREMAP, &[at, 2 * PAGE, 0, 1]), EINVAL);
-    assert_eq!(guest.call(number::MREMAP, &[at, 2 * PAGE, PAGE, 3]), ENOSYS);
-    assert_eq!(guest.report(), "mremap of 0x8000 bytes with flags 0x3");
+    assert_eq!(guest.call(number::MREMAP, &[at, 2 * PAGE, PAGE, 4]), ENOSYS);
+    assert_eq!(guest.report(), "mremap of 0x8000 bytes with flags 0x4");
+}
+
+#[test]
+fn a_mapping_grows_elsewhere_with_what_is_in_it() {
+    let mut guest = Guest::new();
+    let at = guest.map(3 * PAGE, 3);
+    guest.ram.write(at + PAGE - 1, &[7, 8]).unwrap();
+    let grown = guest.call(number::MREMAP, &[at, 2 * PAGE, 5 * PAGE, 1]) as u64;
+    assert_eq!(guest.ram.word(grown + PAGE - 1) & 0xffff, 0x0807);
+    for page in 0..5 {
+        let rights = guest.ram.rights(grown + page * PAGE);
+        assert_eq!(rights, Some(Rights::READ_WRITE), "page {page}");
+    }
+    assert_eq!(guest.ram.word(grown + 5 * PAGE - 8), 0);
+    let left = [0, 1, 2].map(|page| guest.ram.rights(at + page * PAGE).is_some());
+    assert_eq!(left, [false, false, true], "the third page was not named");
+    // The addresses that it left are free again.
+    assert_eq!(guest.map(2 * PAGE, 3), at);
+}
+
+#[test]
+fn a_mapping_that_can_not_be_moved_whole_stays() {
+    let mut guest = Guest::new();
+    let at = guest.map(2 * PAGE, 3);
+    let grow =
+        |guest: &mut Guest, flags| guest.call(number::MREMAP, &[at, 2 * PAGE, 3 * PAGE, flags]);
+    assert_eq!(grow(&mut guest, 0), ENOMEM, "it may not move");
+    guest.call(number::MPROTECT, &[at + PAGE, PAGE, 1]);
+    assert_eq!(grow(&mut guest, 1), EFAULT, "two kinds of rights");
+    guest.call(number::MPROTECT, &[at, 2 * PAGE, 5]);
+    assert_eq!(grow(&mut guest, 1), ENOMEM, "code");
+    assert_eq!(
+        guest.call(number::MREMAP, &[at, 2 * PAGE, 1 << 46, 1]),
+        ENOMEM,
+        "no room"
+    );
+    assert!(guest.ram.rights(at + PAGE).is_some());
+}
+
+#[test]
+fn a_mapping_that_may_not_move_grows_into_free_pages() {
+    let mut guest = Guest::new();
+    let at = guest.map(4 * PAGE, 3);
+    guest.ram.write(at, &[7]).unwrap();
+    guest.call(number::MUNMAP, &[at + PAGE, 2 * PAGE]);
+    let grow = |guest: &mut Guest, pages| guest.call(number::MREMAP, &[at, PAGE, pages * PAGE, 0]);
+    assert_eq!(grow(&mut guest, 4), ENOMEM, "the fourth page is taken");
+    assert_eq!(grow(&mut guest, 3) as u64, at);
+    let rights = guest.ram.rights(at + 2 * PAGE);
+    assert_eq!(rights, Some(Rights::READ_WRITE));
+    assert_eq!(guest.ram.word(at), 7);
+}
+
+#[test]
+fn a_mapping_goes_where_the_program_says() {
+    let mut guest = Guest::new();
+    let room = guest.map(4 * PAGE, 1);
+    let at = guest.map(2 * PAGE, 3);
+    guest.ram.write(at, &[7]).unwrap();
+    let fixed = |guest: &mut Guest, new_length, flags, to| {
+        let arguments = [at, 2 * PAGE, new_length, flags, to];
+        guest.call(number::MREMAP, &arguments)
+    };
+    assert_eq!(fixed(&mut guest, PAGE, 2, room), EINVAL, "may not move");
+    assert_eq!(fixed(&mut guest, PAGE, 3, room + 1), EINVAL);
+    assert_eq!(fixed(&mut guest, PAGE, 3, at + PAGE), EINVAL, "onto itself");
+    assert_eq!(fixed(&mut guest, 3 * PAGE, 3, room) as u64, room);
+    let rights = [0, 1, 2, 3].map(|page| guest.ram.rights(room + page * PAGE).unwrap().write);
+    assert_eq!(
+        rights,
+        [true, true, true, false],
+        "in place of what was there"
+    );
+    assert_eq!(guest.ram.word(room), 7);
+    assert_eq!(guest.ram.rights(at), None);
+    // Shorter elsewhere: the rest is gone from both places.
+    let arguments = [room, 3 * PAGE, PAGE, 3, at];
+    assert_eq!(guest.call(number::MREMAP, &arguments) as u64, at);
+    assert_eq!(guest.ram.word(at), 7);
+    let left = [at + PAGE, room, room + PAGE, room + 2 * PAGE].map(|at| guest.ram.rights(at));
+    assert_eq!(left, [None; 4]);
 }

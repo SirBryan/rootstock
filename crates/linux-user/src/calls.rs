@@ -229,7 +229,7 @@ impl Process {
             number::SETUID | number::SETGID => Err(Errno::EPERM),
             number::BRK => Ok(self.brk(memory, a)),
             number::MUNMAP => self.munmap(memory, a, b),
-            number::MREMAP => self.mremap(memory, os, a, b, c, d),
+            number::MREMAP => self.mremap(memory, os, [a, b, c, d, e]),
             number::MMAP => self.mmap(memory, os, a, b, c, d),
             number::MPROTECT => self.mprotect(memory, os, a, b, c),
             number::MADVISE => self.madvise(os, a, b, c as i32),
@@ -860,19 +860,18 @@ impl Process {
         self.unmap(memory, &range).map(|()| 0)
     }
 
-    /// Makes a mapping smaller, or says that there is no memory to make it larger. A kernel may always
-    /// say so, and C libraries then copy to a mapping of the new size themselves.
+    /// Makes a mapping smaller or larger, or moves it. To grow it always moves if it may, and a kernel may
+    /// always say that there is no memory: C libraries then copy to a mapping of the new size themselves.
+    /// It is said of code, whose new place would have to be told to whoever runs it.
     fn mremap(
         &mut self,
         memory: &mut impl Memory,
         os: &mut impl Os,
-        address: u64,
-        old_length: u64,
-        new_length: u64,
-        flags: u64,
+        [address, old_length, new_length, flags, new_address]: [u64; 5],
     ) -> Result<u64, Errno> {
         const MAY_MOVE: u64 = 1;
-        if flags & !MAY_MOVE != 0 || old_length == 0 {
+        const FIXED: u64 = 2;
+        if flags & !(MAY_MOVE | FIXED) != 0 || old_length == 0 {
             return unsupported(
                 os,
                 format_args!("mremap of {old_length:#x} bytes with flags {flags:#x}"),
@@ -883,12 +882,47 @@ impl Process {
         if new.is_empty() {
             return Err(Errno::EINVAL);
         }
+        let to = if flags & FIXED == 0 {
+            None
+        } else {
+            let to = self.pages(new_address, new_length);
+            let to = to.map_err(|_| Errno::EINVAL)?;
+            if flags & MAY_MOVE == 0 || to.start < old.end && old.start < to.end {
+                return Err(Errno::EINVAL);
+            }
+            Some(to)
+        };
         self.all_mapped(&old).map_err(|_| Errno::EFAULT)?;
-        if new.end > old.end {
+        if new.end <= old.end && to.is_none() {
+            self.unmap(memory, &(new.end..old.end))?;
+            return Ok(address);
+        }
+        let rights = self.space.rights(&old).ok_or(Errno::EFAULT)?;
+        if flags & MAY_MOVE == 0 {
+            let more = old.end..new.end;
+            if new.end > self.mappings_end || !self.space.mapped(&more).is_empty() {
+                return Err(Errno::ENOMEM);
+            }
+            memory.map(more.clone(), rights)?;
+            self.space.set(more, Some(rights));
+            return Ok(address);
+        }
+        if rights.execute {
             return Err(Errno::ENOMEM);
         }
-        self.unmap(memory, &(new.end..old.end))?;
-        Ok(address)
+        let to = match to {
+            Some(to) => {
+                self.unmap(memory, &to)?;
+                to
+            }
+            None => self.free(new.end - new.start)?,
+        };
+        let from = old.start..old.end.min(new.end);
+        memory.relocate(from.clone(), to.clone())?;
+        self.space.set(from.clone(), None);
+        self.space.set(to.clone(), Some(rights));
+        self.unmap(memory, &(from.end..old.end))?;
+        Ok(to.start)
     }
 
     fn mmap(
@@ -927,14 +961,18 @@ impl Process {
             range
         } else {
             // Without MAP_FIXED the address is a hint, which a kernel need not follow.
-            let length = self.page.ceil(length).ok_or(Errno::ENOMEM)?;
-            let room = self.heap.start..self.mappings_end;
-            let start = self.space.gap(&room, length).ok_or(Errno::ENOMEM)?;
-            start..start + length
+            self.free(self.page.ceil(length).ok_or(Errno::ENOMEM)?)?
         };
         memory.map(range.clone(), rights)?;
         self.space.set(range.clone(), Some(rights));
         Ok(range.start)
+    }
+
+    /// `length` bytes of whole pages where nothing is mapped.
+    fn free(&self, length: u64) -> Result<Range<u64>, Errno> {
+        let room = self.heap.start..self.mappings_end;
+        let start = self.space.gap(&room, length).ok_or(Errno::ENOMEM)?;
+        Ok(start..start + length)
     }
 
     fn mprotect(

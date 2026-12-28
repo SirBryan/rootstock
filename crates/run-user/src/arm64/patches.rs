@@ -181,6 +181,8 @@ pub(crate) struct Patches<C> {
     /// How far the stubs go.
     next: u64,
     by_address: BTreeMap<u64, Patch>,
+    /// Those on pages that the guest may not run now. The guest's own word is there.
+    resting: BTreeMap<u64, Patch>,
     /// The guest's address for each stub's.
     by_stub: BTreeMap<u64, u64>,
     /// See [`Patches::see_clrex`].
@@ -200,6 +202,7 @@ impl<C: Code> Patches<C> {
             next: area.start + 2 * PAGE as u64,
             area,
             by_address: BTreeMap::new(),
+            resting: BTreeMap::new(),
             by_stub: BTreeMap::new(),
             sees_clrex: false,
             same_fpcr: true,
@@ -210,6 +213,7 @@ impl<C: Code> Patches<C> {
     /// Forgets everything, and has all the room again.
     pub(crate) fn clear(&mut self) {
         self.by_address.clear();
+        self.resting.clear();
         self.by_stub.clear();
         self.sees_clrex = false;
         self.same_fpcr = true;
@@ -432,13 +436,46 @@ impl<C: Code> Patches<C> {
 
     /// Forgets what was done to the code at `range`, which is no longer there.
     pub(crate) fn forget(&mut self, range: Range<u64>) {
-        self.no_code(range.clone());
+        self.scanned.retain(|page| !range.contains(page));
+        self.resting.retain(|pc, _| !range.contains(pc));
         self.retain(range, |_, _, _| false);
     }
 
-    /// Nothing runs on the pages at `range`, or reads them, until [`Patches::changed`] names them again.
-    pub(crate) fn no_code(&mut self, range: Range<u64>) {
+    /// Nothing runs on the pages at `range` until [`Patches::runs`] names them again. They are the guest's to change and to
+    /// move now, and have its own words.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn rests(&mut self, range: Range<u64>) -> Result<(), Error> {
         self.scanned.retain(|page| !range.contains(page));
+        for (pc, patch) in self.by_address.extract_if(range, |_, _| true) {
+            if self.code.word(pc) == patch.new {
+                self.code.write(pc, &[patch.word])?;
+            }
+            if let Some((_, at)) = &patch.stub {
+                self.by_stub.remove(at);
+            }
+            self.resting.insert(pc, patch);
+        }
+        Ok(())
+    }
+
+    /// The guest may run the pages at `range`, whose words may be new. Those that aren't are replaced as before, so that a
+    /// program that opens its code to writes again and again needs no more stubs for it.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn runs(&mut self, range: Range<u64>) -> Result<(), Error> {
+        let resting: Vec<_> = self
+            .resting
+            .extract_if(range.clone(), |_, _| true)
+            .collect();
+        for (pc, patch) in resting {
+            if self.code.word(pc) == patch.word {
+                self.replace(pc, patch)?;
+            }
+        }
+        self.changed(range)
     }
 
     /// Looks again at code at `range` that the guest may have changed.

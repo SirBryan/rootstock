@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use by_hand::Translator;
 use cache::store::{ALIGN, Kept, Room};
@@ -15,30 +15,13 @@ use runtime::{Hints, Host, NoPeek, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit};
 
-#[path = "../src/words.rs"]
-#[expect(dead_code, reason = "the tests inside the crate use the rest")]
-mod words;
+mod made;
 
-use words::{add, b, ldr, str};
-
-/// `movz xD, #value, lsl #(16 * half)`
-const fn movz(d: u32, value: u32, half: u32) -> u32 {
-    0xd280_0000 | half << 21 | value << 5 | d
-}
-const SVC: u32 = 0xd400_0001;
+use made::words::{add, b, ldr, str};
+use made::{CODE, DATA, EXECUTE, PAGE, READ, SVC, Segment, WRITE, call, elf, ended, movz, start};
 
 /// Where a program that can move is put: the start of the arena.
 const BASE: u64 = 0x180_0000_0000;
-/// In each segment, as in the file: the headers, then code, then data.
-const CODE: u32 = 0x200;
-const DATA: u32 = 0x800;
-/// The guest's page, and so the size of a segment.
-const PAGE: u32 = 0x4000;
-
-const READ: u32 = 4;
-const WRITE: u32 = 2;
-const EXECUTE: u32 = 1;
-
 /// The system calls.
 const WRITE_CALL: u32 = 64;
 const EXIT: u32 = 94;
@@ -51,13 +34,6 @@ const IC_IVAU_X9: u32 = 0xd50b_7529;
 const DSB_ISH: u32 = 0xd503_3b9f;
 const ISB: u32 = 0xd503_3fdf;
 
-/// A segment of one page.
-struct Segment {
-    rights: u32,
-    code: Vec<u32>,
-    data: Vec<u8>,
-}
-
 /// The address of what is `offset` from the start of a program that can move.
 fn address(register: u32, offset: u32) -> [u32; 2] {
     assert!(offset < 0x1000, "more than ADD takes");
@@ -65,57 +41,6 @@ fn address(register: u32, offset: u32) -> [u32; 2] {
         movz(register, (BASE >> 32) as u32, 2),
         add(register, register, offset),
     ]
-}
-
-fn call(number: u32) -> [u32; 2] {
-    [movz(8, number, 0), SVC]
-}
-
-/// An ELF file with these segments, one after the other from `base` on, entered at the first's code.
-fn elf(kind: u16, base: u64, segments: &[Segment]) -> Vec<u8> {
-    let mut file = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
-    file.extend([kind, 183].map(u16::to_le_bytes).concat());
-    file.extend(1u32.to_le_bytes());
-    file.extend(
-        [base + u64::from(CODE), 64, 0]
-            .map(u64::to_le_bytes)
-            .concat(),
-    );
-    file.extend(0u32.to_le_bytes());
-    let count = segments.len() as u16;
-    file.extend([64, 56, count, 64, 0, 0].map(u16::to_le_bytes).concat());
-    let page = u64::from(PAGE);
-    for (segment, offset) in segments.iter().zip((0..).step_by(PAGE as usize)) {
-        file.extend([1, segment.rights].map(u32::to_le_bytes).concat());
-        let at = base + offset;
-        file.extend(
-            [offset, at, at, page, page, page]
-                .map(u64::to_le_bytes)
-                .concat(),
-        );
-    }
-    for (segment, start) in segments.iter().zip((0..).step_by(PAGE as usize)) {
-        file.resize(start + CODE as usize, 0);
-        file.extend(segment.code.iter().flat_map(|word| word.to_le_bytes()));
-        assert!(file.len() <= start + DATA as usize);
-        file.resize(start + DATA as usize, 0);
-        file.extend(&segment.data);
-        file.resize(start + PAGE as usize, 0);
-    }
-    file
-}
-
-/// Runs a file with these bytes. `name` is the test's.
-#[expect(clippy::unwrap_used, reason = "a helper of the tests here")]
-fn start(name: &str, file: &[u8], arguments: &[&str]) -> Output {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    std::fs::write(&path, file).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_run-user"))
-        .arg(&path)
-        .args(arguments)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
 }
 
 /// Runs a program that can move, with these segments.
@@ -128,14 +53,6 @@ fn run_code(name: &str, code: Vec<u32>, data: &[u8]) -> Output {
     let data = data.to_vec();
     let rights = READ | EXECUTE;
     run(name, &[Segment { rights, code, data }])
-}
-
-#[track_caller]
-fn ended(output: &Output, status: i32, says: &str) {
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(status), "{errors}");
-    assert!(errors.contains(says), "{errors}");
-    assert_eq!(errors.is_empty(), says.is_empty(), "{errors}");
 }
 
 #[test]

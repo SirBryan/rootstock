@@ -40,6 +40,15 @@ pub trait Memory {
     /// # Errors
     /// The host could not do it. Nothing changed.
     fn protect(&mut self, range: Range<u64>, rights: Rights) -> Result<(), Refused>;
+
+    /// Takes the pages at `from` to `to`, where the guest has nothing yet, with their contents and their
+    /// rights, of which running code is none and which are the same for all. `to` has as many pages, or
+    /// more, of which the last ones are zeroed.
+    ///
+    /// # Errors
+    /// The host could not do it, or can't without a copy, which the program makes as well itself.
+    /// Nothing changed.
+    fn relocate(&mut self, from: Range<u64>, to: Range<u64>) -> Result<(), Refused>;
 }
 
 /// An access the guest itself could not make.

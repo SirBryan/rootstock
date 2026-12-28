@@ -79,6 +79,44 @@ impl Guest {
         Ok(())
     }
 
+    /// Takes the pages at `from` to `to`, of which the guest has mapped nothing, with zeroed ones behind
+    /// them if it is longer. No byte is copied: the system changes its page tables.
+    ///
+    /// # Errors
+    /// [`Error::Taken`] if `from` is not mapped with the same rights throughout or part of `to` is the
+    /// process's, or what the system says. Then nothing changed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn relocate(&mut self, from: Range<u64>, to: Range<u64>) -> Result<(), Error> {
+        use libc::{MREMAP_FIXED, MREMAP_MAYMOVE};
+        let rights = self.mapped.rights(&from);
+        let rights = rights.ok_or_else(|| Error::Taken(from.clone()))?;
+        self.reserve(&to)?;
+        let old = (from.end - from.start) as usize;
+        let new = (to.end - to.start) as usize;
+        let at = to.start as *mut libc::c_void;
+        let flags = MREMAP_MAYMOVE | MREMAP_FIXED;
+        // SAFETY: both are the guest's own addresses, into which no reference points, and what is at `to`
+        // only keeps others away.
+        let got = unsafe { libc::mremap(from.start as *mut _, old, new, flags, at) };
+        if got == MAP_FAILED {
+            let error = Error::last("moving guest memory", old);
+            // It may have made room there first.
+            fresh(&to, PROT_NONE)?;
+            return Err(error);
+        }
+        self.mapped.set(from.clone(), None);
+        self.mapped.set(to, Some(rights));
+        // Nobody has taken these addresses since: the system gives out higher ones by itself, and only this
+        // guest names them.
+        fresh(&from, PROT_NONE)
+    }
+
+    /// Only Linux has a call for it.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn relocate(&mut self, from: Range<u64>, _: Range<u64>) -> Result<(), Error> {
+        Err(Error::Taken(from))
+    }
+
     /// Copies from memory the guest may read.
     ///
     /// # Errors
@@ -146,6 +184,12 @@ impl Guest {
         // SAFETY: as in `read`; who may run it may read it. Every whole page is aligned.
         unsafe { (page as *const [u32; PAGE_WORDS]).copy_to_nonoverlapping(to, 1) };
         Ok(())
+    }
+
+    /// Whether the guest may run what is at `va`.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn runs(&self, va: u64) -> bool {
+        self.check(va, 1, |rights| rights.execute).is_ok()
     }
 
     fn check(&self, va: u64, len: usize, allowed: fn(Rights) -> bool) -> Result<(), u64> {
@@ -260,6 +304,15 @@ impl Memory for Translated<'_> {
         self.changed(&range);
         Ok(())
     }
+
+    fn relocate(&mut self, from: Range<u64>, to: Range<u64>) -> Result<(), Refused> {
+        self.guest
+            .relocate(from.clone(), to.clone())
+            .map_err(|_| Refused)?;
+        self.changed(&from);
+        self.changed(&to);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +411,37 @@ pub(crate) mod tests {
         assert_eq!(bytes, [0, 7]);
         drop(guest);
         assert!(Guest::new(at..at + 0x3000).is_ok(), "free again");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pages_move_with_what_is_in_them() {
+        let at = nowhere();
+        let mut guest = Guest::new(at..at + 0x10000).unwrap();
+        guest.map(at..at + 0x3000, RW).unwrap();
+        guest.write(at + 0xfff, &[1, 2]).unwrap();
+        let (from, to) = (at..at + 0x2000, at + 0x4000..at + 0x8000);
+        guest.relocate(from.clone(), to.clone()).unwrap();
+        let mut bytes = [9; 3];
+        guest.read(at + 0x4fff, &mut bytes[..2]).unwrap();
+        guest.read(at + 0x7fff, &mut bytes[2..]).unwrap();
+        assert_eq!(bytes, [1, 2, 0]);
+        guest.write(at + 0x7fff, &[3]).unwrap();
+        assert_eq!(guest.read(at + 0x1fff, &mut [0]), Err(at + 0x1fff));
+        assert!(
+            matches!(Guest::new(from.clone()), Err(Error::Taken(_))),
+            "still reserved"
+        );
+        // Longer once more.
+        let back = at + 0x8000..at + 0x10000;
+        guest.relocate(to, back.clone()).unwrap();
+        guest.read(at + 0xbfff, &mut bytes[..1]).unwrap();
+        assert_eq!(bytes[0], 3);
+        // Two kinds of rights, and no mapping at all.
+        guest.protect(at + 0x9000..at + 0xa000, READ).unwrap();
+        let refused = |result| matches!(result, Err(Error::Taken(_)));
+        assert!(refused(guest.relocate(back, at + 0x20000..at + 0x40000)));
+        assert!(refused(guest.relocate(from, at + 0x3000..at + 0x8000)));
     }
 
     #[test]

@@ -292,7 +292,7 @@ knows nothing of, so from the first of them on each `CLREX` traps too. The stack
 
 The same crate serves a Linux process, which is where instructions and programs are tested first (crate `run-user`). Four things differ:
 - **A word is replaced when it first raises SIGILL**, not when its page is first run, since a process can't have pages that run and can't be read. So constants stay whole, but a program that reads
-  its own replaced instructions sees the replacement. The few words that would not raise it (section 4) are looked for in the program's executable segments before it starts.
+  its own replaced instructions sees the replacement, until it takes the right to run them from the page: then its own words are back. The few words that would not raise it (section 4) are looked for in the program's executable segments before it starts.
 - The save area is one, as the program has one thread.
 - The guest's TPIDR_EL0 is in the save area, as a process can't set TPIDRRO_EL0.
 - Some kernels give a process no more than 39 bits of address. The program's memory lies below that. The recorded
@@ -329,11 +329,11 @@ Seconds of the CPU's time, best of three, `dist`:
 | python | 2.93 | 3.34 | 3.52 | 83 % |
 | sha512, OpenSSL | 0.63 | 0.75 | 0.75 | 83 % |
 | sha256, busybox | 1.66 | 2.17 | 2.17 | 77 % |
-| sort | 2.33 | 3.51 | 3.58 | 65 % |
+| sort | 2.36 | 2.98 | 3.06 | 77 % |
 
-Signing costs 0 to 5 %. The rest is lost by plain programs too, and more of it than in a virtual machine (section 1), as a process has only signals: each system call is one. `sort` spends 0.9 s in the
-system where it spends 0.1 by itself. It makes 33,000 calls, and 565 of them are `mremap` to grow a block, which `linux-user` refuses: the C library then copies the block to new memory,
-which takes 94,665 page faults in place of 7,010. In a virtual machine `sort` is at 90 % (section 1).
+Signing costs 0 to 5 %. The rest is lost by plain programs too, and more of it than in a virtual machine (section 1), as a process has only signals: each system call is one. `sort` makes 33,000
+calls. 565 of them are `mremap` to grow a block, whose pages move to a free place by the host's own `mremap`: refused, as a kernel may, the C library copied the block, which took 94,665 page faults in
+place of 7,010 and 0.5 s. In a virtual machine `sort` is at 90 % (section 1).
 
 ## 6. In a virtual machine
 

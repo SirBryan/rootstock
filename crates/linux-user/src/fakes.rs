@@ -113,6 +113,24 @@ impl Memory for Ram {
         }
         Ok(())
     }
+
+    fn relocate(&mut self, from: Range<u64>, to: Range<u64>) -> Result<(), Refused> {
+        let (from, to) = (Ram::numbers(&from), Ram::numbers(&to));
+        assert!(from.clone().count() <= to.clone().count(), "no room");
+        let rights = self.pages[&from.start].1;
+        assert!(!rights.execute, "moves code");
+        let zeroed = std::iter::repeat_with(|| (vec![0; PAGE as usize], rights));
+        let pages: Vec<_> = from
+            .map(|n| self.pages.remove(&n).expect("moves what isn't mapped"))
+            .chain(zeroed)
+            .zip(to)
+            .collect();
+        for (page, n) in pages {
+            assert_eq!(page.1, rights, "one block, one kind of rights");
+            assert!(self.pages.insert(n, page).is_none(), "something is there");
+        }
+        Ok(())
+    }
 }
 
 /// A host whose files are in memory. Descriptor 0 is a pipe with `input` in it, 1 and 2 add to
