@@ -17,7 +17,7 @@ use crate::CONSTANTS;
 const CRATES: [&str; 5] = ["cache", "image", "mmu", "monitor", "runtime"];
 
 /// Files that only look at the rest, by how their paths begin.
-const LOOK: [&str; 12] = [
+const LOOK: [&str; 13] = [
     "cache/checks",
     "cache/model",
     "cache/orders",
@@ -25,6 +25,7 @@ const LOOK: [&str; 12] = [
     "monitor/checks",
     "monitor/counts",
     "monitor/orders",
+    "monitor/parts.rs",
     "monitor/quiet",
     "monitor/said",
     "monitor/samples",

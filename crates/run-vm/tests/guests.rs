@@ -908,7 +908,12 @@ mod tests {
     /// Whether a monitor that looks, by `cargo xtask vm --checks`, has found nothing wrong. A guest may go on all the same where one has, and
     /// what a test that passes has said is shown nowhere but with `--success-output=immediate`: then this says how much was compared.
     fn is_right(outcome: &Outcome) -> bool {
-        const WHAT: [&str; 4] = ["pages,", "returns,", "spaces", "units,"];
+        // The last four are parts of units that nobody could compare. Those of an earlier start may lie elsewhere, as an idle vCPU makes units
+        // anew by which ways branches went, and that nobody knows any more: where other kernels have filled the file, that can be a
+        // quarter of all. A fault that moves instructions isn't seen in these.
+        const WHAT: [&str; 9] = [
+            "pages,", "returns,", "spaces", "units,", "parts", "lay", "may", "might", "could",
+        ];
         let mut compared = BTreeMap::new();
         for line in outcome.log.lines() {
             // Each vCPU says it now and then, for all that it did so far. So it was that much, and up to twice as much.
@@ -923,11 +928,27 @@ mod tests {
             compared.insert(words[0], WHAT.map(count));
         }
         if !compared.is_empty() {
-            let [pages, returns, spaces, units] =
-                [0, 1, 2, 3].map(|n| compared.values().map(|all| all[n]).sum::<u64>());
+            let [
+                pages,
+                returns,
+                spaces,
+                units,
+                parts,
+                elsewhere,
+                said,
+                unknown,
+                forgotten,
+            ] = core::array::from_fn(|n| compared.values().map(|all| all[n]).sum::<u64>());
             println!(
-                "compared at least {pages} pages, {returns} returns, {spaces} spaces, {units} units"
+                "compared at least {pages} pages, {returns} returns, {spaces} spaces, {units} units; {parts} parts of units made again; not compared of these: {elsewhere} lay elsewhere, {said} by what memory says now, {unknown} by what an earlier start knew, {forgotten} by what this one has forgotten"
             );
+            // Up to 85 of 26,231 on 28 December 2026, and 2,165 of 13,231 with another byte in each unit from the file.
+            if unknown > 50 && 20 * unknown > parts {
+                println!(
+                    "{unknown} of {parts} parts have other code than this translator makes, at the same places: does it still give the same for the same words, and does the file give back what was put in it? Their first bytes: the lines `is not compared from byte`"
+                );
+                return false;
+            }
         }
         let is_wrong = |line: &str| line.contains("checks: WRONG");
         !outcome.log.lines().any(is_wrong)

@@ -105,9 +105,9 @@ pub(crate) struct Checks {
     /// The page that a unit is made again of next, and the last ones that were.
     next: Option<Key>,
     done: BTreeSet<UnitId>,
-    /// Parts of units that were made again, those of them whose instructions came elsewhere, and those that came otherwise as nobody
-    /// knows what they were made by.
-    again: [u64; 3],
+    /// Parts of units that were made again, those of them whose instructions came elsewhere, and those that came otherwise and can't be
+    /// compared: as memory may say something else now, as nobody knows what an earlier start made them by, or as this one has forgotten it.
+    again: [u64; 5],
     /// Pages, pairs, spaces and units that were compared.
     compared: [u64; 4],
     /// Pages that EL0 may enter by another program's global mapping, while its own tables don't lead there.
@@ -134,7 +134,7 @@ impl Checks {
             turn: 0,
             next: None,
             done: BTreeSet::new(),
-            again: [0; 3],
+            again: [0; 5],
             compared: [0; 4],
             borrowed: 0,
             wrong: 0,
@@ -191,9 +191,10 @@ impl Checks {
             self.told = all;
             let [pages, pairs, spaces, units] = self.compared;
             let (borrowed, wrong) = (self.borrowed, self.wrong);
-            let ([again, elsewhere, unknown], without) = (self.again, again::without());
+            let ([again, elsewhere, said, unknown, forgotten], without) =
+                (self.again, again::without());
             log!(
-                "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units, and made {again} parts of units again, {elsewhere} of them with others beside and {unknown} by what nobody knows any more: {wrong} wrong; {without} times a vCPU had no memory to make a unit again"
+                "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units, and made {again} parts of units again, {elsewhere} lay elsewhere; {said} may differ by what memory says now, {unknown} might by what an earlier start knew and {forgotten} could by what this one has forgotten: {wrong} wrong; {without} times a vCPU had no memory to make a unit again"
             );
             for (why, times) in SAID.lock().open().filter(|&(_, times)| times != 0) {
                 log!(
@@ -349,9 +350,11 @@ impl Checks {
             match *part {
                 Came::Same => {}
                 Came::Elsewhere => self.again[1] += 1,
+                Came::Forgotten => self.again[4] += 1,
                 Came::Unknown(at, has_read) => {
-                    self.again[2] += 1;
-                    if self.again[2] <= LINES {
+                    let times = &mut self.again[if has_read { 2 } else { 3 }];
+                    *times += 1;
+                    if *times <= LINES {
                         let why = if has_read {
                             "memory may say something else now"
                         } else {

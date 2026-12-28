@@ -990,6 +990,11 @@ impl Monitor {
         if !image.is_of(words) || image.is_region() {
             return;
         }
+        let number = self.here.number;
+        if !image.is_read() {
+            self.checks.came(number, &key, &[again::own(&image)]);
+            return;
+        }
         let Some(unit) = image.unit() else {
             again::went_without();
             return;
@@ -999,14 +1004,23 @@ impl Monitor {
         MACHINE.get().kept.known(digest, key.ctx, &mut known);
         cache().known(&key, &mut known);
         cache().tagged(key.frame, &mut tagged);
-        let number = self.here.number;
+        let profile = MACHINE.get().kept.profile(digest, key.ctx);
+        let notes = profile.and_then(|profile| unit::notes::Notes::decode(profile.bytes(), words));
+        let mut splits = unit::Words::NONE;
+        cache().splits(key.frame, &mut splits);
+        let ways = notes.map(|notes| (notes.all_ways(words), splits));
         let mut reads = Reads {
             host: self,
             vcpu,
             va_page: key.va_page,
         };
-        let hints = (&known, &tagged[..]);
-        match again::make(&unit, (words, key.ctx), hints, &mut reads) {
+        let hints = (&known, &tagged[..], ways.as_ref());
+        match again::make(
+            &unit,
+            (words, key.ctx),
+            hints,
+            (&mut translator(), &mut reads),
+        ) {
             Some(came) => self.checks.came(number, &key, &came),
             None => again::went_without(),
         }

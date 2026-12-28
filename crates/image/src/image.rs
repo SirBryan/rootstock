@@ -55,6 +55,9 @@ impl Named {
 pub struct Image {
     bytes: Arc<Vec<u8>>,
     at: u32,
+    /// It has been in the translation file, so this start may not have made it.
+    #[cfg(feature = "checks")]
+    is_read: bool,
 }
 
 /// The parts of an [`Image`].
@@ -93,6 +96,8 @@ impl Image {
         Ok(Image {
             bytes: Arc::new(bytes),
             at: 0,
+            #[cfg(feature = "checks")]
+            is_read: false,
         })
     }
 
@@ -106,6 +111,8 @@ impl Image {
             Some(view.check().is_ok().then(|| Image {
                 bytes: record.clone(),
                 at,
+                #[cfg(feature = "checks")]
+                is_read: true,
             }))
         })
         .flatten()
@@ -116,6 +123,13 @@ impl Image {
     pub fn pages(&self) -> usize {
         let last = Notes::of(self.view().notes).source.ranges().last();
         last.map_or(0, |(_, end)| (end as usize).div_ceil(PAGE as usize / 4))
+    }
+
+    /// Whether it came from the translation file. This start may have written it there all the same.
+    #[cfg(feature = "checks")]
+    #[must_use]
+    pub fn is_read(&self) -> bool {
+        self.is_read
     }
 
     pub fn view(&self) -> View<'_> {

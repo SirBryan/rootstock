@@ -122,6 +122,9 @@ mod orders;
 mod own;
 #[cfg(target_os = "none")]
 mod paging;
+#[cfg(any(all(target_os = "none", feature = "checks"), test))]
+#[cfg_attr(test, expect(dead_code, reason = "`checks` is not in the tests"))]
+mod parts;
 #[cfg(target_os = "none")]
 mod patience;
 /// For the locks of what is tested anywhere: there a test says who goes on.
