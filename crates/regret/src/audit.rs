@@ -61,17 +61,6 @@ const NOT_YET: &[&str] = &[
     "cache/store/kept.rs FOR_A_WORD",
     "cache/store/kept.rs OUTDATED",
     "cache/store/kept.rs REFUSED",
-    // What has no place on the way to the file is lost for the next start. The file's tally has how many units, but not what they cost there.
-    "cache/store/kept.rs waiting",
-    "cache/store/kept.rs has_room",
-    "cache/store/kept.rs has_room",
-    "cache/store/kept.rs most_waiting",
-    "cache/store/kept.rs most_waiting",
-    "cache/store/kept.rs most_waiting",
-    // Of a page with more than this only what is asked for is read, and none of its new units goes to the file.
-    "cache/store/kept.rs is_all",
-    // What the file has where is read once more.
-    "cache/store/kept.rs table",
     // It leaves the file, and is made again.
     "cache/store/kept.rs STARTS",
     // What a start doesn't read ahead it waits for, and what nobody wants is read in vain.
@@ -340,6 +329,18 @@ const OTHERS: &[(&str, &[&str])] = &[
     (
         "The log says no more of them, and counts them all the same",
         &["monitor/hearing.rs TOLD"],
+    ),
+    (
+        "What does not go to the file for it, or leaves it, is made again by the next start. The file's own tally says how much and why",
+        &[
+            "cache/store/kept.rs has_room",
+            "cache/store/kept.rs has_room",
+            "cache/store/kept.rs is_all",
+            "cache/store/kept.rs most_waiting",
+            "cache/store/kept.rs most_waiting",
+            "cache/store/kept.rs most_waiting",
+            "cache/store/kept.rs waiting",
+        ],
     ),
     (
         "The file is another one, or begins anew",

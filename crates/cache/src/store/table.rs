@@ -245,6 +245,7 @@ impl Rows {
             *is_used = true;
             return Ok(then(rows));
         }
+        let since = regret::now();
         let (written, bytes) = (has.written, has.bytes);
         let has_room = bytes + TOGETHER * (NODE + ALIGN) <= has.most;
         drop(has);
@@ -255,6 +256,7 @@ impl Rows {
             slot..slot + 1
         };
         let all = self.shape.read_all(file, slots, slot)?;
+        regret::needed(Kind::Table, regret::hash(&[slot])).took(since);
         let its = all.iter().find(|(its, _)| *its == slot);
         let done = then(its.map_or(&[], |(_, rows)| rows));
         let mut has = self.has.lock();
@@ -286,6 +288,7 @@ impl Blocks {
         } else {
             self.order.push_back(slot);
         }
+        regret::filled(Kind::Table, self.bytes as u64, self.most as u64);
         while self.bytes > self.most
             && let Some(slot) = self.order.pop_front()
         {
@@ -295,6 +298,7 @@ impl Blocks {
                     self.order.push_back(slot);
                 }
                 _ => {
+                    regret::thrown(Kind::Table, regret::hash(&[slot]));
                     let gone = self.of.remove(&slot);
                     self.bytes -= gone.map_or(0, |(rows, _)| taken(&rows));
                 }

@@ -32,6 +32,9 @@ bounds! {
     ],
     /// There were more units that this run has added to the file than are noted.
     Added "units that the file got" ["cache/store/table.rs ROWS"],
+    /// The rows of a block of the translation file's table. The cost is that of reading it again, without the
+    /// waits for a disk that has it later.
+    Table "blocks of the file's table at hand" ["cache/store/kept.rs table"],
     /// Where an address leads by the last lookup table that translated code looks at. Another address took its place. The cost is from
     /// where the runtime looks for the code on, without the way out of the code and back.
     Jumps "jumps in the lookup tables" [],

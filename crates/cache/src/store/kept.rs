@@ -250,9 +250,16 @@ pub struct Tally {
     /// Of the latter, those that this run had before: they had to go, or another vCPU made them just then. `None` if there is no
     /// file: then nobody notes what this run has made. A monitor that counts says it by `regret`.
     pub again: Option<u64>,
-    /// Of `made`, those that did not go to the file: too many waited, there was no memory for them, or there
-    /// were enough for the word, or the file has more of the page than may be at hand.
+    /// Units that did not go to the file, whether they were `made` just then, with more care, or of several pages: too many waited,
+    /// there was no memory for them, or there were enough for the word, or the file has more of the page than may be at hand.
     pub lost: u64,
+    /// Why units did not go there as they were made. Some of those go later, so these may be more than `lost`.
+    pub why: Why,
+    /// How often what is known of a page did not go there, as too much waited.
+    pub unnoted: u64,
+    /// How often what the oldest batch had of a page was of use and left the file with it, as too much waited, or there was no memory
+    /// to read it. A page counts once for its units and once for what is known of it.
+    pub left: u64,
     /// How often a page was read from the file.
     pub pages: u64,
     /// How often a page wasn't read, as too much had been read for the few units that were asked for.
@@ -261,6 +268,21 @@ pub struct Tally {
     pub at_hand: u64,
     /// So many blocks of the file's table were read, and the bytes that their rows take in memory.
     pub table: (u64, u64),
+}
+
+/// How many units did not go to the file for each reason. The first that is so counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Why {
+    /// There were enough for the word.
+    pub enough: u64,
+    /// The file has more of the page than may be at hand.
+    pub partly: u64,
+    /// It isn't known yet whether the file has the same.
+    pub late: u64,
+    /// Too many waited.
+    pub full: u64,
+    /// The heap had no memory for it.
+    pub memory: u64,
 }
 
 struct New {
@@ -906,6 +928,12 @@ impl New {
         }
     }
 
+    /// Counts a unit that does not go to the file, by the reason.
+    fn lose(&mut self, why: impl FnOnce(&mut Why) -> &mut u64) {
+        self.tally.lost += 1;
+        *why(&mut self.tally.why) += 1;
+    }
+
     /// Remembers that a unit of this page is not on its way to the file.
     fn refuse(&mut self, page: &Page, was_late: bool) {
         if self.refused.len() < REFUSED || self.refused.contains_key(page) {
@@ -1190,8 +1218,13 @@ impl<'a> Kept<'a> {
         let mut new = self.new.lock();
         new.know(&key, Some(profile.clone()), &mut gone.lists);
         // They are small, and few pages have one that changes much.
-        if new.known.size() < new.most_waiting / 4 && !new.unsure.contains(&key) {
+        if new.unsure.contains(&key) || new.most_waiting == 0 {
+            return;
+        }
+        if new.known.size() < new.most_waiting / 4 {
             new.known.add_profile(page, ctx, profile.clone());
+        } else {
+            new.tally.unnoted += 1;
         }
     }
 
@@ -1539,7 +1572,7 @@ impl<'a> Kept<'a> {
             new.tally.made += 1;
             new.owed = new.owed.saturating_sub(worth(unit));
             if !room {
-                new.tally.lost += 1;
+                new.lose(|why| &mut why.memory);
                 return was_at_hand;
             }
             let (mut known, mut enough) = (false, false);
@@ -1575,7 +1608,8 @@ impl<'a> Kept<'a> {
             }
             // Counted by the page, as it isn't known which units it had.
             regret::needed(Bound::Added, named(&self.store.salted(key)[UNITS], (0, 0))).took(since);
-            let is_wanted = !enough && !new.partly.contains(&key);
+            let is_partly = new.partly.contains(&key);
+            let is_wanted = !enough && !is_partly;
             // While it isn't known whether the file has the same, it waits.
             let has_room = new.batch.size() < new.most_waiting && !is_late;
             if is_wanted && !has_room {
@@ -1583,7 +1617,19 @@ impl<'a> Kept<'a> {
             }
             let kept = is_wanted && has_room && new.batch.add(page, ctx, unit);
             if !kept {
-                new.tally.lost += 1;
+                new.lose(|why| {
+                    if enough {
+                        &mut why.enough
+                    } else if is_partly {
+                        &mut why.partly
+                    } else if is_late {
+                        &mut why.late
+                    } else if !has_room {
+                        &mut why.full
+                    } else {
+                        &mut why.memory
+                    }
+                });
             }
             if new.batch.size() >= self.held / 2 {
                 // It is for one that rests, if there is one.
@@ -1603,6 +1649,7 @@ impl<'a> Kept<'a> {
         let key = (page, ctx);
         let mut gone = self.going.gone();
         if !self.has_room() {
+            self.no_memory();
             return;
         }
         self.read(key, 0, &mut gone.lists, |_, _| ());
@@ -1619,9 +1666,19 @@ impl<'a> Kept<'a> {
             }
             // More than others have: it took longer to make, and is worth more.
             let has_room = new.batch.size() < new.most_waiting / 2 * 3;
-            let has_room = has_room && !new.partly.contains(&key);
-            if !has_room || !new.batch.add_optimized(page, ctx, unit) {
-                new.tally.lost += u64::from(new.most_waiting != 0);
+            let is_partly = new.partly.contains(&key);
+            if is_partly || !has_room || !new.batch.add_optimized(page, ctx, unit) {
+                if new.most_waiting != 0 {
+                    new.lose(|why| {
+                        if is_partly {
+                            &mut why.partly
+                        } else if !has_room {
+                            &mut why.full
+                        } else {
+                            &mut why.memory
+                        }
+                    });
+                }
                 return;
             }
             if new.busy || new.batch.size() < self.held {
@@ -1629,6 +1686,14 @@ impl<'a> Kept<'a> {
             }
         }
         self.hand_over(UNITS, self.held, u64::MAX, PIECE, Who::Works);
+    }
+
+    /// A unit that would go to the file, if there is one, does not, as there is no memory for it.
+    fn no_memory(&self) {
+        let mut new = self.new.lock();
+        if new.most_waiting != 0 {
+            new.lose(|why| &mut why.memory);
+        }
     }
 
     /// The quick units of a page, of this run and of those before. None, and it says so, if not all can be had now.
@@ -1736,7 +1801,11 @@ impl<'a> Kept<'a> {
         let Some((_, page)) = pages.first() else {
             return;
         };
-        if pages.len() > REGION_PAGES || regions::entry(&region).is_none() || !self.has_room() {
+        if pages.len() > REGION_PAGES || regions::entry(&region).is_none() {
+            return;
+        }
+        if !self.has_room() {
+            self.no_memory();
             return;
         }
         {
@@ -1746,7 +1815,7 @@ impl<'a> Kept<'a> {
                 return;
             }
             if new.batch.size() >= new.most_waiting / 2 * 3 {
-                new.tally.lost += 1;
+                new.lose(|why| &mut why.full);
                 return;
             }
             new.batch.add_region(*page, ctx, region);
@@ -2214,6 +2283,7 @@ impl<'a> Kept<'a> {
                 let mut new = self.new.lock();
                 // More than new ones have, or those that are used would go for them. It hardly grows: as much is written as leaves.
                 let has_room = new.batch_of(which).size() < new.most_waiting / 2 * 3;
+                new.tally.left += u64::from(!has_room && !new.again[which].contains(&page));
                 if !has_room || !new.again[which].insert(page) {
                     continue;
                 }
@@ -2233,7 +2303,10 @@ impl<'a> Kept<'a> {
             if which == KNOWN {
                 let profile = match self.read_profile(&from) {
                     Ok(profile) => profile,
-                    Err(why) if is_given_up(why) => None,
+                    Err(why) if is_given_up(why) => {
+                        self.new.lock().tally.left += 1;
+                        None
+                    }
                     Err(why) => return wait(why),
                 };
                 if let Some(profile) = profile {
@@ -2254,7 +2327,9 @@ impl<'a> Kept<'a> {
                 }
                 its.put(&read, &from.outdated);
                 let places = its.places;
-                self.new.lock().add_again(&page, &places, &regions, start);
+                let mut new = self.new.lock();
+                new.tally.left += u64::from(late.is_some());
+                new.add_again(&page, &places, &regions, start);
             }
         }
         Ok(false)
@@ -2527,6 +2602,12 @@ mod tests {
         table: AT_HAND,
     };
 
+    fn of_these(set: impl FnOnce(&mut Why)) -> Why {
+        let mut why = Why::default();
+        set(&mut why);
+        why
+    }
+
     /// So many times in a row a vCPU at rest found nothing to do.
     fn rest_long(kept: &Kept<'_>) {
         let mut idle = 0;
@@ -2688,6 +2769,7 @@ mod tests {
         }
         rest_long(&kept);
         assert_eq!(kept.tally().lost, 0);
+        assert_eq!(kept.tally().left, 1);
         drop(kept);
         let disk = disk.restarted();
         let kept = Kept::open(&disk, IDENTITY, few_rows(20));
@@ -2725,6 +2807,7 @@ mod tests {
             kept.put(key, Ctx(0), 3, &unit(page), &WORDS);
         }
         assert_eq!(kept.tally().lost, 20);
+        assert_eq!(kept.tally().why, of_these(|why| why.late = 20));
         disk.longest.store(PIECE / 3, Ordering::Relaxed);
         rest_long(&kept);
         assert_eq!(kept.tally().lost, 1);
@@ -2922,6 +3005,8 @@ mod tests {
                 let found = kept.get(PAGE, Ctx(0), 9, &words);
                 assert_eq!(found, few.then(|| full(i64::from(n) * -4)));
             }
+            let enough = 8 - FOR_A_WORD as u64;
+            assert_eq!(kept.tally().why, of_these(|why| why.enough = enough));
             assert!(kept.save());
             drop(kept);
             assert_eq!(disk.added.lock().unwrap().len(), usize::from(run == 0));
@@ -2999,6 +3084,27 @@ mod tests {
             read
         });
         assert!(read[1] < 64 && read[0] > 10 * read[1], "{read:?}");
+    }
+
+    /// Not one that only came along with another one.
+    #[test]
+    fn a_block_of_the_table_that_went_and_is_read_again_is_told() {
+        let file = InMemory::new(ALIGN << 20);
+        let shape = Shape::new(0, 1 << 20);
+        let [none, all] = [0, usize::MAX].map(|most| Rows::new(shape, most));
+        let look = |rows: &Rows, slot: u64| {
+            let page = (PageDigest(slot.reverse_bits()), Ctx(0));
+            assert!(rows.of(&file, 16, &page, 0).is_ok_and(|its| its.is_empty()));
+        };
+        let is_known = |slot| regret::needed(Bound::Table, regret::hash(&[slot])).is_known();
+        for slot in [0, 1, 0, 1, 2] {
+            look(&none, slot);
+        }
+        assert_eq!(none.counts().0, 5);
+        look(&all, 0);
+        look(&all, 1);
+        assert_eq!(all.counts().0, 16);
+        assert_eq!([0, 1, 2].map(is_known), [false, regret::ON, regret::ON]);
     }
 
     #[test]
@@ -3116,9 +3222,16 @@ mod tests {
                 }
             }
             assert!(kept.save());
+            let why = kept.tally().why;
             disk = disk.restarted();
             // The file got no more once it had four, which are all found again. The one record is never at hand.
             assert_eq!(found.len(), if alone && start > 0 { 4 } else { 0 });
+            let partly = match (alone, start) {
+                (true, _) => 4,
+                (false, 0) => 0,
+                (false, _) => 8,
+            };
+            assert_eq!(why, of_these(|why| why.partly = partly));
             let written = disk.file.written();
             assert_eq!(*size.get_or_insert(written), written);
         }
@@ -3456,6 +3569,29 @@ mod tests {
         let counts = its.map(|page| records.iter().filter(|its| its.key() == page).count());
         assert_eq!(counts, [1, 2 * 4], "{size}");
         assert_eq!(ring.start(), 5);
+    }
+
+    #[test]
+    fn what_is_known_of_a_page_and_has_no_room_on_its_way_to_the_file_is_counted() {
+        const PAGES: u64 = 40;
+        let disk = Disk::default();
+        let room = Room {
+            waiting: 8 * ALIGN,
+            ..ROOM
+        };
+        let kept = Kept::open(&disk, IDENTITY, room);
+        let known = Profile::new(&[1; 512]).unwrap();
+        for page in 0..PAGES {
+            kept.profiled(PageDigest(page), Ctx(0), &known);
+        }
+        let unnoted = kept.tally().unnoted;
+        assert!(unnoted > 0 && unnoted < PAGES, "{unnoted}");
+        while !kept.save() {}
+        drop(kept);
+        let disk = disk.restarted();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let has = |page: &u64| kept.profile(PageDigest(*page), Ctx(0)).is_some();
+        assert_eq!((0..PAGES).filter(has).count() as u64, PAGES - unnoted);
     }
 
     /// The program waits for as long as that takes.
@@ -3892,10 +4028,59 @@ mod tests {
             }
             disk.busy.store(false, Ordering::Relaxed);
             assert!(kept.tally().lost > 100, "{}", kept.tally().lost);
+            assert_eq!(kept.tally().left, 0);
             while !kept.save() {}
             drop(kept);
             disk = disk.restarted();
         }
+    }
+
+    #[test]
+    fn what_runs_use_and_leaves_a_full_file_as_too_much_waits_is_counted() {
+        const USED: Range<u64> = 0..40;
+        let disk = Disk::new(16 * BATCH);
+        let mut unit = full(0);
+        unit.code.resize(PIECE / 4, 0x90);
+        let known = Profile::new(&[7; 100]).unwrap();
+        let kept = Kept::open(&disk, IDENTITY, few_rows(20));
+        for page in USED {
+            kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
+            if page % 2 == 0 {
+                kept.profiled(PageDigest(page), Ctx(0), &known);
+            }
+        }
+        while !kept.save() {}
+        let mut others = 1000..;
+        while kept.new.lock().ring.has_free(SPARE) {
+            let page = others.next().unwrap();
+            kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
+            kept.save();
+        }
+        while !kept.save() {}
+        drop(kept);
+        let disk = disk.restarted();
+        let there = |kept: &Kept<'_>| {
+            let has = |page: &u64| {
+                let unit = kept.get(PageDigest(*page), Ctx(0), 3, &WORDS);
+                [
+                    unit.is_some(),
+                    kept.profile(PageDigest(*page), Ctx(0)).is_some(),
+                ]
+            };
+            USED.flat_map(|page| has(&page)).filter(|is| *is).count() as u64
+        };
+        let kept = Kept::open(&disk, IDENTITY, few_rows(20));
+        let before = there(&kept);
+        assert_eq!(before, 40 + 20);
+        // Nothing more has room on its way.
+        kept.new.lock().most_waiting = 1;
+        rest_long(&kept);
+        let left = kept.tally().left;
+        drop(kept);
+        let disk = disk.restarted();
+        let kept = Kept::open(&disk, IDENTITY, few_rows(20));
+        assert!(left > 0);
+        assert_eq!(there(&kept), before - left);
     }
 
     #[test]
@@ -3952,7 +4137,9 @@ mod tests {
         for page in 0..PAGES {
             kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
         }
-        assert!(kept.tally().lost > PAGES / 2);
+        let lost = kept.tally().lost;
+        assert!(lost > PAGES / 2);
+        assert_eq!(kept.tally().why, of_these(|why| why.full = lost));
         disk.busy.store(false, Ordering::Relaxed);
         for now in 0..2000 {
             kept.rest(now, 5);
@@ -4267,6 +4454,12 @@ mod tests {
             assert!(new.at_hand.of.iter().all(BTreeMap::is_empty) && new.batch.is_empty());
         }
         assert_eq!(kept.tally().lost, 9);
+        assert_eq!(kept.tally().why, of_these(|why| why.memory = 9));
+        let careful = Image::new(&full(8), &WORDS).unwrap();
+        kept.add_optimized(PAGE, Ctx(0), &careful);
+        kept.add_region(Ctx(0), &[(0, PAGE), (0x4000, PageDigest(2))], &careful);
+        assert_eq!(kept.tally().lost, 11);
+        assert_eq!(kept.tally().why, of_these(|why| why.memory = 11));
     }
 
     /// The rows of some pages go to other blocks then.
