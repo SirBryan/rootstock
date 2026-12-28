@@ -1102,10 +1102,21 @@ mod tests {
     /// Runs a program given by its words as in [`runs_to_its_end`], which is suspended where `is_there` finds its vCPU, and has to switch the
     /// machine off once it goes on. `is_there` has the program's address as well.
     fn goes_on_to_its_end(parts: &[(u64, &[u32])], is_there: impl Fn(&Registers, u64) -> bool) {
+        goes_on(parts, &|machine| machine, |vcpus, entry| {
+            is_there(&vcpus[0], entry)
+        });
+    }
+
+    /// The same for a machine with more to it, which `with` gives it.
+    fn goes_on(
+        parts: &[(u64, &[u32])],
+        with: &dyn Fn(Machine<'static>) -> Machine<'static>,
+        is_there: impl Fn(&[Registers], u64) -> bool,
+    ) {
         const TRIES: u32 = 20;
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let machine = || {
-            let mut machine = Machine::new(monitor.clone());
+            let mut machine = with(Machine::new(monitor.clone()));
             // None needs more than half a second of its own.
             machine.limit = Duration::from_secs(20);
             machine.arm_entry = machine.ram.at + 0x8000;
@@ -1118,7 +1129,7 @@ mod tests {
         let first = || {
             let machine = machine();
             let entry = machine.arm_entry;
-            let first = machine.suspend_where(|vcpus| is_there(&vcpus[0], entry));
+            let first = machine.suspend_where(|vcpus| is_there(vcpus, entry));
             first.run().unwrap()
         };
         // Where the host looks too late, the program is past that place and has ended.
@@ -1250,6 +1261,72 @@ mod tests {
         goes_on_to_its_end(&[(0, &program), (0xa80, &interrupt)], |vcpu, entry| {
             (entry + 0xa80 + 4 * 5..entry + 0xa80 + 4 * 8).contains(&vcpu.pc)
         });
+    }
+
+    /// The VMM tells one vCPU of the devices' lines, whether it is on or off: the first. In the machine that goes on that one is off from the
+    /// beginning, and the other one sleeps until something is typed, which the host does when it hears a line.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_suspended_machine_whose_first_vcpu_was_off_hears_its_devices() {
+        let program = [
+            0xd2b8_8000_u32, // mov x0, #0xc4000000
+            0x9100_0c00,     // add x0, x0, #3: CPU_ON
+            0xd280_0021,     // mov x1, #1
+            0x1000_00c2,     // adr x2, 1f
+            0xaa1f_03e3,     // mov x3, xzr
+            0xd400_0002,     // hvc #0
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_0800,     // add x0, x0, #2: CPU_OFF
+            0xd400_0002,     // hvc #0
+            0x1000_3ee1,     // 1: adr x1, #0x800
+            0xd518_c001,     // msr vbar_el1, x1
+            0xd2a1_0002,     // mov x2, #0x8000000: the distributor
+            0x5280_0243,     // mov w3, #0x12
+            0xb900_0043,     // str w3, [x2]: GICD_CTLR
+            0x5280_0043,     // mov w3, #2: the serial port's, 33
+            0xb900_8443,     // str w3, [x2, #0x84]: GICD_IGROUPR1
+            0xd280_0024,     // mov x4, #1
+            0x9140_1845,     // add x5, x2, #0x6000
+            0xf900_84a4,     // str x4, [x5, #0x108]: GICD_IROUTER33, this vCPU
+            0xb901_0443,     // str w3, [x2, #0x104]: GICD_ISENABLER1
+            0x9143_0042,     // add x2, x2, #0xc0000: its redistributor
+            0xb900_145f,     // str wzr, [x2, #0x14]: GICR_WAKER
+            0xd280_1fe3,     // mov x3, #0xff
+            0xd518_4603,     // msr icc_pmr_el1, x3
+            0xd518_cce4,     // msr icc_igrpen1_el1, x4
+            0xd503_42ff,     // msr daifclr, #2
+            0xd2a1_2006,     // mov x6, #0x9000000: the serial port
+            0x5280_0203,     // mov w3, #0x10
+            0xb900_38c3,     // str w3, [x6, #0x38]: tell of what is typed
+            0xd53b_e047,     // mrs x7, cntvct_el0
+            0xd2a0_0488,     // mov x8, #0x240000: 98 ms
+            0x8b08_00e7,     // add x7, x7, x8
+            0xd53b_e048,     // 2: mrs x8, cntvct_el0
+            0xeb07_011f,     // cmp x8, x7
+            0x54ff_ffc3,     // b.lo 2b
+            0x5280_0143,     // mov w3, #0xa: a line
+            0xb900_00c3,     // str w3, [x6]
+            0xd503_207f,     // 3: wfi
+            0x17ff_ffff,     // b 3b
+        ];
+        let interrupt = [
+            0xd2b0_8000_u32, // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
+            0xd400_0002,     // hvc #0
+        ];
+        let types = |mut machine: Machine<'static>| {
+            machine.cpus = 2;
+            machine.listen(|_, control| control.send(b"x").unwrap())
+        };
+        // In the loop before the line.
+        goes_on(
+            &[(0, &program), (0xa80, &interrupt)],
+            &types,
+            |vcpus, entry| {
+                let waits = entry + 4 * 32..entry + 4 * 35;
+                vcpus[0].on == 0 && vcpus[1].on != 0 && waits.contains(&vcpus[1].pc)
+            },
+        );
     }
 
     /// Two vCPUs read the counter, each against what both have seen before. One does nothing else; the other sleeps for its timer 50

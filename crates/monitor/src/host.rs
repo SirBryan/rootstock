@@ -218,7 +218,7 @@ pub(crate) fn boot(number: u32) -> ! {
         || {
             match power.get() {
                 _ if !MADE.load(SeqCst) => {}
-                Switch::Off => {}
+                Switch::Off => system::attend_while_off(),
                 Switch::On => return Ok(None),
                 Switch::Ordered { .. } => return Ok(power.orders()),
             }

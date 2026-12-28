@@ -184,17 +184,7 @@ impl System {
         let marks = percpu::me().marks.take();
         let marked = |vector: u8| marks >> (vector - 0xe0) & 1 != 0;
         if marked(abi::VECTOR) {
-            let shared = log::shared();
-            let words = shared.level.iter().zip(&shared.raised);
-            let kicks = words
-                .take(start::boot().spis.div_ceil(64) as usize)
-                .enumerate()
-                .fold(Kicks::NONE, |kicks, (word, (level, raised))| {
-                    #[cfg(feature = "counts")]
-                    quiet::lines(word, raised.load(Relaxed));
-                    kicks | SHARED.get().gic.move_lines(word, level, raised)
-                });
-            self.kick(vcpu, kicks);
+            self.kick(vcpu, lines());
         }
         if marked(apic::TIMER) {
             // It may have come early: this goes by the clock, and tells the ARM system of nothing before its time.
@@ -337,6 +327,31 @@ fn tell(kicks: Kicks) {
     if kicks.contains(system.number) {
         me.mark(apic::LOOK);
         me.way.note();
+    }
+}
+
+/// Takes over the lines that the VMM has moved, and gives whom they are for.
+fn lines() -> Kicks {
+    let shared = log::shared();
+    let words = shared.level.iter().zip(&shared.raised);
+    words
+        .take(start::boot().spis.div_ceil(64) as usize)
+        .enumerate()
+        .fold(Kicks::NONE, |kicks, (word, (level, raised))| {
+            #[cfg(feature = "counts")]
+            quiet::lines(word, raised.load(Relaxed));
+            kicks | SHARED.get().gic.move_lines(word, level, raised)
+        })
+}
+
+/// The same for a vCPU that is switched off and has run no ARM code yet, if the VMM has told it of any: it always tells the same vCPU. In
+/// a machine that goes on from a state that one may be off, while others wait for their devices.
+pub(crate) fn attend_while_off() {
+    let me = percpu::me();
+    let (marks, line) = (me.marks.get(), 1 << (abi::VECTOR - 0xe0));
+    if marks & line != 0 {
+        me.marks.set(marks & !line);
+        System::new(me.number as usize).kick_others(lines());
     }
 }
 
