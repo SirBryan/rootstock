@@ -61,7 +61,7 @@ const MOST_PAGES: usize = 1024;
 /// The kernel's may have so many: its code goes nowhere, and so all links in it go straight.
 const MOST_OF_KERNEL: usize = 1 << 16;
 
-/// Lists of pages are made in pieces of so many, 40 KiB, as the monitor's heap may have no larger one.
+/// Lists of pages are made in pieces of so many, up to 72 KiB, as the monitor's heap may have no larger one.
 const PIECE: usize = 1024;
 
 /// If a vCPU's tables lead to none of so many pages beside the one that it asks for, it looks at no more of the run.
@@ -927,7 +927,7 @@ impl Run {
             } else {
                 usize::MAX
             });
-            return (in_pieces(all), usize::from(has_forgotten));
+            return (in_pieces(all, true), usize::from(has_forgotten));
         };
         let log = self.log.range(from as usize..);
         let is_tlbi = log.clone().any(|&(_, is_tlbi)| is_tlbi);
@@ -935,7 +935,7 @@ impl Run {
         others.sort_unstable();
         others.dedup();
         others.retain(|other| key != Some(other) && self.pages.get(other).is_some());
-        let pages = in_pieces(key.into_iter().copied().chain(others));
+        let pages = in_pieces(key.into_iter().copied().chain(others), true);
         (pages, if is_tlbi { 2 } else { 3 })
     }
 
@@ -955,16 +955,20 @@ impl Run {
     }
 }
 
-/// The first alone, then [`FEW`], and then so many as go in a piece.
-fn in_pieces(mut pages: impl Iterator<Item = Key>) -> Vec<Vec<Asked>> {
-    let (mut lists, mut most) = (Vec::new(), 1);
+/// So many as go in a piece; if it `begins`, the first alone and then [`FEW`] before that.
+fn in_pieces(mut pages: impl Iterator<Item = Key>, begins: bool) -> Vec<Vec<Asked>> {
+    let (mut lists, mut most) = (Vec::new(), if begins { 1 } else { PIECE });
     loop {
         let list = pages.by_ref().take(most);
         let list: Vec<Asked> = list.map(Asked::new).collect();
         if list.is_empty() {
             return lists;
         }
-        most = if lists.is_empty() { few() } else { PIECE };
+        most = if begins && lists.is_empty() {
+            few()
+        } else {
+            PIECE
+        };
         lists.push(list);
     }
 }
@@ -1485,8 +1489,8 @@ impl Runs {
             }
             if is_large && !stops && !is_alone {
                 let last = pages.iter().flatten().next_back().map(|page| page.key);
-                let all = |run: &Run| run.others(key, last).map(Asked::new).collect();
-                let mut rest: Vec<Asked> = match &kept {
+                let all = |run: &Run| in_pieces(run.others(key, last), false);
+                let mut rest = match &kept {
                     Some((run, _)) => all(run),
                     None => match self.run(number) {
                         // Whatever came meanwhile may stand before the last.
@@ -1494,11 +1498,11 @@ impl Runs {
                         _ => continue,
                     },
                 };
-                for pages in rest.chunks_mut(PIECE) {
+                for pages in &mut rest {
                     walks.look(pages);
+                    walked += pages.len();
                 }
-                walked += rest.len();
-                pages.push(rest);
+                pages.append(&mut rest);
             }
             let (mut run, mut vcpu) = match kept {
                 Some(kept) => kept,
@@ -2901,6 +2905,29 @@ impl Inner {
         self.slots[slot].front = Front::None;
         for block in blocks {
             self.code[level].space.give(block, Block::LEN);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However many pages a run has, no list of them is longer: the kernel's may have 65,536, which would be 4.5 MiB in one.
+    #[test]
+    fn a_vcpu_looks_at_a_run_by_lists_of_a_piece_at_most() {
+        let key = |n| Key {
+            frame: n << 14,
+            va_page: n << 14,
+            ctx: Ctx::default(),
+        };
+        let pages = 3 * PIECE + 5;
+        for (begins, first) in [(true, [1, few(), PIECE]), (false, [PIECE; 3])] {
+            let lists = in_pieces((0..pages as u64).map(key), begins);
+            assert!(lists.iter().map(Vec::len).take(3).eq(first));
+            assert!(lists.iter().all(|list| list.len() <= PIECE));
+            let all = lists.iter().flatten().map(|page| page.key);
+            assert!(all.eq((0..pages as u64).map(key)));
         }
     }
 }
