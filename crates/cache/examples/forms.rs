@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
-use std::os::unix::fs::FileExt;
+use std::io::{Read, Seek, SeekFrom};
 
 use cache::store::{File, units};
 
@@ -23,7 +23,9 @@ impl File for OnDisk {
     }
 
     fn read(&self, at: usize, to: &mut [u8]) -> bool {
-        self.0.read_exact_at(to, at as u64).is_ok()
+        let mut file = &self.0;
+        let found = file.seek(SeekFrom::Start(at as u64));
+        found.and_then(|_| file.read_exact(to)).is_ok()
     }
 }
 
