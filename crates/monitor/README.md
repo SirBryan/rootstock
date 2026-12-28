@@ -47,8 +47,8 @@ Lines with `regions:` tell how many samples of hot code were in second versions,
 `fates:` they tell the same by the last thing that came of the page a sample was in, with `walks:` where ways through the code
 came to an end, with `way:` and `better:` each way and what was made of it: see [`better.rs`](src/better.rs) and [`hot.rs`](src/hot.rs). No monitor makes
 second versions so far but the one of `cargo xtask vm --better`: it has the checks, and there all code is hot from its first sample on, so that
-they are tested by whatever runs. As nothing else runs in them, that passes in full before a change lands that touches `better.rs`, `calls.rs`,
-`follow.rs`, `hot.rs`, `idle.rs`, `path.rs` or `walk.rs` here, the regions of `cache`, or `better` of `xlate`.
+they are tested by whatever runs. As nothing else runs in them, that passes in full before a change lands that touches what
+[`second-versions.paths`](second-versions.paths) names.
 `cargo xtask budget LOG` makes of the log a table of the shares of
 the time awake, and says what of it is counting. Two turns of the same differ by up to 2 points in the monitor's
 share, and by up to 5 on 4 vCPUs, on a machine with other work: a smaller difference between two monitors takes

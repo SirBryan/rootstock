@@ -1,0 +1,13 @@
+# What makes second versions of code, and what places and keeps them. No other tests run in them, so a change to one of these files lands
+# only once `cargo xtask vm --better` has passed in full with it. A path of this repository a line, a file or a directory; tools read this.
+crates/cache/src/regions.rs
+crates/cache/src/store/kept.rs
+crates/cache/src/store/regions.rs
+crates/monitor/src/better.rs
+crates/monitor/src/calls.rs
+crates/monitor/src/follow.rs
+crates/monitor/src/hot.rs
+crates/monitor/src/idle.rs
+crates/monitor/src/path.rs
+crates/monitor/src/walk.rs
+crates/xlate/src/better
