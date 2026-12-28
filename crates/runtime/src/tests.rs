@@ -201,6 +201,17 @@ const FROM_SLOT: u8 = 11;
 const SET: u8 = 12;
 const ZF: u64 = 1 << 6;
 
+/// What a unit has behind the code of a load.
+#[derive(Clone, Copy, PartialEq)]
+enum Follows {
+    /// The next instruction's.
+    Next,
+    /// That is another load, and was done together with this one, in one row.
+    Second,
+    /// The code of the instruction behind the next one, which is left out, as at the end of a unit's part.
+    Other,
+}
+
 /// Makes units of at most this many instructions.
 struct Translator {
     limit: usize,
@@ -218,6 +229,8 @@ struct Translator {
     maps: bool,
     /// All rows but a unit's first have NZCV in EFLAGS, as after an instruction that leaves C and V clear.
     logic: bool,
+    /// What lies behind a [`LOAD`]'s code in its unit.
+    behind: Follows,
     /// The context of each unit, and the ways that it was told of.
     ways: Vec<(Ctx, Option<[Words; 2]>)>,
 }
@@ -333,6 +346,12 @@ impl Translate for Translator {
                     out.code
                         .extend([NOP, LOADR, 0, self.home(0), MOVE, self.home(register), 0]);
                     commit = 1;
+                    let next = words[at as usize + 1];
+                    if self.behind == Follows::Second && next >> 24 == LOAD {
+                        let register = self.home(next & 31);
+                        out.code.extend([LOADR, 0, self.home(0), MOVE, register, 0]);
+                        len = 2;
+                    }
                 }
                 FILL | TAKE => {
                     let op = if op == FILL { TO_SLOT } else { FROM_SLOT };
@@ -408,6 +427,10 @@ impl Translate for Translator {
                 out.code.push(if opens { SHUT } else { NOP });
             }
             at += u32::from(len);
+            if self.behind == Follows::Other && op == LOAD {
+                exit(out, at);
+                at += 1;
+            }
         }
         if open {
             exit(out, at);
@@ -1165,6 +1188,7 @@ fn ready<T>(
         enters: false,
         maps: false,
         logic: false,
+        behind: Follows::Next,
         words: 0,
         ways: Vec::new(),
     };
@@ -1537,6 +1561,33 @@ fn a_load_done_by_hand_is_like_any_other_wherever_its_unit_ends() {
         // where the CPU's own goes by a link.
         let more = if limit == 1 { 2 } else { 0 };
         assert_eq!(by_hand, by_cpu + more, "the vCPU stays in its unit");
+    }
+}
+
+/// The unit's next row is not always the next instruction's.
+#[test]
+fn what_follows_a_load_done_by_hand_is_done_whatever_its_unit_has_there() {
+    const LOADS: [u32; 4] = [
+        word(LOAD, 0, 2),
+        word(LOAD, 0, 1),
+        word(ADD, 1, 1),
+        word(SVC, 2, 0),
+    ];
+    let program = &LOADS;
+    for behind in [Follows::Next, Follows::Second, Follows::Other] {
+        for device in [true, false] {
+            let setup = Setup {
+                program,
+                device,
+                ..DEVICE
+            };
+            ready(setup, None, |machine, vcpu, runtime, translator| {
+                translator.behind = behind;
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                assert_eq!(machine.by_hand, if device { 2 } else { 0 });
+            });
+        }
     }
 }
 
