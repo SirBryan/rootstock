@@ -39,17 +39,25 @@ impl Part {
     /// `None`: there is no memory for them.
     #[must_use]
     pub fn new(at: usize, len: usize) -> Option<Part> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).ok()?;
-        bytes.resize(len, 0);
+        Some(Part::with(at, zeros(len)?))
+    }
+
+    pub(super) const fn with(at: usize, bytes: Vec<u8>) -> Part {
         let had = Err(Miss::Late);
-        Some(Part { at, bytes, had })
+        Part { at, bytes, had }
     }
 
     #[must_use]
     pub fn is_late(&self) -> bool {
         self.had == Err(Miss::Late)
     }
+}
+
+pub(super) fn zeros(len: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    Some(bytes)
 }
 
 /// Whoever has the file.
@@ -74,6 +82,11 @@ pub trait Host: Sync {
 
     /// As [`Sink`] has it.
     fn room(&self) -> bool;
+
+    /// As [`File`] has it.
+    fn memory(&self, len: usize) -> Option<Vec<u8>> {
+        zeros(len)
+    }
 }
 
 /// A [`Host`]'s file, as the store reads and writes it.
@@ -306,6 +319,10 @@ impl<H: Host> File for Fetched<H> {
         if !parts.is_empty() {
             self.fetch(parts, PATIENCE);
         }
+    }
+
+    fn memory(&self, len: usize) -> Option<Vec<u8>> {
+        self.host.memory(len)
     }
 }
 

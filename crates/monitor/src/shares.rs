@@ -27,6 +27,8 @@
 //! share is, and whoever is about to make a unit first has the units at hand given back, and then up to an eighth of the notes.
 //! It need not lie in one block: see [`joined`](crate::joined).
 //!
+//! What vCPUs read of the translation file takes no more than half of `work`: one that finds less left makes its unit without the file.
+//!
 //! What is known of hot code and the work that makes its second versions take [`BETTER`] at most, out of `lost`, as no share is as large as it
 //! says all the time. Where `lost` is less, there are no second versions: they would take of `work`, and an ARM program that has the code
 //! cache ask for memory then would end the machine.

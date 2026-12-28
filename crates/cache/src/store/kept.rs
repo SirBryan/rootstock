@@ -2277,6 +2277,8 @@ mod tests {
         added: Mutex<Vec<Vec<u8>>>,
         busy: AtomicBool,
         no_room: AtomicBool,
+        /// There are so many bytes for what is read at once.
+        memory: AtomicUsize,
         /// It writes nothing.
         fails: AtomicBool,
         /// A list is done after some have asked, of each four another number, and so many are still to ask.
@@ -2331,6 +2333,11 @@ mod tests {
                 };
             }
         }
+        fn memory(&self, len: usize) -> Option<Vec<u8>> {
+            let takes = |left: usize| left.checked_sub(len);
+            let had = (self.memory).try_update(Ordering::Relaxed, Ordering::Relaxed, takes);
+            had.is_ok().then(|| vec![0; len])
+        }
     }
 
     impl Sink for Disk {
@@ -2374,6 +2381,7 @@ mod tests {
                 added: Mutex::default(),
                 busy: AtomicBool::new(false),
                 no_room: AtomicBool::new(false),
+                memory: AtomicUsize::new(usize::MAX),
                 fails: AtomicBool::new(false),
                 is_late: AtomicBool::new(false),
                 lists: AtomicUsize::new(0),
@@ -2555,6 +2563,39 @@ mod tests {
             }
             while !kept.save() {}
         }
+    }
+
+    #[test]
+    fn what_there_is_no_memory_for_is_found_later_and_is_not_in_the_file_twice() {
+        const PAGES: Range<u64> = 0..20;
+        let mut unit = full(4);
+        unit.code.resize(PIECE / 2, 0x90);
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        for page in PAGES {
+            kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
+            while !kept.save() {}
+        }
+        drop(kept);
+        let had = units_of(&disk);
+        let disk = disk.restarted();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        disk.memory.store(3 * PIECE, Ordering::Relaxed);
+        let get = |page| kept.get(PageDigest(page), Ctx(0), 3, &WORDS);
+        let made = PAGES.filter(|&page| {
+            let is_made = get(page).is_none();
+            if is_made {
+                kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
+            }
+            is_made
+        });
+        let made: Vec<u64> = made.collect();
+        assert!((14..=17).contains(&made.len()), "{made:?}");
+        disk.memory.store(usize::MAX, Ordering::Relaxed);
+        assert!(PAGES.into_iter().all(|page| get(page).is_some()));
+        while !kept.save() {}
+        drop(kept);
+        assert_eq!(units_of(&disk.restarted()), had);
     }
 
     #[test]

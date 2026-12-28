@@ -371,6 +371,28 @@ impl Host for Disk {
     fn room(&self) -> bool {
         leaves(0)
     }
+
+    /// Half of what units are made in stays free, whatever all vCPUs read at once. Four of them once had 19 pieces of half a MiB each, with
+    /// 45 MiB for all that the monitor keeps, and 1.6 MiB were left.
+    fn memory(&self, len: usize) -> Option<Vec<u8>> {
+        zeros(len, WORK.load(Relaxed) / 2)
+    }
+}
+
+/// So many zeros, if at least `spare` bytes of the heap are still free with them.
+pub(crate) fn zeros(len: usize, spare: u64) -> Option<Vec<u8>> {
+    /// One at a time, or all would see the same room.
+    static ONE: Lock<()> = Lock::new(());
+    let mut bytes = Vec::new();
+    {
+        let _one = ONE.lock();
+        if heap::left() * PAGE < spare + image::rounded(len) as u64 {
+            return None;
+        }
+        bytes.try_reserve_exact(len).ok()?;
+    }
+    bytes.resize(len, 0);
+    Some(bytes)
 }
 
 /// Whether the heap has twice as much as is for what is made for a moment: for whoever can do without, and stands back where vCPUs need the
