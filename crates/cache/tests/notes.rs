@@ -160,7 +160,7 @@ mod tests {
                         Ok(_) => break,
                         Err(PlaceError::Full(len)) => {
                             rooms += 1;
-                            cache.make_room(key.ctx, len, tries);
+                            cache.make_room(&key, len, tries);
                             tries += 1;
                             cache.quiet(0);
                         }

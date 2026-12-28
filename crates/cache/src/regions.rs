@@ -87,6 +87,7 @@ impl Cache {
             return Err(PlaceError::Alone);
         }
         let ready = Ready::region(image).ok_or(PlaceError::Full(0))?;
+        let len = ready.len;
         let level = level(key.ctx);
         let is_overtaken = |inner: &Inner| {
             pages.iter().any(|key| {
@@ -95,7 +96,7 @@ impl Cache {
         };
         let (written, mut inner) = loop {
             // Without the lock, as for any unit.
-            if let Some(room) = self.spaces[level].take(ready.len) {
+            if let Some(room) = self.spaces[level].take(ready.len, Some(key)) {
                 let gates = addresses.gates(key.ctx).ok_or(PlaceError::OutOfReach)?;
                 let written = self.fill(key, &ready, room.behind(REGION_FRONT), addresses);
                 let room = written.ok_or(PlaceError::OutOfReach)?;
@@ -127,6 +128,9 @@ impl Cache {
         let placed = inner.place_region(pages, ready, written);
         if let (Ok(_), Some(word)) = (&placed, word) {
             inner.end_at(key.frame, word, false);
+        }
+        if placed.is_ok() {
+            inner.code[level].space.let_go(Some((key, len)));
         }
         self.retire_regions(&mut inner);
         placed

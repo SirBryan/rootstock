@@ -44,6 +44,8 @@ const NOT_YET: &[&str] = &[
     "cache/lib.rs BITE",
     "cache/lib.rs STRETCHES",
     "cache/stretch.rs LOOKED",
+    "cache/stretch.rs TAKEN",
+    "cache/extents.rs HELD",
     "cache/lib.rs LAST",
     "cache/trial.rs LAST",
     // A page gets no more of its units from the file at once if so little is free: they come one by one.

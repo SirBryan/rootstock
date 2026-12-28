@@ -335,7 +335,7 @@ impl Vcpu<'_> {
             match self.cache.place(key, since, None, &unit, &self.at) {
                 Ok(_) | Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full(len)) => {
-                    self.cache.make_room(Ctx(0), len, tries);
+                    self.cache.make_room(&key, len, tries);
                     tries += 1;
                     self.quiet();
                     std::thread::yield_now();
@@ -389,7 +389,7 @@ impl Vcpu<'_> {
                 Err(PlaceError::Alone) => 1,
                 Err(PlaceError::Overtaken) => 2,
                 Err(PlaceError::Full(len)) => {
-                    self.cache.make_room(Ctx(0), len, tries);
+                    self.cache.make_room(&keys[0], len, tries);
                     self.quiet();
                     continue;
                 }

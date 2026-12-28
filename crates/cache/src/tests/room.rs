@@ -46,6 +46,8 @@ struct Call {
     len: u64,
     /// How often there was no room.
     tries: u32,
+    /// And how often of these for its code.
+    for_code: u32,
     /// The longest call of the cache.
     longest: Duration,
 }
@@ -130,6 +132,7 @@ impl Full {
         let mut call = Call {
             len: len as u64,
             tries: 0,
+            for_code: 0,
             longest: Duration::ZERO,
         };
         loop {
@@ -142,9 +145,10 @@ impl Full {
                 Err(error) => panic!("{error:?}"),
             };
             let since = Instant::now();
-            let moment = cache.make_room(key.ctx, missing, call.tries);
+            let moment = cache.make_room(&key, missing, call.tries);
             call.longest = call.longest.max(since.elapsed());
             call.tries += 1;
+            call.for_code += u32::from(missing > 0);
             while !cache.passed(moment) {
                 cache.quiet(cpu);
                 std::thread::yield_now();
@@ -221,23 +225,112 @@ fn eight_vcpus_throw_out_no_more_than_they_place() {
     let went = before.code[0] + asked - now.code[0];
     let [for_len, largest] = now.largest_go;
     let tries = calls.iter().map(|call| call.tries).max().unwrap();
+    let for_code = calls.iter().map(|call| call.for_code).max().unwrap();
     let longest = calls.iter().map(|call| call.longest).max().unwrap();
     std::println!(
         "bytes gone for each placed: {:.2}",
         went as f64 / asked as f64
     );
     std::println!("bytes gone for one call: {largest}, of {for_len} bytes");
-    std::println!("tries for one unit: {tries}, longest call of the cache: {longest:?}");
+    std::println!(
+        "tries for one unit: {tries}, {for_code} for its code, longest call of the cache: {longest:?}"
+    );
     say("hold of the lock for eight", held);
     say("wait for the lock", waited);
     assert!(went < 2 * asked, "{went} bytes went for {asked}");
-    assert!(tries <= STRETCHES, "{tries} tries for one unit");
+    // One is enough, as what it makes is held for it, unless another vCPU has a unit of the same page and length placed there meanwhile.
+    // For what is kept about units nothing is held.
+    assert!(for_code <= 2, "{for_code} tries for the code of one unit");
     // A 64th of all goes if there is less than that.
     let most = 2 * (AREA as u64 >> BITE).max(for_len);
     assert!(
         largest <= most,
         "{largest} bytes went at once for {for_len}"
     );
+}
+
+/// On a loaded machine whoever made room may come back for it long after it is free.
+#[test]
+fn room_is_there_for_whoever_made_it_however_late_it_comes() {
+    const LEN: u32 = 128 << 10;
+    let full = Full::new();
+    let (cache, gate) = (&full.b.cache, std::sync::Barrier::new(CPUS));
+    std::thread::scope(|scope| {
+        for cpu in 0..CPUS {
+            let (full, gate) = (&full, &gate);
+            scope.spawn(move || {
+                let mut random = full.come(cpu);
+                let mut unit = piece(0, 0);
+                unit.code.resize(LEN as usize, 0x90);
+                let image = image(&unit);
+                let place = |its| cache.place(its, cache.now(), None, &image, &full.b.at);
+                gate.wait();
+                // Until there is no room.
+                let (its, len) = loop {
+                    let its = page(full.pages.fetch_add(1, Ordering::Relaxed));
+                    if let Err(PlaceError::Full(len @ 1..)) = place(its) {
+                        break (its, len);
+                    }
+                };
+                let moment = cache.make_room(&its, len, 0);
+                while !cache.passed(moment) {
+                    cache.quiet(cpu);
+                    std::thread::yield_now();
+                }
+                cache.free();
+                cache.away(cpu);
+                gate.wait();
+                if cpu == 0 {
+                    // Another one asks for as much as all of them did, in small pieces.
+                    let mut asked = 0;
+                    cache.quiet(0);
+                    while asked < 2 * CPUS as u64 * u64::from(LEN) {
+                        asked += full.call(0, &mut random).map_or(0, |call| call.len);
+                    }
+                    cache.away(0);
+                }
+                gate.wait();
+                assert!(
+                    place(its).is_ok(),
+                    "vCPU {cpu} found its room taken: {:?}",
+                    place(its)
+                );
+                cache.away(cpu);
+            });
+        }
+    });
+}
+
+#[test]
+fn room_that_nobody_comes_for_is_there_for_others() {
+    const LEN: u32 = 64 << 10;
+    let b = bench_of(4 * LEN as usize);
+    let unit = |len: u32| {
+        let mut unit = piece(0, 0);
+        unit.code.resize(len as usize, 0x90);
+        unit
+    };
+    b.cache.quiet(0);
+    for turn in 0..100 {
+        // More than there is, each for a page that never gets a unit.
+        for page in 1..=20 {
+            b.cache.make_room(&key(page, B), LEN, 0);
+            b.cache.quiet(0);
+        }
+        for (page, len) in [(21, LEN), (22, 2 * LEN), (23, 64), (24, 3 * LEN)] {
+            let its = key(page + 10 * turn, A);
+            let mut tries = 0;
+            while let Err(error) = b.place(its, &unit(len)) {
+                let PlaceError::Full(len) = error else {
+                    panic!("{error:?}");
+                };
+                b.cache.make_room(&its, len, tries);
+                b.cache.quiet(0);
+                tries += 1;
+            }
+            assert!(tries <= 2, "{tries} tries for {len} bytes");
+        }
+    }
 }
 
 #[test]
@@ -252,7 +345,7 @@ fn what_others_free_meanwhile_is_not_thrown_out_once_more() {
                 cache.free();
             }
         });
-        cache.make_room(EL0, 0, 0);
+        cache.make_room(&key(0, A), 0, 0);
         done.store(true, Ordering::Relaxed);
     });
     let (went, all) = (full.gone() - before, cache.tally().units);

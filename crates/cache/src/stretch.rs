@@ -3,17 +3,20 @@
 //! The units of a page were made at different times, so they lie all over the area, and dropping the oldest pages leaves short pieces
 //! everywhere: a long one comes about when nearly everything is gone. So whoever needs one has those units go that lie next to each
 //! other, whatever their pages, in the next stretch of the area that is long enough. It begins where the last one ended, so that it's not
-//! always the same ones that go. Of many stretches to take the one with the fewest units, or with those that sleep, saves nothing: they
+//! always the same ones that go. Until its maker comes for it, it is held for it, or others would take a piece out of it, and whoever
+//! comes back late would find it too short each time: see [`Extents::hold`](crate::extents::Extents::hold). Of many stretches to take the one with the fewest units, or with those that sleep, saves nothing: they
 //! are all alike.
 
 use core::ops::Range;
 
 use crate::lock::Guard;
 use crate::x86::Guesses;
-use crate::{BITE, Block, Cache, GRAIN, Inner, Moment, Why};
+use crate::{BITE, Block, Cache, GRAIN, Inner, Key, Moment, Why};
 
 /// So many units and free pieces are looked at for a stretch: some hundred microseconds, and enough for the smallest units in 256 KiB.
 const LOOKED: usize = 1 << 12;
+/// So often a stretch is looked for of which nobody takes a piece while it is found.
+const TAKEN: usize = 8;
 /// The search goes on so far behind a place that somebody is about to use.
 const FURTHER: u32 = 4096;
 
@@ -23,23 +26,23 @@ impl Cache {
     pub(crate) fn make_stretch<'a>(
         &'a self,
         mut inner: Guard<'a, Inner>,
-        level: usize,
+        key: &Key,
         len: u32,
     ) -> Result<Moment, Guard<'a, Inner>> {
+        let level = crate::level(key.ctx);
         let space = &self.spaces[level];
-        if space.largest() >= len {
+        if space.hold_free(len, *key) {
             return Ok(Moment::PAST);
         }
         let enough = u64::from(self.codes[level].len() >> BITE);
         let lacks = |inner: &Inner, _| space.free() + u64::from(inner.unfreed[level]) < enough;
         inner = self.cut_oldest(inner, level..level + 1, Why::Code, lacks);
-        let Some(Range { start, end }) = inner.next_stretch(level, len) else {
+        let Some(Range { start, end }) = self.hold_stretch(&mut inner, level, key, len) else {
             return Err(inner);
         };
         let (mut at, mut went) = (start, 0);
         while at < end {
             let Some((to, whose)) = inner.part_at(level, at) else {
-                // Somebody has just taken that, and there will be another stretch.
                 break;
             };
             at = to;
@@ -52,6 +55,33 @@ impl Cache {
         }
         inner.note_go(len.into(), went);
         Ok(self.all_free(&inner))
+    }
+
+    /// The next stretch, held for a page.
+    fn hold_stretch(
+        &self,
+        inner: &mut Inner,
+        level: usize,
+        key: &Key,
+        len: u32,
+    ) -> Option<Range<u32>> {
+        let space = &self.spaces[level];
+        space.let_go(Some((key, len)));
+        for _ in 0..TAKEN {
+            let stretch = inner.next_stretch(level, len).or_else(|| {
+                // It may all be held for some who never came.
+                space.let_go(None);
+                inner.next_stretch(level, len)
+            })?;
+            let its = stretch.start..stretch.start + len.next_multiple_of(GRAIN);
+            space.hold(*key, its.clone());
+            // Without this lock somebody may have taken a piece of it meanwhile.
+            if inner.is_known(level, its) {
+                return Some(stretch);
+            }
+        }
+        space.let_go(Some((key, len)));
+        None
     }
 
     /// Cuts off one unit for its room.
@@ -96,7 +126,19 @@ impl Inner {
         Some((end?, Some(slot)))
     }
 
-    /// At least `len` bytes in one piece, all of them units' or free, behind the last ones that this returned.
+    /// Whether all of a part of the area is units' or free.
+    fn is_known(&self, level: usize, part: Range<u32>) -> bool {
+        let mut at = part.start;
+        while at < part.end {
+            let Some((to, _)) = self.part_at(level, at) else {
+                return false;
+            };
+            at = to;
+        }
+        true
+    }
+
+    /// At least `len` bytes in one piece, all of them units' or free and held for nobody, behind the last ones that this returned.
     fn next_stretch(&mut self, level: usize, len: u32) -> Option<Range<u32>> {
         let end = self.code[level].area.len() / GRAIN * GRAIN;
         let mut at = self.swept[level];
@@ -113,6 +155,10 @@ impl Inner {
                 }
             }
             if at - start >= len {
+                if let Some(end) = self.code[level].space.held_in(&(start..at)) {
+                    (start, at) = (end, end);
+                    continue;
+                }
                 self.swept[level] = at;
                 return Some(start..at);
             }

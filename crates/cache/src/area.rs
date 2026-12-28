@@ -2,9 +2,11 @@
 
 use alloc::sync::Arc;
 use core::mem::ManuallyDrop;
+use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
+use crate::Key;
 use crate::extents::Extents;
 use crate::lock::{Lock, Waits};
 use crate::orders::step;
@@ -92,6 +94,7 @@ impl Area {
             free: Arc::new(Free {
                 extents: free,
                 ranges: AtomicUsize::new(1),
+                held: AtomicUsize::new(0),
             }),
         }
     }
@@ -207,6 +210,8 @@ struct Free {
     extents: Lock<Extents>,
     /// How many ranges it has, for whoever only wants to know that.
     ranges: AtomicUsize,
+    /// How many are held for somebody.
+    held: AtomicUsize,
 }
 
 // SAFETY: it has no tie to a thread, and only gives out what nobody else has.
@@ -215,8 +220,9 @@ unsafe impl Send for Space {}
 unsafe impl Sync for Space {}
 
 impl Space {
-    pub(crate) fn take(&self, len: u32) -> Option<Room<'_>> {
-        let at = self.change(|free| free.take(len))?;
+    /// Some bytes, for a page if somebody made room for it.
+    pub(crate) fn take(&self, len: u32, whose: Option<&Key>) -> Option<Room<'_>> {
+        let at = self.change(|free| free.take(len, whose))?;
         Some(Room {
             space: self,
             at,
@@ -235,7 +241,26 @@ impl Space {
         let result = how(&mut extents);
         let ranges = extents.ranges();
         self.free.ranges.store(ranges, Ordering::Relaxed);
+        self.free.held.store(extents.held(), Ordering::Relaxed);
         result
+    }
+
+    /// Holds a range for units of a page: see [`Extents::hold`].
+    pub(crate) fn hold(&self, whose: Key, range: Range<u32>) {
+        self.change(|free| free.hold(whose, range));
+    }
+
+    /// Holds nothing any more for units of a page and a length, or for anyone.
+    pub(crate) fn let_go(&self, whose: Option<(&Key, u32)>) {
+        // Whoever has something held knows of it.
+        if self.free.held.load(Ordering::Relaxed) > 0 {
+            self.change(|free| free.let_go(whose));
+        }
+    }
+
+    /// Where something ends that is held for somebody and lies in a range at least in part.
+    pub(crate) fn held_in(&self, range: &Range<u32>) -> Option<u32> {
+        self.free.extents.lock().held_in(range)
     }
 
     /// The bytes that it takes to know what is free. A moment ago, if somebody takes or gives just now.
@@ -255,9 +280,9 @@ impl Space {
         self.free.extents.lock().free_at(at)
     }
 
-    /// Those of them in one piece at most.
-    pub(crate) fn largest(&self) -> u32 {
-        self.free.extents.lock().largest()
+    /// Holds so many free bytes in one piece for a page, if there are.
+    pub(crate) fn hold_free(&self, len: u32, whose: Key) -> bool {
+        self.change(|free| free.hold_free(len, whose))
     }
 }
 

@@ -1363,6 +1363,7 @@ impl Cache {
         }
         let has_gates = self.runs.is_some();
         let ready = Ready::new(image, has_gates).ok_or(PlaceError::Full(0))?;
+        let len = ready.len;
         let level = level(key.ctx);
         // Units of a frame that nobody has compared since are asleep, all of them.
         let is_overtaken = |inner: &Inner| {
@@ -1370,7 +1371,7 @@ impl Cache {
         };
         let (written, mut inner) = loop {
             // Without the lock, as most of the time goes into this.
-            if let Some(room) = self.spaces[level].take(ready.len) {
+            if let Some(room) = self.spaces[level].take(ready.len, Some(&key)) {
                 let written = self.write(&key, &ready, room, addresses);
                 break (written.ok_or(PlaceError::OutOfReach)?, self.inner.lock());
             }
@@ -1419,6 +1420,7 @@ impl Cache {
         {
             code.set_digest(digest);
         }
+        inner.code[level].space.let_go(Some((&key, len)));
         Ok((placed, inner.code[level].area.run(at)))
     }
 
@@ -1521,7 +1523,7 @@ impl Cache {
         for ready in images.iter().filter_map(ready) {
             // So that nothing has to go for them soon either.
             let has_spare = space.free() > u64::from(self.codes[level].len()) / 4;
-            let Some(room) = has_spare.then(|| space.take(ready.len)).flatten() else {
+            let Some(room) = has_spare.then(|| space.take(ready.len, None)).flatten() else {
                 has_room = false;
                 break;
             };
@@ -2013,18 +2015,18 @@ impl Cache {
         }
     }
 
-    /// Drops the pages that have slept for longest, so that there is room for units of `ctx` once every vCPU has been
+    /// Drops the pages that have slept for longest, so that there is room for units of a page once every vCPU has been
     /// quiet since the moment returned. What still waits for that counts as room. It is a 64th of all, and twice as much for each of
     /// `tries`, the times that this was not enough for the same unit, up to an eighth.
     ///
     /// For `len` bytes of code in one piece, if that many were [missing](PlaceError::Full), it is only what lies in the way, for the first
-    /// tries.
-    pub fn make_room(&self, ctx: Ctx, len: u32, tries: u32) -> Moment {
+    /// tries, and what gets free there is held for a unit of this page and length.
+    pub fn make_room(&self, key: &Key, len: u32, tries: u32) -> Moment {
         let bite = BITE.saturating_sub(tries).max(LARGEST_BITE);
         let bite = |of: usize| (of >> bite).max(1);
         let mut inner = self.inner.lock();
         if len > 0 && tries < STRETCHES {
-            match self.make_stretch(inner, level(ctx), len) {
+            match self.make_stretch(inner, key, len) {
                 Ok(moment) => return moment,
                 Err(guard) => inner = guard,
             }
@@ -2042,7 +2044,7 @@ impl Cache {
         if is_much(&inner) {
             return self.drop_oldest(inner, 0..2, Why::Notes, |inner, _| is_much(inner));
         }
-        let level = level(ctx);
+        let level = level(key.ctx);
         let enough = bite(inner.code[level].area.len() as usize) as u64;
         let waits = u64::from(inner.unfreed[level]);
         let lacks = |_: &Inner, went| waits + went < enough;
@@ -3132,7 +3134,7 @@ impl Inner {
             lookup.at
         } else {
             let second = self.second_of(level);
-            let at = self.tables[level].space.take(len + second)?.keep();
+            let at = self.tables[level].space.take(len + second, None)?.keep();
             self.tables[level].area.empty_entries(at, len);
             self.tables[level].area.empty_entries(at + len, second);
             self.lookups.push(Lookup { ctx, at, asked });
@@ -3412,7 +3414,7 @@ impl Inner {
             block => Block::read(area, block),
         };
         let (block, before, n) = if n == Block::GATES {
-            let block = space.take(Block::LEN)?.keep();
+            let block = space.take(Block::LEN, None)?.keep();
             self.placed.lend(level, block, start.slot);
             (block, *last, 0)
         } else {

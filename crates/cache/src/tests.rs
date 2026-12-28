@@ -2125,7 +2125,7 @@ fn a_tlbi_for_addresses_without_code_takes_no_lock() {
     drop(locked);
     // Somebody may be in the page after it was dropped, so a `dsb` waits for that.
     b.place(key(1, A), &piece(0, 0)).unwrap();
-    let dropped = b.cache.make_room(EL0, 0, 0);
+    let dropped = b.cache.make_room(&key(0, A), 0, 0);
     assert_eq!(b.cache.tally().pages, 0);
     assert!(data(A) >= dropped);
     let locked = b.cache.inner.lock();
@@ -2912,7 +2912,7 @@ fn units_asleep_go_to_another_address_that_has_the_frame_once_nobody_is_in_them(
         let back = b.find(&key(2, B), 0).unwrap();
         assert_eq!((back.host, pc_of(back)), (first.host, B + 4));
         b.cache.forget(None, only(5), EVERYWHERE);
-        b.cache.make_room(EL0, 0, BITE);
+        b.cache.make_room(&key(0, A), 0, BITE);
         assert_eq!(b.cache.tally().pages, 0);
         assert_eq!(b.find(&new, 0), None);
         assert_eq!(b.still(&known), None, "it is gone");
@@ -3488,7 +3488,7 @@ fn a_page_that_was_taken_over_for_nothing_makes_room() {
     b.cache.unmark(None, A..=A);
     assert_eq!(b.cache.find(0, &key(2, A), 0, since, all), None);
     assert!(b.cache.tally().taken_over == 1 && b.cache.tally().asleep == 1);
-    b.cache.make_room(EL0, 0, 0);
+    b.cache.make_room(&key(0, A), 0, 0);
     assert_eq!(b.cache.tally().pages, 0);
 }
 
@@ -4303,7 +4303,7 @@ fn the_pages_that_came_first_make_room() {
     let placed = b.place(page(units), &piece(0, 0));
     assert!(matches!(placed, Err(PlaceError::Full(_))), "there is room");
 
-    let moment = b.cache.make_room(EL0, 0, 3);
+    let moment = b.cache.make_room(&key(0, A), 0, 3);
     let share = units / 8;
     let gone = |frame| b.find(&page(frame), 0).is_none();
     let expected = |frame| (1..=share).contains(&frame);
@@ -4312,7 +4312,7 @@ fn the_pages_that_came_first_make_room() {
 
     assert!(!b.cache.passed(moment));
     assert_eq!(
-        b.cache.make_room(EL0, 0, 3),
+        b.cache.make_room(&key(0, A), 0, 3),
         moment,
         "what waits is room enough"
     );
@@ -4329,7 +4329,7 @@ fn the_pages_that_came_first_make_room() {
 
     let there = || (0..units + share).filter(|&frame| !gone(frame)).count();
     let before = there();
-    b.cache.make_room(EL1, 0, 0);
+    b.cache.make_room(&kernel, 0, 0);
     assert!(b.find(&kernel, 0).is_none());
     assert_eq!(there(), before, "EL0's stay when EL1 needs room");
 
@@ -4407,7 +4407,7 @@ fn pages_that_nobody_has_found_make_room_before_older_ones_that_are_run() {
     b.cache.forget(None, SpaceId::all_of(1), EVERYWHERE);
     (0..3).for_each(|cpu| b.cache.quiet(cpu));
     let slept = b.cache.tally().slept;
-    b.cache.make_room(EL0, 0, 3);
+    b.cache.make_room(&key(0, A), 0, 3);
     let put_to_sleep = b.cache.tally().slept - slept;
     assert_eq!(put_to_sleep, 0, "the others are not looked at");
     let share = most / 8;
@@ -4552,7 +4552,7 @@ fn a_page_that_sleeps_ahead_of_need_is_waited_for_by_whatever_changes_it_later()
         ("by ASID", |c| c.forget(None, only(5), EVERYWHERE)),
         ("everything", |c| c.unmark(None, EVERYWHERE)),
         ("ic", |c| c.drop_frame(1)),
-        ("room", |c| c.make_room(EL0, 0, BITE)),
+        ("room", |c| c.make_room(&key(0, A), 0, BITE)),
     ];
     for (what, change) in cases {
         let (b, _) = marking();
@@ -4589,7 +4589,7 @@ fn go_round(b: &Bench, pages: core::ops::Range<u64>) -> usize {
         let mut tries = 0;
         while let Err(error) = b.place(key, &piece(0, 0)) {
             assert!(matches!(error, PlaceError::Full(_)));
-            b.cache.make_room(EL0, 0, tries);
+            b.cache.make_room(&key, 0, tries);
             b.cache.quiet(0);
             tries += 1;
         }
@@ -4672,7 +4672,7 @@ fn what_runs_all_the_time_stays_when_room_is_made_for_what_ran_once() {
             match placed {
                 Ok(_) => made[usize::from(is_own)] += 1,
                 Err(_) => {
-                    b.cache.make_room(EL0, 0, 0);
+                    b.cache.make_room(&key, 0, 0);
                     (0..3).for_each(|cpu| b.cache.quiet(cpu));
                 }
             }
@@ -4697,7 +4697,7 @@ fn making_room_again_and_again_drops_everything() {
     }
     for tries in 0..12 {
         b.cache.quiet(0);
-        b.cache.make_room(EL0, 0, tries);
+        b.cache.make_room(&key(0, A), 0, tries);
         b.cache.quiet(0);
         // Whoever places a unit frees what was dropped before.
         while b.cache.inner.lock().unfreed[0] > 0 {
@@ -4781,7 +4781,7 @@ fn units_of_the_same_bytes_stay_when_their_frame_is_said_to_change() {
     assert_eq!(found(b.cache.now()), [first, None, third, None]);
     // A frame without units is not remembered as changed.
     b.cache.drop_frame(1);
-    b.cache.make_room(EL0, 0, BITE);
+    b.cache.make_room(&key(0, A), 0, BITE);
     assert!(b.cache.inner.lock().changed.is_empty());
 }
 
@@ -5012,7 +5012,7 @@ fn a_drop_waits_for_a_unit_that_was_dropped_for_another_reason() {
     b.cache.quiet(0);
     b.place(key(1, A), &piece(0, 0)).unwrap();
     // Dropped to make room, with vCPU 0 still in it; then its bytes change.
-    let room = b.cache.make_room(EL0, 0, 0);
+    let room = b.cache.make_room(&key(0, A), 0, 0);
     assert_eq!(b.cache.drop_frame(1), room);
     assert_eq!(b.cache.drop_changed(same), room);
     assert!(!b.cache.passed(room));

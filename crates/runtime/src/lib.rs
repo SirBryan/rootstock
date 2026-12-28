@@ -619,7 +619,7 @@ impl<'a> Runtime<'a> {
                 Err(PlaceError::Full(len)) if tries < 2 * TRIES => {
                     tries += 1;
                     *exit = None;
-                    let moment = self.cache.make_room(key.ctx, len, tries - 1);
+                    let moment = self.cache.make_room(&key, len, tries - 1);
                     self.wait_for(moment, vcpu, host);
                 }
                 Err(PlaceError::Full(_)) => return Err(Stopped::NoRoom),
