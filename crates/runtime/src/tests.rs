@@ -62,6 +62,8 @@ const FLOAT_TRAPPED: u32 = 14;
 const FILL: u32 = 15;
 /// Does nothing. Its host code counts on the vCPU's place of the register, and takes it from there.
 const TAKE: u32 = 16;
+/// [`OP`], with the register in its place alone while the stub is called.
+const EVICT: u32 = 40;
 /// As [`BR`], by a pointer that couldn't be read when the unit was made: it asks for one that knows it.
 const STUB: u32 = 17;
 /// As [`ADD`], but in one row with the [`LOAD`] behind it, whose code comes first. If the host has asked for that, they are done one by one.
@@ -131,7 +133,7 @@ fn expected(program: &[u32], (pc, mut x): Seen) -> Vec<Seen> {
             ADD | ADD_LOAD => x[register] += operand,
             LOAD | MEM => x[register] = memory(x[0]),
             OP if operand != 0 => x[register] += x[0],
-            OP | FLOAT | FLOAT_ADD => x[3] += x[0],
+            OP | FLOAT | FLOAT_ADD | EVICT => x[3] += x[0],
             MRS if program[pc - 1] >> 5 & 0xffff == FPCR => x[register] = 1 << 25 | 1 << 22,
             MRS if program[pc - 1] >> 5 & 0xffff == FPSR => x[register] = 1 << 27 | 1,
             MRS => x[register] = 700 + operand,
@@ -212,6 +214,11 @@ const SET: u8 = 12;
 /// What only the code up to [`WITH_HALF`] needs, as the upper half of a vector register, and that.
 const HALF: u8 = 13;
 const WITH_HALF: u8 = 14;
+/// The last bit of a way into a unit, which no unit has: X1 from its place, and on to [`Machine::lands_at`].
+const LAND: u8 = 16;
+/// The first instruction of the stub at [`Machine::lands_at`].
+const IN_STUB: u8 = 17;
+static OUTSIDE: [[u8; 5]; 2] = [[LAND, 0, 0, 0, 0], [IN_STUB, 0, 0, 0, 0]];
 const ZF: u64 = 1 << 6;
 
 /// What another vCPU does to a page.
@@ -223,6 +230,15 @@ enum Change {
     Looks,
     /// It gives the address another frame.
     Moves,
+}
+
+/// Where in no unit an interrupt finds the vCPU.
+#[derive(Clone, Copy, PartialEq)]
+enum Outside {
+    /// Just before it is where it was to go.
+    Way,
+    /// In a stub, if the unit was to call one next.
+    Stub,
 }
 
 /// What a unit has behind the code of a load.
@@ -319,7 +335,9 @@ impl Translate for Translator {
         let mut open = true;
         let ends = |at| at != entry && self.middles && hints.ends.has(at);
         if self.maps {
-            out.maps.push(self.plan.map.clone());
+            let mut away = self.plan.map.clone();
+            away.x[1] = Home::Slot;
+            out.maps.extend([self.plan.map.clone(), away]);
         }
         while open && ((at - entry) as usize) < self.limit && !ends(at) {
             let word = words[at as usize];
@@ -397,6 +415,23 @@ impl Translate for Translator {
                     out.code.extend([op, register as u8, self.home(register)]);
                 }
                 OP => call(out, Stub::Op(7)),
+                EVICT => {
+                    assert!(self.maps && register == 1, "the map that has it so");
+                    let (home, away) = (self.home(1), MapId(2));
+                    out.side.push(row(&out.code, 4));
+                    out.code.extend([TO_SLOT, 1, home, SET, home, 0]);
+                    let map = away;
+                    out.side.push(Row {
+                        map,
+                        ..row(&out.code, 1)
+                    });
+                    call(out, Stub::Op(7));
+                    out.side.push(Row {
+                        map,
+                        ..row(&out.code, 0)
+                    });
+                    out.code.extend([FROM_SLOT, 1, home]);
+                }
                 MEM => call(out, Stub::Mem(8)),
                 TLBI => call(out, Stub::Tlbi),
                 MRS => {
@@ -455,11 +490,13 @@ impl Translate for Translator {
                     open = false;
                 }
             }
-            out.side.push(Row {
-                host,
-                len,
-                ..row(&out.code, commit)
-            });
+            if op != EVICT {
+                out.side.push(Row {
+                    host,
+                    len,
+                    ..row(&out.code, commit)
+                });
+            }
             if [ADD, ADD_LOAD].contains(&op) && len == 1 || opens {
                 // A row of its own for what comes after the instruction, which must not be done again.
                 out.side.push(row(&out.code, 0));
@@ -564,6 +601,11 @@ struct Machine<'a> {
     steps: u64,
     interrupt_at: u64,
     interrupts: u32,
+    outside: Option<Outside>,
+    /// Where it goes from there.
+    lands_at: u64,
+    /// The home of X1.
+    x1: u8,
     /// So often the runtime was between two parts of something, and one arrived as it was there for that time.
     breaths: u32,
     breath_with_interrupt: u32,
@@ -687,6 +729,19 @@ impl Machine<'_> {
                 self.interrupt_at = u64::MAX;
                 let drop = |frame| (self.cache.drop_frame(frame), false);
                 self.recalled = self.recalls.map(drop);
+                match self.outside {
+                    Some(Outside::Way) => {
+                        self.lands_at = frame.rip;
+                        frame.rip = OUTSIDE[0].as_ptr() as u64;
+                        let x1 = &mut frame.gpr[usize::from(self.x1)];
+                        cpu.x[1] = core::mem::replace(x1, u64::MAX);
+                    }
+                    Some(Outside::Stub) if bytes(frame.rip) == [CALL] => {
+                        (self.called, self.lands_at) = branch(frame.rip);
+                        frame.rip = OUTSIDE[1].as_ptr() as u64;
+                    }
+                    _ => {}
+                }
                 return Left::Interrupted;
             }
             if let Some((moment, left)) = self.recalled {
@@ -762,6 +817,10 @@ impl Machine<'_> {
                     gpr[b] = cpu.x[a];
                     frame.rip += 3;
                 }
+                LAND => {
+                    gpr[usize::from(self.x1)] = cpu.x[1];
+                    frame.rip = self.lands_at;
+                }
                 DEC => {
                     gpr[a] -= 1;
                     frame.eflags = frame.eflags & !ZF | if gpr[a] == 0 { ZF } else { 0 };
@@ -787,10 +846,11 @@ impl Machine<'_> {
                     let by = if taken { distance.into() } else { 0 };
                     frame.rip = (frame.rip + 6).wrapping_add_signed(by);
                 }
-                CALL | JMP => {
-                    let distance = i32::from_le_bytes(bytes(frame.rip + 1));
-                    let behind = frame.rip + 5;
-                    let to = behind.wrapping_add_signed(distance.into());
+                CALL | JMP | IN_STUB => {
+                    let (behind, to) = match op {
+                        IN_STUB => (self.called, self.lands_at),
+                        _ => branch(frame.rip),
+                    };
                     if op == CALL {
                         self.called = behind;
                     }
@@ -828,6 +888,12 @@ impl Machine<'_> {
             }
         }
     }
+}
+
+/// What is behind a call or jump, and where it goes.
+fn branch(at: u64) -> (u64, u64) {
+    let (behind, distance) = (at + 5, i32::from_le_bytes(bytes(at + 1)));
+    (behind, behind.wrapping_add_signed(distance.into()))
 }
 
 fn bytes<const N: usize>(at: u64) -> [u8; N] {
@@ -1382,6 +1448,9 @@ fn ready<T>(
         called: 0,
         interrupt_at,
         interrupts: 0,
+        outside: None,
+        lands_at: 0,
+        x1: 0,
         breaths: 0,
         breath_with_interrupt: u32::MAX,
         breath_to_leave_at: u32::MAX,
@@ -1424,6 +1493,7 @@ fn ready<T>(
         words: 0,
         ways: Vec::new(),
     };
+    machine.x1 = translator.home(1);
     let mut runtime = Runtime::new(&cache, &addresses, &plan, 0);
     if let Some(kept) = kept {
         runtime = runtime.keeping(kept);

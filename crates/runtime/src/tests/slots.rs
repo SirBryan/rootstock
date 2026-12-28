@@ -69,6 +69,87 @@ fn a_unit_finds_in_the_vcpu_what_it_or_the_runtime_put_there() {
     }
 }
 
+/// Interrupts the program at each of its host instructions, and has the host look at the state then.
+fn interrupted_outside(program: &'static [u32], outside: Outside) {
+    let setup = Setup {
+        program,
+        device: false,
+        ..DEVICE
+    };
+    // But at the last, whose stub ends the program.
+    for interrupt_at in 0..steps(setup) - 1 {
+        let setup = Setup {
+            interrupt_at,
+            ..setup
+        };
+        let interrupts = run(
+            setup,
+            |machine| machine.outside = Some(outside),
+            |machine| machine.interrupts,
+        );
+        assert_eq!(interrupts, 1, "interrupted at {interrupt_at}");
+    }
+}
+
+#[test]
+fn an_interrupt_on_the_way_into_a_unit_leaves_a_register_in_its_place() {
+    interrupted_outside(&GOOD, Outside::Way);
+}
+
+#[test]
+fn an_interrupt_in_a_stub_leaves_a_register_that_the_unit_has_put_in_its_place() {
+    const PROGRAM: [u32; 5] = [
+        word(ADD, 8, 0),
+        word(ADD, 1, 1),
+        word(EVICT, 0, 1),
+        word(ADD, 1, 1),
+        word(SVC, 2, 0),
+    ];
+    interrupted_outside(&PROGRAM, Outside::Stub);
+}
+
+/// By a gate too, with an interrupt anywhere on the way there or with none.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the runtime looks for it only with debug assertions"
+)]
+fn a_unit_that_counts_on_a_place_where_it_starts_is_found() {
+    const PROGRAM: [u32; 4] = [
+        word(ADD, 8, 0),
+        word(ADD, 1, 1),
+        word(TAKE, 0, 1),
+        word(SVC, 2, 0),
+    ];
+    for marking in [false, true] {
+        let setup = Setup {
+            program: &PROGRAM,
+            limit: 1,
+            device: false,
+            marking,
+            ..DEVICE
+        };
+        let run = |interrupt_at| {
+            let setup = Setup {
+                interrupt_at,
+                ..setup
+            };
+            ready(setup, None, |machine, vcpu, runtime, translator| {
+                machine.wrong = Some(false);
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                // At the end, where nobody has looked yet.
+                machine.check(vcpu);
+                (machine.wrong, machine.steps)
+            })
+        };
+        let (wrong, steps) = run(u64::MAX);
+        assert_eq!(wrong, Some(true));
+        for interrupt_at in 0..steps {
+            assert_eq!(run(interrupt_at).0, Some(true), "at {interrupt_at}");
+        }
+    }
+}
+
 /// Runs a program whose unit counts on the place of a register behind `write`, the word that changes it. The vCPU
 /// goes on at each place before that, and the runtime, which has filled all then, must not hide the fault.
 #[track_caller]

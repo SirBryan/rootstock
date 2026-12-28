@@ -847,8 +847,11 @@ impl<'a> Runtime<'a> {
             }
             if cfg!(debug_assertions) {
                 let origin = self.origin(self.frame.rip);
-                let (slots, frame) = (&self.slots, &self.frame);
-                slots.spoil(&mut vcpu.cpu, frame, self.exits.plan, origin.as_ref());
+                assert!(self.interrupted || origin.is_some(), "no unit is entered");
+                if let Some(origin) = origin {
+                    let (slots, frame) = (&self.slots, &self.frame);
+                    slots.spoil(&mut vcpu.cpu, frame, self.exits.plan, &origin);
+                }
             }
             // SAFETY: `go` made the frame for an entry of a unit just found, and set the table and `rsp`.
             // After that only what a stub or a fault was to change did, and this vCPU has not been quiet.

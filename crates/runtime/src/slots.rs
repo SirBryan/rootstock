@@ -49,17 +49,19 @@ impl Slots {
         (left.v, left.flags) = (cpu.v, cpu.flags);
     }
 
-    /// The vCPU goes on with `frame`, in `origin`. `None`: between two units, in a gate or in the stub of an exit.
-    pub(crate) fn spoil(&self, cpu: &mut Cpu, frame: &Frame, plan: &Plan, origin: Option<&Origin>) {
+    /// The vCPU goes on with `frame`, in the unit of `origin`.
+    ///
+    /// Not for code outside of units, where an interrupt may have stopped it: that may load a register from its place, and a
+    /// stub may have been called with one there (docs/interfaces.md, section 3). It goes on step by step, and so comes here again
+    /// at the start of the next unit.
+    pub(crate) fn spoil(&self, cpu: &mut Cpu, frame: &Frame, plan: &Plan, origin: &Origin) {
         // A region has other things in these places, which it wants back.
-        if origin.is_some_and(|origin| origin.region.is_some()) {
+        if origin.region.is_some() {
             return;
         }
-        let starts = origin.is_none_or(|origin| frame.rip == origin.start);
-        let at = origin.map_or(FlagsAt::Saved, |origin| origin.row.flags);
-        let map = origin
-            .and_then(|origin| origin.map)
-            .map(|homes| homes.map());
+        let starts = frame.rip == origin.start;
+        let at = origin.row.flags;
+        let map = origin.map.map(|homes| homes.map());
         if !matches!(
             at,
             FlagsAt::Saved
