@@ -27,6 +27,7 @@ mod events;
 mod exits;
 mod far;
 mod fill;
+mod full;
 mod hash;
 mod imports;
 mod inside;
@@ -79,6 +80,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "timer" => timer::run(),
         "wake" => wake::run(),
         "far" => far::run(),
+        "full" => full::run(),
         "hash" => hash::run(),
         "imports" => imports::run(),
         "jit" => jit::run(),
@@ -119,6 +121,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "drag" => click::hands(number),
         "crowd" => crowd::other(),
         "day" => apps::other(),
+        "full" => full::others(number),
         "disk" => disk::other(),
         "engine" => engine::other(),
         "events" => events::other(),

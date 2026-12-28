@@ -22,9 +22,9 @@ use crate::gic::{self, VIRTUAL};
 use crate::mmu::{Granule, climb, fresh};
 
 const MOST: usize = 24;
-const A_DAY: usize = 30;
+pub(crate) const A_DAY: usize = 30;
 /// In each part of the day.
-const VISITS: usize = 3 * A_DAY;
+pub(crate) const VISITS: usize = 3 * A_DAY;
 /// Between two of them, in milliseconds, where there is any.
 const REST: u64 = 20;
 const CPUS: u64 = 2;
@@ -170,7 +170,7 @@ pub(crate) fn day() -> ! {
 }
 
 /// The timer's interrupt can wake this vCPU from now on.
-fn can_sleep() {
+pub(crate) fn can_sleep() {
     gic::join();
     gic::mark(gic::ENABLE, VIRTUAL);
 }
@@ -197,13 +197,7 @@ extern "C" fn a_day() {
         last = (last + 1) % A_DAY;
         last
     };
-    // Half of the times it is one of four that are liked best.
-    let mut chance = 1u64;
-    let mut by_chance = move || {
-        chance = (chance.wrapping_mul(0x5851_f42d_4c95_7f2d)).wrapping_add(0x1405_7b7e_f767_814f);
-        let one = (chance >> 40) as usize;
-        one / 2 % if one.is_multiple_of(2) { 4 } else { A_DAY }
-    };
+    let mut by_chance = by_chance(1);
     let ways: [(_, &mut dyn FnMut() -> usize, _); 3] = [
         ("thirty apps in turn", &mut in_turn, false),
         ("thirty apps by chance", &mut by_chance.clone(), false),
@@ -234,8 +228,17 @@ extern "C" fn a_day() {
     }
 }
 
+/// The next app to go to. Half of the times it is one of four that are liked best.
+pub(crate) fn by_chance(mut chance: u64) -> impl FnMut() -> usize + Clone {
+    move || {
+        chance = (chance.wrapping_mul(0x5851_f42d_4c95_7f2d)).wrapping_add(0x1405_7b7e_f767_814f);
+        let one = (chance >> 40) as usize;
+        one / 2 % if one.is_multiple_of(2) { 4 } else { A_DAY }
+    }
+}
+
 /// How long many things took, in steps of a 32nd.
-struct Spread {
+pub(crate) struct Spread {
     counts: [u32; STEPS * 48],
     all: u32,
 }
@@ -243,7 +246,7 @@ struct Spread {
 const STEPS: usize = 32;
 
 impl Spread {
-    const fn new() -> Spread {
+    pub(crate) const fn new() -> Spread {
         Spread {
             counts: [0; STEPS * 48],
             all: 0,
@@ -251,7 +254,7 @@ impl Spread {
     }
 
     /// Ticks of the counter.
-    fn add(&mut self, ticks: u64) {
+    pub(crate) fn add(&mut self, ticks: u64) {
         let ns = u128::from(ticks) * 1_000_000_000 / u128::from(read!("cntfrq_el0"));
         // Between one power of two and the next there are so many steps.
         let ns = (ns as u64).max(STEPS as u64);
@@ -273,7 +276,7 @@ impl Spread {
         ((at % STEPS + STEPS + 1) as u64) << (at / STEPS)
     }
 
-    fn tell(&self, name: &str, what: &str) {
+    pub(crate) fn tell(&self, name: &str, what: &str) {
         for (which, slower) in [
             ("the middle one", 500),
             ("all but a hundredth", 10),

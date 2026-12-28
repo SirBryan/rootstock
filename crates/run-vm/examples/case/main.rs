@@ -162,7 +162,7 @@ mod on_kvm {
                         tell_parts(&told);
                         let gone = thrown_out(&told.log);
                         // These are about it.
-                        if gone != 0 && !["apps", "day"].contains(&case.name) {
+                        if gone != 0 && !["apps", "full", "day"].contains(&case.name) {
                             return Err(format!(
                                 "the cache was full and threw out {gone} units: the numbers are of that, not of {}",
                                 case.name
@@ -474,7 +474,11 @@ mod on_kvm {
         // A monitor that counts takes 32 MiB for its timeline, and is to keep as much code as others.
         let heap = case.room.max(256) + if whole { 32 } else { 0 };
         machine.heap = machine.heap.max(heap << 20);
-        let limit = if case.name == "day" { 240 } else { 60 };
+        let limit = if ["full", "day"].contains(&case.name) {
+            240
+        } else {
+            60
+        };
         machine.limit = Duration::from_secs(limit);
         let outcome = machine.run()?;
         if outcome.end != End::Off {
