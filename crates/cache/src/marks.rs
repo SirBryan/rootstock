@@ -109,6 +109,15 @@ impl Numbers {
         }
     }
 
+    /// How many somebody has.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn taken(&self) -> usize {
+        self.free
+            .iter()
+            .map(|word| word.count_zeros() as usize)
+            .sum()
+    }
+
     /// Whether there is one.
     pub(crate) fn has_left(&self) -> bool {
         self.free[self.first..].iter().any(|&word| word != 0)

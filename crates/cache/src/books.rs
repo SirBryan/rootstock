@@ -12,7 +12,7 @@ use crate::area::Entry;
 use crate::links::displacement_of;
 use crate::moments::{Moment, Moments};
 use crate::x86::Guesses;
-use crate::{Addresses, Block, Cache, Inner, NONE, PAGE_NOTES, Retired, level};
+use crate::{Addresses, Block, Cache, Inner, NONE, Old, PAGE_NOTES, Retired, level};
 
 /// Whose a range of an area is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,6 +80,7 @@ impl Cache {
             inner.assert_tables(level);
         }
         inner.assert_lists();
+        inner.assert_numbers();
         drop(inner);
         #[cfg(feature = "checks")]
         assert_eq!(self.look_over_all(addresses), None);
@@ -271,5 +272,35 @@ impl Inner {
         assert_eq!(self.units, self.units_there().count(), "units");
         assert_eq!(self.notes, notes, "bytes of notes");
         assert_eq!(self.unfreed_notes, unfreed, "bytes of notes that wait");
+    }
+
+    /// Every number, slot and record that was given to somebody is somebody's still, waits to be given back, or can be had again. There are
+    /// so many that one lost now and then is missed by nobody for days.
+    fn assert_numbers(&self) {
+        assert_eq!(self.compared, [], "lines are compared");
+        let waits = |of: fn(&Retired) -> bool| self.retired.iter().filter(|its| of(&its.1)).count();
+        if let Some(runs) = &self.runs {
+            let left = waits(|its| matches!(its, Retired::Number(_)));
+            let its: BTreeSet<_> = self.pages.values().filter_map(|page| page.number).collect();
+            assert_eq!(runs.how_many(), its.len(), "runs with pages");
+            assert_eq!(runs.taken(), its.len() + left, "numbers of runs");
+        }
+        let old = self.old.iter().map(|(_, old)| old).chain(&self.replaced);
+        let left = old.filter(|old| matches!(old, Old::Page(_))).count();
+        let its: BTreeSet<_> = self.pages.values().map(|page| page.code.0).collect();
+        assert_eq!(self.records.taken(), its.len() + left, "pages' records");
+
+        let mut free = BTreeSet::new();
+        let mut slot = self.free_slots;
+        while slot != NONE {
+            assert!(free.insert(slot), "slot {slot} is free twice");
+            slot = self.slots[slot].next;
+        }
+        assert!(self.units_there().all(|slot| !free.contains(&slot)));
+        // No generation goes round here, which would leave one out.
+        assert_eq!(free.len() + self.units, self.slots.len(), "slots");
+        let sites = self.units_there().map(|slot| self.asked(slot).count());
+        let taken = sites.sum::<usize>() + self.sites.free();
+        assert_eq!(taken, self.sites.len(), "sites that asked");
     }
 }

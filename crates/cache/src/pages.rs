@@ -158,6 +158,12 @@ impl Pages {
         self.numbers.lock().leave(count);
     }
 
+    /// How many numbers are given.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn taken(&self) -> usize {
+        self.numbers.lock().taken()
+    }
+
     /// Forgets a page and gives its number back. Every vCPU has been quiet since nothing led to it any more, and no set
     /// has a mark for it.
     pub(crate) fn free(&self, number: Number) {

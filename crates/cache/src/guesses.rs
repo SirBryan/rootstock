@@ -91,6 +91,19 @@ impl Sites {
         self.all.bytes()
     }
 
+    /// How many are free.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn free(&self) -> usize {
+        let some = |id: u32| (id != NONE).then_some(id);
+        core::iter::successors(some(self.free), |&id| some(self.all[id].next)).count()
+    }
+
+    /// How many there are, with those.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn len(&self) -> usize {
+        self.all.len()
+    }
+
     fn add(&mut self) -> u32 {
         let index = self.free;
         if index == NONE {
@@ -249,7 +262,7 @@ impl Inner {
     }
 
     /// Of those that asked, their numbers.
-    fn asked(&self, slot: u32) -> impl Iterator<Item = u32> {
+    pub(crate) fn asked(&self, slot: u32) -> impl Iterator<Item = u32> {
         let area = &self.code[level(self.placed.of(slot).ctx)].area;
         let numbers = self.sites_of(slot).map(|at| area.load(at + EXIT_LINK));
         numbers.filter(|&id| id != NO_LINK)

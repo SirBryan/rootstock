@@ -1945,6 +1945,12 @@ impl Names {
         self.numbers.leave(count);
     }
 
+    /// How many numbers are given.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn taken(&self) -> usize {
+        self.numbers.taken()
+    }
+
     /// How many runs there are.
     #[cfg(test)]
     pub(crate) fn how_many(&self) -> usize {
