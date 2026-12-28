@@ -2159,7 +2159,8 @@ impl Cache {
         if !has_runs || !inner.records.has_left() {
             let enough = inner.pages.len().saturating_sub(bite(inner.pages.len()));
             let lacks = |inner: &Inner, _| inner.pages.len() > enough;
-            return self.drop_oldest(inner, 0..1, Why::Notes, lacks);
+            // The kernel has them too, and may have all.
+            return self.drop_oldest(inner, 0..2, Why::Notes, lacks);
         }
         // Which of the two ran out. Notes are those of both levels. Others may free meanwhile what goes here, so it is not what waits for
         // that which says whether it is enough.

@@ -23,6 +23,7 @@ mod lines;
 mod regions;
 mod requests;
 mod room;
+mod users;
 
 /// Memory for an area, written and read at the same address.
 pub(crate) fn area(len: usize) -> Area {

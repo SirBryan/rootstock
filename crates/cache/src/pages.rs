@@ -152,6 +152,12 @@ impl Pages {
         self.numbers.lock().has_left()
     }
 
+    /// Has only so many numbers left.
+    #[cfg(test)]
+    pub(crate) fn leave(&self, count: usize) {
+        self.numbers.lock().leave(count);
+    }
+
     /// Forgets a page and gives its number back. Every vCPU has been quiet since nothing led to it any more, and no set
     /// has a mark for it.
     pub(crate) fn free(&self, number: Number) {

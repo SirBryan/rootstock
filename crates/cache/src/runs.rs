@@ -1939,6 +1939,12 @@ impl Names {
         self.numbers.give(number);
     }
 
+    /// Has only so many numbers left.
+    #[cfg(test)]
+    pub(crate) fn leave(&mut self, count: usize) {
+        self.numbers.leave(count);
+    }
+
     /// How many runs there are.
     #[cfg(test)]
     pub(crate) fn how_many(&self) -> usize {

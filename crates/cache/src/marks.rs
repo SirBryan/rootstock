@@ -97,6 +97,18 @@ impl Numbers {
         self.first = self.first.min(word);
     }
 
+    /// Has only so many left.
+    #[cfg(test)]
+    pub(crate) fn leave(&mut self, count: usize) {
+        let mut left = count;
+        for word in &mut self.free {
+            while word.count_ones() as usize > left {
+                *word &= *word - 1;
+            }
+            left -= word.count_ones() as usize;
+        }
+    }
+
     /// Whether there is one.
     pub(crate) fn has_left(&self) -> bool {
         self.free[self.first..].iter().any(|&word| word != 0)
