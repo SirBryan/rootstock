@@ -158,6 +158,9 @@ const GROUPS: usize = 64;
 const RECENT: usize = 512;
 /// So often [`Shadow::look`] tries before it has others wait for it.
 const LOOKS: usize = 3;
+/// So many of a vCPU's frames the high half always leaves to programs, or half of all if that is less: 2 GiB of pages of theirs. Those that
+/// sleep fill whatever there is, so it is no loss if they have little more.
+const LOW_FRAMES: usize = 1024;
 /// The first and the last address of each half.
 const LOW: (u64, u64) = (0, (1 << HALF_BITS) - 1);
 const HIGH: (u64, u64) = (!0 << HALF_BITS, !0);
@@ -850,13 +853,13 @@ impl Shadow {
         self.sets[set].stale = true;
     }
 
-    /// Frees frames, the dearest last: another set, the set in use, the high half. But that goes first if it has more than half of all,
-    /// which no start of macOS has come near. A kernel may come to more and more of it, so whatever else goes would go again and again
-    /// for what it leaves. And it may leave one or two, which are too few for a page of the low half: that needs a table of each
-    /// level, so whoever asked would take them and have them taken back for ever. With at most half, the low half always finds enough
-    /// once all else is gone.
+    /// Frees frames, the dearest last: the set that was in use the longest time ago, and the set in use if there is no other. The high
+    /// half stays, as every program needs it and it takes thousands of faults to come back, but for one that leaves the low halves less
+    /// than [`LOW_FRAMES`]. A kernel may come to more and more of it, up to all but one or two frames. Those are too few for a page of
+    /// the low half, which needs a table of each level: whoever asked would take them and have them taken back for ever. With what the
+    /// high half leaves here, the low half always finds enough once all else is gone.
     fn make_room<H: Hardware>(&mut self, h: &H) -> Result<(), Failed> {
-        if self.high_count > self.shape.frames / 2 {
+        if self.high_count > self.shape.frames - LOW_FRAMES.min(self.shape.frames / 2) {
             self.regret(h, Bound::Frames, None);
             h.gives_up_high();
             self.drop_high(h);

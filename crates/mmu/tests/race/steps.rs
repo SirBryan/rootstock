@@ -350,6 +350,56 @@ fn programs_keep_their_pages_while_the_kernel_comes_to_new_ones() {
     );
 }
 
+/// The kernel has over half of all frames, and two programs that are too large for the rest take turns on it. What sleeps goes then: when
+/// the kernel's half went instead, at each such need, all of it had to come back.
+#[test]
+fn the_kernel_keeps_its_half_while_programs_take_turns_on_the_rest() {
+    const FRAMES: usize = 2600;
+    const OF_KERNEL: usize = 1400;
+    const OF_PROGRAM: usize = 600;
+    let (machine, shape) = machine(false, FRAMES);
+    let mut one = One::new(&machine, shape);
+    let kernel = last_tables(&one, KERNEL, OF_KERNEL);
+    let program = [0, 1].map(|space| {
+        one.enter(space);
+        last_tables(&one, NEAR, OF_PROGRAM)
+    });
+    let mut faults = 0;
+    for _ in 0..3 {
+        for (space, program) in program.iter().enumerate() {
+            one.enter(space);
+            for &va in program {
+                machine.world().steps = 0;
+                if one.reach(va).is_none() {
+                    one.touch(va);
+                }
+            }
+            for &va in &kernel {
+                machine.world().steps = 0;
+                if one.reach(va).is_none() {
+                    one.touch(va);
+                    faults += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((machine.world().given_up, faults), (0, OF_KERNEL));
+}
+
+/// Pages from `from` on in the space in use, each with an x86 table of the last level for itself.
+fn last_tables(one: &One<'_>, from: u64, count: usize) -> Vec<u64> {
+    let mut w = one.on.machine.world();
+    let table = w.guest.entry_of(one.space, from) & !(PAGE - 1);
+    let above = w.guest.table_above(one.space, from);
+    let all: Vec<u64> = (0..count as u64).map(|n| from + (n << 21)).collect();
+    for va in &all {
+        w.tables
+            .insert(table + (va >> 14 & 0x7ff) * 8, MEMORY | OPEN);
+        w.tables.insert(above + (va >> 25 & 0x7ff) * 8, table | 3);
+    }
+    all
+}
+
 /// Pages of the high half, each with x86 tables of its own there but for the first level.
 fn tables_of_the_kernel(one: &One<'_>, count: usize) -> Vec<u64> {
     let mut w = one.on.machine.world();

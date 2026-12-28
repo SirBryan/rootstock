@@ -60,7 +60,7 @@ bounds! {
     /// again, from the walk of ARM's tables on.
     Spaces "pages of programs beyond those with tables" ["mmu/shadow.rs SETS"],
     /// The same, and it went as the vCPU had no frames left for tables.
-    Frames "pages for want of frames for tables" ["monitor/shares.rs MOST", "monitor/shares.rs frames", "mmu/shadow.rs frames"],
+    Frames "pages for want of frames for tables" ["monitor/shares.rs MOST", "monitor/shares.rs frames", "mmu/shadow.rs frames", "mmu/shadow.rs LOW_FRAMES"],
     /// The same, and it went as its program had missed too many `TLBI`s to follow them all.
     Missed "pages of programs that missed too many TLBIs" ["mmu/shadow.rs RECENT", "monitor/tables.rs LOG"],
     /// The walk to a device's page, which another one's took the place of. The cost is that of the next walk there.
