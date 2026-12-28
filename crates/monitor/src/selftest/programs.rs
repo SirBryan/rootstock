@@ -701,10 +701,12 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 /// [`way::interrupt_goes_on`], and once more each time that another vCPU wanted something just then: for that this one leaves the
 /// unit before it looks at anything else.
 fn comes_at(b: &mut Bench, vcpu: &mut Vcpu, rip: u64) -> Option<u64> {
-    let marks = &percpu::me().marks;
+    let percpu::PerCpu { marks, way, .. } = percpu::me();
     loop {
         let on = way::interrupt_goes_on(vcpu, &mut b.host, rip);
-        if on.is_some() || marks.get() & REQUEST == 0 {
+        // One that came outside of a unit was noted as well, and keeps the vCPU out until it has been told of it.
+        let is_noted = way.take_noted();
+        if on.is_some() || !is_noted && marks.get() & REQUEST == 0 {
             return on;
         }
         marks.set(0);
@@ -739,6 +741,13 @@ fn stopped_everywhere(b: &mut Bench, vcpu: &mut Vcpu, pstate: u64, (from, to): (
     let on = way::interrupt_goes_on(vcpu, &mut b.host, from);
     assert_eq!((on, vcpu.private.pending), (None, 0));
     assert_eq!(percpu::me().marks.replace(0) & LOOK, LOOK);
+    // Told of that, it does. This one is no other vCPU's.
+    percpu::me().mark(apic::REQUEST);
+    percpu::me().way.note();
+    comes_at(b, vcpu, from);
+    ASKED.fetch_sub(1, Relaxed);
+    assert_eq!(vcpu.private.pending, el1::LOOK);
+    percpu::me().marks.set(0);
     b.host.alone = true;
     again
 }
