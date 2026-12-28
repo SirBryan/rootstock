@@ -76,6 +76,8 @@ const NOT_YET: &[&str] = &[
     "cache/store/kept.rs STARTS",
     // What a start doesn't read ahead it waits for, and what nobody wants is read in vain.
     "cache/store/kept.rs AHEAD",
+    // Where more was read of the file than its units were worth, a page's units are made again. The file's tally has how often.
+    "cache/store/kept.rs WORTH",
     "cache/store/last.rs RANGES",
     // A register map that is there already is noted once more.
     "image/join.rs LAST",

@@ -95,6 +95,9 @@ const OUTDATED: usize = 4096;
 /// system had written to the page and code of it ran before the `IC`.
 const FOR_A_WORD: usize = 4;
 
+/// So many bytes of the file are read in about the time that it takes to make a unit.
+const WORTH: usize = 16 << 10;
+
 /// The most bytes of memory for each thing that is kept, as blocks of the monitor's heap.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
@@ -252,6 +255,8 @@ pub struct Tally {
     pub lost: u64,
     /// How often a page was read from the file.
     pub pages: u64,
+    /// How often a page wasn't read, as too much had been read for the few units that were asked for.
+    pub unread: u64,
     /// The bytes that the units at hand take: no more than these.
     pub at_hand: u64,
     /// So many blocks of the file's table were read, and the bytes that their rows take in memory.
@@ -311,6 +316,10 @@ struct New {
     /// added again at every start.
     partly: BTreeSet<Page>,
     most_waiting: usize,
+    /// The bytes that were read of the file's units, less what those that vCPUs asked for since are [`worth`]. While it is more than may
+    /// be at hand the file isn't read: it goes to and fro then, as a page is larger than its room, or several push each other out, and each
+    /// would be read again for every unit.
+    owed: usize,
     tally: Tally,
 }
 
@@ -595,6 +604,16 @@ impl OfPage {
 struct Read {
     record: Record,
     units: Vec<(Image, u32)>,
+}
+
+/// The bytes that may be read of the file for a unit, at the least its own.
+fn worth(unit: &Image) -> usize {
+    WORTH.max(unit.bytes().len())
+}
+
+/// The bytes of the file that were read for these.
+fn bytes_of(read: &[Read]) -> usize {
+    read.iter().map(|read| read.record.range().len()).sum()
 }
 
 /// Puts the places of a page in their order, without those that are never found.
@@ -1032,6 +1051,7 @@ impl<'a> Kept<'a> {
                 regions: Halves::new(Bound::Regions, room.regions),
                 partly: BTreeSet::new(),
                 most_waiting: room.waiting,
+                owed: 0,
                 tally: Tally {
                     again: (room.waiting != 0).then_some(0),
                     ..Tally::default()
@@ -1126,6 +1146,7 @@ impl<'a> Kept<'a> {
         }
         let place = place?;
         new.tally.found += 1;
+        new.owed = new.owed.saturating_sub(worth(&place.unit));
         Some(place.unit)
     }
 
@@ -1299,7 +1320,8 @@ impl<'a> Kept<'a> {
     }
 
     /// Has the units of a page at hand that may be entered at one of these [words](bit), if there is memory for them, and does `then`
-    /// under the same lock, or the page might have to go before. True: the file may have more of them, which comes from a disk now.
+    /// under the same lock, or the page might have to go before. True: the file may have more of them, which comes from a disk now, or
+    /// isn't [worth reading](New::owed) now.
     fn read<T>(
         &self,
         key: Page,
@@ -1315,6 +1337,18 @@ impl<'a> Kept<'a> {
             if wanted.as_ref().is_some_and(Vec::is_empty) {
                 return (then(&mut new, gone), false);
             }
+            if new.owed > self.at_hand {
+                new.tally.unread += 1;
+                // What is made meanwhile is at hand, and the page is looked for in the file another time.
+                if new.page(&key, gone).is_none() {
+                    let its = OfPage {
+                        is_old: true,
+                        ..OfPage::default()
+                    };
+                    new.at_hand.of[0].insert(key, its);
+                }
+                return (then(&mut new, gone), true);
+            }
             wanted.map(|wanted| (wanted, new.ring.first()))
         };
         if let Some((wanted, first)) = wanted {
@@ -1322,6 +1356,7 @@ impl<'a> Kept<'a> {
             // Else its batch has left the file, and what was used of it went there once more.
             let is_there = read.iter().all(|read| !read.units.is_empty());
             let mut new = self.new.lock();
+            new.owed += bytes_of(&read);
             if is_there && new.put(&key, &read, gone, since) {
                 return (then(&mut new, gone), is_late);
             }
@@ -1338,6 +1373,7 @@ impl<'a> Kept<'a> {
         let (regions, are_late) = self.read_regions(&from);
         its.is_old |= from.is_late || are_late;
         let mut new = self.new.lock();
+        new.owed += bytes_of(&read);
         // Another vCPU may have done the same, and added to it.
         let there = new.page(&key, gone);
         if there.as_ref().is_none_or(|there| there.is_old) {
@@ -1487,6 +1523,7 @@ impl<'a> Kept<'a> {
             let mut new = self.new.lock();
             let new = &mut *new;
             new.tally.made += 1;
+            new.owed = new.owed.saturating_sub(worth(unit));
             if !room {
                 new.tally.lost += 1;
                 return was_at_hand;
@@ -1852,6 +1889,8 @@ impl<'a> Kept<'a> {
             let its = new.refused.entry(page).or_default();
             its.count += refused.count;
             its.was_late = true;
+            // A vCPU at rest has the time for it, and perhaps nobody asks for units any more.
+            new.owed = new.owed.saturating_sub(WORTH);
             return false;
         }
         let of_file = places.iter().filter(|place| place.age < NEW);
@@ -3369,6 +3408,61 @@ mod tests {
         disk.no_room.store(true, Ordering::Relaxed);
         assert!(!kept.has_room());
         assert_eq!(left(), 0);
+    }
+
+    /// Four vCPUs, each in another page with a unit at every word: with room for all of them, for one or two, and for less than one. And with
+    /// room where memory is short, so that all have to go again and again.
+    #[test]
+    fn no_page_is_read_again_for_each_of_its_units() {
+        const OF_PAGE: u32 = 1024;
+        const PAGES: u64 = 4;
+        for (at_hand, most) in [
+            (16 << 20, u64::MAX),
+            (6 << 20, u64::MAX),
+            (2 << 20, u64::MAX),
+            (16 << 20, 4 << 20),
+            (16 << 20, 1 << 20),
+        ] {
+            let disk = Disk::default();
+            let kept = Kept::open(&disk, IDENTITY, Room { at_hand, ..ROOM });
+            let words: Vec<u32> = (0..OF_PAGE).collect();
+            // The units of all pages once, by turns. Returns how many had to be made, and how often the file was read.
+            let round = || {
+                let (made, reads) = (kept.tally().made, disk.reads.load(Ordering::Relaxed));
+                let look = || {
+                    let is_short = kept.tally().at_hand > most;
+                    disk.no_room.store(is_short, Ordering::Relaxed);
+                };
+                for at in 0..u64::from(OF_PAGE) * PAGES {
+                    let (page, word) = (PageDigest(at % PAGES), (at / PAGES) as u32);
+                    look();
+                    if !kept.has_room() {
+                        look();
+                    }
+                    if kept.get(page, Ctx(0), word, &words).is_none() {
+                        let unit = Unit {
+                            code: vec![0x90; 1 << 10],
+                            entries: vec![EntryPoint { word, host: 0 }],
+                            used: once(word..word + 1).collect(),
+                            ..Unit::default()
+                        };
+                        kept.put(page, Ctx(0), word, &unit, &words);
+                    }
+                }
+                let reads = disk.reads.load(Ordering::Relaxed) - reads;
+                (kept.tally().made - made, reads)
+            };
+            let rounds = [round(), round(), round()];
+            let is_read = kept.tally().unread == 0;
+            // A read is of half a MiB, and worth 32 units.
+            assert!(
+                rounds.iter().all(|(_, reads)| *reads < 4096 / 16),
+                "{rounds:?}"
+            );
+            if most == u64::MAX && at_hand == 16 << 20 {
+                assert_eq!((&rounds[1..], is_read), (&[(0, 0); 2][..], true));
+            }
+        }
     }
 
     #[test]
