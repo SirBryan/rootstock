@@ -562,7 +562,8 @@ pub trait Walks {
     /// Whether they say the same now of each, and the vCPU's registers of them.
     fn compare(&mut self, looks: &mut [Look]);
     /// Whether something waits for this vCPU that comes before what it looks for. It is asked, with no lock held, where thousands of pages
-    /// leave a run, at some microseconds each. If so nothing is found, and the vCPU is to ask again behind that.
+    /// leave a run, at some microseconds each: if so nothing is found, and the vCPU is to ask again behind that. And where it gets back
+    /// the runs that a `TLBI` took, after some of them: the others wait then.
     fn is_called(&mut self) -> bool {
         false
     }
@@ -1604,6 +1605,9 @@ impl Runs {
     /// libraries. One look at a table for each takes much less than a way out of translated code.
     ///
     /// Those that they don't lead to are for the next time, as the kernel goes back and forth.
+    ///
+    /// A kernel's libraries are a thousand runs and more, a tenth of a microsecond each. If the vCPU is [called](Walks::is_called) meanwhile,
+    /// the rest is for its next way back.
     pub(crate) fn give_back(&self, cpu: usize, walks: &mut dyn Walks) {
         let ((first, last), sets) = {
             let vcpu = &mut *self.vcpu(cpu);
@@ -1615,7 +1619,8 @@ impl Runs {
             };
             vcpu.given_back[0] += 1;
             // What a program found for its ASID alone, no other one's walk says anything of.
-            (named, [SpaceId::COMMON, vcpu.now])
+            // What all programs have last, so that no more than its rest is left.
+            (named, [vcpu.now, SpaceId::COMMON])
         };
         let (mut lost, mut looks) = (Vec::with_capacity(TOGETHER), Vec::with_capacity(TOGETHER));
         for space in sets {
@@ -1667,10 +1672,22 @@ impl Runs {
                         }
                     }
                 }
-                let vcpu = &mut *self.vcpu(cpu);
+                let mut vcpu = self.vcpu(cpu);
                 vcpu.given_back[1] += back;
                 vcpu.given_back[2] += others;
+                drop(vcpu);
                 from = Bound::Excluded(behind);
+                if lost.len() == TOGETHER && walks.is_called() {
+                    let rest = if space == SpaceId::COMMON {
+                        behind.0
+                    } else {
+                        first
+                    };
+                    let vcpu = &mut *self.vcpu(cpu);
+                    vcpu.is_taken = true;
+                    vcpu.named = with_part(with_part(vcpu.named, rest), last);
+                    return;
+                }
             }
         }
     }

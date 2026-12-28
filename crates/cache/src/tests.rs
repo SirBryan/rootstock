@@ -2460,6 +2460,56 @@ impl Walks for Called<'_> {
 
 /// Something waits for the vCPU at every single look.
 #[test]
+fn a_vcpu_that_is_called_has_what_a_tlbi_took_again_some_at_a_time() {
+    const RUNS: u64 = 300;
+    let (b, marks) = marking_in(bench_of(1 << 20));
+    let keys: Vec<Key> = (0..RUNS).map(|n| key(n + 1, A + (n << 25))).collect();
+    let mut own = Own {
+        pages: keys
+            .iter()
+            .map(|key| (key.va_page, (key.frame, key.frame)))
+            .collect(),
+        ..Own::default()
+    };
+    b.cache.go_to(1, SpaceId::own(1, 0));
+    for &key in &keys {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(key, now, None, image, &b.at).unwrap();
+        assert!(
+            b.cache
+                .find_by(1, &key, 0, b.cache.now(), &mut own)
+                .is_some()
+        );
+    }
+    let has = || {
+        let its = marks[1].iter();
+        its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count() as u64
+    };
+    let range = A..=A + (RUNS << 25);
+    let _: Moment = b.cache.forget(Some(1), SpaceId(0)..=SpaceId::GLOBAL, range);
+    assert_eq!(has(), 0);
+    own.same = 0;
+    let mut called = Called {
+        own: &mut own,
+        asked: 0,
+    };
+    let mut before = 0;
+    for turn in 1.. {
+        b.cache.give_back_taken(1, &mut called);
+        let now = has();
+        assert!(now > before && now - before <= 64, "{before}, then {now}");
+        assert!(called.asked <= turn, "it went on");
+        before = now;
+        if now == RUNS {
+            break;
+        }
+    }
+    // Nothing is looked at twice.
+    assert_eq!(called.own.same as u64, RUNS);
+}
+
+/// Something waits for the vCPU at every single look.
+#[test]
 fn a_vcpu_that_is_called_has_the_pages_of_a_run_part_some_at_a_time() {
     const LEAVE: u64 = 6000;
     let (b, _) = marking_in(bench_of(1 << 21));
