@@ -281,7 +281,6 @@ const OTHERS: &[(&str, &[&str])] = &[
         &[
             "monitor/code.rs RANGE_MAX",
             "monitor/frames.rs ORDERS",
-            "monitor/layout.rs SLOTS",
             "monitor/sizes.rs CLASSES",
             "monitor/sizes.rs MOST",
             "monitor/slabs.rs LARGE",

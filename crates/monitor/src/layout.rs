@@ -13,9 +13,10 @@
 //! | 384 GiB | EL0's stubs, translated code and lookup tables ([`code`](crate::code)) |
 //! | 416 GiB | EL1's |
 //!
-//! Each begins at a random distance from its place, of 16 GiB at most, and so does the slot, among those that Linux
-//! and macOS leave empty: Linux uses the high half's first slots for a map of memory and those from
-//! 384 on for its own mappings, macOS the last four.
+//! Each begins at a random distance from its place, of 16 GiB at most, and the slot is a random one of
+//! [`MONITOR_SLOTS`], which Linux and macOS leave empty.
+use abi::MONITOR_SLOTS;
+
 use crate::lock::Once;
 use crate::x86;
 
@@ -24,9 +25,6 @@ pub(crate) const LARGE: u64 = 2 << 20;
 pub(crate) const GIB: u64 = 1 << 30;
 const SLOT_BITS: u32 = 39;
 
-/// The slots to choose from.
-const FIRST: u64 = 288;
-const SLOTS: u64 = 64;
 /// The ARM system's memory ends below this ARM-physical address.
 pub(crate) const RAM_END: u64 = 192 * GIB;
 
@@ -47,7 +45,7 @@ pub(crate) struct Layout {
 
 impl Layout {
     pub(crate) fn choose() -> Layout {
-        let slot = FIRST + random() % SLOTS;
+        let slot = MONITOR_SLOTS.start + random() % (MONITOR_SLOTS.end - MONITOR_SLOTS.start);
         let start = 0xffff << 48 | slot << SLOT_BITS;
         let page = || random() % (16 * GIB / PAGE) * PAGE;
         let large = || random() % (16 * GIB / LARGE) * LARGE;

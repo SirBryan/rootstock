@@ -25,6 +25,7 @@
 //! the host to have room for a page of it. Every byte goes through memory of the monitor's own, by [`Item`]s that the VMM does.
 #![no_std]
 use core::mem::offset_of;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 /// "monitor\0"
@@ -34,6 +35,10 @@ pub const VERSION: u32 = 8;
 /// The monitor's own memory ends here at the latest.
 pub const LOW_END: u64 = 0xfec0_0000;
 
+/// The entries of the top-level page table, of 512 GiB each, one of which the monitor takes for itself at each start, by chance: an
+/// ARM kernel has nothing at any address of theirs. Linux uses the high half's first ones, from 256 on, for a map of memory and those from
+/// 384 on for its own mappings, macOS the last four.
+pub const MONITOR_SLOTS: Range<u64> = 288..352;
 /// vCPUs at most, with the monitor's own one.
 pub const MAX_CPUS: u32 = 64;
 /// How far apart the vCPUs' numbers at [`Shared::alive_at`] are, so that no two of them write to one line of a cache.

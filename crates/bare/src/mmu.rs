@@ -8,6 +8,7 @@ use core::iter::once;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
+use abi::MONITOR_SLOTS;
 use bare::{LOAD, RAM};
 
 use crate::start::Started;
@@ -131,6 +132,10 @@ impl Tables {
     /// The place of an address's entry at `level`, with the tables above it, which are made where
     /// they are missing.
     pub(crate) fn place(&self, va: u64, level: u32) -> *mut u64 {
+        assert!(
+            va >> 47 == 0 || !MONITOR_SLOTS.contains(&(va >> 39 & 511)),
+            "{va:#x} may be the monitor's"
+        );
         let mut table = self.root;
         for above in 1..level {
             let entry = self.index(table, va, above);

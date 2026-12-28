@@ -39,7 +39,7 @@ const PART: u64 = 1 << 25;
 const PARTS: u64 = 8;
 const CODE: u64 = 0x10_0000_0000;
 const LOW: u64 = 0x20_0000_0000;
-const HIGH: u64 = 0xffff_a000_0000_0000;
+const HIGH: u64 = 0xffff_8800_0000_0000;
 
 global_asm!(
     ".balign 64",

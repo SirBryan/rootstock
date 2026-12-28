@@ -9,6 +9,7 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+abi.workspace = true
 disk.workspace = true
 litmus.workspace = true
 
