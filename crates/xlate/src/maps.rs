@@ -17,7 +17,8 @@
 //! A part starts from the homes around it. It then takes in the register that gains most, in place of the one
 //! it uses least or in a home that is free, as long as that saves more than the moves cost. Each use and each
 //! move counts as often as it is likely to happen: a loop goes round [`TURNS`] times, and a branch goes
-//! either way as often.
+//! either way as often. But one that leads to the end of an engine's fast code is taken one time in [`RARE`]: engines for
+//! JavaScript put such a check of a sum, an index or a kind behind every other instruction, and hardly any is ever met.
 
 use alloc::vec::Vec;
 use core::cmp::Reverse;
@@ -35,6 +36,10 @@ use crate::{emptied, empty};
 const TURNS: u32 = 2;
 /// What stands for once.
 const ONCE: u32 = 1 << 9;
+/// A check fails once in so many times: [`Block::fails`].
+const RARE: u32 = 16;
+/// Such a call has at most one instruction in front, which takes back a sum.
+const SHORT: usize = 2;
 /// The most often anything is taken to happen. The uses in the largest region then add up in 32 bits.
 const MOST: u32 = ONCE << 9;
 /// A region with fewer instructions, and without a loop, is left in the plan.
@@ -516,6 +521,14 @@ struct Block {
     shares: [u32; 2],
     /// How many ways out of it lead out of the region.
     out: u32,
+    /// It ends in a conditional branch, and one leads to it.
+    cond: bool,
+    checked: bool,
+    /// It is one of several calls in a row, each led to by a branch of its own: where the checks of an engine's fast code go that
+    /// fail.
+    fails: bool,
+    /// [`Step::went`] of its last one.
+    went: u8,
     /// It ends the program, or leads only to what does, or stands aside: so it hardly ever runs.
     dies: bool,
     /// How often it runs.
@@ -904,6 +917,22 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
         block.out = all
             .max(1)
             .saturating_sub(known + (block.more.end - block.more.start));
+        (block.cond, block.went) = (last.kind == Kind::Cond, last.went);
+    }
+    // Calls that a program makes one after the other look the same, but no branch leads to the second.
+    let fails = |block: &Block| {
+        block.checked && block.end - block.start <= SHORT && calls(&steps[block.end - 1])
+    };
+    for at in 0..all.len() {
+        let Block { cond, to, .. } = all[at];
+        if cond && let Some(to) = all.get_mut(usize::from(to[1])) {
+            to.checked = true;
+        }
+    }
+    for at in 1..all.len() {
+        if fails(&all[at - 1]) && fails(&all[at]) {
+            (all[at - 1].fails, all[at].fails) = (true, true);
+        }
     }
     all.push(Block {
         dies: true,
@@ -1044,16 +1073,40 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
         }
         let often = blocks.all[at].often.clamp(1, MOST);
         blocks.all[at].often = often;
+        // Of the ways that it has, one that was seen to be taken when the other was not is the only one.
+        let Block { cond, went, .. } = blocks.all[at];
+        let only = matches!(went, 1 | 2).then_some(usize::from(went == 2));
+        let none = blocks.all.len() - 1;
+        let out = match only {
+            Some(way) if out != 0 => u32::from(usize::from(two[way]) == none),
+            _ => out,
+        };
+        let (mut lives, mut fails) = (0, 0);
+        for (way, to) in blocks.to(at).enumerate() {
+            let to = &blocks.all[to];
+            if !to.dies && only.is_none_or(|only| way == only) {
+                lives += 1;
+                fails += u32::from(to.fails);
+            }
+        }
+        // One of its two ways is a check that fails.
+        let is_check = cond && went == 0 && fails == 1 && out + lives == 2;
+        let [each, rare] = if is_check {
+            [often - often / RARE, often / RARE]
+        } else {
+            [often / (out + lives).max(1); 2]
+        };
         parts[part].plan += out * often;
-        let lives = blocks.to(at).filter(|&to| !blocks.all[to].dies).count() as u32;
-        let ways = (out + lives).max(1);
-        let each = often / ways;
         blocks.all[at].leaves = out * each;
         let more = blocks.all[at].more.clone();
         let mut take = |to: u16| {
             let to = &mut blocks.all[usize::from(to)];
             // Each time round takes one of the ways, but a way out only the last.
-            let mut share = if to.dies { 0 } else { each };
+            let mut share = match (to.dies, to.fails) {
+                (true, _) => 0,
+                (_, true) => rare,
+                (_, false) => each,
+            };
             if has_loops && share != 0 {
                 let mut inner = part;
                 while !parts[inner].has(to.start) {
@@ -1067,16 +1120,21 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
                     into = parts[into].parent;
                 }
             }
-            // Of two that are as good, the way back in a loop, which comes later.
-            if share >= to.most {
-                (to.main, to.most) = (number, share);
+            // A loop's way back rather than the way in: a loop that matters goes round more often than it is taken to here.
+            let weight = share << u32::from(to.seen == Seen::No);
+            if weight >= to.most {
+                (to.main, to.most) = (number, weight);
             }
             if to.seen != Seen::No {
                 to.often += share;
             }
             share
         };
-        let shares = two.map(&mut take);
+        let shares = match only {
+            None => two.map(&mut take),
+            Some(0) => [take(two[0]), 0],
+            Some(_) => [0, take(two[1])],
+        };
         for way in more {
             let way = way as usize;
             blocks.shares[way] = take(blocks.ways[way]);
@@ -1291,9 +1349,12 @@ mod tests {
 
     /// The blocks and the parts.
     fn parted(code: &[u32]) -> (Blocks, Vec<Part>) {
-        let region = reach(code);
+        parted_region(&reach(code))
+    }
+
+    fn parted_region(region: &Region) -> (Blocks, Vec<Part>) {
         let mut buffers = Buffers::default();
-        let first = blocks(&region, 0, &mut buffers.blocks);
+        let first = blocks(region, 0, &mut buffers.blocks);
         order(first, &mut buffers);
         parts(region.steps.len(), &mut buffers);
         let Buffers {
@@ -1330,6 +1391,79 @@ mod tests {
             1 << 4,
             "x4 alone is written, and is not stored each time round"
         );
+    }
+
+    /// A sum over two tables as an engine for JavaScript makes it: a check of each sum and of each index leads out, to a call that
+    /// ends the function's fast code.
+    #[test]
+    fn a_loop_with_checks_keeps_its_counter_in_a_host_register() {
+        /// `b.vs .` and `b.hs .`, by so many words.
+        const fn vs(words: u32) -> u32 {
+            0x5400_0006 | words << 5
+        }
+        const fn hs(words: u32) -> u32 {
+            0x5400_0002 | words << 5
+        }
+        const CALL: u32 = 0x9400_1000;
+        const LOOP: [u32; 18] = [
+            0x2b06_00aa, // adds w10, w5, w6
+            vs(17),
+            0x6b07_015f, // cmp w10, w7
+            hs(16),
+            0xb86a_586b, // ldr w11, [x3, w10, uxtw #2]
+            0x2b0c_00aa, // adds w10, w5, w12
+            vs(14),
+            0x6b07_015f, // cmp w10, w7
+            hs(13),
+            0xb86a_588d, // ldr w13, [x4, w10, uxtw #2]
+            0x2b0d_016b, // adds w11, w11, w13
+            vs(11),
+            0x0b0b_01ce, // add w14, w14, w11
+            0x1100_04a5, // add w5, w5, #1
+            0x7101_80bf, // cmp w5, #96
+            0x54ff_fe2b, // b.lt to the first
+            RET,
+            RET,
+        ];
+        let mut code = LOOP.to_vec();
+        code.extend([CALL; 5]);
+        for plan in [Plan::new, Plan::for_macos] {
+            let plan = plan(Features::default()).map;
+            let maps = choose(&reach(&code), 0, &plan, &mut Buffers::default());
+            let there = maps.fixed(0).unwrap();
+            // And what is made anew in each turn isn't stored for the next one either.
+            for (used, what) in [(5, "counter"), (14, "sum"), (10, "index"), (11, "element")] {
+                assert!(maps.host(&there, used).is_some(), "the {what} is in memory");
+                let is_kept = (there.plan | there.changed) >> used & 1 != 0;
+                assert!(is_kept, "the {what} is stored each time round");
+            }
+        }
+        // Its end is reached nearly as often as its start, though five ways lead out before.
+        let runs = often(&code);
+        assert!(runs[5].1 > TURNS * ONCE * 2 / 3, "{runs:?}");
+        // Two calls that a program makes one behind the other are no such place.
+        let runs = often(&[cbnz(3), ADD, RET, CALL, CALL, RET]);
+        assert_eq!(runs[2], (3, ONCE / 2));
+    }
+
+    #[test]
+    fn a_branch_that_was_seen_goes_where_it_went() {
+        let code = [ADD, cbnz(3), ADD, RET, ADD, RET];
+        // Whether it went on, and whether to its target.
+        let often = |went: [bool; 2]| {
+            let mut seen = [unit::Words::NONE; 2];
+            for (seen, _) in seen.iter_mut().zip(went).filter(|(_, went)| *went) {
+                seen.add(1);
+            }
+            let mut region = reach(&code);
+            region.put_aside([&seen[0], &seen[1]], &mut region::Buffers::default());
+            let (blocks, _) = parted_region(&region);
+            [blocks.all[1].often, blocks.all[2].often]
+        };
+        assert_eq!(often([false, false]), [ONCE / 2; 2]);
+        assert_eq!(often([true, true]), [ONCE / 2; 2]);
+        assert_eq!(often([true, false]), [ONCE, 1]);
+        assert_eq!(often([false, true]), [1, ONCE]);
     }
 
     #[test]

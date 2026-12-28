@@ -124,6 +124,8 @@ pub(crate) struct Step {
     pub(crate) open: bool,
     /// Its code is not on the way of those that have run: [`Region::put_aside`].
     pub(crate) aside: bool,
+    /// Of a conditional branch that was seen: 1 if it went on to the next step, and 2 if to its target.
+    pub(crate) went: u8,
     /// It is a [leader](Step::leader) only as it stands aside: whoever comes from elsewhere may have other registers there than
     /// the step before it leaves, and some of what is emitted counts on those.
     pub(crate) follows: bool,
@@ -277,6 +279,7 @@ impl Region {
                 switch: None,
                 open: false,
                 aside: false,
+                went: 0,
                 follows: false,
                 pair: Pair::No,
             }
@@ -319,7 +322,10 @@ impl Region {
         let Region {
             steps, switches, ..
         } = self;
-        let one = |step: &Step| step.kind == Kind::Cond && on.has(step.word) != to.has(step.word);
+        for step in steps.iter_mut().filter(|step| step.kind == Kind::Cond) {
+            step.went = u8::from(on.has(step.word)) | u8::from(to.has(step.word)) << 1;
+        }
+        let one = |step: &Step| matches!(step.went, 1 | 2);
         if !steps.iter().any(one) {
             return;
         }
@@ -885,6 +891,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
             switch,
             open: false,
             aside: false,
+            went: 0,
             follows: false,
             pair: Pair::No,
         });
