@@ -136,6 +136,13 @@ mod tests {
         (judge(program, &outcome), outcome.log)
     }
 
+    /// How much the monitor has beside translated code. In less than this it makes no second versions for four vCPUs, which `cargo xtask vm
+    /// --better` is there for.
+    fn heap() -> u64 {
+        let is_better = std::env::var("ROOTSTOCK_BETTER").is_ok_and(|its| !its.is_empty());
+        if is_better { 448 << 20 } else { 64 << 20 }
+    }
+
     /// A machine that runs one of the ARM programs.
     fn of_program(
         monitor: &[u8],
@@ -144,6 +151,7 @@ mod tests {
         program: &Program,
     ) -> Machine<'static> {
         let mut machine = Machine::new(monitor.to_vec());
+        machine.heap = heap();
         machine.cpus = program.cpus;
         machine.ram = Span {
             at: RAM,
@@ -1691,6 +1699,7 @@ mod tests {
         more: &str,
     ) -> Machine<'static> {
         let mut machine = Machine::new(monitor.to_vec());
+        machine.heap = heap();
         machine.cpus = *cpus;
         machine.store = std::env::var_os("ROOTSTOCK_STORE").map(|directory| {
             let name = kernel.file_name().unwrap();

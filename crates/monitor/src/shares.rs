@@ -27,8 +27,9 @@
 //! share is, and whoever is about to make a unit first has the units at hand given back, and then up to an eighth of the notes.
 //! It need not lie in one block: see [`joined`](crate::joined).
 //!
-//! What is known of hot code and the work that makes its second versions take some 24 MiB at most (`better`), out of `lost`, as
-//! no share is as large as it says all the time. [`has_better`] says from how much on that is so.
+//! What is known of hot code and the work that makes its second versions take [`BETTER`] at most, out of `lost`, as no share is as large as it
+//! says all the time. Where `lost` is less, there are no second versions: they would take of `work`, and an ARM program that has the code
+//! cache ask for memory then would end the machine.
 //!
 //! They rest on the first start of macOS 26 with 2 GiB. Its notes filled 1 GB, 1.5 KB for each of 680,000 units, and 130,000
 //! had to go for others while 40 % of the heap were free. Of the units it wanted, 420,000 were at hand and 390,000 had to be
@@ -100,10 +101,14 @@ pub(crate) fn second_entries(tables: u64) -> u32 {
     ((tables / 8).max(16) as usize / size_of::<cache::Entry>()).next_power_of_two() as u32
 }
 
-/// Whether second versions of hot code are made with so much behind the page tables: in 32 MiB or more. In less even one of
-/// them takes more for a moment than there is. The tests of whole machines have as much; from 192 MiB on it is there with all else full.
+/// Whether second versions of hot code are made with so much behind the page tables: in 192 MiB or more.
 pub(crate) const fn has_better(rest: u64) -> bool {
-    rest >= 32 * MIB
+    lost(rest) >= BETTER
+}
+
+/// What the allocator can't use of so much, or more.
+const fn lost(rest: u64) -> u64 {
+    rest / 8
 }
 
 const MIB: u64 = 1 << 20;
@@ -111,12 +116,14 @@ const MIB: u64 = 1 << 20;
 const LARGE: u64 = 2 * MIB;
 /// `xlate::MOST_BYTES`, or more.
 const UNIT: u64 = 5 << 19;
+/// Second versions, with all that is known for them.
+const BETTER: u64 = 24 * MIB;
 
 impl Shares {
     /// Of what the page tables have left.
     pub(crate) fn of(rest: u64) -> Shares {
         let part = rest / 8;
-        let (work, lost) = (part.clamp(UNIT, 32 * MIB), part);
+        let (work, lost) = (part.clamp(UNIT, 32 * MIB), lost(rest));
         let kept = (2 * part).min(256 * MIB);
         Shares {
             work,
@@ -135,7 +142,10 @@ mod tests {
         // 1 GiB of memory for the monitor, and eight vCPUs with their page tables.
         let heap = divide(0, 1024 * MIB, 8);
         assert!(has_better(heap - 8 * 32 * MIB));
-        assert!(!has_better(28 * MIB));
+        // The tests of whole machines have so much, and no more room for these. Those of `cargo xtask vm --better` have more.
+        assert!(!has_better(64 * MIB));
+        let heap = divide(0, 512 * MIB, 4);
+        assert!(has_better(heap - 4 * 32 * MIB));
     }
 
     #[test]

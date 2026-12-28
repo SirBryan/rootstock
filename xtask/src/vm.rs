@@ -67,6 +67,10 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             .env("CARGO_TARGET_DIR", &target)
             .env("ROOTSTOCK_MONITOR", monitor)
             .env("ROOTSTOCK_BARE", &programs)
+            .env(
+                "ROOTSTOCK_BETTER",
+                if features.contains("better") { "1" } else { "" },
+            )
             .current_dir(root);
         nextest
     };
