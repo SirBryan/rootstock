@@ -513,6 +513,8 @@ struct Machine<'a> {
     /// How often it had the ARM tables walked for that, and how often the page copied.
     walks: u32,
     copies: u32,
+    /// So often the page is said to change right behind a copy. With [`EVER`] until the runtime is between two parts of something.
+    changes: u32,
     /// Whether the page is gone for the first walk behind each [`STUB`], as if another vCPU took it away and brought it back.
     loses: bool,
     lost: bool,
@@ -554,6 +556,7 @@ struct Machine<'a> {
 }
 
 const SENTINEL: u64 = 0x7000;
+const EVER: u32 = u32::MAX;
 
 impl Machine<'_> {
     fn check(&mut self, vcpu: &Vcpu) {
@@ -831,6 +834,11 @@ impl Host for Machine<'_> {
         assert_eq!(page.frame, FRAME);
         self.copies += 1;
         to[..self.program.len()].copy_from_slice(self.program);
+        if self.changes > 0 {
+            self.changes -= u32::from(self.changes != EVER);
+            self.cache.drop_frame(FRAME);
+            assert!(self.copies < 1000, "it copies the page for ever");
+        }
         Ok(())
     }
 
@@ -934,6 +942,9 @@ impl Host for Machine<'_> {
 
     fn breathe(&mut self, vcpu: &mut Vcpu) -> Option<Next> {
         self.breaths += 1;
+        if self.changes == EVER {
+            self.changes = 0;
+        }
         if self.breaths == self.breath_to_leave_at {
             return Some(Next::Leave);
         }
@@ -1230,6 +1241,7 @@ fn ready<T>(
         lookups: Cell::new(0),
         walks: 0,
         copies: 0,
+        changes: 0,
         loses: false,
         lost: false,
         steps: 0,
@@ -1356,6 +1368,28 @@ fn a_page_said_to_change_costs_one_copy_if_its_bytes_are_the_same() {
             assert_eq!(run(machine), if same { (0, 1) } else { made }, "{limit}");
         });
     }
+}
+
+/// Another vCPU writes code to the same page all the time.
+#[test]
+fn a_unit_that_came_too_late_is_not_translated_again_if_its_words_are_the_same() {
+    let setup = Setup {
+        device: false,
+        ..DEVICE
+    };
+    let made = [0, 1, 3, EVER].map(|changes| {
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            machine.changes = changes;
+            let of = (Ctx(0), SpaceId(1));
+            run_last((machine, vcpu), (runtime, translator), of, 0);
+            assert_eq!(machine.changes, 0);
+            // If they don't end it takes its interrupts first, and then begins again.
+            assert_eq!(machine.breaths > 0, changes == EVER, "{changes}");
+            translator.made
+        })
+    });
+    let [once, ..] = made;
+    assert_eq!(made, [once, once, once, once + 1]);
 }
 
 /// Runs the last part of the program, which drops nothing, from its instruction `first` on.

@@ -1071,7 +1071,9 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    full barrier, and then looks into the x86 tables of the others: so the fill sees the removal, or the look sees the entry. An answer that maps nothing, such as a fault, is looked for twice as
    well: no `dsb` waits for a fill's walk, so a table may be given up and used for something else under it.
    **So can a translation**: the code changes after its page was copied, and the `ic` or TLBI finds no unit to drop yet. So `Cache::now` is taken before the walk and the copy, every drop is
-   noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk.
+   noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk. A unit that it
+   has made by then is right for the page that it finds there if its own words are the same (`Image::is_of`), and needs no making again. After some tries
+   the vCPU takes its interrupts first: a program may write code beside code that others run for as long as it likes.
 7. **TLBI and `ic` are queued and finished at the `dsb`.** `ISB` has nothing left to do: such a `dsb` leaves the unit, and a write of a register that changes how code runs does, too. The host says which `dsb` that is: `Private.unfinished` is not 0 from a TLBI or an `ic` on, of either level and whatever it dropped, until a `dsb` has finished it, or at once where no other vCPU has to be waited for. Any other `dsb` of EL1 is a locked operation in the unit; EL0 cannot read the field, so all of its leave. The `dsb` returns only when no vCPU uses what was dropped, or will.
    **It asks and waits only for vCPUs that are in translated code.** `enter` says that this vCPU is, in two words of its own: which x86 tables it uses, and that it is in units. Then it has a full barrier, works through the log of
    TLBIs, and compares the latest moment that a `dsb` has waited for with the one at which it was last quiet. If it was not quiet since, it ends at once with `Left::Interrupted`, and the runtime looks the unit up again. Every way out clears both words by plain

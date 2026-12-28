@@ -464,8 +464,17 @@ impl<'a> Runtime<'a> {
         returns: bool,
         exit: &mut Option<ExitId>,
     ) -> Result<Result<Start, Fault>, Stopped> {
-        let (mut tries, mut gave) = (0, 0);
+        /// So often it finds its page changed again. Then the vCPU takes the interrupts that came, and asks anew.
+        const LATE: u32 = 8;
+        let (mut tries, mut gave, mut late) = (0, 0, 0);
+        // What came too late, as somebody wrote to its page meanwhile, which a program does for as long as it likes if it makes code beside
+        // code that others run. Mostly the unit's own words are the same, and then it fits: to look takes far less time than to translate,
+        // so there are fewer writes meanwhile.
+        let mut made_late = None;
         loop {
+            if late == LATE {
+                return Ok(Ok(Start::Later));
+            }
             let since = self.cache.now();
             let page = match host.code_page(vcpu, vcpu.cpu.pc) {
                 Ok(page) => page,
@@ -575,7 +584,12 @@ impl<'a> Runtime<'a> {
             let served = kept.filter(|_| tries < TRIES);
             let ends = &mut self.ends;
             *ends = Words::NONE;
-            let unit = served.and_then(|(kept, digest)| {
+            let again = made_late
+                .take()
+                .filter(|(its, made): &(Key, Image)| *its == key && made.is_of(words));
+            let again = again.map(|(_, made)| made);
+            let mut unit = again.or_else(|| {
+                let (kept, digest) = served?;
                 host.part(Part::Find, || {
                     kept.unit_or_known(digest, key.ctx, word, words, ends)
                 })
@@ -637,9 +651,17 @@ impl<'a> Runtime<'a> {
                             was_at_hand.cost(took);
                         });
                     }
+                    if placed == Err(PlaceError::Overtaken) {
+                        made_late = Some((key, made));
+                    }
                     placed
                 }
-                Some(placed) => placed,
+                Some(placed) => {
+                    if placed == Err(PlaceError::Overtaken) {
+                        made_late = unit.take().map(|unit| (key, unit));
+                    }
+                    placed
+                }
             };
             match placed {
                 Ok(true) => {
@@ -661,9 +683,10 @@ impl<'a> Runtime<'a> {
                         return Ok(Ok(found));
                     }
                     // Another vCPU has dropped it already.
+                    late += 1;
                 }
                 Ok(false) => return Err(Stopped::Unit(None)),
-                Err(PlaceError::Overtaken) => {}
+                Err(PlaceError::Overtaken) => late += 1,
                 Err(PlaceError::Later) => return Ok(Ok(Start::Later)),
                 Err(PlaceError::Full(len)) if tries < 2 * TRIES => {
                     tries += 1;
