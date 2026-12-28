@@ -183,7 +183,6 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/path.rs LONGEST",
             "monitor/path.rs TIMES",
             "monitor/patience.rs TURNS",
-            "monitor/store.rs MOST",
             "monitor/system.rs MOST",
             "monitor/tables.rs SLICE",
             "monitor/waits.rs TRIES",

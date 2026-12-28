@@ -89,18 +89,23 @@ pub(crate) fn rest(kept: &Kept<'_>) -> bool {
 
 /// Gives the VMM what is not in the file yet, and waits until it is there. For the machine's end.
 pub(crate) fn finish(kept: &Kept<'_>) {
-    /// Other vCPUs may still be adding to it.
-    const MOST: usize = 100;
-    for _ in 0..MOST {
+    /// Another vCPU may be making a batch, and where the host has fewer CPUs than work it may have to wait for one with that. Until it has
+    /// handed its batch over, this one can hand over none, and what a short machine has made is mostly here still. In microseconds.
+    const MOST: u64 = 2_000_000;
+    let until = Disk.now() + MOST;
+    let all = loop {
         let all = kept.save();
         while !FILE.ready() {
             core::hint::spin_loop();
         }
-        if all {
-            break;
+        if all || Disk.now() > until {
+            break all;
         }
         // What it needs of the file may be on its way.
         Disk.pause(Disk.now() + 1000);
+    };
+    if !all {
+        log::log!("monitor: NOT ALL units are in the translation file");
     }
     let (counts, tally) = (FILE.counts(), kept.tally());
     log::log!("monitor: of the translation file: {counts:?}, {tally:?}");

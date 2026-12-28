@@ -296,6 +296,11 @@ mod tests {
         }
     }
 
+    /// Whether a machine that ended has left all its units in the translation file, by what its monitor says.
+    fn has_left_all(log: &str) -> bool {
+        log.contains("of the translation file: ") && !log.contains("NOT ALL units")
+    }
+
     /// Has a translation file with other bytes in place of its first batches.
     fn put(path: &Path, bytes: &[u8]) {
         use std::os::unix::fs::FileExt;
@@ -1423,7 +1428,9 @@ mod tests {
                 machine.store_len = 256 << 20;
                 machine
             };
-            let ran = machine().run().unwrap().ran;
+            let whole = machine().run().unwrap();
+            assert!(has_left_all(&whole.log), "{guest:?}\n{}", whole.log);
+            let ran = whole.ran;
             let mut file = Translated::default();
             let (first, _) = file.read(&path);
             assert!(
@@ -1442,7 +1449,8 @@ mod tests {
                 again <= file.may_come_again(),
                 "{guest:?}: {again} units again"
             );
-            if outcome.end != End::Off || !outcome.console.contains("guest: all is well") {
+            let well = outcome.console.contains("guest: all is well");
+            if outcome.end != End::Off || !well || !has_left_all(&outcome.log) {
                 println!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
                 failed.push(guest);
             }
@@ -1475,6 +1483,7 @@ mod tests {
             let well = outcome.console.contains("guest: all is well");
             let log = format!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
             assert!(outcome.end == End::Off && well, "{guest:?}\n{log}");
+            assert!(has_left_all(&log), "{guest:?}\n{log}");
             assert!(
                 again <= file.may_come_again(),
                 "{again} units again:\n{log}"
