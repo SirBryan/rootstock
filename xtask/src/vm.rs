@@ -71,6 +71,10 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
                 "ROOTSTOCK_BETTER",
                 if features.contains("better") { "1" } else { "" },
             )
+            .env(
+                "ROOTSTOCK_CHECKS",
+                if features.contains("checks") { "1" } else { "" },
+            )
             .current_dir(root);
         nextest
     };

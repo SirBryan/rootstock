@@ -17,7 +17,8 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `handoff` | Work for a vCPU that sleeps: whether a number stored before an interrupt is there for its handler, and whether who goes to sleep and who has work for it can miss each other |
 | `exclusives` | Exclusive and atomic instructions, locks, `wfe` and the order of memory, on 4 vCPUs |
 | `code` | Code that changes, at both levels, under another address and by another vCPU |
-| `order`, `order-elsewhere`, `order-el0`, `order-tagged` | The [litmus tests](../litmus) of the order of memory, on up to 4 vCPUs, or twice at once on 8: at EL1, there by two mappings, at EL0, and there by addresses with tags |
+| `order`, `order-first`, `order-last`, `order-all` | The [litmus tests](../litmus) of the order of memory at EL1, on up to 4 vCPUs, or twice at once on 8: by one mapping, or by two of which the first, the last or all of them use the other |
+| `order-el0` and its three | The same at EL0, by addresses without a tag and with one |
 | `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
 | `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
@@ -37,7 +38,7 @@ there with a program's number in `x0`. The program writes lines to the serial po
 `BARE_ONLY=NAME cargo xtask vm bare_programs_see` runs one of them. `cargo xtask vm --checks bare_programs_see` has the monitor
 compare what vCPUs may enter with ARM's tables meanwhile: see the monitor's [`checks.rs`](../monitor/src/checks.rs).
 
-The four of `order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle`, `wakes` and `handoff` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
+Those of `order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle`, `wakes` and `handoff` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
 the tables.

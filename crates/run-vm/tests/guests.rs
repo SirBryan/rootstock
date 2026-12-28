@@ -743,16 +743,21 @@ mod tests {
 
     /// The programs that take longest, in parts. A test runs one part, and the last one all other programs, or a whole run waits for
     /// a single test at its end.
-    const LONGEST: [&[&str]; 11] = [
+    const LONGEST: [&[&str]; 16] = [
         &["order"],
-        &["order-elsewhere"],
+        &["order-first"],
+        &["order-last"],
+        &["order-all"],
         &["order-el0"],
-        &["order-tagged"],
+        &["order-el0-first"],
+        &["order-el0-last"],
+        &["order-el0-all"],
         &["recode"],
         &["wakes"],
         &["straddle-16k", "remap"],
         &["straddle-4k", "pointers"],
-        &["regions", "endings"],
+        &["regions"],
+        &["endings"],
         &["exclusives", "handoff"],
         &["again", "hot", "interrupts-smp"],
     ];
@@ -820,68 +825,76 @@ mod tests {
     }
 
     in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" as_on_a_real_chip:
-        bare_programs_see_what_they_see_on_a_real_chip_1_of_12 1
-        bare_programs_see_what_they_see_on_a_real_chip_2_of_12 2
-        bare_programs_see_what_they_see_on_a_real_chip_3_of_12 3
-        bare_programs_see_what_they_see_on_a_real_chip_4_of_12 4
-        bare_programs_see_what_they_see_on_a_real_chip_5_of_12 5
-        bare_programs_see_what_they_see_on_a_real_chip_6_of_12 6
-        bare_programs_see_what_they_see_on_a_real_chip_7_of_12 7
-        bare_programs_see_what_they_see_on_a_real_chip_8_of_12 8
-        bare_programs_see_what_they_see_on_a_real_chip_9_of_12 9
-        bare_programs_see_what_they_see_on_a_real_chip_10_of_12 10
-        bare_programs_see_what_they_see_on_a_real_chip_11_of_12 11
-        bare_programs_see_what_they_see_on_a_real_chip_12_of_12 12
+        bare_programs_see_what_they_see_on_a_real_chip_1_of_17 1
+        bare_programs_see_what_they_see_on_a_real_chip_2_of_17 2
+        bare_programs_see_what_they_see_on_a_real_chip_3_of_17 3
+        bare_programs_see_what_they_see_on_a_real_chip_4_of_17 4
+        bare_programs_see_what_they_see_on_a_real_chip_5_of_17 5
+        bare_programs_see_what_they_see_on_a_real_chip_6_of_17 6
+        bare_programs_see_what_they_see_on_a_real_chip_7_of_17 7
+        bare_programs_see_what_they_see_on_a_real_chip_8_of_17 8
+        bare_programs_see_what_they_see_on_a_real_chip_9_of_17 9
+        bare_programs_see_what_they_see_on_a_real_chip_10_of_17 10
+        bare_programs_see_what_they_see_on_a_real_chip_11_of_17 11
+        bare_programs_see_what_they_see_on_a_real_chip_12_of_17 12
+        bare_programs_see_what_they_see_on_a_real_chip_13_of_17 13
+        bare_programs_see_what_they_see_on_a_real_chip_14_of_17 14
+        bare_programs_see_what_they_see_on_a_real_chip_15_of_17 15
+        bare_programs_see_what_they_see_on_a_real_chip_16_of_17 16
+        bare_programs_see_what_they_see_on_a_real_chip_17_of_17 17
     }
 
-    #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-    fn the_checks_tell_of_a_tlbi_and_an_ic_that_are_worked_off_late() {
+    /// `which`: a bit that the monitor's `plant.rs` has, and what the checks say then.
+    fn late(which: usize) {
+        // Without them nothing is late, and the program takes the bit for hours that it is to rest.
+        if std::env::var("ROOTSTOCK_CHECKS").is_ok_and(|its| its.is_empty()) {
+            println!("only for `cargo xtask vm --checks`");
+            return;
+        }
+        let (bit, told) = [
+            (61, "stays, whose words were others before the ic for All"),
+            (62, "stays, where the tables have"),
+            (63, "stays, whose words were others before the ic for Page"),
+        ][which];
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
         let recode = |program: &Program| program.name == "recode";
         let number = PROGRAMS.iter().position(recode).unwrap();
-        let mut failed = Vec::new();
-        // The monitor's `plant.rs` has these bits.
-        for (bit, told) in [
-            (61, "stays, whose words were others before the ic for All"),
-            (62, "stays, where the tables have"),
-            (63, "stays, whose words were others before the ic for Page"),
-        ] {
-            let mut machine = of_program(&monitor, &programs, number, &PROGRAMS[number]);
-            machine.arm_x0 |= 1 << bit;
-            machine.limit = Duration::from_secs(60);
-            let outcome = machine.run().unwrap();
-            let late = outcome
-                .log
-                .lines()
-                .filter(|line| line.contains("one was late"));
-            let (missed, noticed): (Vec<_>, Vec<_>) =
-                late.partition(|line| line.contains(", 0 times noticed"));
-            println!(
-                "bit {bit}: {:?}, {:?}, {} late ones noticed and {} not",
-                outcome.end,
-                outcome.took,
-                noticed.len(),
-                missed.len()
-            );
-            // A monitor without the checks has nothing late either.
-            if !outcome.log.contains("checks: ") {
-                return;
-            }
-            let lines = outcome.log.lines();
-            let (right, others): (Vec<_>, Vec<_>) = lines
-                .filter(|line| line.contains("checks: WRONG"))
-                .partition(|line| line.contains(told));
-            if outcome.end != End::Off || right.is_empty() || !others.is_empty() {
-                println!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
-                failed.push((bit, right.len(), others.len()));
-            }
-        }
-        assert!(
-            failed.is_empty(),
-            "bits, and alarms by its rule and by others: {failed:?}"
+        let mut machine = of_program(&monitor, &programs, number, &PROGRAMS[number]);
+        machine.arm_x0 |= 1 << bit;
+        machine.limit = Duration::from_secs(60);
+        let outcome = machine.run().unwrap();
+        let late = outcome
+            .log
+            .lines()
+            .filter(|line| line.contains("one was late"));
+        let (missed, noticed): (Vec<_>, Vec<_>) =
+            late.partition(|line| line.contains(", 0 times noticed"));
+        println!(
+            "bit {bit}: {:?}, {:?}, {} late ones noticed and {} not",
+            outcome.end,
+            outcome.took,
+            noticed.len(),
+            missed.len()
         );
+        let lines = outcome.log.lines();
+        let (right, others): (Vec<_>, Vec<_>) = lines
+            .filter(|line| line.contains("checks: WRONG"))
+            .partition(|line| line.contains(told));
+        if outcome.end != End::Off || right.is_empty() || !others.is_empty() {
+            println!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
+            panic!(
+                "alarms by its rule and by others: {}, {}",
+                right.len(),
+                others.len()
+            );
+        }
+    }
+
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" late:
+        the_checks_tell_of_an_ic_for_all_that_is_worked_off_late 0
+        the_checks_tell_of_a_tlbi_that_is_worked_off_late 1
+        the_checks_tell_of_an_ic_for_a_page_that_is_worked_off_late 2
     }
 
     /// xorshift64.
@@ -989,30 +1002,45 @@ mod tests {
     }
 
     in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" suspended:
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_12 1
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_12 2
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_12 3
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_4_of_12 4
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_5_of_12 5
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_6_of_12 6
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_7_of_12 7
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_8_of_12 8
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_9_of_12 9
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_10_of_12 10
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_11_of_12 11
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_12_of_12 12
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_17 1
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_17 2
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_17 3
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_4_of_17 4
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_5_of_17 5
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_6_of_17 6
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_7_of_17 7
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_8_of_17 8
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_9_of_17 9
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_10_of_17 10
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_11_of_17 11
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_12_of_17 12
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_13_of_17 13
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_14_of_17 14
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_15_of_17 15
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_16_of_17 16
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_17_of_17 17
     }
 
     /// A `dsb` waits for every vCPU that may still be in dropped code. One that stopped as if it were would never answer, and the one at the
     /// `dsb` never come to its own stop. Mostly KVM's mark for a vCPU without a CPU ends such a wait: not here.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-    fn a_vcpu_that_waits_for_one_that_has_stopped_gets_on_and_stops_too() {
+    fn a_vcpu_that_waits_for_one_that_has_stopped_gets_on_and_stops_too_in_remap() {
+        stops("remap");
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_vcpu_that_waits_for_one_that_has_stopped_gets_on_and_stops_too_in_regions() {
+        stops("regions");
+    }
+
+    fn stops(name: &str) {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
         let mut state = seed();
         for (number, program) in (0..).zip(PROGRAMS) {
-            if !["remap", "regions"].contains(&program.name) {
+            if program.name != name {
                 continue;
             }
             let machine = || {

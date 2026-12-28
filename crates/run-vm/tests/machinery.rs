@@ -28,7 +28,23 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn vcpus_say_hello_take_faults_and_interrupts_and_end() {
-        for cpus in [1, 2, 4, 16, 20] {
+        say_hello([1, 2, 4]);
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn many_vcpus_say_hello_take_faults_and_interrupts_and_end() {
+        say_hello([16]);
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn more_vcpus_than_most_hosts_have_say_hello_take_faults_and_interrupts_and_end() {
+        say_hello([20]);
+    }
+
+    fn say_hello<const N: usize>(counts: [u32; N]) {
+        for cpus in counts {
             let mut lines = vec![];
             let outcome = selftest(1, cpus)
                 .watch(|line, control| {

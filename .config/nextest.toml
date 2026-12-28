@@ -35,9 +35,9 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 filter = "package(run-vm) and test(/^tests::(a_program_that_is_suspended|bare_programs|linux_|the_ways|the_checks_tell|code_that_does_not_fit)/)"
 priority = 100
 
-# `order` waits for nothing but what four vCPUs do at the same time, and on two threads that took it three times as long.
+# Those of `order` wait for nothing but what four vCPUs do at the same time, and on two threads that took it three times as long.
 [[profile.default.overrides]]
-filter = "package(run-vm) and test(/^tests::(a_program_that_is_suspended|bare_programs).*_[1-4]_of_12/)"
+filter = "package(run-vm) and test(/^tests::(a_program_that_is_suspended|bare_programs).*_[1-8]_of_17/)"
 threads-required = 4
 
 # For runs over everything there is, which take minutes: `--profile long`.

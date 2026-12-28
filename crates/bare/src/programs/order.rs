@@ -4,8 +4,7 @@
 //! vCPUs at other addresses of the same memory. To the architecture they are all alike, but a machine may
 //! do accesses to a page of the low half that EL0 may not touch, or by an address with a tag, in another way.
 //!
-//! **Four programs.** `order` and `order-el0` have the usual addresses, at EL1 and at EL0, and `order-elsewhere` and `order-tagged` the
-//! others. As one it took longer than any test beside it.
+//! **Eight programs**, one for each level and choice of addresses. As one it took longer than any test beside it.
 //!
 //! A test has up to 4 vCPUs. On 8, two sets of them run it at the same time, each in memory of its own.
 use core::arch::{asm, global_asm};
@@ -36,6 +35,7 @@ const USERS_ROUNDS: u64 = 0x10_3000_0000;
 const TAG: u64 = 0x5a << 56;
 
 struct Mode {
+    program: &'static str,
     name: &'static str,
     /// At EL0.
     user: bool,
@@ -44,9 +44,10 @@ struct Mode {
     rounds: usize,
 }
 
-const fn mode(name: &'static str, user: bool, elsewhere: u64) -> Mode {
+const fn mode(program: &'static str, name: &'static str, user: bool, elsewhere: u64) -> Mode {
     let rounds = if elsewhere == 0 { ROUNDS } else { ROUNDS / 5 };
     Mode {
+        program,
         name,
         user,
         elsewhere,
@@ -54,27 +55,15 @@ const fn mode(name: &'static str, user: bool, elsewhere: u64) -> Mode {
     }
 }
 
-impl Mode {
-    /// The program that has it.
-    fn program(&self) -> &'static str {
-        match (self.user, self.elsewhere != 0) {
-            (false, false) => "order",
-            (false, true) => "order-elsewhere",
-            (true, false) => "order-el0",
-            (true, true) => "order-tagged",
-        }
-    }
-}
-
 const MODES: [Mode; 8] = [
-    mode("", false, 0),
-    mode(", the first elsewhere", false, 0b0001),
-    mode(", the last elsewhere", false, 0b1110),
-    mode(", all elsewhere", false, 0b1111),
-    mode(" at el0", true, 0),
-    mode(" at el0, the first tagged", true, 0b0001),
-    mode(" at el0, the last tagged", true, 0b1110),
-    mode(" at el0, all tagged", true, 0b1111),
+    mode("order", "", false, 0),
+    mode("order-first", ", the first elsewhere", false, 0b0001),
+    mode("order-last", ", the last elsewhere", false, 0b1110),
+    mode("order-all", ", all elsewhere", false, 0b1111),
+    mode("order-el0", " at el0", true, 0),
+    mode("order-el0-first", " at el0, the first tagged", true, 0b0001),
+    mode("order-el0-last", " at el0, the last tagged", true, 0b1110),
+    mode("order-el0-all", " at el0, all tagged", true, 0b1111),
 ];
 
 /// How each vCPU starts. Written by the first, while the others wait for `STEP`.
@@ -159,7 +148,7 @@ extern "C" fn main() {
     }
     let its = bare::PROGRAMS[RUNNING.load(SeqCst)].name;
     let modes = MODES.iter().enumerate();
-    for (n, mode) in modes.filter(|(_, mode)| mode.program() == its) {
+    for (n, mode) in modes.filter(|(_, mode)| mode.program == its) {
         for shape in SHAPES {
             let (mut ways, mut wrong, mut seen) = (0, 0, 0);
             for choice in shape.some(VARIANTS * EFFORT.load(SeqCst) as usize, n) {

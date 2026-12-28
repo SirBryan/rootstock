@@ -1,0 +1,23 @@
+a message (MP) at el0, the first tagged: 0 wrong
+a message of 16 bytes, also over a line's end at el0, the first tagged: 0 wrong
+a zeroed block (MP) at el0, the first tagged: 0 wrong
+a store, then a load (SB) at el0, the first tagged: 0 wrong
+a store, then a load that may pass it (SB) at el0, the first tagged: 0 wrong
+# 9 ways, 450 times
+a load, then a store (LB) at el0, the first tagged: 0 wrong
+a message, then a store (S) at el0, the first tagged: 0 wrong
+two stores against a store and a load (R) at el0, the first tagged: 0 wrong
+two stores against two (2+2W) at el0, the first tagged: 0 wrong
+a message passed on (WRC) at el0, the first tagged: 0 wrong
+a message by way of another (ISA2) at el0, the first tagged: 0 wrong
+a store seen, against a store and a load (RWC) at el0, the first tagged: 0 wrong
+two stores seen in two orders (IRIW) at el0, the first tagged: 0 wrong
+a store that goes away again (CoRR) at el0, the first tagged: 0 wrong
+a store beside an addition at el0, the first tagged: 0 wrong
+a store of 16 bytes beside an addition at el0, the first tagged: 0 wrong
+a store in the other half of an addition at el0, the first tagged: 0 wrong
+2 bytes at once at el0, the first tagged: 0 wrong
+4 bytes at once at el0, the first tagged: 0 wrong
+8 bytes at once at el0, the first tagged: 0 wrong
+16 bytes at once at el0, the first tagged: 0 wrong
+each half of 16 bytes at once at el0, the first tagged: 0 wrong
