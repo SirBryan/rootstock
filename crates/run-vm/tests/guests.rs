@@ -814,6 +814,34 @@ mod tests {
         )*};
     }
 
+    /// All that a user's machine has and the other programs' have not, at once: the firmware's memory where macOS has it, and with that its plan
+    /// of registers, a translation file, first empty and then full, and no vCPU of the monitor's own. `cargo xtask vm` runs this on the
+    /// very file that users get as well.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_program_has_all_that_macos_has() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let path = new_path("as-macos");
+        let is_it = |(_, program): &(usize, &Program)| program.name == "interrupts-smp";
+        let (number, program) = PROGRAMS.iter().enumerate().find(is_it).unwrap();
+        for start in 1..=2 {
+            let set = |machine: &mut Machine<'_>| {
+                if has_other_machines() {
+                    machine.firmware = (1 << 20, vec![0; 1 << 16]);
+                }
+                machine.store = Some(path.clone());
+                machine.store_len = 1 << 30;
+                machine.own_cpu = false;
+            };
+            let (wrong, log) = run_told(&monitor, &programs, number, program, set, |_, _| ());
+            assert_eq!(wrong, None, "start {start}");
+            let is_macos = ["register plan 7", "register plan 8"].map(|plan| log.contains(plan));
+            assert!(is_macos.contains(&true) || !has_other_machines(), "{log}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn as_on_a_real_chip(which: usize) {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");

@@ -28,6 +28,8 @@ cargo xtask vm code_of_both     # those with this in their names
 
 All of them also run the machinery's tests and the ARM programs on a second monitor beside the first, built as users get it: each
 start ends with a look at how much of every stack was used, and the compiler inlines other functions there.
+One program runs on a third, the very file that users get, without self-tests, and has what macOS's machines have: the firmware's
+memory, macOS's plan of registers, a translation file, and no vCPU of the monitor's own.
 
 `tests/guests.rs` runs the ARM programs of [`bare`](../bare) and compares with a real chip's answers. The monitor keeps other ARM
 registers in the CPU's own for macOS than for Linux, and more of them with AVX-512. Those programs run with macOS's, as users have them, and by

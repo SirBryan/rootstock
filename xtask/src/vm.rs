@@ -5,12 +5,16 @@ use std::process::{Command, ExitCode};
 
 use crate::frames;
 
+const SELFTEST: &str = "--features=selftest";
 pub(crate) const TARGET: &str = "x86_64-unknown-none";
 /// Of the ARM programs in `bare`.
 pub(crate) const GUEST_TARGET: &str = "aarch64-unknown-none-softfloat";
 
 /// Of the tests that also run on the monitor as users get it: those that look at how much of each stack was used.
 const ON_DIST: &str = "binary(machinery) + test(bare_programs_see)";
+
+/// The one that runs on the very file that users get, which has no tests of its own and none of what is only there for them.
+const ON_USERS: &str = "test(a_program_has_all_that_macos_has)";
 
 /// What the names of those begin with that start Linux.
 const LINUX: &str = "linux_";
@@ -24,7 +28,8 @@ const LINUX: &str = "linux_";
 /// The tests that start Linux are left out if `ROOTSTOCK_LINUX` names no kernels to start. The last line says so.
 ///
 /// Without `tests` there is a second monitor beside the first, of the profile that users get: more is inlined there, so
-/// its functions take other parts of the stacks. [`ON_DIST`] runs on that one too, and each function's part has a limit.
+/// its functions take other parts of the stacks. [`ON_DIST`] runs on that one too, and each function's part has a limit. That one has the
+/// self-tests as well, so [`ON_USERS`] runs on a third.
 pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     let target = root.join("target");
     let build = |what: &str, args: &[&str]| {
@@ -41,7 +46,7 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         ["--checks", rest @ ..] => ("--features=selftest,checks", rest),
         ["--better", rest @ ..] => ("--features=selftest,better", rest),
         ["--work", rest @ ..] => ("--features=selftest,work", rest),
-        _ => ("--features=selftest", tests),
+        _ => (SELFTEST, tests),
     };
     // An empty one names none either: for whoever wants to be without them where it is set.
     let linux = std::env::var_os("ROOTSTOCK_LINUX").filter(|from| !from.is_empty());
@@ -75,20 +80,31 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         nextest
     };
     let monitor = ["--package=monitor", features, &format!("--target={TARGET}")];
-    let of_users = || {
-        let Some(file) = frames::built(root, &[features]) else {
-            return false;
-        };
+    let run_beside = |what: &str, file: &Path, tests: &str| {
         // Told at the end, or it would stand between the lines of the others.
-        let output = test(&file, &["-E", ON_DIST]).output();
+        let output = test(file, &["-E", tests]).output();
         let (status, told) = match output {
             Ok(output) => (Ok(output.status), [output.stdout, output.stderr].concat()),
             Err(error) => (Err(error), Vec::new()),
         };
-        eprintln!("xtask: on the monitor that users get:");
+        eprintln!("xtask: on {what}:");
         eprintln!("{}", String::from_utf8_lossy(&told));
-        let passed = succeeded("the tests on the monitor that users get", status);
-        frames::are_small(&file) && passed
+        succeeded(&format!("the tests on {what}"), status)
+    };
+    let of_users = || {
+        // The next build has the same place for its file, so this comes first.
+        let is_right = features != SELFTEST
+            || frames::built(root, &[])
+                .is_some_and(|file| run_beside("the file that users get", &file, ON_USERS));
+        let Some(file) = frames::built(root, &[features]) else {
+            return false;
+        };
+        let passed = run_beside(
+            "the monitor as users get it, with self-tests",
+            &file,
+            ON_DIST,
+        );
+        frames::are_small(&file) && passed && is_right
     };
     let of_release = || {
         if !build("building the monitor", &monitor) {
