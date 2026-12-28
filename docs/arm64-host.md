@@ -340,3 +340,6 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   - Mapping 64 KiB at once: nothing, as the pages around are new as well.
   - The kernel of the host tested has no huge pages, so its own mappings of the machine's memory are all of 4 KiB. Not measured on one that has them.
 - A kernel's loops that read constants from pages of its code take 1.25 to 1.5 times as long as elsewhere, as they are not done whole.
+- **Room for stubs in macOS's shared library cache.** That of macOS 27 has 4.3 GiB of code, in pieces of up to 125 MiB. Between two pieces nothing is mapped for 1.1 to 4 MiB, and in a few places for 32 MiB and more, so no code is more
+  than 125 MiB from such a gap, and a branch reaches 128. Two things are in the way. Our regions of stubs are blocks of 2 MiB at a multiple of 2 MiB, and the cache begins at any multiple of 16 KiB, so many of the gaps can't hold one. And
+  one gap may be too small for the stubs of all the code near it that runs. Where there is no room, a word is done by hand: right, but in about a microsecond instead of ten to forty cycles.
