@@ -659,10 +659,12 @@ fn deaf() {
     };
     apic::deadline(x86::rdtsc() + ms);
     hearing::during(hearing::What::Spare, || wait(110));
+    hearing::tells_again();
     x86::interrupts_for_a_moment();
     // The first ones were told as what they were in; this is in nothing.
     apic::deadline(x86::rdtsc() + ms);
     wait(130);
+    hearing::tells_again();
     x86::interrupts_for_a_moment();
     hearing::say();
     hearing::say();
@@ -674,6 +676,7 @@ fn deaf() {
     while (x86::rdtsc() - from) / ms < 100 + (patience::stolen() - stolen) / 1_000_000 {
         core::hint::spin_loop();
     }
+    hearing::tells_again();
     rest.ends(|| true);
     rest.ends(|| true);
     rest.begins(x86::rdtsc() + 400 * ms);

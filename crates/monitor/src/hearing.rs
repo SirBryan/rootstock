@@ -340,6 +340,13 @@ fn line() -> Option<&'static str> {
     }
 }
 
+/// Has as many lines be told as at first. The self-test's other vCPUs may have said them all in their sleep, on a host that is late, before it
+/// comes to those that it is about.
+#[cfg(all(target_os = "none", feature = "selftest"))]
+pub(crate) fn tells_again() {
+    LINES.store(0, Release);
+}
+
 fn tell(what: What, took: u64, stolen: u64) {
     let Some(end) = line() else {
         return;
