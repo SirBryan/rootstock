@@ -1337,11 +1337,17 @@ impl Runs {
 
     /// Whether no vCPU has the mark, nor is there still.
     pub(crate) fn is_unused(&self, number: u32, moments: &Moments) -> bool {
+        let left = self.is_left_since(number);
+        left.is_some_and(|left| moments.passed(left))
+    }
+
+    /// Since when no vCPU has the mark: one that was not quiet since then may be there still. `None`: one has it.
+    pub(crate) fn is_left_since(&self, number: u32) -> Option<Moment> {
         let Some(mut run) = self.run(number) else {
-            return true;
+            return Some(Moment::PAST);
         };
         self.sweep(number, &mut run);
-        run.held.is_empty() && moments.passed(run.left)
+        run.held.is_empty().then_some(run.left)
     }
 
     /// Whether no vCPU has the mark.

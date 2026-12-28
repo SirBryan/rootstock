@@ -2036,6 +2036,35 @@ fn code_goes_to_no_other_program_before_the_last_vcpu_has_left_it() {
     }
 }
 
+/// A program begins again and again, at another address each time, beside one that never leaves its code by itself. It gets the code it had
+/// before in most orders. Not in all: a vCPU that has no CPU is waited for by nobody.
+#[test]
+fn a_program_that_begins_again_gets_its_code_beside_one_that_computes() {
+    let mut words = tables(&[&[Some(0)], &[Some(1), Some(2)]], false);
+    let places: Vec<_> = (0..PARTS)
+        .flat_map(|part| (0..PAGES).map(move |n| (part, n)))
+        .collect();
+    for &(part, n) in &places {
+        words.insert(last(1 + part) + n * 8, page(frame(9), false));
+    }
+    let begins = places.iter().flat_map(|&(part, n)| {
+        let drop = Tlbi(Drop::Asid(B.0), EVERYWHERE);
+        [Run(part * PART + n * PAGE), drop, Dsb]
+    });
+    let history = History {
+        words,
+        cpus: vec![
+            (A, vec![Run(0), Tell, Loop(0)]),
+            (B, [Await(1)].into_iter().chain(begins).collect()),
+        ],
+        units: 32,
+    };
+    HAD.take();
+    try_orders(&history, 0, ORDERS);
+    let moved = HAD.get()[Event::Moved as usize];
+    assert!(u64::from(moved) > ORDERS / 2, "{moved} of {ORDERS} orders");
+}
+
 #[test]
 fn code_that_changed_while_it_was_asleep_is_not_run_by_the_next_program() {
     let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);

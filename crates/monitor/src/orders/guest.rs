@@ -167,12 +167,14 @@ pub(crate) enum Event {
     Stopped,
     /// A unit goes by [`Do::Met`].
     Met,
+    /// A page of code is used at another address than it was made for.
+    Moved,
     /// A drop overtakes who [`HELPS`] with a region.
     Refused,
 }
 
-/// How many kinds there are.
-pub(crate) const EVENTS: usize = 7;
+/// How many kinds there are, by the last one.
+pub(crate) const EVENTS: usize = Event::Refused as usize + 1;
 
 struct Guest {
     cpus: Mutex<Cpus>,
@@ -1492,8 +1494,11 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went 
         Box::new(task) as Box<dyn FnOnce() + '_>
     });
     let ran = turns::run(choice, all_are_few, tasks.collect());
-    let events = guest.events.load(Relaxed);
     let cache = &shared.cache;
+    if cache.taken_over() != 0 {
+        guest.has(Event::Moved);
+    }
+    let events = guest.events.load(Relaxed);
     let flaw = cache.look_over_all(&At(link));
     assert_eq!(flaw, None, "a unit when all is done");
     assert_eq!(cache.look_over_marks(), None, "a mark then");

@@ -2293,6 +2293,12 @@ impl Cache {
         false
     }
 
+    /// [`Tally::taken_over`] alone. The rest of a tally goes through all there is, and the histories ask at the end of each order.
+    #[must_use]
+    pub fn taken_over(&self) -> u64 {
+        self.inner.lock().taken_over
+    }
+
     /// How full it is, and why units have gone since the start.
     pub fn tally(&self) -> Tally {
         let runs = self.runs.as_ref();
@@ -2414,17 +2420,20 @@ impl Cache {
         self.moments.come_out(cpu);
     }
 
-    /// Whether nobody runs what was dropped at `moment`, nor will: what a `dsb` waits for.
+    /// Whether nobody runs what was dropped at `moment`, nor will: what a `dsb` waits for. No as well if it has somebody to ask so that
+    /// a page can be used again. Whoever waits by this alone never has them asked: [`Cache::who_is_behind`] says whom to interrupt.
     #[must_use]
     pub fn let_go(&self, moment: Moment) -> bool {
         self.moments.behind(moment).0 == 0
+            && (moment == Moment::PAST || !self.moments.asks_for_wanted())
     }
 
     /// The vCPUs that [`Cache::let_go`] says no for, a bit for each, and the moment that each of them [is behind](Cache::is_behind) until it
-    /// has let go. A `TLBI` for code takes marks, and only those that lost one are among them.
+    /// has let go. A `TLBI` for code takes marks, and only those that lost one are among them, and now and then those that keep a page from
+    /// being used again. The caller interrupts them all: nobody else asks for that page.
     #[must_use]
     pub fn who_is_behind(&self, moment: Moment) -> (u64, Moment) {
-        self.moments.behind(moment)
+        self.moments.behind(self.moments.with_wanted(moment))
     }
 
     /// Whether vCPU `cpu` is in translated code and has not been quiet since `moment`.
@@ -2537,12 +2546,22 @@ impl Inner {
         if self.pages.contains_key(key) || self.compared.contains(&(key.frame & !(PAGE - 1))) {
             return;
         }
-        let idle = |(from, page): &(&Key, &Page)| {
-            page.asleep && from.ctx == key.ctx && moments.passed(page.slept)
-        };
-        let mut anywhere = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
-        let from = anywhere.find(|it| it.0.frame == key.frame && idle(it));
+        let anywhere = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
+        let mut asleep = anywhere
+            .filter(|(from, page)| from.frame == key.frame && from.ctx == key.ctx && page.asleep);
+        let mut wanted = None;
+        let from = asleep.find(|(_, page)| {
+            let is_idle = moments.passed(page.slept);
+            if !is_idle {
+                // One is enough.
+                wanted = Some(wanted.map_or(page.slept, |other: Moment| other.min(page.slept)));
+            }
+            is_idle
+        });
         let Some(from) = from.map(|(from, _)| *from) else {
+            if let Some(wanted) = wanted {
+                moments.want(wanted);
+            }
             return;
         };
         let Some(page) = self.pages.remove(&from) else {
@@ -2582,7 +2601,14 @@ impl Inner {
         let awake: Vec<(Key, u32)> = its
             .filter_map(|(key, page)| Some((*key, page.number?)))
             .collect();
-        let is_unused = |&(key, number)| names.runs.is_unused(number, moments).then_some(key);
+        let is_unused = |&(key, number): &(Key, u32)| {
+            let left = names.runs.is_left_since(number)?;
+            if moments.passed(left) {
+                return Some(key);
+            }
+            moments.want(left);
+            None
+        };
         let unused: Vec<Key> = awake.iter().filter_map(is_unused).collect();
         self.copies[0] += 1;
         self.copies[1] += awake.len() as u64;

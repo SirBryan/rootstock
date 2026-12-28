@@ -25,12 +25,19 @@ impl Moment {
 /// The clock of drops, and what each vCPU has seen of it.
 pub(crate) struct Moments {
     now: Line<AtomicU64>,
-    /// The latest moment that somebody has waited for in [`Moments::behind`].
-    awaited: Line<AtomicU64>,
+    asked: Line<Asked>,
     /// Each vCPU writes its own.
     seen: Box<[Line<Seen>]>,
     /// What each vCPU has to let go of alone. Others write that.
     owed: Box<[Line<Owed>]>,
+}
+
+/// Together, as each `dsb` reads both.
+struct Asked {
+    /// The latest moment that somebody has waited for in [`Moments::behind`].
+    awaited: AtomicU64,
+    /// The latest moment that somebody would have had [use](Moments::want) of.
+    wanted: AtomicU64,
 }
 
 struct Seen {
@@ -65,7 +72,10 @@ impl Moments {
         Moments {
             // Not `MARKED`: somebody may wait for the present before the first drop.
             now: Line(AtomicU64::new(Moment::MARKED.0 + 1)),
-            awaited: Line(AtomicU64::new(Moment::PAST.0)),
+            asked: Line(Asked {
+                awaited: AtomicU64::new(Moment::PAST.0),
+                wanted: AtomicU64::new(Moment::PAST.0),
+            }),
             seen,
             owed: (0..cpus).map(|_| Line(owed())).collect(),
         }
@@ -113,7 +123,7 @@ impl Moments {
 
     pub(crate) fn missed(&self, cpu: usize) -> Option<Moment> {
         step();
-        let awaited = self.awaited.0.load(Ordering::SeqCst);
+        let awaited = self.asked.0.awaited.load(Ordering::SeqCst);
         step();
         let awaited = awaited.max(self.owed[cpu].0.awaited.load(Ordering::SeqCst));
         (self.seen[cpu].0.quiet.load(Ordering::Relaxed) < awaited).then_some(Moment(awaited))
@@ -138,6 +148,44 @@ impl Moments {
         self.owed[cpu].0.lost.fetch_max(at.0, Ordering::SeqCst);
     }
 
+    /// Something could be used again if all had been quiet since `moment`, but nobody waits for it. The next `dsb` that has a moment
+    /// to wait for [asks](Moments::with_wanted) them: a vCPU that stays in its code is quiet at no other time. The moment is one that
+    /// has come: until it does, nobody can be quiet since then, and that `dsb` would wait for it.
+    pub(crate) fn want(&self, moment: Moment) {
+        // Not by `now`, whose step would give debug builds other orders.
+        debug_assert!(
+            moment.0 <= self.now.0.load(Ordering::SeqCst),
+            "it has yet to come"
+        );
+        step();
+        if self.asked.0.wanted.load(Ordering::Relaxed) < moment.0 {
+            self.asked.0.wanted.fetch_max(moment.0, Ordering::SeqCst);
+        }
+    }
+
+    /// What somebody wants, if no `dsb` has asked for it. After the first has, whoever was in translated code has its interrupt, and
+    /// whoever goes in [finds out itself](Moments::missed).
+    fn unasked(&self) -> Option<Moment> {
+        step();
+        let wanted = self.asked.0.wanted.load(Ordering::Relaxed);
+        step();
+        (self.asked.0.awaited.load(Ordering::Relaxed) < wanted).then_some(Moment(wanted))
+    }
+
+    /// The moment for a `dsb` to ask for: its own, or what somebody [wants](Moments::want), if it has one and that is later.
+    pub(crate) fn with_wanted(&self, moment: Moment) -> Moment {
+        if moment == Moment::PAST {
+            return moment;
+        }
+        self.unasked().map_or(moment, |wanted| wanted.max(moment))
+    }
+
+    /// Whether a `dsb` has to ask somebody for what is wanted.
+    pub(crate) fn asks_for_wanted(&self) -> bool {
+        let wanted = self.unasked();
+        wanted.is_some_and(|wanted| (0..self.seen.len()).any(|cpu| self.is_behind(cpu, wanted)))
+    }
+
     /// Who is in translated code and has not been quiet since `moment`, or since it lost a mark: a bit for each. The other
     /// moment is one that has come, and once each of them is quiet since that, they have let go.
     pub(crate) fn behind(&self, moment: Moment) -> (u64, Moment) {
@@ -145,8 +193,8 @@ impl Moments {
             return (0, moment);
         }
         step();
-        if self.awaited.0.load(Ordering::Relaxed) < moment.0 {
-            self.awaited.0.fetch_max(moment.0, Ordering::SeqCst);
+        if self.asked.0.awaited.load(Ordering::Relaxed) < moment.0 {
+            self.asked.0.awaited.fetch_max(moment.0, Ordering::SeqCst);
         }
         for Line(owed) in &self.owed {
             step();

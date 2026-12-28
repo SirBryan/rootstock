@@ -2798,6 +2798,39 @@ fn a_page_that_moves_gets_gates_anew_and_a_run_gives_its_number_back_last() {
     assert_eq!(marks[0][its].load(Ordering::SeqCst), 1);
 }
 
+/// A program begins at another address each time. Beside it a vCPU computes, and is quiet only when it is asked.
+#[test]
+fn a_program_that_begins_again_finds_its_units_though_a_vcpu_never_leaves_its_code() {
+    let (b, _) = marking();
+    b.cache.away(1);
+    b.cache.quiet(2);
+    b.cache.go_to(2, SpaceId(6));
+    b.cache.go_in(2);
+    let (mut made, mut asked) = (0, Vec::new());
+    for round in 0..40 {
+        let new = key(2, A + round * PAGE);
+        b.cache.quiet(0);
+        if b.find(&new, 0).is_none() {
+            b.place(new, &piece(0, 0)).unwrap();
+            made += 1;
+        }
+        let moment = b.cache.forget(None, only(5), EVERYWHERE);
+        b.cache.quiet(0);
+        // As a monitor's `dsb` does: if all have let go it asks nobody.
+        let asks = !b.cache.let_go(moment);
+        asked.push(asks);
+        if asks {
+            let (who, _) = b.cache.who_is_behind(moment);
+            assert_eq!(who, 1 << 2, "the one that computes");
+            b.cache.quiet(2);
+        }
+        assert!(b.cache.let_go(moment));
+    }
+    assert!(!asked[0], "nobody could have used anything again");
+    assert!(made <= 5, "{made} times");
+    assert_eq!(b.cache.tally().taken_over, 40 - made);
+}
+
 #[test]
 fn units_asleep_go_to_another_address_that_has_the_frame_once_nobody_is_in_them() {
     let pc_of = |found: Found| u64::from_le_bytes(read(found.host + 8));
