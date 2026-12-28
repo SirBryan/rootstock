@@ -17,6 +17,7 @@ mod busy;
 mod calls;
 mod click;
 pub(crate) mod common;
+mod crowd;
 mod device;
 mod disk;
 mod ends;
@@ -64,6 +65,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "busy" => busy::run(false),
         "starved" => busy::run(true),
         "calls" => calls::run(),
+        "crowd" => crowd::run(),
         "day" => apps::day(),
         "device" => device::run(),
         "engine" => engine::run(),
@@ -84,6 +86,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "own-page" => own_page::run(),
         "click" => click::click(),
         "opening" => click::opening(),
+        "drag" => click::drag(),
         "slept" => slept::run(),
         "slide" => slide::run(),
         "stops" => stops::run(),
@@ -108,6 +111,8 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "back" => back::other(number),
         "busy" | "starved" => busy::other(number),
         "click" | "opening" => click::other(number),
+        "drag" => click::hands(number),
+        "crowd" => crowd::other(),
         "day" => apps::other(),
         "disk" => disk::other(),
         "engine" => engine::other(),

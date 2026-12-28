@@ -13,14 +13,18 @@
 //! instruction waits for a load (52), and 53 to 63 % of the places for new ones are empty (58). In the kernel and the monitor it is 60 lines
 //! (54 to 65), 11 to 22 (12 to 21), and 44 to 64 % (54). The numbers below that say how much code and data there is were chosen by that.
 //!
-//! Each case times all of that, and then with one thing left out at a time. So the difference between two monitors has its
+//! While a window is dragged ([`drag`]) the chain goes from thread to thread: an interrupt of the pointer's wakes one, which works for a
+//! moment and wakes the next, on another vCPU and in another program. What counts there is the time from the interrupt to the end of the
+//! last one's work, and `--counts` says which parts of the monitor's are in it.
+//!
+//! The other two time all of that, and then with one thing left out at a time. So the difference between two monitors has its
 //! cause where it goes away.
 use core::arch::asm;
 use core::array::from_fn;
 use core::cell::UnsafeCell;
 use core::hint::{black_box, spin_loop};
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 use crate::cases::{Samples, now};
 use crate::cpu::{Frame, SVC, enter, user};
@@ -58,6 +62,8 @@ struct Way {
     timer: u64,
     /// A piece of work is given to one of the others, which sleep without any.
     beside: u64,
+    /// The kernel's functions that a step calls.
+    kernel: u64,
     /// Nothing of what it needs is in the CPU's caches as it begins, as after some seconds of rest.
     cold: bool,
 }
@@ -72,6 +78,7 @@ const CLICK: Way = Way {
     data: 8,
     timer: 2,
     beside: 12,
+    kernel: KERNEL_CALLS,
     cold: true,
 };
 /// As a large program starts: its threads are on all vCPUs, and its own code comes page by page.
@@ -85,6 +92,7 @@ const OPENING: Way = Way {
     data: 36,
     timer: 4,
     beside: 3,
+    kernel: KERNEL_CALLS,
     cold: false,
 };
 const NOTHING: Way = Way {
@@ -97,6 +105,7 @@ const NOTHING: Way = Way {
     data: 0,
     timer: 0,
     beside: 0,
+    kernel: KERNEL_CALLS,
     cold: true,
 };
 
@@ -221,8 +230,11 @@ const OPENINGS: &[Named] = &[
     ),
     way!("calls alone", NOTHING),
 ];
-/// All ways, of which the two cases are parts.
+/// All ways, of which the three cases are parts.
 fn named(way: usize) -> &'static Named {
+    if way == HANDS_AT {
+        return &HANDED_ON;
+    }
     CLICKS
         .get(way)
         .unwrap_or_else(|| &OPENINGS[way - CLICKS.len()])
@@ -562,7 +574,8 @@ fn program(number: usize, libraries: &Tables, [list, rings]: [u64; 2]) -> Progra
     its
 }
 
-fn time(ways: Range<usize>) {
+/// Makes the world, has the first vCPU run all of its code, and starts the others.
+fn ready() -> Vcpu {
     gic::start();
     // Each group once with its first function, then each with its second, and in the end a little of the first again.
     let list = fresh((LISTED * 8).div_ceil(PAGE));
@@ -600,6 +613,11 @@ fn time(ways: Range<usize>) {
     for cpu in 1..CPUS as u64 {
         crate::psci::start(cpu);
     }
+    own
+}
+
+fn time(ways: Range<usize>) {
+    let mut own = ready();
     for way in ways {
         (0..WARM).for_each(|_| _ = own.round(way));
         let [round, first, others] = named(way).0;
@@ -791,7 +809,7 @@ impl Vcpu {
         let goes = now_and_then(self.steps + 1 + THERE, libraries);
         let switches = is(way.programs);
         let comes_back = way.back && self.steps.checked_rem(way.programs) == Some(THERE);
-        self.kernel();
+        self.kernel(way.kernel);
         if !is_there {
             self.call = (self.call + NEW) % (ALL * CALLERS);
         }
@@ -814,9 +832,9 @@ impl Vcpu {
     }
 
     /// The kernel's own part of a step: calls through a register, in an order without a pattern.
-    fn kernel(&mut self) {
+    fn kernel(&mut self, calls: u64) {
         let mut random = self.random;
-        for n in 0..KERNEL_CALLS {
+        for n in 0..calls {
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
@@ -892,5 +910,187 @@ pub(crate) fn other(cpu: usize) -> ! {
         }
         DONE[cpu].0.fetch_add(1, SeqCst);
         send(IS_DONE, 1);
+    }
+}
+
+/// A thread's part in the chain: the program that it is of, and its steps.
+type Piece = (usize, u64);
+/// What comes each time that the pointer moves: a driver, the server of the windows, a program, and the server again.
+const MOVE: &[Piece] = &[(0, 6), (2, 12), (3, 20), (2, 10)];
+/// And 60 times a second: threads that hand a frame's parts to one another, and the server, which draws it.
+const FRAME: &[Piece] = &{
+    let mut all = [(0, 0); 25];
+    let mut n = 0;
+    while n < 24 {
+        all[n] = ([0, 2, 3, 4][n % 4], 7 * (1 + n as u64 * 7 % 10));
+        n += 1;
+    }
+    all[24] = (2, 630);
+    all
+};
+const DRAGS: &[(&str, &[Piece], u64)] = &[
+    ("a move, 1,000 a second", MOVE, 1_000),
+    ("a move, 125 a second", MOVE, 125),
+    ("a frame", FRAME, 60),
+];
+const CHAINS: usize = 240;
+const HANDS_AT: usize = usize::MAX;
+static HANDED_ON: Named = way!("a chain", HANDS);
+/// What a step of the chain does besides its program's calls. In a frame of macOS's desktop the chain has some 28 `TLBI`s and 14 pages that a
+/// program misses, and its kernel runs for a sixth of the time that the programs do.
+const HANDS: Way = Way {
+    libraries: 0,
+    programs: 0,
+    beside: 0,
+    data: 110,
+    code: 370,
+    timer: 40,
+    kernel: 32,
+    cold: false,
+    ..CLICK
+};
+
+/// The chain that is under way: the drag's number and the number of its next piece. By that vCPUs know their own.
+static HANDED: [Line; CPUS] = [const { Line(AtomicU64::new(0)) }; CPUS];
+/// When the last hand-over began, and when the chain was over, or 0.
+static HANDED_AT: Line = Line(AtomicU64::new(0));
+static OVER: Line = Line(AtomicU64::new(0));
+/// In one chain: from the hand-overs to the first step of who was woken, all and the longest, waits for the lock, and the work.
+static HANDING: Line = Line(AtomicU64::new(0));
+static LONGEST: Line = Line(AtomicU64::new(0));
+static LOCKING: Line = Line(AtomicU64::new(0));
+static WORKING: Line = Line(AtomicU64::new(0));
+static NEXT: AtomicU32 = AtomicU32::new(0);
+static NOW: AtomicU32 = AtomicU32::new(0);
+
+/// Does `what` under the kernel's lock.
+fn under(what: impl FnOnce()) {
+    let asked = now();
+    let ticket = NEXT.fetch_add(1, SeqCst);
+    loop {
+        let is: u32;
+        // SAFETY: reads a word of the case's own, and waits for its next store.
+        unsafe {
+            asm!("ldaxr {is:w}, [{at}]", "cmp {is:w}, {ticket:w}", "b.eq 2f", "wfe", "2:", "clrex",
+                is = out(reg) is, at = in(reg) NOW.as_ptr(), ticket = in(reg) ticket, options(nostack))
+        };
+        if is == ticket {
+            break;
+        }
+    }
+    LOCKING.0.fetch_add(now() - asked, SeqCst);
+    what();
+    NOW.store(ticket.wrapping_add(1), SeqCst);
+}
+
+impl Vcpu {
+    /// Wakes the vCPU that has piece `piece` of drag `drag`.
+    fn hand_on(&self, drag: u64, piece: u64) {
+        let to = (self.number + 1) % CPUS;
+        HANDED_AT.0.store(now(), SeqCst);
+        under(|| HANDED[to].0.store(1 << 32 | drag << 16 | piece, SeqCst));
+        send(WORKS, 1 << to);
+    }
+
+    /// Does the piece that this vCPU was given, if there is one, and hands on. Else sleeps.
+    fn piece(&mut self) {
+        let handed = HANDED[self.number].0.swap(0, SeqCst);
+        if handed == 0 {
+            self.sleep();
+            return;
+        }
+        let (drag, piece) = (handed >> 16 & 0xffff, handed & 0xffff);
+        let (_, chain, _) = DRAGS[drag as usize];
+        let (program, steps) = chain[piece as usize];
+        under(|| self.go(program));
+        let begun = now();
+        let took = begun - HANDED_AT.0.load(SeqCst);
+        HANDING.0.fetch_add(took, SeqCst);
+        LONGEST.0.fetch_max(took, SeqCst);
+        for _ in 0..steps {
+            self.step();
+        }
+        let done = now();
+        WORKING.0.fetch_add(done - begun, SeqCst);
+        if piece + 1 == chain.len() as u64 {
+            OVER.0.store(done, SeqCst);
+            send(IS_DONE, 1);
+        } else {
+            self.hand_on(drag, piece + 1);
+        }
+    }
+}
+
+pub(crate) fn drag() -> ! {
+    climb(Granule::K16, {
+        extern "C" fn main() {
+            drags();
+        }
+        main
+    })
+}
+
+fn drags() {
+    WAY.store(HANDS_AT, SeqCst);
+    let mut own = ready();
+    for (drag, &(name, _, each)) in DRAGS.iter().enumerate() {
+        let each = read!("cntfrq_el0") / each;
+        let mut chain = |due: u64| {
+            for line in [&OVER, &HANDING, &LONGEST, &LOCKING, &WORKING] {
+                line.0.store(0, SeqCst);
+            }
+            // Until the pointer's interrupt, which is the timer's here.
+            while now() < due {
+                set!("cntv_cval_el0", due);
+                own.sleep();
+            }
+            own.hand_on(drag as u64, 0);
+            while OVER.0.load(SeqCst) == 0 {
+                own.piece();
+            }
+            let of = |line: &Line| line.0.load(SeqCst);
+            let all = of(&OVER) - due;
+            [all, of(&HANDING), of(&LONGEST), of(&LOCKING), of(&WORKING)]
+        };
+        (0..WARM * 10).for_each(|_| _ = chain(now() + each));
+        let mut all = [[0; CHAINS]; 5];
+        say!("begin {name}");
+        let mut due = now();
+        for n in 0..CHAINS {
+            // One that is late leaves none out: the next is then due already.
+            due = (due + each).max(now());
+            let took = chain(due);
+            for (all, took) in all.iter_mut().zip(took) {
+                all[n] = took;
+            }
+        }
+        say!("end {CHAINS}");
+        let whats = [
+            "all of it",
+            "hand-overs",
+            "the longest hand-over",
+            "waits for the lock",
+            "work",
+        ];
+        for (what, all) in whats.into_iter().zip(&mut all) {
+            all.sort_unstable();
+            for (which, at) in [
+                ("middle", CHAINS / 2),
+                ("1 of 100", CHAINS - 1 - CHAINS / 100),
+                ("the worst", CHAINS - 1),
+            ] {
+                let ns = u128::from(all[at]) * 1_000_000_000 / u128::from(read!("cntfrq_el0"));
+                say!("{name}, {what}, {which}: {ns} ns");
+            }
+        }
+    }
+    crate::psci::off()
+}
+
+/// What the other vCPUs of a drag do.
+pub(crate) fn hands(cpu: usize) -> ! {
+    let mut own = Vcpu::new(cpu);
+    loop {
+        own.piece();
     }
 }
