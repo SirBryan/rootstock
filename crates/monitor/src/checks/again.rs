@@ -3,16 +3,19 @@
 //! A new one is, at once: [`Twice`]. One that is there may be of the translation file, where all that one run has made of a page is one
 //! unit. Its parts lie one behind the other as they were made, and each ended where one before it began. So each part is
 //! made again from the words that the page has now, and [compared](compare). What was known of the page as this start made one is
-//! [written down](MADE), and with the same hints it has to be the same to the byte. What an earlier start knew, nobody knows any more, nor
+//! [written down](MADE), and with the same hints it has to be the same to the byte. The page may have had other words elsewhere then, and it
+//! may be known as another page. What an earlier start knew, nobody knows any more, nor
 //! what it read of memory: such a part is made with what it may have known. If it is another one then, that is no fault yet, but such parts are
 //! counted and told of, as nobody has looked at them: [`Came::Unknown`].
 //!
-//! Where the heap has little left nothing is made a second time, and the list goes.
+//! Where the heap has little left nothing is made a second time, and the list goes. From then on nobody knows of all units what they were made
+//! with, and one that comes out as another is counted among those too.
 //!
 //! Of a unit whose parts all came the same, the words it was made from and its entries have to be those of its parts, or more.
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::Bound::{Excluded, Unbounded};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cache::store::PageDigest;
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
@@ -79,6 +82,23 @@ type Made = BTreeMap<(PageDigest, Ctx, u32), Vec<Known>>;
 static MADE: Lock<Made> = Lock::new(BTreeMap::new());
 const MOST: usize = 1 << 14;
 
+/// Whether nothing has gone from there yet.
+static ARE_ALL: AtomicBool = AtomicBool::new(true);
+
+fn forget(made: &mut Made) {
+    made.clear();
+    ARE_ALL.store(false, Ordering::Relaxed);
+}
+
+/// The next page behind `last`, of whatever words, for which a unit was made that was asked for at this word.
+fn next(last: Option<PageDigest>, ctx: Ctx, word: u32) -> Option<(PageDigest, Vec<Known>)> {
+    let made = MADE.lock();
+    let from = last.map_or(Unbounded, |last| Excluded((last, ctx, word)));
+    let mut others = made.range((from, Unbounded));
+    let (key, known) = others.find(|(key, _)| (key.1, key.2) == (ctx, word))?;
+    Some((key.0, known.clone()))
+}
+
 /// Parts begin at multiples of this, with `int3` in between.
 const GRAIN: u32 = 64;
 
@@ -144,22 +164,37 @@ pub(crate) fn make(
                 came => came,
             }
         };
-        let known = MADE.lock().get(&(digest, ctx, word)).cloned();
-        let mut came = Came::Elsewhere;
-        for known in known.iter().flatten() {
+        let mut again_as = |known: &Known| {
             let (ends, splits) = (words(&known.ends), words(&known.splits));
             let ways = known.ways.as_ref();
             let ways = ways.map(|ways| [words(&ways[0]), words(&ways[1])]);
-            let hints = Hints {
+            again(&Hints {
                 tagged: &known.tagged,
                 ends: &ends,
                 splits: &splits,
                 ways: ways.as_ref().map(|[on, to]| [on, to]),
-            };
-            match again(&hints) {
+            })
+        };
+        let known = MADE.lock().get(&(digest, ctx, word)).cloned();
+        let mut came = Came::Elsewhere;
+        for known in known.iter().flatten() {
+            match again_as(known) {
                 Came::Same => return Came::Same,
                 other if came == Came::Elsewhere => came = other,
                 _ => {}
+            }
+        }
+        if let Came::Other(at) = came {
+            // The page may have had other words where this unit has none, when it was made.
+            let mut last = None;
+            while let Some((page, known)) = next(last, ctx, word) {
+                if known.iter().any(|known| again_as(known) == Came::Same) {
+                    return Came::Same;
+                }
+                last = Some(page);
+            }
+            if !ARE_ALL.load(Ordering::Relaxed) {
+                came = Came::Unknown(at, false);
             }
         }
         // It may be an earlier start's: those of a page without units before, and of one with some.
@@ -330,7 +365,7 @@ impl<T: Translate> Translate for Twice<'_, T> {
     ) -> bool {
         // A page with a unit at each word has long lists.
         if !store::has_room_to_spare() {
-            MADE.lock().clear();
+            forget(&mut MADE.lock());
             went_without();
             return self.0.translate(words, entry, ctx, hints, peek, out);
         }
@@ -343,7 +378,7 @@ impl<T: Translate> Translate for Twice<'_, T> {
         }
         let mut made = MADE.lock();
         if made.len() == MOST {
-            made.clear();
+            forget(&mut made);
         }
         let ways = made.entry((PageDigest::of(words), ctx, entry)).or_default();
         let known = Known::of(hints);
