@@ -552,6 +552,9 @@ pub struct Tally {
     /// How often a `TLBI` for few pages took the cache's lock, and how often there was no code at its addresses then: some page in the
     /// same 32 MiB was found by a larger mapping, or another page's count is at the same place.
     pub named: [u64; 2],
+    /// How many pages slept instead of parting from their run, as a `TLBI` was for them, and how many `TLBI`s for some spaces were for so
+    /// many addresses that no page was noted by them.
+    pub aged: [u64; 2],
     /// How often a vCPU had to wait for the cache's lock, for that of a run and for that of a vCPU.
     pub waited: [u64; 3],
     /// How often a vCPU without the mark came to a page, and how many of the run's pages it looked at. In this order: it
@@ -1259,10 +1262,11 @@ impl Cache {
                 Turn::Part(parting) => {
                     let mut left = Some(parting);
                     while let Some(mut parting) = left {
-                        // As above. What goes to a gate now has to in any case as the page leaves.
+                        // As above. What goes to a gate now, or asks again, has to in any case as the page leaves.
                         let next = parting.next(runs);
+                        let stays = !parting.sleeps();
                         let has_more =
-                            next.is_some_and(|key| inner.thin(&key, LINKS_AT_ONCE, true));
+                            next.is_some_and(|key| inner.thin(&key, LINKS_AT_ONCE, stays));
                         left = if has_more {
                             Some(parting)
                         } else {
@@ -2294,6 +2298,7 @@ impl Cache {
             unmarked: runs.map_or(0, |runs| runs.unmarked.load(Ordering::Relaxed)),
             looked: runs.map_or_else(Default::default, |runs| Runs::read(&runs.looked)),
             named: runs.map_or_else(Default::default, |runs| Runs::read(&runs.named)),
+            aged: runs.map_or_else(Default::default, |runs| Runs::read(&runs.aged)),
             waited: [self.inner.waited(), of_runs, of_vcpus],
             taken_over: inner.taken_over,
             guesses: inner.sites.told,

@@ -957,7 +957,8 @@ fn a_vcpu_that_a_tlbi_overtakes_on_its_walk_walks_again() {
     // Then without the page that is not its own.
     let news = [B, A, A + PAGE];
     assert_eq!(asked, [&[B, A], &news[..], &[B, A + PAGE]].concat());
-    assert_eq!((found, b.cache.tally().split), (Some(to), [1, 1]));
+    let tally = b.cache.tally();
+    assert_eq!((found, tally.split, tally.asleep), (Some(to), [0; 2], 1));
 }
 
 /// The first to come to a page brings it to a run. A `TLBI` for a whole space takes no lock that he has.
@@ -2471,11 +2472,114 @@ fn a_page_that_is_dropped_again_and_again_is_looked_at_once_and_no_other_page_is
     };
     let found = b.cache.find(0, &pages[1], 0, b.cache.now(), elsewhere);
     assert!(found.is_some());
+    let tally = b.cache.tally();
     assert_eq!(
-        b.cache.tally().split[0],
-        1,
-        "the page is not there any more"
+        (tally.split[0], tally.asleep),
+        (0, 1),
+        "it is not there any more"
     );
+}
+
+/// As a kernel does with a library's, to see which are in use: some lose their access flag, and are soon run again.
+#[test]
+fn pages_that_a_kernel_takes_away_come_back_to_their_run() {
+    let (b, _) = marking();
+    let pages = [key(1, A), key(2, B), key(3, B + PAGE)];
+    let units = pages.map(|page| b.place(page, &piece(0, 0)).unwrap());
+    let run = || pages.map(|page| b.cache.inner.lock().number(&page));
+    let before = run();
+    assert!(before.iter().all(|number| *number == before[0]));
+    for (gone, unit) in pages.iter().zip(units) {
+        for beside in pages.iter().filter(|page| *page != gone) {
+            b.cache.unmark(None, gone.va_page..=gone.va_page);
+            let others = |pages: &mut [Asked]| {
+                for page in pages {
+                    page.found = (page.key != *gone).then_some(Mapping::PAGE);
+                }
+            };
+            for cpu in [0, 1] {
+                let found = b.cache.find(cpu, beside, 0, b.cache.now(), others);
+                assert!(found.is_some());
+            }
+            assert_eq!(b.cache.tally().asleep, 1);
+            for cpu in [1, 0] {
+                let found = b.cache.find(cpu, gone, 0, b.cache.now(), all);
+                let host = found.map(|found| found.host);
+                assert_eq!(host, Some(unit.host), "it has the units that it had");
+            }
+        }
+    }
+    assert_eq!((run(), b.cache.tally().split), (before, [0; 2]));
+}
+
+/// As many as the run's log has room for and more, some named one by one and some by one `TLBI`.
+#[test]
+fn of_many_pages_that_a_kernel_takes_away_none_gets_a_run_of_its_own() {
+    const PAGES: u64 = 110;
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let page = |n: u64| key(n + 1, A + n * PAGE);
+    for n in 0..PAGES {
+        b.place(page(n), &piece(0, 0)).unwrap();
+    }
+    let run = || (0..PAGES).map(|n| b.cache.inner.lock().number(&page(n)));
+    let before: Vec<_> = run().collect();
+    assert!(before.iter().all(|number| *number == before[0]));
+    for n in (5..=24).chain(40..=54) {
+        b.cache.unmark(None, page(n).va_page..=page(n).va_page);
+    }
+    b.cache.unmark(None, page(25).va_page..=page(39).va_page);
+    // Of the first ones that a vCPU looks at some stand, or it would look no further.
+    let others = |pages: &mut [Asked]| {
+        for page in pages {
+            let is_gone = (6..=55).contains(&page.key.frame);
+            page.found = (!is_gone).then_some(Mapping::PAGE);
+        }
+    };
+    let found = b.cache.find(0, &page(0), 0, b.cache.now(), others);
+    assert!(found.is_some());
+    let tally = b.cache.tally();
+    assert_eq!((tally.asleep, tally.split), (50, [0; 2]));
+    for n in 0..PAGES {
+        let found = b.cache.find(0, &page(n), 0, b.cache.now(), all);
+        assert!(found.is_some());
+    }
+    assert!(run().eq(before));
+}
+
+/// A kernel took a page of a library away from one of two programs, and they run by turns. Each finds what it found the last time.
+#[test]
+fn a_page_that_one_program_has_and_another_does_not_parts_from_the_others_once() {
+    let (b, _) = marking();
+    let pages = [key(1, A), key(2, B), key(3, B + PAGE)];
+    for page in pages {
+        b.place(page, &piece(0, 0)).unwrap();
+    }
+    let without = |pages: &mut [Asked]| {
+        for page in pages {
+            page.found = (page.key != key(2, B)).then_some(Mapping::PAGE);
+        }
+    };
+    let mut told = Vec::new();
+    for time in 0..20 {
+        if time == 0 {
+            b.cache.unmark(None, B..=B);
+        }
+        b.cache.go_to(0, SpaceId(6));
+        for page in [pages[0], pages[2]] {
+            let found = b.cache.find(0, &page, 0, b.cache.now(), without);
+            assert!(found.is_some());
+        }
+        b.cache.go_to(0, SpaceId(5));
+        for page in pages {
+            let found = b.cache.find(0, &page, 0, b.cache.now(), all);
+            assert!(found.is_some());
+        }
+        let tally = b.cache.tally();
+        told.push((tally.slept, tally.split, tally.asks));
+    }
+    let (slept, split, _) = told[19];
+    assert_eq!((slept, split[0]), (1, 1), "it slept once, and then left");
+    assert!(told[2..].iter().all(|now| *now == told[2]), "{told:?}");
 }
 
 /// A vCPU may be in a page from before it slept. It has not found the run that the page wakes in.

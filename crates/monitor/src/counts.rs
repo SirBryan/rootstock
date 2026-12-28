@@ -917,11 +917,12 @@ mod on {
         // How often and for how many pages: runs that are new to a vCPU, after a TLBI of a whole space, after one by
         // address, after another page came.
         log::log!(
-            "counts: asks {:?}, marked {}, unmarked {}, split {:?}, moved {}, asleep {}",
+            "counts: asks {:?}, marked {}, unmarked {}, split {:?}, aged {:?}, moved {}, asleep {}",
             cache.asks,
             cache.marked,
             cache.unmarked,
             cache.split,
+            cache.aged,
             cache.taken_over,
             cache.slept
         );

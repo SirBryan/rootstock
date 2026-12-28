@@ -33,6 +33,10 @@ const COUNT: usize = PAGES * PIECES;
 const LIBRARIES: usize = 6;
 /// Behind them those of which half loses the flag, each once.
 const HALVED: usize = 8;
+/// The last one, which two programs have by tables of their own.
+const TWICE: usize = LIBRARIES + HALVED;
+/// Which pages one of the two lacks: those that would lose the flag this time. The one that all others go through is not among them.
+const LACKS: usize = 3;
 
 const DRIVER: u64 = DATA + RUN;
 /// For each time the first piece of each page that keeps its flag, then the very first alone, and then those of the pages that never
@@ -55,9 +59,10 @@ const CALLS: [u32; 5] = [
     END,
 ];
 
-static PROGRAMS: [Line; CPUS] = [const { Line::new() }; CPUS];
+/// One for each vCPU, and one that takes turns with the first one's.
+static PROGRAMS: [Line; CPUS + 1] = [const { Line::new() }; CPUS + 1];
 /// Where each has the memory of its [`OWN`] page.
-static OWNS: [Line; CPUS] = [const { Line::new() }; CPUS];
+static OWNS: [Line; CPUS + 1] = [const { Line::new() }; CPUS + 1];
 static READY: Line = Line::new();
 static STOP: Line = Line::new();
 static DONE: Line = Line::new();
@@ -258,6 +263,46 @@ fn all(program: &Program, first: usize, names: [&'static str; 9]) {
     quiet(program, first, worn);
 }
 
+/// A kernel has taken pages away, and one of two programs gets them back. The other one never does, and they take turns.
+fn turns(program: &Program, [has, lacks]: &[Program; 2]) {
+    whole(program, TWICE, 0);
+    age(program, those(TWICE, LACKS));
+    for page in 0..PAGES {
+        let at = piece(TWICE, page * PIECES);
+        // SAFETY: an entry of a table of the case's own.
+        let value = unsafe { program.entry(at).read_volatile() };
+        // SAFETY: as above.
+        unsafe { lacks.entry(at).write_volatile(value) };
+    }
+    settle();
+    let mut samples = [
+        Samples::begin(
+            "two programs take turns, and one lacks 8 of 336 pages: it calls into its 328",
+        ),
+        Samples::beside("- and the other one goes through all, 32 times each"),
+    ];
+    let mut missed = AGED;
+    for time in 0.. {
+        let since = now();
+        lacks.go();
+        kept(lacks, TWICE, LACKS);
+        let between = now();
+        has.go();
+        whole(program, TWICE, missed);
+        let end = now();
+        missed = 0;
+        if time < WARM {
+            continue;
+        }
+        samples[0].add(between - since, 1);
+        samples[1].add(end - between, 1);
+        if samples[1].is_full() {
+            break;
+        }
+    }
+    samples.into_iter().for_each(Samples::tell);
+}
+
 /// What the others pay for each page while this goes on, and at most for one, which they were at then or began. And what it takes itself.
 fn beside(act: impl FnOnce()) -> [(u64, u64); 3] {
     for line in [&WRITTEN, &TOOK, &LONGEST] {
@@ -316,12 +361,12 @@ pub(crate) fn run() -> ! {
     climb(Granule::K16, main)
 }
 
-/// By the first vCPU, as it alone takes memory.
-fn get_ready() -> Program {
+/// By the first vCPU, as it alone takes memory. What has the tables of the libraries, and the two programs that take turns.
+fn get_ready() -> (Program, [Program; 2]) {
     let first = Program::new(1);
     let driver = fresh(1);
     write(driver, &CALLS);
-    let mut lists = [[0; KINDS]; LIBRARIES + HALVED];
+    let mut lists = [[0; KINDS]; TWICE + 1];
     for (which, lists) in lists.iter_mut().enumerate() {
         for page in 0..PAGES {
             let frame = fresh(1);
@@ -359,11 +404,14 @@ fn get_ready() -> Program {
         }
     }
     settle();
+    let mut turns = [first; 2];
     for (cpu, line) in PROGRAMS.iter().enumerate() {
         let program = Program::new(cpu as u64 + 1);
         program.code(DRIVER, driver);
         for (which, lists) in lists.iter().enumerate() {
-            program.share(library(which), &first);
+            if (cpu, which) != (CPUS, TWICE) {
+                program.share(library(which), &first);
+            }
             for (time, &frame) in lists.iter().enumerate() {
                 program.data(list(which, time), frame);
             }
@@ -375,14 +423,17 @@ fn get_ready() -> Program {
         unsafe { reach::<u64>(own + PAGE).write_volatile(OWN) };
         OWNS[cpu].set(own);
         line.set(program.root());
+        if let Some(turn) = turns.get_mut(cpu / CPUS).filter(|_| cpu % CPUS == 0) {
+            *turn = program;
+        }
     }
     maintain!("ic ialluis");
-    first
+    (first, turns)
 }
 
 extern "C" fn main() {
     // The entries of the libraries are the same for all.
-    let program = get_ready();
+    let (program, two) = get_ready();
     use_low(PROGRAMS[0].get());
     all(
         &program,
@@ -399,6 +450,7 @@ extern "C" fn main() {
             "once each has lost it: a TLBI names all 336, and then it calls into the 328",
         ],
     );
+    turns(&program, &two);
     together(CPUS as u64);
     READY.wait_for(|ready| ready == CPUS as u64 - 1);
     all(

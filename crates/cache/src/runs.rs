@@ -168,6 +168,8 @@ pub(crate) struct Runs {
     pub(crate) looked: [AtomicU64; 2],
     /// As [`Tally::named`](crate::Tally::named).
     pub(crate) named: [AtomicU64; 2],
+    /// As [`Tally::aged`](crate::Tally::aged).
+    pub(crate) aged: [AtomicU64; 2],
     /// How often it was noted of a run that somebody has found a page by a larger mapping than all before, or by the first global
     /// one. Who had walked to it before must not take that for its own note: a `TLBI` in between may have been for the mapping, by an
     /// address or an ASID that said nothing of the page then, so that nobody was told.
@@ -226,7 +228,8 @@ struct Run {
 /// By address and frame, so in the order of the entries in ARM's table. In small pieces of memory.
 struct Pages {
     ctx: Ctx,
-    all: BTreeMap<(u64, u64), Mapping>,
+    /// And whether a `TLBI` was for it since it came, which the log may have forgotten.
+    all: BTreeMap<(u64, u64), (Mapping, bool)>,
 }
 
 struct Vcpu {
@@ -547,6 +550,8 @@ pub(crate) enum Turn {
 /// Pages that leave a run together for another, and are not there yet.
 pub(crate) struct Parting {
     from: u32,
+    /// They fall asleep instead, each by itself.
+    sleeps: bool,
     /// `None`: none has left, and the first gets a number for all.
     to: Option<u32>,
     pages: Vec<Key>,
@@ -555,17 +560,52 @@ pub(crate) struct Parting {
 }
 
 impl Parting {
+    /// Whether they sleep, and no gate is asked for them any more.
+    pub(crate) fn sleeps(&self) -> bool {
+        self.sleeps
+    }
+
     /// The one that leaves next, without those that have gone meanwhile or come to another run. The same one as long as the cache's lock is held.
     pub(crate) fn next(&mut self, runs: &Runs) -> Option<Key> {
         let run = runs.run(self.from)?;
         while let Some(&key) = self.pages.last() {
-            if run.pages.get(&key).is_some() {
+            // One that sleeps may have been found and woken since. It stays then.
+            let is_there = if self.sleeps {
+                run.pages.is_named(&key)
+            } else {
+                run.pages.get(&key).is_some()
+            };
+            if is_there {
                 return Some(key);
             }
             self.pages.pop();
         }
         None
     }
+}
+
+/// What is to leave a run of which a vCPU has not found these pages.
+///
+/// First those that a `TLBI` was for since they came: the kernel has taken their entries away, to see which are in use or to have the
+/// memory, and mostly for all programs. They sleep, so that each comes back to the run that it is looked for from. With a run of
+/// their own they would stay there as long as anybody runs them: after ten minutes of macOS a vCPU had twice as many runs to look at.
+/// With none left, the others [part](split): they are pages that one program has and another one hasn't, and would come and go for ever.
+pub(crate) fn apart(runs: &Runs, from: u32, pages: Vec<Key>) -> Option<Parting> {
+    let named: Vec<Key> = {
+        let run = runs.run(from)?;
+        let pages = pages.iter().copied();
+        pages.filter(|key| run.pages.is_named(key)).collect()
+    };
+    if named.is_empty() {
+        return split(runs, from, pages);
+    }
+    Some(Parting {
+        from,
+        sleeps: true,
+        to: None,
+        pages: named,
+        gone: Vec::new(),
+    })
 }
 
 /// Those of these pages that are to leave a run, for one of their own, as somebody has not found them beside the others: they, or the
@@ -584,6 +624,7 @@ pub(crate) fn split(runs: &Runs, from: u32, mut pages: Vec<Key>) -> Option<Parti
     let (to, gone) = (None, Vec::new());
     (!pages.is_empty()).then_some(Parting {
         from,
+        sleeps: false,
         to,
         pages,
         gone,
@@ -608,7 +649,7 @@ impl Pages {
     }
 
     fn iter(&self) -> impl Iterator<Item = (Key, Mapping)> {
-        self.all.iter().map(|(&at, &by)| (self.key(at), by))
+        self.all.iter().map(|(&at, &(by, _))| (self.key(at), by))
     }
 
     fn key(&self, (va_page, frame): (u64, u64)) -> Key {
@@ -620,7 +661,7 @@ impl Pages {
     }
 
     fn get(&self, key: &Key) -> Option<&Mapping> {
-        self.all.get(&(key.va_page, key.frame))
+        self.all.get(&(key.va_page, key.frame)).map(|(by, _)| by)
     }
 
     /// Whether no more than one is at this address.
@@ -629,21 +670,27 @@ impl Pages {
     }
 
     fn get_mut(&mut self, key: &Key) -> Option<&mut Mapping> {
-        self.all.get_mut(&(key.va_page, key.frame))
+        let its = self.all.get_mut(&(key.va_page, key.frame));
+        its.map(|(by, _)| by)
     }
 
     /// Those that a `TLBI` for some addresses is for, or so many of them that [`Run::note_all`] needs no more, and whether some
-    /// space has one by a global mapping. None has an address outside `wide`.
-    fn named(&self, va: &RangeInclusive<u64>, wide: &RangeInclusive<u64>) -> (Vec<Key>, bool) {
+    /// space has one by a global mapping. None has an address outside `wide`. All are [noted](Pages::is_named).
+    fn name(&mut self, va: &RangeInclusive<u64>, wide: &RangeInclusive<u64>) -> (Vec<Key>, bool) {
         let first = wide.start() & !(PAGE - 1);
-        let (mut some, mut is_global) = (Vec::new(), false);
-        for (&at, by) in self.all.range((first, 0)..=(*wide.end(), u64::MAX)) {
+        let (mut some, mut is_global, ctx) = (Vec::new(), false, self.ctx);
+        let its = self.all.range_mut((first, 0)..=(*wide.end(), u64::MAX));
+        for (&(va_page, frame), (by, is_named)) in its {
             let bits = by.bits.max(PAGE.ilog2()) as u8;
-            let its = around(&(at.0..=at.0), bits);
+            let its = around(&(va_page..=va_page), bits);
             if its.start() <= va.end() && va.start() <= its.end() {
-                is_global |= by.global;
+                (is_global, *is_named) = (is_global | by.global, true);
                 if some.len() <= LOG / 2 {
-                    some.push(self.key(at));
+                    some.push(Key {
+                        frame,
+                        va_page,
+                        ctx,
+                    });
                 }
             }
         }
@@ -651,11 +698,18 @@ impl Pages {
     }
 
     fn put(&mut self, key: &Key, by: Mapping) {
-        self.all.insert((key.va_page, key.frame), by);
+        self.all.insert((key.va_page, key.frame), (by, false));
     }
 
     fn take(&mut self, key: &Key) -> Option<Mapping> {
-        self.all.remove(&(key.va_page, key.frame))
+        let its = self.all.remove(&(key.va_page, key.frame));
+        its.map(|(by, _)| by)
+    }
+
+    /// Whether a `TLBI` was for a page of the run since it came.
+    fn is_named(&self, key: &Key) -> bool {
+        let its = self.all.get(&(key.va_page, key.frame));
+        its.is_some_and(|&(_, is_named)| is_named)
     }
 }
 
@@ -741,7 +795,12 @@ impl Run {
 
     /// The same for some pages that a `TLBI` is for. If there are many, everybody is to look at all: that is less than to read
     /// them all from the log.
-    fn note_all<'a>(&mut self, pages: impl ExactSizeIterator<Item = &'a Key>) {
+    fn note_all<'a>(&mut self, pages: impl ExactSizeIterator<Item = &'a Key> + Clone) {
+        for key in pages.clone() {
+            if let Some((_, is_named)) = self.pages.all.get_mut(&(key.va_page, key.frame)) {
+                *is_named = true;
+            }
+        }
         if pages.len() <= LOG / 2 {
             return pages.for_each(|key| self.note(key, true));
         }
@@ -879,6 +938,7 @@ impl Runs {
             unmarked: AtomicU64::new(0),
             looked: [const { AtomicU64::new(0) }; 2],
             named: [const { AtomicU64::new(0) }; 2],
+            aged: [const { AtomicU64::new(0) }; 2],
             noted: AtomicU64::new(0),
             waits,
         }
@@ -1825,7 +1885,7 @@ impl Cache {
                     return true;
                 }
                 Asking::Apart(pages) => {
-                    let mut parting = split(runs, number, pages);
+                    let mut parting = apart(runs, number, pages);
                     while let Some(others) = parting {
                         parting = self.part_on(inner, others);
                     }
@@ -1876,7 +1936,7 @@ impl Cache {
             };
             match said {
                 Asking::Apart(pages) => {
-                    if let Some(parting) = split(runs, number, pages) {
+                    if let Some(parting) = apart(runs, number, pages) {
                         return Turn::Part(parting);
                     }
                 }
@@ -2107,6 +2167,11 @@ impl Cache {
         let runs = self.runs.as_ref()?;
         let key = parting.next(runs)?;
         parting.pages.pop();
+        if parting.sleeps {
+            runs.aged[0].fetch_add(1, Ordering::Relaxed);
+            self.put_to_sleep(inner, key);
+            return Some(parting);
+        }
         let Some(into) = to else {
             return self.part_first(inner, key, parting);
         };
@@ -2205,6 +2270,7 @@ impl Cache {
         runs.look_for_wider(&self.moments);
         let dropped = Dropped::Mapping(va.clone());
         if are_many(&va) {
+            runs.aged[1].fetch_add(1, Ordering::Relaxed);
             // Before the cache's lock, so that one time with it is enough, unless there is more to do.
             runs.forget_all(spaces, &va, &forgotten_parts(&va), &self.moments);
             let mut inner = self.inner.lock();
@@ -2347,7 +2413,7 @@ impl Cache {
                     continue;
                 };
                 done.insert(number, run.followed);
-                let (pages, is_global) = run.pages.named(va, &wide);
+                let (pages, is_global) = run.pages.name(va, &wide);
                 if !pages.is_empty() {
                     let pages = (&pages[..], is_global);
                     runs.unmark(number, &mut run, pages, spaces, None, &self.moments);
@@ -2526,10 +2592,12 @@ impl Inner {
         } else {
             MOST_PAGES
         };
-        let has_room = |number: &u32| {
-            runs.run(*number)
-                .is_some_and(|run| run.whose == whose && run.pages.all.len() < most)
+        // How many pages it has, if there is room for another.
+        let pages = |number: &u32| {
+            let run = runs.run(*number).filter(|run| run.whose == whose)?;
+            Some(run.pages.all.len()).filter(|pages| *pages < most)
         };
+        let has_room = |number: &u32| pages(number).is_some();
         let marked: Vec<u32> = {
             let vcpu = runs.vcpu(cpu);
             let space = vcpu.space(whose);
@@ -2540,7 +2608,11 @@ impl Inner {
                 .map(|(&(_, number), _)| number)
                 .collect()
         };
-        if let Some(own) = marked.into_iter().find(has_room) {
+        // The largest, or a page that comes back stays with some that have left the others.
+        let of_marked = marked
+            .iter()
+            .filter_map(|number| Some((pages(number)?, *number)));
+        if let Some((_, own)) = of_marked.max() {
             return Comes::To(own);
         }
         let newest = numbers.iter().rev().copied().filter(has_room);
