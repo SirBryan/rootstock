@@ -290,6 +290,10 @@ const OTHERS: &[(&str, &[&str])] = &[
         &["cache/guesses.rs BLOCKS"],
     ),
     (
+        "How long the end of a machine waits for the translation file. The monitor's log says what came of that",
+        &["monitor/store.rs MOST", "monitor/store.rs PATIENT"],
+    ),
+    (
         "The machine does not start with more, or ends there",
         &[
             "monitor/idle.rs MOST",

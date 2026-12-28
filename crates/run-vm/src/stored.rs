@@ -6,8 +6,9 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use abi::{Call, Do, ITEMS, Item};
 
@@ -105,6 +106,8 @@ pub(crate) struct Stored {
     /// What the host didn't have in memory, the first to be asked for first.
     disk: Mutex<Disk>,
     more: Condvar,
+    /// The microseconds of the longest read from the disk.
+    longest: AtomicU64,
 }
 
 #[derive(Default)]
@@ -162,6 +165,7 @@ impl Stored {
             saves: Bell::new()?,
             disk: Mutex::default(),
             more: Condvar::new(),
+            longest: AtomicU64::new(0),
         })
     }
 
@@ -330,7 +334,10 @@ impl Stored {
             let (at, len) = (its.at, its.len);
             drop(disk);
             let mut bytes = vec![0; len as usize];
+            let since = Instant::now();
             let had = self.file.read_exact_at(&mut bytes, at).is_ok();
+            let took = since.elapsed().as_micros() as u64;
+            self.longest.fetch_max(took, SeqCst);
             disk = lock(&self.disk);
             if let Some(n) = disk.find(at, len) {
                 match (&disk.ranges[n].how, had) {
@@ -340,6 +347,11 @@ impl Stored {
                 }
             }
         }
+    }
+
+    /// How long the disk took for one read at the most.
+    pub(crate) fn longest(&self) -> Duration {
+        Duration::from_micros(self.longest.load(SeqCst))
     }
 
     /// No vCPU runs any more.
@@ -423,7 +435,7 @@ mod tests {
                 low.put(PAGE, &[turn as u8; PAGE as usize]).unwrap();
                 stored.act(&low, &write).unwrap();
                 lock(&stored.disk).written(write.to, write.len);
-                let since = std::time::Instant::now();
+                let since = Instant::now();
                 while stored.copy(&low, &read) != DONE {
                     assert!(since.elapsed().as_secs() < 10);
                 }

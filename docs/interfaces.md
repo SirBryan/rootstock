@@ -752,7 +752,9 @@ blocks of 4096 bytes have a head each, written in turns. Then come a table that 
 - `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it for a unit that can be entered at a word before it translates, and hand it each new one. The file
   gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy, and `look` for the same without a wait for a disk) and `Sink` (`hand`: a list of writes, ranges to give back and ranges to read ahead; `ready`: all of the last list is done with; `took`: its writes are there). A batch has
   64 KiB or a little more, as to make one takes a vCPU a while. It leaves once half of `Room::waiting` is on its way, with the pages that got nothing for longest, so that a page is not strewn over the file and a start reads it in few pieces. The rest leaves
-  with `Kept::save` when the machine ends. While the host is not ready the rest waits.
+  with `Kept::save` when the machine ends. While the host is not ready the rest waits. What the file is late with at the end is waited for as
+  long as `Kept::wait_no_more` wasn't called, half a second in the monitor: then new units go there without it, though the file may have the
+  same, and the oldest batches make room for them with what could not be read of them.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
 - **A unit of the file is placed when it is asked for.** It has all that was made of its page at about the same time, so what ran together comes together. The page's other units in the file are mostly for other programs, or for later: to
   place and link them with the first took the cache's lock for so long that four vCPUs waited for each other. **What this run made of a page is placed all at once** when the page comes to another address, or back (`Kept::all`, `Cache::place_more`), as those are single

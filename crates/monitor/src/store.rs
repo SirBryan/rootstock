@@ -138,7 +138,10 @@ pub(crate) fn finish(kept: &Kept<'_>) {
     /// Another vCPU may be making a batch, and where the host has fewer CPUs than work it may have to wait for one with that. Until it has
     /// handed its batch over, this one can hand over none, and what a short machine has made is mostly here still. In microseconds.
     const MOST: u64 = 2_000_000;
-    let until = Disk.now() + MOST;
+    /// After so long it goes there without what the disk is late with. One read has taken over two seconds, where many wrote to the same disks.
+    const PATIENT: u64 = 500_000;
+    let since = Disk.now();
+    let mut hurries = false;
     let all = loop {
         let all = kept.save();
         // It may wait for this one's TLB with that.
@@ -146,8 +149,16 @@ pub(crate) fn finish(kept: &Kept<'_>) {
         while !FILE.ready() {
             core::hint::spin_loop();
         }
-        if all || Disk.now() > until {
+        let took = Disk.now() - since;
+        if all || took > MOST {
             break all;
+        }
+        if took > PATIENT && !hurries {
+            log::log!(
+                "monitor: the translation file is late with something, and what is new goes there without it"
+            );
+            kept.wait_no_more();
+            hurries = true;
         }
         // What it needs of the file may be on its way.
         Disk.pause(Disk.now() + 1000);

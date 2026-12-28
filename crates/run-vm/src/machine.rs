@@ -317,6 +317,8 @@ impl Own<'_> {
 
 /// So many reads of the translation file go to a disk at once.
 const DISK_READS: usize = 8;
+/// A read of the translation file that took longer is told of behind the monitor's log.
+const SLOW: Duration = Duration::from_millis(100);
 
 /// Memory for the machine, unmapped at the end.
 pub(crate) struct Memory {
@@ -1043,7 +1045,18 @@ impl<'a> Machine<'a> {
             }),
         };
         let string = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-        let log = string(text.log);
+        let mut log = string(text.log);
+        // The monitor doesn't know what the disk did.
+        let longest = common
+            .store
+            .as_ref()
+            .map_or(Duration::ZERO, Stored::longest);
+        if longest > SLOW {
+            let _ = writeln!(
+                log,
+                "run-vm: one read of the translation file took {longest:?}"
+            );
+        }
         Ok(Outcome {
             timeline: timeline(&log)
                 .and_then(|(at, len)| common.low.copy(at, len))
