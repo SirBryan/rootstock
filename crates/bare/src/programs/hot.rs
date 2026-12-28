@@ -249,6 +249,8 @@ const TOGETHER: &[[u32; 6]] = &[
 ];
 /// From here on they are EL1's alone.
 const OF_EL1: usize = 16;
+/// Those of FEAT_SHA512 and of FEAT_SHA256, which a machine may lack: what it has to say of them at the least, and which.
+const HASHES: [(u64, core::ops::Range<usize>); 2] = [(2, 8..10), (1, 10..12)];
 
 const RET: u32 = 0xd65f_03c0;
 const CODE_WORDS: usize = 2 * PAGE as usize / 4;
@@ -318,8 +320,16 @@ impl Program<'_> {
             match self.random.below(16) {
                 0 | 1 => {
                     let known = if self.is_user { OF_EL1 } else { TOGETHER.len() };
-                    let some = TOGETHER[self.random.below(known as u32) as usize];
-                    some.into_iter()
+                    let one = self.random.below(known as u32) as usize;
+                    let sha2 = read!("id_aa64isar0_el1") >> 12 & 0xf;
+                    let lacks = |(least, of): &(u64, core::ops::Range<usize>)| {
+                        sha2 < *least && of.contains(&one)
+                    };
+                    if HASHES.iter().any(lacks) {
+                        continue;
+                    }
+                    TOGETHER[one]
+                        .into_iter()
                         .take_while(|word| *word != 0)
                         .for_each(|word| self.put(word));
                 }

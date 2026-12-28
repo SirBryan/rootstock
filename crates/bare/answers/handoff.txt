@@ -1,8 +1,8 @@
 stored before an interrupt: 0 not there for its handler
 # 5000 rounds
 dmb ish: nobody slept on
-# 5000 rounds, in 3708 of which the two met
+# 5000 rounds, in 4210 of which the two met
 stlr, ldar: nobody slept on
-# 5000 rounds, in 3498 of which the two met
+# 5000 rounds, in 4140 of which the two met
 dsb ishst: nobody slept on
-# 5000 rounds, in 3616 of which the two met
+# 5000 rounds, in 4213 of which the two met

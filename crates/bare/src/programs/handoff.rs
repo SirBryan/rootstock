@@ -167,7 +167,8 @@ extern "C" fn main() {
 fn rounds() -> impl Iterator<Item = u64> {
     let effort = EFFORT.load(SeqCst);
     let end = now() + SECONDS * effort * read!("cntfrq_el0");
-    (0..ROUNDS * effort).take_while(move |_| now() < end)
+    // Not in each round: where reading the clock is slow, whoever has the work would come too late to meet anybody.
+    (0..ROUNDS * effort).take_while(move |round| round % 16 != 0 || now() < end)
 }
 
 /// Up to some hundred cycles.
