@@ -208,6 +208,51 @@ fn a_loop_can_be_left_at_every_word() {
     }
 }
 
+/// FPCR is read where the CPU has it, until it gets a bit that this CPU has none for: then in code that ran before, too.
+#[test]
+#[ignore = "it needs /dev/kvm"]
+fn fpcr_is_read_as_it_was_written() {
+    const TURNS: u64 = 3;
+    let words = [
+        0xd53b_4403, // 0: mrs x3, fpcr
+        0x8b03_0084, // add x4, x4, x3
+        0xd51b_4400, // msr fpcr, x0
+        0xd53b_4405, // mrs x5, fpcr
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ff61, // b.ne 0b
+    ];
+    let mut tester = Tester::new().unwrap();
+    // Rounding up, flushing halves alone, both with what else there is, and nothing.
+    let values = [0x0040_0000, 0x0008_0000, 0x0748_0000, 0];
+    for first in values {
+        for then in values {
+            let mut state = State {
+                x: [0; 31],
+                sp: WINDOW_AT + 0x800,
+                pc: CODE_AT,
+                nzcv: 0,
+                v: [0; 32],
+                fpcr: first,
+                fpsr: 0,
+            };
+            (state.x[0], state.x[1]) = (then.into(), TURNS);
+            let mut window = Window {
+                at: WINDOW_AT,
+                bytes: &mut [0; WINDOW_BYTES],
+            };
+            let outcome = tester.run(&words, &mut state, &mut window);
+            let (first, then) = (u64::from(first), u64::from(then));
+            let read = [state.x[3], state.x[4], state.x[5]];
+            let expected = [then, first + (TURNS - 1) * then, then];
+            assert_eq!(
+                (outcome, read, u64::from(state.fpcr)),
+                (Outcome::Done, expected, then),
+                "from {first:#x} to {then:#x}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "it needs /dev/kvm"]
 fn every_case_ends_as_on_the_chip_or_is_undefined() {

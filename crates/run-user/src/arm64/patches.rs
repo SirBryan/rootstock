@@ -7,7 +7,7 @@ use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
-use a64::{Inst, decode};
+use a64::{Inst, SysReg, decode};
 use a64_tests::State;
 use inplace::{
     Fate, Guest as Kind, LOOP_WORDS, OTHER, Place, Restore, Stub, Tags, Thread, Way, is_check,
@@ -24,6 +24,8 @@ const UDF: u32 = 0;
 const NOP: u32 = 0xd503_201f;
 /// `BRK #0`.
 const BRK: u32 = 0xd420_0000;
+/// The bits of FPCR that an ARMv8.0 CPU has: AHP, DN, FZ and the rounding.
+const CPUS_FPCR: u32 = 0x07c0_0000;
 
 /// Pointers as macOS has them: a program's own may have tags, but not those to code.
 const KIND: Kind = Kind {
@@ -36,6 +38,7 @@ const KIND: Kind = Kind {
         low: true,
         high: false,
     },
+    // `Patches::follow_fpcr` lets the CPU do its reads.
     same_fpcr: false,
     // `Patches::see_clrex` looks for them.
     sees_clrex: false,
@@ -165,6 +168,10 @@ pub(crate) enum Met {
     Trap(u32),
 }
 
+fn reads_fpcr(word: u32) -> bool {
+    matches!(decode(word), Inst::Mrs { reg, .. } if reg == SysReg::FPCR)
+}
+
 /// The replaced words of one guest, and its stubs.
 pub(crate) struct Patches<C> {
     pub(crate) code: C,
@@ -177,6 +184,8 @@ pub(crate) struct Patches<C> {
     by_stub: BTreeMap<u64, u64>,
     /// See [`Patches::see_clrex`].
     sees_clrex: bool,
+    /// See [`Patches::follow_fpcr`].
+    same_fpcr: bool,
     /// The pages with code that was scanned.
     scanned: BTreeSet<u64>,
 }
@@ -192,6 +201,7 @@ impl<C: Code> Patches<C> {
             by_address: BTreeMap::new(),
             by_stub: BTreeMap::new(),
             sees_clrex: false,
+            same_fpcr: true,
             scanned: BTreeSet::new(),
         }
     }
@@ -201,6 +211,7 @@ impl<C: Code> Patches<C> {
         self.by_address.clear();
         self.by_stub.clear();
         self.sees_clrex = false;
+        self.same_fpcr = true;
         self.scanned.clear();
         self.next = self.area.start + 2 * PAGE as u64;
     }
@@ -358,7 +369,7 @@ impl<C: Code> Patches<C> {
     }
 
     fn is_silent(&self, word: u32) -> bool {
-        silent(word) || self.sees_clrex && clears(word)
+        silent(word) && !(self.same_fpcr && reads_fpcr(word)) || self.sees_clrex && clears(word)
     }
 
     /// From now on every `CLREX` traps, as an exclusive load was done by hand, which the CPU's own can't
@@ -371,6 +382,25 @@ impl<C: Code> Patches<C> {
             return Ok(());
         }
         self.sees_clrex = true;
+        self.scan_again()
+    }
+
+    /// The guest's FPCR is this now. Its writes trap, and the CPU's own has the same bits, so that the guest reads it
+    /// there, as the C library does for each sum of `long double`s. Once it has a bit that the CPU has no room for, all
+    /// reads trap from then on.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn follow_fpcr(&mut self, fpcr: u32) -> Result<(), Error> {
+        if !self.same_fpcr || fpcr & !CPUS_FPCR == 0 {
+            return Ok(());
+        }
+        self.same_fpcr = false;
+        self.scan_again()
+    }
+
+    /// Looks for words among all code that are silent only now.
+    fn scan_again(&mut self) -> Result<(), Error> {
         for page in std::mem::take(&mut self.scanned) {
             self.scan(page..page + PAGE as u64)?;
         }

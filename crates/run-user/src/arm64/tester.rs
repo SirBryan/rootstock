@@ -139,6 +139,7 @@ impl Tester {
 
     fn end(&mut self, words: &[u32]) -> Result<Outcome, Error> {
         let code = CODE_AT..CODE_AT + 4 * words.len() as u64;
+        self.patches.follow_fpcr(self.vm.guest().state.fpcr)?;
         self.patches.changed(code.clone())?;
         if self.loads_through {
             self.patches.load_through(code.clone())?;
@@ -192,7 +193,10 @@ impl Tester {
                             stop_at = None;
                         }
                     }
-                    Met::Trap(word) if hand.operate(state, word) || maintain(state, word) => {}
+                    Met::Trap(word) if hand.operate(state, word) => {
+                        self.patches.follow_fpcr(state.fpcr)?;
+                    }
+                    Met::Trap(word) if maintain(state, word) => {}
                     Met::Trap(_) => return Ok(Outcome::Undefined),
                 },
                 Stop::Breakpoint => {

@@ -227,6 +227,7 @@ fn until_the_end(
                     continue;
                 };
                 if hand.operate(state, word) {
+                    memory.patches.follow_fpcr(state.fpcr)?;
                     continue;
                 }
                 match decode(word) {
