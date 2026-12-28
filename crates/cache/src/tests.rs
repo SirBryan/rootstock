@@ -320,6 +320,51 @@ fn a_unit_is_found_by_the_words_it_can_be_entered_at() {
     }
 }
 
+/// `words` words from `word` on, each of which is an entry: a multiple of four, as the address of the jump behind them is aligned.
+fn all_entries(word: u32, words: u32) -> Unit {
+    let mut unit = piece(word, 0);
+    let row = unit.side[0];
+    unit.code = vec![0x90; words as usize + 3];
+    unit.code.extend([JMP, 0, 0, 0, 0]);
+    unit.used = core::iter::once(word..word + words).collect();
+    let entries = (0..words).map(|n| EntryPoint {
+        word: word + n,
+        host: n,
+    });
+    unit.entries = entries.collect();
+    let rows = unit.entries.iter().map(|entry| Row {
+        host: entry.host,
+        word: entry.word,
+        enter: true,
+        ..row
+    });
+    unit.side = rows.collect();
+    unit.exits[0].host = words + 3;
+    unit
+}
+
+#[test]
+fn a_page_with_many_entries_for_each_word_goes_before_it_gets_more() {
+    const WORDS: u32 = 1024;
+    let b = bench_of(1 << 20);
+    let page = key(1, A);
+    let most = MOST_STARTS as u32 / WORDS;
+    let entries = || b.cache.inner.lock().pages[&page].starts.len() as u32;
+    for n in 0..most {
+        b.place(page, &all_entries(n, WORDS)).unwrap();
+    }
+    assert_eq!(entries(), MOST_STARTS as u32);
+    // Of those that nobody has asked for, none.
+    let more = images(&[all_entries(2 * WORDS, WORDS)]);
+    assert!(!b.cache.place_more(page, b.cache.now(), &more, &b.at));
+    let last = b.place(page, &all_entries(most, WORDS)).unwrap();
+    assert_eq!((entries(), last.pc), (WORDS, page.pc(most)));
+    assert_eq!(b.find(&page, 0), None);
+    assert_eq!(b.cache.tally().gone_for_notes, u64::from(most));
+    assert!(b.cache.place_more(page, b.cache.now(), &more, &b.at));
+    assert_eq!(entries(), 2 * WORDS);
+}
+
 /// Of words 4 to 5, 8 to 9 and 5 to 6. The last of each is in a row that can be entered.
 fn ways_in(b: &Bench, page: Key) -> [Found; 3] {
     [4, 8, 5].map(|word| b.place(page, &with_way_in(word)).unwrap())

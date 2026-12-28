@@ -22,7 +22,8 @@
 //!
 //! `work` is for the requests that can't be refused. The largest unit needs [`UNIT`] at once,
 //! and a batch for the file has a head of less than 64 KiB. All vCPUs may make one at the same time: from a heap of
-//! 512 MiB on there is room for the largest on each of 12. If less than `work` is free, others lost more than their
+//! 512 MiB on there is room for the largest on each of 12, and for the lists of a page's entries. Those are made by one vCPU at a time, under
+//! the cache's lock, and no page has more than some 20,000 entries, so they take less than 1 MiB. If less than `work` is free, others lost more than their
 //! share is, and whoever is about to make a unit first has the units at hand given back, and then up to an eighth of the notes.
 //! It need not lie in one block: see [`joined`](crate::joined).
 //!
@@ -135,6 +136,18 @@ mod tests {
         let heap = divide(0, 1024 * MIB, 8);
         assert!(has_better(heap - 8 * 32 * MIB));
         assert!(!has_better(28 * MIB));
+    }
+
+    #[test]
+    fn all_vcpus_can_make_the_largest_unit_at_once_while_a_page_goes() {
+        for (heap, cpus) in [(512, 12), (divide(0, 1024 * MIB, 8) / MIB, 8)] {
+            let page_tables = (FRAME * cpus) << page_tables(heap * MIB / FRAME, cpus);
+            let work = Shares::of(heap * MIB - page_tables).work;
+            assert!(
+                work >= cpus * UNIT + MIB,
+                "{heap} MiB, {cpus} vCPUs: {work}"
+            );
+        }
     }
 
     #[test]

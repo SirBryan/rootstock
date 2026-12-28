@@ -37,6 +37,8 @@ const NOT_YET: &[&str] = &[
     "cache/lib.rs PLACES",
     "cache/lib.rs MOST",
     "cache/lib.rs MOST",
+    // The cache's tally has the units of such a page with those that made room for notes.
+    "cache/lib.rs MOST_STARTS",
     "cache/runs.rs LOG",
     "cache/runs.rs MANY",
     // Without its table's word a run is walked to, page by page, and the asks count those.

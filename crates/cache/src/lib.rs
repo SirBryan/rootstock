@@ -862,6 +862,11 @@ enum Old {
 /// The bytes that a page takes besides its units' and its entries': in four trees, whose nodes may be half empty.
 const PAGE_NOTES: usize = 512;
 
+/// A page with so many entries gets no unit more before all of its units have gone. A program can have several units for each of a page's words,
+/// each entered at every loop in it, and nobody can refuse the memory that the list of them takes: here some 200 KiB, and three times that
+/// for a moment while it grows. It is four for each word of a page of 16 KiB.
+const MOST_STARTS: usize = 1 << 14;
+
 /// The same for what is known of a page that has gone, or of one with tags: in one tree.
 const GONE_NOTES: usize = 128;
 
@@ -1329,6 +1334,8 @@ impl Cache {
     /// Copies a unit into memory. It is made from the words that the page had after `since`, and `digest` is theirs, if
     /// anybody will ask for it. Returns the unit and the address of its first byte, which is where a vCPU that has found
     /// nothing may go.
+    ///
+    /// If the page has more entries than any but a program made for that, all of its other units go.
     pub fn place(
         &self,
         key: Key,
@@ -1365,7 +1372,10 @@ impl Cache {
             return Err(PlaceError::Overtaken);
         }
         self.reclaim(&mut inner);
-        // Looked up once, as this has the lock. Nothing here takes a page away.
+        if inner.is_crowded(&key, 0) {
+            self.cut(&mut inner, key, None, Why::Notes);
+        }
+        // Looked up once, as this has the lock. Nothing below takes this page away.
         let page = inner.pages.get(&key).map(Page::numbers);
         // Before it is there, as it may be the only one awake.
         if page.is_none() {
@@ -1516,7 +1526,8 @@ impl Cache {
                 && !inner.changed.contains_key(&key.frame)
                 && !inner.recent.overtook(&key, since);
             let notes = inner.noted() - inner.waiting();
-            if !stays || notes >= inner.most_notes / 4 * 3 {
+            let is_much = notes >= inner.most_notes / 4 * 3;
+            if !stays || is_much || inner.is_crowded(&key, starts.len()) {
                 has_room = false;
                 break;
             }
@@ -2672,6 +2683,12 @@ impl Inner {
         found
     }
 
+    /// Whether a page has [`MOST_STARTS`], with so many that are still to come.
+    fn is_crowded(&self, key: &Key, more: usize) -> bool {
+        let page = self.pages.get(key);
+        page.is_some_and(|page| more + page.starts.len() >= MOST_STARTS)
+    }
+
     /// Notes a unit that is written, and adds its entries to `starts`, for [`Inner::lead_to`]. `page` is what its page has, if it is
     /// there. Returns the unit, where it is in the area, and the number of its page. `None`, and nothing changes, if it can't have a
     /// place in the lists.
@@ -3372,21 +3389,31 @@ impl Inner {
             return (NONE, 0, None);
         };
         let mut number = None;
-        let of_it = |start: &Start| only.is_none_or(|slot| start.slot == slot);
-        let (cut, left): (Vec<Start>, Vec<Start>) = page.starts.iter().cloned().partition(of_it);
-        let goes = left.is_empty();
+        let is_it = |start: &&Start| only.is_none_or(|slot| start.slot == slot);
+        let goes = page.starts.iter().all(|start| is_it(&start));
+        // Nearly always the whole page goes, and then nothing is copied: what is kept about it may be large, and nobody can refuse this memory.
+        let left = if goes {
+            Starts::NONE
+        } else {
+            let stay = page.starts.iter().filter(|start| !is_it(start));
+            Starts::new(stay.cloned().collect())
+        };
+        let before = core::mem::replace(&mut page.starts, left);
         if let Some(code) = self.records.code(page.code) {
             if goes {
                 code.set_run(Code::ASLEEP);
                 code.go();
             }
-            let left = Starts::new(left);
-            code.publish(&left);
-            let before = core::mem::replace(&mut page.starts, left);
-            self.notes = self.notes + page.starts.bytes() - before.bytes();
-            self.old_bytes += before.bytes();
-            self.replaced.push(Old::Starts(before));
+            code.publish(&page.starts);
         }
+        self.notes = self.notes + page.starts.bytes() - before.bytes();
+        let some: Vec<Start>;
+        let cut = if goes {
+            &before[..]
+        } else {
+            some = before.iter().filter(is_it).cloned().collect();
+            &some[..]
+        };
         if goes {
             self.replaced.push(Old::Page(page.code));
             self.by_age[usize::from(page.asleep)][level].remove(&page.age);
@@ -3399,7 +3426,7 @@ impl Inner {
                 self.changed.remove(key.frame);
             }
         }
-        let slots = slots_of(&cut);
+        let slots = slots_of(cut);
         let mut first = NONE;
         for &slot in slots.iter().rev() {
             self.cut_links(level, slot, None);
@@ -3417,8 +3444,10 @@ impl Inner {
                 self.unlink(level, exit);
             }
         }
-        self.clear_entries(key, &cut);
-        let gone = number.and_then(|number| self.leave(number, key, &cut, moments));
+        self.clear_entries(key, cut);
+        let gone = number.and_then(|number| self.leave(number, key, cut, moments));
+        self.old_bytes += before.bytes();
+        self.replaced.push(Old::Starts(before));
         (first, slots.len(), gone)
     }
 
@@ -3679,9 +3708,13 @@ fn without_gates(area: &Area, starts: &[Start], slots: &mut Chunks<Slot>) {
 
 /// The slots of the units that are entered there.
 fn slots_of(starts: &[Start]) -> Vec<u32> {
-    let mut slots: Vec<u32> = starts.iter().map(|start| start.slot).collect();
-    slots.sort_unstable();
-    slots.dedup();
+    // A unit has many of them, and the list would be as long as theirs if it had each at first.
+    let mut slots = Vec::new();
+    for start in starts {
+        if let Err(at) = slots.binary_search(&start.slot) {
+            slots.insert(at, start.slot);
+        }
+    }
     slots
 }
 
