@@ -550,9 +550,15 @@ impl<'a> Runtime<'a> {
             let is_new = kept.is_some() && self.cache.is_new(&key);
             // Those of the file are larger than what is translated now, and there may be too little room for one.
             let served = kept.filter(|_| tries < TRIES);
+            let ends = &mut self.ends;
+            *ends = Words::NONE;
             let unit = served.and_then(|(kept, digest)| {
-                host.part(Part::Find, || kept.unit(digest, key.ctx, word, words))
+                host.part(Part::Find, || {
+                    kept.unit_or_known(digest, key.ctx, word, words, ends)
+                })
             });
+            // Whether that has said where units can be entered.
+            let has_ends = served.is_some() && unit.is_none();
             let placed = unit
                 .as_ref()
                 .map(|unit| host.part(Part::Place, || place(unit)));
@@ -568,8 +574,8 @@ impl<'a> Runtime<'a> {
                     };
                     self.cache.tagged(frame, &mut self.tagged);
                     let before = word.checked_sub(1).map(|before| words[before as usize]);
-                    self.ends = Words::NONE;
                     match kept {
+                        Some(_) if has_ends => {}
                         Some((kept, digest)) => kept.known(digest, key.ctx, &mut self.ends),
                         None => self.cache.known(&key, &mut self.ends),
                     }

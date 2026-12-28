@@ -1898,8 +1898,8 @@ impl Bench {
     }
 }
 
-/// What the units for the file and those at hand cost each vCPU that makes one: it asks for it in vain, asks where else the page
-/// is entered, and adds it.
+/// What the units for the file and those at hand cost each vCPU that makes one: it asks for it in vain, and so hears where else the
+/// page is entered, and adds it.
 fn kept() {
     struct Nowhere;
     impl File for Nowhere {
@@ -1926,7 +1926,7 @@ fn kept() {
     for threads in THREADS {
         let kept = Kept::open(&Nowhere, identity, Room::of(1 << 30));
         let one = |thread: usize| {
-            let (mut template, mut words, mut took) = (template(), Words::NONE, [0.0; 3]);
+            let (mut template, mut words, mut took) = (template(), Words::NONE, [0.0; 2]);
             for n in (thread..EACH).step_by(threads) {
                 let unit = nth(n);
                 let (page, word) = position(unit);
@@ -1941,18 +1941,17 @@ fn kept() {
                     took[to] += (now - last).as_nanos() as f64;
                     last = now;
                 };
-                if kept.unit(digest, ctx, word, &COPY).is_some() {
+                let found = kept.unit_or_known(digest, ctx, word, &COPY, &mut words);
+                if found.is_some() {
                     fail("a unit is there before it was made");
                 }
                 step(0);
-                kept.known(digest, ctx, &mut words);
-                step(1);
                 kept.add(digest, ctx, word, &image);
-                step(2);
+                step(1);
             }
             took
         };
-        let all: Vec<[f64; 3]> = std::thread::scope(|scope| {
+        let all: Vec<[f64; 2]> = std::thread::scope(|scope| {
             let one = &one;
             let threads: Vec<_> = (0..threads).map(|n| scope.spawn(move || one(n))).collect();
             threads
@@ -1960,10 +1959,8 @@ fn kept() {
                 .filter_map(|it| it.join().ok())
                 .collect()
         });
-        let [unit, known, add] =
-            [0, 1, 2].map(|step| all.iter().map(|its| its[step]).sum::<f64>() / EACH as f64);
-        println!(
-            "{threads} threads, for the file: unit {unit:.0}, known {known:.0}, add {add:.0} ns"
-        );
+        let [unit, add] =
+            [0, 1].map(|step| all.iter().map(|its| its[step]).sum::<f64>() / EACH as f64);
+        println!("{threads} threads, for the file: unit {unit:.0}, add {add:.0} ns");
     }
 }

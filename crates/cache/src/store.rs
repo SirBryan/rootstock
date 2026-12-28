@@ -312,12 +312,12 @@ impl OfPage {
 impl Batch {
     /// Adds a unit made from the page with this digest. False, and nothing changes, if there is no memory for it.
     pub fn add(&mut self, page: PageDigest, ctx: Ctx, unit: &Image) -> bool {
-        self.put((page, ctx), |its| push(&mut its.quick, unit))
+        self.put_unit((page, ctx), unit, |its| &mut its.quick)
     }
 
     /// The same for one that was made with more care.
     fn add_optimized(&mut self, page: PageDigest, ctx: Ctx, unit: &Image) -> bool {
-        self.put((page, ctx), |its| push(&mut its.optimized, unit))
+        self.put_unit((page, ctx), unit, |its| &mut its.optimized)
     }
 
     /// Adds one that is entered in this page, in place of what was to be written for the same entry.
@@ -338,16 +338,39 @@ impl Batch {
         self.put((page, ctx), |its| its.profile.replace(profile));
     }
 
-    fn put<T>(&mut self, page: (PageDigest, Ctx), act: impl FnOnce(&mut OfPage) -> T) -> T {
+    /// The page gets something now.
+    fn page(&mut self, page: (PageDigest, Ctx)) -> &mut OfPage {
         self.ages += 1;
         self.pages.push_back((self.ages, page));
         let its = self.pages_with.entry(page).or_default();
         its.age = self.ages;
         its.start = None;
+        its
+    }
+
+    /// Each unit that is made comes here, under a lock that all vCPUs want, so the others of its page aren't looked at.
+    fn put_unit(
+        &mut self,
+        page: (PageDigest, Ctx),
+        unit: &Image,
+        to: impl FnOnce(&mut OfPage) -> &mut Vec<Image>,
+    ) -> bool {
+        let its = self.page(page);
+        let before = its.records();
+        let done = push(to(its), unit);
+        let records = its.records() - before;
+        self.records += records;
+        self.len += if done { unit.bytes().len() } else { 0 };
+        done
+    }
+
+    fn put<T>(&mut self, page: (PageDigest, Ctx), act: impl FnOnce(&mut OfPage) -> T) -> T {
+        let its = self.page(page);
         let before = (its.records(), its.len());
         let done = act(its);
-        self.records = self.records - before.0 + its.records();
-        self.len = self.len - before.1 + its.len();
+        let now = (its.records(), its.len());
+        self.records = self.records - before.0 + now.0;
+        self.len = self.len - before.1 + now.1;
         done
     }
 
@@ -1368,6 +1391,26 @@ mod tests {
         assert_eq!(get(&bytes, TWO, Ctx(1)), [a]);
         assert_eq!(get(&bytes, ONE, Ctx(2)), []);
         assert_eq!(get(&[], ONE, Ctx(0)), []);
+    }
+
+    #[test]
+    fn a_batch_knows_its_size_however_its_units_come() {
+        let mut batch = Batch::default();
+        for n in 0..12_usize {
+            let mut unit = full(0);
+            unit.code.extend(vec![0x90; 16 * n]);
+            let (page, unit) = (PageDigest(n as u64 % 3), image(&unit));
+            if n % 4 == 0 {
+                batch.add_optimized(page, Ctx(0), &unit);
+            } else {
+                batch.add(page, Ctx(0), &unit);
+            }
+            let its = batch.pages_with.values();
+            let sums = its.fold((0, 0), |sums, its| {
+                (sums.0 + its.records(), sums.1 + its.len())
+            });
+            assert_eq!((batch.records, batch.len), sums, "{n}");
+        }
     }
 
     #[test]
