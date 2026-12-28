@@ -28,14 +28,37 @@ pub(crate) fn moved(l: &layout::Layout) {
 
 /// Makes the page tables of the window for joined pieces, under the table `bare`.
 pub(crate) fn make(l: &layout::Layout, bare: u64) -> Result<(), paging::Error> {
-    let tables = zeroed(joined::TABLES.ilog2() as usize).ok_or(paging::Error::Memory)?;
-    for n in 0..joined::TABLES {
-        // SAFETY: the tables are new, and the window is the monitor's alone.
-        unsafe { paging::hang(bare, l.joined + n * LARGE, tables + n * FRAME)? };
+    let some = |order| zeroed(order).ok_or(paging::Error::Memory);
+    let (tables, first) = (some(0)?, some(joined::TABLES.ilog2() as usize)?);
+    for n in 0..joined::PAGES * FRAME / LARGE {
+        let va = l.joined + n * LARGE;
+        if n < joined::TABLES {
+            // SAFETY: the tables are new, and the window is the monitor's alone.
+            unsafe { paging::hang(bare, va, first + n * FRAME)? };
+        } else {
+            // SAFETY: the same.
+            unsafe { paging::lead_to(bare, va)? };
+        }
     }
     // SAFETY: they are new, and only `Pieces` writes to them from now on.
-    *JOINED.lock() = unsafe { Pieces::new(tables) };
+    *JOINED.lock() = unsafe { Pieces::new(tables, first, reach) };
+    BARE.store(bare, Relaxed);
     Ok(())
+}
+
+/// The top-level table that `make` had, whose lower ones all others have too.
+static BARE: AtomicU64 = AtomicU64::new(0);
+
+/// Has every vCPU find `table` as the window's `n`th. No TLB has anything of what it is for: nothing was there.
+fn hang(n: u64, table: u64) {
+    let va = WINDOW.load(Relaxed) + n * LARGE;
+    // SAFETY: the table is new and empty, and `make` has made all above it, so this takes no frame. Whoever calls has the pieces locked, so
+    // nobody else changes these tables now.
+    let hung = unsafe { paging::hang(BARE.load(Relaxed), va, table) };
+    assert!(
+        hung.is_ok(),
+        "the window of single frames has a table there"
+    );
 }
 
 /// The first page of a joined piece, or nothing if it is a block of frames.
@@ -60,7 +83,7 @@ pub(crate) fn take(count: u64) -> Option<*mut u8> {
         let (first, is_full) = {
             let mut pieces = JOINED.lock();
             let mut frames = FRAMES.lock();
-            let first = pieces.take(count, DATA, &mut frames, reach);
+            let first = pieces.take(count, DATA, &mut frames, reach, hang);
             regret::filled(Bound::Joined, pieces.used(), joined::PAGES);
             for (told, now) in TOLD
                 .iter()
@@ -192,6 +215,24 @@ pub(crate) fn is_first() -> bool {
 #[cfg(not(feature = "checks"))]
 pub(crate) const fn is_first() -> bool {
     false
+}
+
+/// From here on the heap has no block of more than 32 KiB, as after hours of a full desktop, so whatever is larger is joined. Takes a 16th of what is left.
+#[cfg(feature = "checks")]
+pub(crate) fn crumble() {
+    /// Of a block of 2^this frames the first one stays taken, and the others make blocks of 1, 2, 4 and 8.
+    const ORDER: usize = 4;
+    let mut frames = FRAMES.lock();
+    for order in (ORDER..=frames.largest().max(1).ilog2() as usize).rev() {
+        while let Some(at) = frames.take(order, reach) {
+            for block in 0..1 << (order - ORDER) {
+                let first = at + (block << ORDER) * FRAME;
+                for order in 0..ORDER {
+                    frames.give(first + (FRAME << order), order, reach);
+                }
+            }
+        }
+    }
 }
 
 /// There is no memory for whoever asked just now. If that is work that can be left, this doesn't come back.

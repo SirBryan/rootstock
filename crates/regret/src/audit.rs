@@ -118,6 +118,8 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/placed.rs EACH",
             "cache/queue.rs BLOCK",
             "cache/queue.rs EACH",
+            "monitor/apart.rs ORDER",
+            "monitor/joined.rs IN_TABLE",
             "cache/regions.rs WORDS",
             "image/sha256.rs BLOCK",
             "image/sha256.rs UNKNOWN",

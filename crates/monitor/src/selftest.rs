@@ -167,7 +167,7 @@ fn machinery(number: u32) -> ! {
 /// A heap without any block of two frames gives lists that grow all the same. And what one vCPU writes to a large piece the others read, also
 /// where they have read another one at the same address before.
 fn crumbs(number: u32) {
-    /// The window for such pieces has room for 128 of them, so the addresses come again.
+    /// The window for such pieces has room for 128 of them at first, so the addresses come again.
     const LEN: usize = 512 << 10;
     /// The piece, whose words all have the number of the round.
     static PIECE: AtomicPtr<u64> = AtomicPtr::new(null_mut());
@@ -210,8 +210,27 @@ fn crumbs(number: u32) {
             drop(piece);
             apart::pass();
         }
+        fills();
         stands(number);
     });
+}
+
+/// All memory that there is can be had in large pieces, and each has what was written to it.
+fn fills() {
+    /// Of a list that grew as macOS ran, for which there were no addresses side by side with a quarter of the heap left.
+    const PIECE: usize = 144 << 10;
+    const REST: u64 = 4 << 20;
+    let left = || heap::left() * PAGE;
+    let all = left();
+    let mut pieces = Vec::new();
+    while left() > REST {
+        pieces.push(vec![pieces.len(); PIECE / 8]);
+    }
+    let are_right = (0..)
+        .zip(&pieces)
+        .all(|(n, piece)| piece.iter().all(|&word| word == n));
+    assert!(are_right, "a large piece has not what was written to it");
+    same!(pieces.len() as u64 * PIECE as u64 + 2 * REST > all, true);
 }
 
 /// The addresses of large pieces run out while the last vCPU stands and empties no TLB. The others wait for it, more than one at once, and
@@ -219,9 +238,9 @@ fn crumbs(number: u32) {
 fn stands(number: u32) {
     /// In quarters of a second. The host has let one stand for nearly two seconds.
     const LONG: u64 = 4;
-    /// Some eleven pages of the 64 MiB, which are enough for 1,489 of them.
+    /// Some eleven pages of the 1 GiB, which are enough for 23,831 of them.
     const PIECE: usize = 44 << 10;
-    const PIECES: u32 = 6000;
+    const PIECES: u32 = 50_000;
     static WANTED: crate::lock::Lock<()> = crate::lock::Lock::new(());
     static THROUGH: AtomicU32 = AtomicU32::new(0);
     let last = start::boot().cpus - 1;

@@ -419,6 +419,8 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
         }
         if !is_selftest() {
             host::make();
+            #[cfg(feature = "checks")]
+            apart::crumble();
         }
         vcpus::tell();
         x86::call_vmm(abi::Call::Ready);

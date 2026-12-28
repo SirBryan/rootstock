@@ -44,6 +44,22 @@ pub(crate) enum Error {
 /// As for [`map`]. The table is a frame of ours that nothing else uses.
 pub(crate) unsafe fn hang(root: u64, va: u64, table: u64) -> Result<(), Error> {
     assert!(va.is_multiple_of(LARGE) && table.is_multiple_of(PAGE));
+    // SAFETY: the caller's.
+    let e = unsafe { lead_to(root, va)? };
+    // SAFETY: an entry of one of our tables.
+    if unsafe { e.read() } != 0 {
+        return Err(Error::Taken(va));
+    }
+    // SAFETY: as above.
+    unsafe { e.write(table | PRESENT | WRITE) };
+    Ok(())
+}
+
+/// The entry for the 2 MiB from `va` on under the top-level table `root`, with new tables above it where there are none.
+///
+/// # Safety
+/// As for [`map`].
+pub(crate) unsafe fn lead_to(root: u64, va: u64) -> Result<*mut u64, Error> {
     let mut above = root;
     for level in [4, 3] {
         let e = entry(above, va, level);
@@ -56,14 +72,7 @@ pub(crate) unsafe fn hang(root: u64, va: u64, table: u64) -> Result<(), Error> {
         }
         above = value & ADDRESS;
     }
-    let e = entry(above, va, 2);
-    // SAFETY: as above.
-    if unsafe { e.read() } != 0 {
-        return Err(Error::Taken(va));
-    }
-    // SAFETY: as above.
-    unsafe { e.write(table | PRESENT | WRITE) };
-    Ok(())
+    Ok(entry(above, va, 2))
 }
 
 /// Maps `len` bytes from `va` to `pa` under the top-level table `root`, with 2 MiB pages where both

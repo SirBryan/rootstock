@@ -50,7 +50,12 @@ mod tests {
     fn say_hello<const N: usize>(counts: [u32; N]) {
         for cpus in counts {
             let mut lines = vec![];
-            let outcome = selftest(1, cpus)
+            let mut machine = selftest(1, cpus);
+            if cpus == 4 {
+                // Half of it is more than the large pieces of single frames have addresses for at first.
+                machine.heap = 256 << 20;
+            }
+            let outcome = machine
                 .watch(|line, control| {
                     lines.push(line.to_owned());
                     if line == "raise line 70" {

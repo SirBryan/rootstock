@@ -11,10 +11,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::vec;
 use std::vec::Vec;
 
-use super::{ADDRESS, AWAY, Flushes, PAGES, PRESENT, Pieces, TABLES};
+use super::{ADDRESS, AWAY, Flushes, IN_TABLE, PRESENT, Pieces, TABLES};
 use crate::frames::{FRAME, Frames};
 use crate::lock::Lock;
 use crate::orders::turns::{Choice, Ran, every, run, step};
+
+/// Of the tables that are there from the start.
+const PAGES: u64 = TABLES * IN_TABLE;
 
 const CPUS: usize = 3;
 /// Frames of the heap.
@@ -148,7 +151,7 @@ impl World {
                     let (pieces, frames) = &mut *heap;
                     // Else the window is through only after thousands of them.
                     pieces.next = 0;
-                    pieces.take(2, 0, frames, reach)
+                    pieces.take(2, 0, frames, reach, |_, _| ())
                 };
                 self.is_sound();
                 step();
@@ -182,13 +185,13 @@ impl World {
 }
 
 fn went(does: [&[Do]; CPUS], plant: Plant, choice: Choice) -> Ran {
-    let (_of_tables, tables) = memory(TABLES);
+    let (_of_tables, tables) = memory(TABLES + 1);
     let (_of_heap, start) = memory(HEAP + 1);
     let end = start + (HEAP + 1) * FRAME;
     // SAFETY: the memory is new, and stays until the tasks are done.
     let frames = unsafe { Frames::new(start, end, reach) };
     // SAFETY: the same, and it is empty.
-    let pieces = unsafe { Pieces::new(tables) };
+    let pieces = unsafe { Pieces::new(tables + TABLES * FRAME, tables, reach) };
     let world = World {
         flushes: Flushes::new(),
         heap: Lock::new((pieces, frames)),
@@ -300,23 +303,23 @@ fn either_wrong_order_as_a_vcpu_comes_is_seen() {
 /// One in use stays where it is, and what is given back is found again behind the last, up to the window's end.
 #[test]
 fn the_window_is_used_from_end_to_end() {
-    let (_of_tables, tables) = memory(TABLES);
+    let (_of_tables, tables) = memory(TABLES + 1);
     let (_of_heap, start) = memory(HEAP + 1);
     // SAFETY: the memory is new, and stays.
     let mut frames = unsafe { Frames::new(start, start + (HEAP + 1) * FRAME, reach) };
     // SAFETY: the same, and it is empty.
-    let mut pieces = unsafe { Pieces::new(tables) };
+    let mut pieces = unsafe { Pieces::new(tables + TABLES * FRAME, tables, reach) };
     let flushes = Flushes::<1>::new();
     flushes.come(0, || ());
-    let stays = pieces.take(1, 0, &mut frames, reach);
+    let stays = pieces.take(1, 0, &mut frames, reach, |_, _| ());
     assert_eq!(stays, Some(0));
     let mut last = 0;
     for _ in 0..2 * PAGES / 3 {
-        let first = pieces.take(3, 0, &mut frames, reach).unwrap();
+        let first = pieces.take(3, 0, &mut frames, reach, |_, _| ()).unwrap();
         assert!(first != 0 && first + 3 <= PAGES);
         assert!(first == last + 1 || first == 1, "{first} behind {last}");
         last = first + 2;
-        assert_eq!(pieces.take(3, 0, &mut frames, reach), None);
+        assert_eq!(pieces.take(3, 0, &mut frames, reach, |_, _| ()), None);
         pieces.give(first, 3, &mut frames, reach);
         pieces.settle(&flushes, true, reach);
         flushes.pass(0, || ());
@@ -328,17 +331,17 @@ fn the_window_is_used_from_end_to_end() {
 /// A vCPU that the host lets stand keeps addresses from the others, and no memory.
 #[test]
 fn frames_are_there_at_once_whoever_has_not_passed() {
-    let (_of_tables, tables) = memory(TABLES);
+    let (_of_tables, tables) = memory(TABLES + 1);
     let (_of_heap, start) = memory(HEAP + 1);
     // SAFETY: the memory is new, and stays.
     let mut frames = unsafe { Frames::new(start, start + (HEAP + 1) * FRAME, reach) };
     // SAFETY: the same, and it is empty.
-    let mut pieces = unsafe { Pieces::new(tables) };
+    let mut pieces = unsafe { Pieces::new(tables + TABLES * FRAME, tables, reach) };
     let flushes = Flushes::<2>::new();
     (0..2).for_each(|cpu| flushes.come(cpu, || ()));
     for n in 0..PAGES / HEAP {
         assert_eq!(
-            pieces.take(HEAP, 0, &mut frames, reach),
+            pieces.take(HEAP, 0, &mut frames, reach, |_, _| ()),
             Some(n * HEAP),
             "an address that waits"
         );
@@ -349,7 +352,7 @@ fn frames_are_there_at_once_whoever_has_not_passed() {
         flushes.pass(0, || ());
     }
     // Now they are out of addresses, until the other one has passed as well: once for the first piece, and once for all others.
-    assert_eq!(pieces.take(HEAP, 0, &mut frames, reach), None);
+    assert_eq!(pieces.take(HEAP, 0, &mut frames, reach, |_, _| ()), None);
     for _ in 0..2 {
         for cpu in 0..2 {
             flushes.pass(cpu, || ());
@@ -357,5 +360,49 @@ fn frames_are_there_at_once_whoever_has_not_passed() {
         pieces.settle(&flushes, true, reach);
     }
     assert_eq!(pieces.waiting(), 0);
-    assert!(pieces.take(HEAP, 0, &mut frames, reach).is_some());
+    assert!(
+        pieces
+            .take(HEAP, 0, &mut frames, reach, |_, _| ())
+            .is_some()
+    );
+}
+
+/// Whoever keeps large pieces, in a heap without blocks, may have all of its memory in them: the window grows, by a frame for 512.
+#[test]
+fn pieces_get_all_frames_that_there_are() {
+    const ALL: u64 = 3 * TABLES * IN_TABLE;
+    let (_of_tables, tables) = memory(TABLES + 1);
+    let (_of_heap, start) = memory(ALL + 8);
+    // SAFETY: the memory is new, and stays.
+    let mut frames = unsafe { Frames::new(start, start + (ALL + 8) * FRAME, reach) };
+    // SAFETY: the same, and it is empty.
+    let mut pieces = unsafe { Pieces::new(tables + TABLES * FRAME, tables, reach) };
+    let hung = Cell::new(TABLES);
+    let hang = |n, _| assert_eq!(hung.replace(n + 1), n);
+    let mut last = 0;
+    while frames.left() > 36 {
+        let first = pieces.take(36, 0, &mut frames, reach, hang).unwrap();
+        assert_eq!(first, last, "a hole");
+        last = first + 36;
+    }
+    assert_eq!(hung.get(), last.div_ceil(IN_TABLE));
+    assert_eq!(pieces.used(), last);
+    let at: Vec<u64> = (0..last).map(|page| pieces.frame(page, reach)).collect();
+    let mut each = at.clone();
+    each.sort_unstable();
+    each.dedup();
+    assert_eq!(each.len(), at.len(), "a frame that is there twice");
+    // What is given back far behind the first tables is found again.
+    let flushes = Flushes::<1>::new();
+    flushes.come(0, || ());
+    pieces.give(last - 36, 36, &mut frames, reach);
+    pieces.settle(&flushes, true, reach);
+    flushes.pass(0, || ());
+    pieces.settle(&flushes, true, reach);
+    assert_eq!(pieces.waiting(), 0);
+    pieces.next = 0;
+    assert_eq!(
+        pieces.take(36, 0, &mut frames, reach, hang),
+        Some(last - 36)
+    );
 }

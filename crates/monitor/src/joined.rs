@@ -17,17 +17,19 @@
 //! The memory is in pages of 4 KiB, which cost more to find than the heap's own. Nothing hot is there in a heap that has large blocks.
 use core::sync::atomic::{AtomicU64, Ordering::*, fence};
 
-use crate::frames::{Frames, Reach};
+use crate::frames::{FRAME, Frames, Reach};
 use crate::lock::step;
 
-/// 64 MiB, 64 times the largest piece that anybody asks for: a batch for the translation file.
-pub(crate) const PAGES: u64 = 1 << 14;
-/// Of its page tables, one behind the other. They are there from the start, or mapping a piece might need memory itself.
-pub(crate) const TABLES: u64 = PAGES / 512;
-const _: () = assert!(PAGES.is_multiple_of(512));
+/// 1 GiB, which is more than all large pieces of a heap have together. Once a heap has no blocks left, all of them come here.
+pub(crate) const PAGES: u64 = IN_TABLE * 512;
+/// Of its page tables, one behind the other, so many are there from the start, for 64 MiB: 64 times the largest piece that anybody asks for, a
+/// batch for the translation file. More come one at a time, each as there is no room in those before.
+pub(crate) const TABLES: u64 = 32;
+/// The pages of a table.
+const IN_TABLE: u64 = 512;
 
 /// So many pages wait before all vCPUs are asked to empty their TLBs. They cost nothing but addresses, and the TLBs cost everybody time.
-const MANY: u64 = PAGES / 4;
+const MANY: u64 = 1 << 12;
 
 const PRESENT: u64 = 1;
 /// Of an entry that is not present: the address waits. The first one of a piece has its [`Note`] too.
@@ -134,7 +136,7 @@ struct Note {
 impl Note {
     const NEXT: u32 = 12;
     const COUNT: u32 = 32;
-    const MASK: u64 = 0xffff;
+    const MASK: u64 = 0xf_ffff;
     const FITS: () = assert!(PAGES < Note::MASK);
 
     fn entry(&self) -> u64 {
@@ -152,8 +154,10 @@ impl Note {
 
 /// The table of all pieces.
 pub(crate) struct Pieces {
-    /// The physical address of the page tables. 0: not there yet.
+    /// The physical address of a frame that has those of the page tables. 0: not there yet.
     tables: u64,
+    /// The pages of the tables that there are.
+    pages: u64,
     /// The page to look for room from.
     next: u64,
     /// Pages in use.
@@ -167,6 +171,7 @@ pub(crate) struct Pieces {
 impl Pieces {
     pub(crate) const NONE: Pieces = Pieces {
         tables: 0,
+        pages: 0,
         next: 0,
         used: 0,
         new: Waiting::NONE,
@@ -175,12 +180,29 @@ impl Pieces {
     };
 
     /// # Safety
-    /// [`TABLES`] empty frames lie at `tables`, which nobody else writes to.
-    pub(crate) const unsafe fn new(tables: u64) -> Pieces {
-        Pieces {
+    /// [`TABLES`] empty frames lie at `first`, and one more at `tables`. Nobody else writes to them.
+    pub(crate) unsafe fn new(tables: u64, first: u64, reach: Reach) -> Pieces {
+        let mut pieces = Pieces {
             tables,
             ..Pieces::NONE
+        };
+        for n in 0..TABLES {
+            // SAFETY: the caller's.
+            unsafe { pieces.add(first + n * FRAME, reach) };
         }
+        pieces
+    }
+
+    /// The next table is at `table`.
+    ///
+    /// # Safety
+    /// It is an empty frame, which nobody else writes to.
+    unsafe fn add(&mut self, table: u64, reach: Reach) {
+        assert!(self.pages < PAGES);
+        let to = reach(self.tables + self.pages / IN_TABLE * 8).cast::<u64>();
+        // SAFETY: a word of the frame at `tables`, by `new`, as there are 512 tables at most.
+        unsafe { to.write(table) };
+        self.pages += IN_TABLE;
     }
 
     /// Pages in use.
@@ -194,17 +216,22 @@ impl Pieces {
     }
 
     fn entry(&self, page: u64, reach: Reach) -> &AtomicU64 {
-        assert!(self.tables != 0 && page < PAGES);
-        let at = reach(self.tables + page * 8);
-        // SAFETY: an entry of our tables, by `new`. CPUs read it by themselves, so all accesses are atomic.
-        unsafe { AtomicU64::from_ptr(at.cast()) }
+        assert!(page < self.pages);
+        // SAFETY: `add` has written this word.
+        let table = unsafe {
+            reach(self.tables + page / IN_TABLE * 8)
+                .cast::<u64>()
+                .read()
+        };
+        // SAFETY: an entry of our tables, by `add`. CPUs read it by themselves, so all accesses are atomic.
+        unsafe { AtomicU64::from_ptr(reach(table + page % IN_TABLE * 8).cast()) }
     }
 
     /// The first of so many pages that are for nobody.
     fn room(&self, count: u64, reach: Reach) -> Option<u64> {
         let mut free = 0;
-        for n in 0..PAGES + count {
-            let page = (self.next + n) % PAGES;
+        for n in 0..self.pages + count {
+            let page = (self.next + n) % self.pages;
             if page == 0 {
                 free = 0;
             }
@@ -217,19 +244,47 @@ impl Pieces {
         None
     }
 
+    /// The same, with one more table for as long as there is none, if there are frames for that beside the `count`. `hang` has the CPUs find a
+    /// table: it gets its number and its address.
+    fn made_room(
+        &mut self,
+        count: u64,
+        frames: &mut Frames,
+        reach: Reach,
+        hang: impl Fn(u64, u64),
+    ) -> Option<u64> {
+        loop {
+            if let Some(first) = self.room(count, reach) {
+                return Some(first);
+            }
+            if self.pages == PAGES || frames.left() <= count {
+                return None;
+            }
+            let table = frames.take(0, reach)?;
+            // SAFETY: the frame was just taken.
+            unsafe { reach(table).write_bytes(0, FRAME as usize) };
+            hang(self.pages / IN_TABLE, table);
+            // The end of the one before may be free.
+            self.next = self.pages.saturating_sub(count);
+            // SAFETY: it is empty, and stays ours.
+            unsafe { self.add(table, reach) };
+        }
+    }
+
     /// Maps `count` frames, one behind the other, and gives the first page. `None`: there are not as many, or no addresses for them.
-    /// `flags` are of an entry.
+    /// `flags` are of an entry. `hang` as for [`Pieces::made_room`].
     pub(crate) fn take(
         &mut self,
         count: u64,
         flags: u64,
         frames: &mut Frames,
         reach: Reach,
+        hang: impl Fn(u64, u64),
     ) -> Option<u64> {
-        if self.tables == 0 || count == 0 || frames.left() < count {
+        if self.pages == 0 || count == 0 || frames.left() < count {
             return None;
         }
-        let first = self.room(count, reach)?;
+        let first = self.made_room(count, frames, reach, hang)?;
         for page in first..first + count {
             let frame = frames.take(0, reach);
             assert!(frame.is_some(), "a heap that has fewer frames than it says");
@@ -237,7 +292,7 @@ impl Pieces {
             step();
             entry.store(frame.unwrap_or(0) | flags | PRESENT, Release);
         }
-        self.next = (first + count) % PAGES;
+        self.next = (first + count) % self.pages;
         self.used += count;
         Some(first)
     }
