@@ -28,11 +28,15 @@ pub enum Renewed {
     Units(usize),
     /// Nothing that is known changes any, so nothing was written.
     Same,
+    /// The page has none.
+    None,
     /// The translator asked for memory outside of the page, a table of a switch for one, which whoever has time for this can't
     /// read. The old ones were made with it, and stay.
     Outside,
     /// There was no room for them, or the translator made none. The old ones stay.
     Full,
+    /// The old ones can't be read yet, so it isn't known which places they are entered at. They stay.
+    Late,
 }
 
 /// Whether what was learned of a page is worth making its units once more: where they were made with so many known ways `before`, and there are
@@ -53,6 +57,12 @@ pub fn renew(
     breathe: &mut impl FnMut(),
 ) -> Renewed {
     let before = kept.units(digest, page.ctx);
+    if !before.are_all {
+        return Renewed::Late;
+    }
+    if before.list.is_empty() {
+        return Renewed::None;
+    }
     let old = || before.list.iter().filter(|unit| unit.is_of(page.words));
     let [on, jumped] = page.ways;
     let is_known = |&word: &u32| on.has(word) != jumped.has(word);

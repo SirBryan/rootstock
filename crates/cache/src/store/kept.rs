@@ -652,6 +652,8 @@ impl All {
 pub struct Units {
     /// The newest first.
     pub list: Vec<Image>,
+    /// Whether these are all. If not there are none here: some come from a disk now, or there was no memory for all.
+    pub are_all: bool,
     /// What was made later has this age, or more.
     end: u32,
 }
@@ -1526,7 +1528,7 @@ impl<'a> Kept<'a> {
         self.hand_over(UNITS, self.held, u64::MAX, PIECE, Who::Works);
     }
 
-    /// The quick units of a page, of this run and of those before. None: it has none, or there is no memory for all of them.
+    /// The quick units of a page, of this run and of those before. None, and it says so, if not all can be had now.
     pub fn units(&self, page: PageDigest, ctx: Ctx) -> Units {
         let key = (page, ctx);
         let mut gone = self.going.gone();
@@ -1536,15 +1538,15 @@ impl<'a> Kept<'a> {
             // Without room some may not be at hand, and others may be late.
             let its = its.filter(|its| !its.is_old && its.wanted(ALL).is_empty());
             let mut places: Vec<Place> = Vec::new();
-            if let Some(its) = its
-                && places.try_reserve_exact(its.places.len()).is_ok()
-            {
+            let its = its.filter(|its| places.try_reserve_exact(its.places.len()).is_ok());
+            let are_all = its.is_some();
+            if let Some(its) = its {
                 let its = its.places.iter().filter(|place| !place.optimized);
                 places.extend(its.cloned());
             }
-            (places, end)
+            (places, are_all, end)
         };
-        let (mut places, end) = if self.has_room() {
+        let (mut places, are_all, end) = if self.has_room() {
             self.read(key, ALL, &mut gone.lists, its).0
         } else {
             its(&mut self.new.lock(), &mut gone.lists)
@@ -1552,7 +1554,7 @@ impl<'a> Kept<'a> {
         places.sort_unstable_by_key(|place| Reverse(place.age));
         places.dedup_by_key(|place| place.age);
         let list = places.into_iter().map(|place| place.unit).collect();
-        Units { list, end }
+        Units { list, are_all, end }
     }
 
     /// Has these be the quick units of a page from now on, at hand and in the file, in place of all that there were, which `before` says.
@@ -3053,6 +3055,28 @@ mod tests {
         for word in [3, 4, 8, 9] {
             assert!(targets(&kept, word).is_some());
         }
+    }
+
+    /// Whoever makes them anew goes by the places that the old ones are entered at. For a page that has none there is nothing to do, and
+    /// that is not so where they only come from a slow disk.
+    #[test]
+    fn units_of_a_page_that_are_late_are_not_none() {
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        kept.put(PAGE, Ctx(0), 3, &full(0), &WORDS);
+        while !kept.save() {}
+        drop(kept);
+        let disk = disk.restarted();
+        disk.is_slow.store(true, Ordering::Relaxed);
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let first = kept.units(PAGE, Ctx(0));
+        assert!(first.list.is_empty() && !first.are_all);
+        let is_there = |_: &u32| kept.units(PAGE, Ctx(0)).are_all;
+        assert!((0..10).any(|time| is_there(&time)), "it never comes");
+        assert_eq!(kept.units(PAGE, Ctx(0)).list.len(), 1);
+        let none = |_| kept.units(PageDigest(77), Ctx(0));
+        let none = (0..10).map(none).find(|units| units.are_all).unwrap();
+        assert!(none.list.is_empty());
     }
 
     #[test]

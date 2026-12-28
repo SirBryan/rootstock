@@ -543,13 +543,17 @@ mod tests {
     /// once more. At its next start it is known already, and only what goes another way then adds to it. By what is new the units are made anew.
     /// Somebody looks some 4 and 12 seconds after the first time that there was time for it, so once before the code runs again and once behind it.
     /// How much it gets done meanwhile hangs on the host: one start will do where there is a CPU for the vCPU, and on a full host (125 of 923
-    /// pages in the first start) the next ones go on where it stopped. What counts is that they come to an end, and learn nothing twice.
+    /// pages in the first start) the next ones go on where it stopped. What counts is that they come to an end, that nothing is known of a page
+    /// for the first time twice, and that it is found with its units then. An early look knows few ways, which may change nothing: 77 of 125 pages
+    /// kept their units.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn the_ways_that_branches_take_are_known_at_the_next_start() {
+        // The case has some more than 900 pages.
+        const PAGES: u64 = 1000;
         let path = new_path("ways");
         let number = CASES.iter().position(|of| of.name == "sides").unwrap();
-        let (mut learned, mut remade, mut starts) = (0, 0, 0);
+        let (mut firsts, mut none, mut starts) = (0, 0, 0);
         loop {
             let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
             machine.ram = Span {
@@ -568,27 +572,34 @@ mod tests {
                 outcome.console,
                 outcome.log
             );
-            let [new, anew] = ["more is known of how ", "units of "].map(|what| {
-                let told = outcome.log.lines().filter_map(|line| {
-                    line.split_once("more is known of how ")?;
-                    let (_, told) = line.split_once(what)?;
-                    told.split_once(' ')?.0.parse::<u64>().ok()
-                });
-                told.sum::<u64>()
-            });
-            println!("more is known of {new} pages, units of {anew} are made anew");
+            let mut all_new = 0;
+            for line in outcome.log.lines() {
+                let Some((_, told)) = line.split_once("more is known of how ") else {
+                    continue;
+                };
+                println!("{told}");
+                let numbers = told.split(|c: char| !c.is_ascii_digit());
+                let numbers = numbers.filter_map(|number| number.parse::<u64>().ok());
+                let [new, _, first, _, without, ..] = numbers.collect::<Vec<_>>()[..] else {
+                    panic!("{told}")
+                };
+                all_new += new;
+                firsts += first;
+                none += without;
+            }
             starts += 1;
-            learned += new;
-            remade += anew;
-            // Most of the code is known, and this start had next to nothing to add.
-            if learned >= 512 && new < 64 {
-                assert!(anew < 64, "{anew} are made anew: {}", outcome.log);
+            // This start had next to nothing to add.
+            if starts > 1 && all_new < 64 {
                 break;
             }
-            assert!(starts < 8, "{learned} in {starts} starts: {}", outcome.log);
+            assert!(starts < 16, "{firsts} pages: {}", outcome.log);
         }
-        assert!(remade >= 512, "{remade} of {learned}");
-        assert!(learned < 1536, "{learned} in {starts} starts: twice?");
+        assert!((32..PAGES).contains(&firsts), "{firsts} pages");
+        // Units of each of them had stops, and are kept. Some are not, where a full disk takes no more.
+        assert!(
+            none <= firsts / 20,
+            "{none} of {firsts} pages have no units"
+        );
         std::fs::remove_file(path).unwrap();
     }
 

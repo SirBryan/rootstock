@@ -34,6 +34,10 @@ const MOST: u64 = 1024;
 /// No more pages get stops while there are so many: they take some 5 MiB.
 const STOPS: usize = 1 << 20;
 
+/// So many times a page's units are asked for again while they come from the disk, a millisecond apart. A vCPU that waits for code asks for
+/// a third of one at most, and a disk that others use may take longer.
+const TIMES: u32 = 50;
+
 /// From when on pages are to be looked at. Never, if there is no translation file.
 static DUE: AtomicU64 = AtomicU64::new(NEVER);
 const NEVER: u64 = u64::MAX;
@@ -80,12 +84,7 @@ pub(crate) fn go_over() {
     SINCE.from.store(x86::rdtsc(), Relaxed);
     for key in core::mem::take(&mut own.stopped) {
         idle::breathe();
-        let came = own.look_at(&key).and_then(|(_, came)| came);
-        let add = |to: &AtomicU64, is: bool| to.fetch_add(is.into(), Relaxed);
-        add(&SINCE.looked, true);
-        add(&SINCE.new, came.is_some());
-        add(&SINCE.anew, matches!(came, Some(Renewed::Units(_))));
-        add(&SINCE.full, came == Some(Renewed::Full));
+        own.look_at(&key);
         host::cache().go_by(&key, &mut idle::breathe);
     }
     tell();
@@ -101,31 +100,58 @@ pub(crate) fn go_over() {
 struct Since {
     from: AtomicU64,
     looked: AtomicU64,
+    /// Of so many more is known now.
     new: AtomicU64,
+    /// Of these nothing was known before.
+    first: AtomicU64,
     anew: AtomicU64,
+    /// So many pages are said to have no units in the file, though some of theirs have said this.
+    none: AtomicU64,
+    /// Nothing is known of what these said, as there was no room for their units, or as the old ones came too late.
     full: AtomicU64,
+    late: AtomicU64,
 }
 static SINCE: Since = Since {
     from: AtomicU64::new(0),
     looked: AtomicU64::new(0),
     new: AtomicU64::new(0),
+    first: AtomicU64::new(0),
     anew: AtomicU64::new(0),
+    none: AtomicU64::new(0),
     full: AtomicU64::new(0),
+    late: AtomicU64::new(0),
 };
+
+/// Counts a page that said something new.
+fn came(what: Renewed, is_first: bool) {
+    let add = |to: &AtomicU64, is: bool| to.fetch_add(is.into(), Relaxed);
+    let (is_full, is_late) = (what == Renewed::Full, what == Renewed::Late);
+    let is_known = !is_full && !is_late;
+    add(&SINCE.new, is_known);
+    add(&SINCE.first, is_known && is_first);
+    add(&SINCE.anew, matches!(what, Renewed::Units(_)));
+    add(&SINCE.none, what == Renewed::None);
+    add(&SINCE.full, is_full);
+    add(&SINCE.late, is_late);
+}
 
 /// Tells it: once all have been looked at, and when the machine ends, as that may come earlier and what is known by then is in the file.
 pub(crate) fn tell() {
     let Since {
         looked,
         new,
+        first,
         anew,
+        none,
         full,
+        late,
         ..
     } = &SINCE;
-    let [looked, new, anew, full] = [looked, new, anew, full].map(|of| of.swap(0, Relaxed));
-    if new != 0 {
+    let all = [looked, new, first, anew, none, full, late];
+    let [looked, new, first, anew, none, full, late] = all.map(|of| of.swap(0, Relaxed));
+    if new + full + late != 0 {
         log::log!(
-            "monitor: more is known of how {new} of {looked} pages run, units of {anew} made anew, no room for {full}, in {} ms; vCPUs have come to {} stops",
+            "monitor: more is known of how {new} of {looked} pages run, {first} for the first time, units of {anew} made anew, {none} have none to make anew, no room for {full}, {late} came too late, in {} ms; vCPUs have come to {} stops",
             (x86::rdtsc() - SINCE.from.load(Relaxed)) * 1000 / start::boot().tsc_hz,
             host::cache().stops_passed()
         );
@@ -136,7 +162,7 @@ pub(crate) fn tell() {
 pub(crate) fn look_at(key: &Key) -> Option<[Words; 2]> {
     // SAFETY: as above.
     let own = unsafe { &mut *OWN.0.get() };
-    own.look_at(key).map(|(ways, _)| ways)
+    own.look_at(key)
 }
 
 impl Own {
@@ -170,22 +196,23 @@ impl Own {
         }
     }
 
-    /// Keeps what they say, and makes the units of the page anew by that where it is worth it. `None`: nothing of it is new. With it all that is known of
-    /// its ways now. `None`: the page has gone, or the heap has no room for this.
-    fn look_at(&mut self, key: &Key) -> Option<([Words; 2], Option<Renewed>)> {
+    /// Keeps what they say, and makes the units of the page anew by that where it is worth it. All that is known of its ways now. `None`: the
+    /// page has gone, or the heap has no room for this.
+    fn look_at(&mut self, key: &Key) -> Option<[Words; 2]> {
         if !store::has_room_to_spare() {
             return None;
         }
+        SINCE.looked.fetch_add(1, Relaxed);
         let words = guest::words(key, &mut self.words);
         let (digest, mut notes) = known(key, words)?;
         let (cache, kept, before) = (host::cache(), host::kept(), notes.known());
         let is_new = cache.ways(key, words, &mut notes, &mut idle::breathe);
         let ways = notes.all_ways(words);
         if !is_new {
-            return Some((ways, None));
+            return Some(ways);
         }
         idle::breathe();
-        let came = if is_worth(before, notes.known()) {
+        let what = if is_worth(before, notes.known()) {
             cache.tagged(key.frame, &mut self.tagged);
             let mut splits = Words::NONE;
             cache.splits(key.frame, &mut splits);
@@ -198,17 +225,31 @@ impl Own {
                 ways: &ways,
             };
             let translator = self.translator.get_or_insert_with(host::translator);
-            renew(kept, digest, &page, translator, &mut idle::breathe)
+            let mut times = 0;
+            loop {
+                let what = renew(kept, digest, &page, translator, &mut idle::breathe);
+                if what != Renewed::Late || times == TIMES {
+                    break what;
+                }
+                // In a later start each page's units come from the disk now, and the first question may be too early.
+                times += 1;
+                let until = x86::rdtsc() + start::boot().tsc_hz / 1000;
+                while x86::rdtsc() < until {
+                    core::hint::spin_loop();
+                    idle::breathe();
+                }
+            }
         } else {
             Renewed::Same
         };
-        // Without room for the units it is new the next time too.
-        if came != Renewed::Full
+        // While the units can't be made anew it stays new: nobody would make them once it is known.
+        if !matches!(what, Renewed::Full | Renewed::Late)
             && let Some(profile) = Profile::new(&notes.encode())
         {
             kept.profiled(digest, key.ctx, &profile);
         }
-        Some((ways, Some(came)))
+        came(what, before == 0);
+        Some(ways)
     }
 }
 
