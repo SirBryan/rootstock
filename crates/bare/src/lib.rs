@@ -110,6 +110,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "again-smp" 2
     "endings" RACERS
     "wakes" RACERS
+    "handoff" RACERS
     "devices" 1
     "tables" 1
     "pointers" 2

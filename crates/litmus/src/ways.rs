@@ -340,6 +340,23 @@ pub(crate) const WR: &[Way] = &[
             0xf940_00ea, // ldr x10, [x7]
         ],
     },
+    // Unlike `dmb ishst`: whichever accesses a DSB waits for, nothing behind it begins before it is done.
+    Way {
+        name: "dsb ishst",
+        words: &[
+            0xf900_00c3, // str x3, [x6]
+            0xd503_3a9f, // dsb ishst
+            0xf940_00ea, // ldr x10, [x7]
+        ],
+    },
+    Way {
+        name: "dsb st",
+        words: &[
+            0xf900_00c3, // str x3, [x6]
+            0xd503_3e9f, // dsb st
+            0xf940_00ea, // ldr x10, [x7]
+        ],
+    },
     Way {
         name: "stlr, ldar",
         words: &[

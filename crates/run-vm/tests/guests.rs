@@ -42,12 +42,21 @@ mod tests {
         "  ldar over 16 bytes",
     ];
 
-    /// The chip's answer, with "ok" for each alignment fault that `given` may do without.
+    /// The chip's answer, with "ok" for each alignment fault that `given` may do without. What a program couldn't try on this host is no
+    /// difference either, but it is told.
     fn excused(answer: &str, given: &str) -> String {
         let mut given = given.lines();
         let mut text = String::new();
         for line in answer.lines() {
             let got = given.next().unwrap_or_default();
+            if let Some(what) = got.strip_suffix(": not tried")
+                && line.starts_with(what)
+            {
+                println!("  {got}: the host had no CPUs for it");
+                text += got;
+                text.push('\n');
+                continue;
+            }
             let may = UNALIGNED.iter().any(|known| line.contains(known));
             for (word, got) in line.split(' ').zip(got.split(' ').chain(repeat(""))) {
                 // The syndrome of a data abort, of a load or of a store.

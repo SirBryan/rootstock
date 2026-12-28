@@ -6,6 +6,7 @@ mod endings;
 mod exceptions;
 mod exclusives;
 mod floating;
+mod handoff;
 mod hot;
 mod interrupts;
 mod order;
@@ -67,6 +68,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "interrupts" => interrupts::one(),
         "interrupts-smp" => interrupts::several(),
         "wakes" => wakes::run(),
+        "handoff" => handoff::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),
         "signed" => signed::run(),
@@ -97,6 +99,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "straddle-16k" | "straddle-4k" => straddle::other(number),
         "interrupts-smp" => interrupts::other(number),
         "wakes" => wakes::other(),
+        "handoff" => handoff::other(number),
         "pointers" => pointers::other(),
         "again-smp" => again::other(),
         name => {

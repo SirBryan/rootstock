@@ -14,6 +14,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `timers` | Both timers, their interrupts, and loops that are interrupted |
 | `interrupts`, `interrupts-smp` | The GICv3: priorities, preemption, both ways to end an interrupt, groups, SGIs between vCPUs |
 | `wakes` | vCPUs that wait in every way for one another's interrupts, their timers and a device, while the pages of the code they wait in change. A lost interrupt stops it, and it says what each vCPU waits for |
+| `handoff` | Work for a vCPU that sleeps: whether a number stored before an interrupt is there for its handler, and whether who goes to sleep and who has work for it can miss each other |
 | `exclusives` | Exclusive and atomic instructions, locks, `wfe` and the order of memory, on 4 vCPUs |
 | `code` | Code that changes, at both levels, under another address and by another vCPU |
 | `order` | The [litmus tests](../litmus) of the order of memory, on up to 4 vCPUs, or twice at once on 8, by two mappings |
@@ -36,7 +37,7 @@ there with a program's number in `x0`. The program writes lines to the serial po
 `BARE_ONLY=NAME cargo xtask vm bare_programs_see` runs one of them. `cargo xtask vm --checks bare_programs_see` has the monitor
 compare what vCPUs may enter with ARM's tables meanwhile: see the monitor's [`checks.rs`](../monitor/src/checks.rs).
 
-`order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle` and `wakes` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
+`order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle`, `wakes` and `handoff` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
 the tables.
