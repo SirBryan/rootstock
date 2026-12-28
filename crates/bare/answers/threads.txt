@@ -1,0 +1,7 @@
+# seed 32dd6b393f0b
+pages that stay: 0 threads ended otherwise than alone, 0 blocks spoilt, 0 exceptions too many
+missing: 0 by cas, 0 by ldadd, 0 by exclusives, 0 and 0 by casp; 64 of 64 blocks in the list
+# 20000 runs, 156707 interrupts, 124210 switches, 0 pages moved, 52656 ns a run, interrupts 3 ticks late
+pages that move: 0 threads ended otherwise than alone, 0 blocks spoilt, 0 exceptions too many
+missing: 0 by cas, 0 by ldadd, 0 by exclusives, 0 and 0 by casp; 64 of 64 blocks in the list
+# 20000 runs, 123826 interrupts, 102645 switches, 31011 pages moved, 43230 ns a run, interrupts 7 ticks late

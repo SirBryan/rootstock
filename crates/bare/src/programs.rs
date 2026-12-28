@@ -23,6 +23,7 @@ mod remap;
 mod signed;
 mod straddle;
 mod tables;
+mod threads;
 mod timers;
 mod wakes;
 mod whole;
@@ -76,6 +77,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "keys" => keys::run(),
         "pieces" => pieces::run(),
         "handoff" => handoff::run(),
+        "threads" => threads::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),
         "allocator" => allocator::run(),
@@ -109,6 +111,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "interrupts-smp" => interrupts::other(number),
         "wakes" => wakes::other(),
         "handoff" => handoff::other(number),
+        "threads" => threads::other(number),
         "pointers" => pointers::other(),
         "keys" => keys::other(),
         "again-smp" => again::other(),

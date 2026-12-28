@@ -122,6 +122,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "endings" RACERS
     "wakes" RACERS
     "handoff" RACERS
+    "threads" RACERS
     "devices" 1
     "tables" 1
     "whole" 1
