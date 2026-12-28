@@ -668,6 +668,10 @@ fn asked_again(b: &mut Bench) {
         found == [true; 3] && all > 40,
         "{found:?}, and {all} in all"
     );
+    let asked = ASKED.load(Relaxed);
+    if asked != 0 {
+        log::log!("another vCPU wanted something {asked} times as an interrupt came");
+    }
 }
 
 /// An interrupt that comes at the start of a row leaves the sum of the counts to others, though it is due: that takes locks, and a
@@ -677,7 +681,7 @@ fn leaves_the_sum(b: &mut Bench, vcpu: &mut Vcpu, from: u64) {
     b.host.alone = false;
     let told = counts::told();
     counts::make_due();
-    let on = way::interrupt_goes_on(vcpu, &mut b.host, from);
+    let on = comes_at(b, vcpu, from);
     b.host.alone = true;
     assert_eq!(on, Some(from));
     assert_eq!(
@@ -685,6 +689,27 @@ fn leaves_the_sum(b: &mut Bench, vcpu: &mut Vcpu, from: u64) {
         told,
         "an interrupt's handler has told a sum"
     );
+}
+
+/// Of the vCPU's marks: another one wants something.
+const REQUEST: u32 = 1 << (apic::REQUEST - 0xe0);
+/// That there is something in the ARM interrupt controller.
+const LOOK: u32 = 1 << (apic::LOOK - 0xe0);
+/// How often another vCPU wanted something just as [`comes_at`] had an interrupt come.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// [`way::interrupt_goes_on`], and once more each time that another vCPU wanted something just then: for that this one leaves the
+/// unit before it looks at anything else.
+fn comes_at(b: &mut Bench, vcpu: &mut Vcpu, rip: u64) -> Option<u64> {
+    let marks = &percpu::me().marks;
+    loop {
+        let on = way::interrupt_goes_on(vcpu, &mut b.host, rip);
+        if on.is_some() || marks.get() & REQUEST == 0 {
+            return on;
+        }
+        marks.set(0);
+        ASKED.fetch_add(1, Relaxed);
+    }
 }
 
 /// Has an interrupt that is kept out come at each byte of a row's code, and the vCPU go on at its start or not in the unit. Whether
@@ -695,7 +720,7 @@ fn stopped_everywhere(b: &mut Bench, vcpu: &mut Vcpu, pstate: u64, (from, to): (
     for rip in from..to {
         vcpu.private.regs[el1::Place::Pstate as usize] = pstate | 0xf << 6;
         vcpu.private.pending = 0;
-        let on = way::interrupt_goes_on(vcpu, &mut b.host, rip);
+        let on = comes_at(b, vcpu, rip);
         assert_eq!(vcpu.private.pending, el1::LOOK);
         assert!(
             on.is_none_or(|on| on == from),
@@ -705,12 +730,15 @@ fn stopped_everywhere(b: &mut Bench, vcpu: &mut Vcpu, pstate: u64, (from, to): (
     }
     // A device's memory is elsewhere now, and the next access may be to it.
     b.host.plain_changes = !b.host.plain_changes;
-    let on = way::interrupt_goes_on(vcpu, &mut b.host, from);
+    let on = comes_at(b, vcpu, from);
     b.host.plain_changes = !b.host.plain_changes;
-    assert_eq!(
-        (on, percpu::me().marks.replace(0)),
-        (None, 1 << (apic::LOOK - 0xe0))
-    );
+    assert_eq!((on, percpu::me().marks.replace(0) & LOOK), (None, LOOK));
+    // Nor does it look, or go on in the unit, while another vCPU wants something.
+    vcpu.private.pending = 0;
+    percpu::me().mark(apic::REQUEST);
+    let on = way::interrupt_goes_on(vcpu, &mut b.host, from);
+    assert_eq!((on, vcpu.private.pending), (None, 0));
+    assert_eq!(percpu::me().marks.replace(0) & LOOK, LOOK);
     b.host.alone = true;
     again
 }
