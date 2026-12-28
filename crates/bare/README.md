@@ -30,6 +30,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `devices` | Registers of a device, by the same loads and stores again and again: every register and flag beside them; an address that is a device's, then memory's, another space's or nobody's |
 | `whole` | Stores of 16 and 32 bytes, which a machine may do by other means to make them one step: what they write, how they fault, in memory of every type and with the MMU off, and between LDXR and STXR |
 | `keys` | A kernel that signs its returns, its pointers and the registers it saves with keys of its own, and seven programs with other keys that sign theirs, on 4 vCPUs: a timer interrupts the programs, and any vCPU goes on with one. A key that isn't changed at an entry or exit ends a program on a CPU that checks |
+| `pieces` | 17,200 functions in 500 MiB of code that lies as macOS's shared library cache does: pieces of 125 MiB, at no multiple of 32 KiB, with 1.1 to 4 MiB between two of them. A machine that puts code of its own within a branch's reach has only these gaps for it. It says how long a call takes, and that with much room between the pieces |
 | `straddle-16k`, `straddle-4k` | Loads and stores of every form over the ends of pages, which go and come back in another frame while a block runs, against a model |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it

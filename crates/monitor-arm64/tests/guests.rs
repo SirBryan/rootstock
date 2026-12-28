@@ -22,7 +22,7 @@ mod tests {
         at: MEMORY,
         len: 512 << 20,
     };
-    const OWN: u64 = 256 << 20;
+    const OWN: u64 = 512 << 20;
     /// QEMU puts a device tree of its own at the start of the memory, which is nobody's.
     const QEMUS: u64 = 2 << 20;
 

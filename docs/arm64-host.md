@@ -146,8 +146,14 @@ finished alone, not the loop. A dot product runs at the pace of the CPU's own co
 A vCPU may stay in such a stub for as long as the guest's loop runs, without another look at the page it came from. So whoever drops code by `IC`, or by a `TLBI` for all, waits until each vCPU has left guest
 code once, if any code has had such a loop.
 
-**Where stubs live.** Within 128 MiB of their page, in regions of 2 MiB at which the guest has mapped nothing. The first pages of a region are each vCPU's own: its save area, one for each level; behind it,
+**Where stubs live.** Within 128 MiB of their page, in regions at which the guest has mapped nothing: a block of 2 MiB if there is one, or else a hole between two mappings of 64 KiB and more. The first pages of a region are each vCPU's own: its save area, one for each level; behind it,
 for EL1 alone, the registers of EL1; and room to finish a stub in. Address spaces that have the same place free share a region, and with it the copies that branch there. Where no room is found the word is Trap: slower, and as right.
+
+**macOS's shared library cache** leaves such holes and nothing else. That of macOS 27 has 4.3 GiB of code in pieces of up to 125 MiB. Between two pieces nothing is mapped for 1.1 to 4 MiB, at any multiple of 16 KiB, so no code is more
+than 125 MiB from a hole. The mean page of 4 KiB there has 260 bytes of stubs. An hour of macOS runs some 90,000 pages, so if they lay evenly a piece would need 0.7 MiB. The bare program `pieces` has code laid out so, with up to 8,000
+pages that run in one piece, and loses nothing by it: a call takes 1.2 µs, as with 256 MiB between the pieces. It took 4.0 µs while a region was a block of 2 MiB at a multiple of 2 MiB (Cortex-A72, monitor of `dist`, 2026-12-28).
+
+All copies and stubs are thrown away when the copies take half of the monitor's memory, or the stubs a quarter. So for that hour of macOS it needs some 800 MiB. A page whose stubs are in a region that is full by now keeps them.
 
 **When the guest maps something there later**, no `TLBI` tells, as nothing was mapped before. So the entries of its page tables that say so are watched: their pages are mapped read-only, and before a write to one
 of these entries is done the region is given up for that address space. Its mappings go, and every vCPU has to leave guest code once, so that none is in a stub any more. The code there gets another region when
@@ -360,6 +366,3 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   - Mapping 64 KiB at once: nothing, as the pages around are new as well.
   - The kernel of the host tested has no huge pages, so its own mappings of the machine's memory are all of 4 KiB. Not measured on one that has them.
 - A kernel's loops that read constants from pages of its code take 1.25 to 1.5 times as long as elsewhere, as they are not done whole.
-- **Room for stubs in macOS's shared library cache.** That of macOS 27 has 4.3 GiB of code, in pieces of up to 125 MiB. Between two pieces nothing is mapped for 1.1 to 4 MiB, and in a few places for 32 MiB and more, so no code is more
-  than 125 MiB from such a gap, and a branch reaches 128. Two things are in the way. Our regions of stubs are blocks of 2 MiB at a multiple of 2 MiB, and the cache begins at any multiple of 16 KiB, so many of the gaps can't hold one. And
-  one gap may be too small for the stubs of all the code near it that runs. Where there is no room, a word is done by hand: right, but in about a microsecond instead of ten to forty cycles.

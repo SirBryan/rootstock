@@ -1,7 +1,8 @@
 //! Where the stubs are that replaced words branch to.
 //!
-//! A branch reaches 128 MiB, so stubs lie among the system's own addresses, in regions of 2 MiB at which it has
-//! mapped nothing. Every region begins with pages that each vCPU has its own of: the save area, the registers of EL1
+//! A branch reaches 128 MiB, so stubs lie among the system's own addresses, in regions of at most 2 MiB at which it has
+//! mapped nothing. Best is a whole block of 2 MiB. Where much code has none within reach, as macOS's shared library cache, a
+//! region is any hole between two mappings. Every region begins with pages that each vCPU has its own of: the save area, the registers of EL1
 //! behind it, for EL1 alone, and room to finish a stub in. The stubs behind them are all vCPUs', and those of every address space that uses the region.
 //!
 //! The system may map something there later, and that takes no `TLBI`. So the entries of its page tables that say
@@ -16,25 +17,31 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use inplace::{Fate, Guest, LOOP_WORDS, OTHER, Place, Stub, load_through, vet};
-use mmu::{Reason, Regime};
+use mmu::{Reason, Regime, Walker};
 
 use crate::copies::{TRAP, Words};
 use crate::lock::Lock;
 use crate::memory::{PAGE, Physical};
-use crate::start::SLOT;
+use crate::start::{SLOT, boot};
 use crate::{copies, tables, vcpu, way};
 use monitor_arm64::MEMORY;
 
-pub(crate) const REGION: u64 = 2 << 20;
-/// How far a region's start may be from a page of code: any word there reaches any stub.
-const REACH: u64 = (128 << 20) - 2 * REGION;
+/// The longest region there is.
+const REGION: u64 = 2 << 20;
+/// The shortest that is worth the search for it, and its own pages.
+const SHORTEST: u64 = 64 << 10;
+/// How far a page of code may be from both ends of a region: any word there reaches any stub, and is reached from there.
+const REACH: u64 = (128 << 20) - PAGE;
 /// The pages before the first stub, and what they are.
-const OWN_PAGES: u64 = 3;
+pub(crate) const OWN_PAGES: u64 = 3;
 pub(crate) const SAVE: u64 = 0;
 pub(crate) const REGISTERS: u64 = PAGE;
 pub(crate) const FINISH: u64 = 2 * PAGE;
-/// The stubs of all regions together take no more pages than this. Then everything starts anew.
-const MOST_PAGES: usize = 16384;
+/// The stubs of all regions together take no more pages than this, a quarter of the monitor's memory. Then everything starts
+/// anew. The mean page of code in macOS's libraries has 260 bytes of them.
+fn most_pages() -> usize {
+    (boot().own / 4 / PAGE) as usize
+}
 
 /// Whose addresses these are: the low half by its first table, or EL1's high half, which is one for all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +81,7 @@ pub(crate) enum Made {
 
 struct Region {
     at: u64,
+    len: u64,
     pages: Vec<Box<Words>>,
     /// The next stub's place, in words.
     next: u32,
@@ -96,6 +104,7 @@ enum State {
 struct Use {
     owner: Owner,
     at: u64,
+    len: u64,
     state: State,
     /// The physical addresses of the entries that say that nothing is mapped there, and of those that led to them:
     /// first ones and lengths.
@@ -105,7 +114,7 @@ struct Use {
 struct Regions {
     all: Vec<Region>,
     uses: Vec<Use>,
-    /// Where there was no room, by 128 MiB.
+    /// The code that has no more room within reach, by 2 MiB.
     hopeless: Vec<(Owner, u64)>,
     pages: usize,
     /// The pages that are marked in [`WATCHED`].
@@ -161,12 +170,18 @@ impl mmu::Tables for Recorded {
     }
 }
 
-/// The entries that say that nothing is mapped in the region at `at`, and those that led to them: first ones, and
+/// Whether the region of `len` bytes at `at` is within reach of all words of the page of code at `page`, and they are of it.
+fn reaches(page: u64, at: u64, len: u64) -> bool {
+    let is_near = |end: u64| end.abs_diff(page) <= REACH;
+    is_near(at) && is_near(at + len)
+}
+
+/// The entries that say that nothing is mapped in these bytes, and those that led to them: first ones, and
 /// lengths in bytes. `None`: something is mapped there.
-fn free(regime: &Regime, at: u64) -> Option<Vec<(u64, u64)>> {
+fn free(regime: &Regime, at: u64, len: u64) -> Option<Vec<(u64, u64)>> {
     let mut watched: Vec<(u64, u64)> = Vec::new();
     let mut va = at;
-    while va < at + REGION {
+    while va < at + len {
         let read = Recorded(RefCell::new(Vec::new()));
         match mmu::walk(&read, regime, va, false) {
             Err(fault) if fault.reason == Reason::Translation => {
@@ -191,55 +206,126 @@ fn free(regime: &Regime, at: u64) -> Option<Vec<(u64, u64)>> {
     Some(watched)
 }
 
+/// The holes between mappings within reach of the code at `page`, but for those that `used` has, the longest first: addresses and
+/// lengths. All page tables are read for it that say something about 256 MiB.
+fn holes(regime: &Regime, page: u64, used: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let half = if page >> 63 == 0 {
+        regime.low
+    } else {
+        regime.high
+    };
+    let Some(bits) = half.map(|half| half.granule.bits()) else {
+        return Vec::new();
+    };
+    let mut walker = Walker::new(&Physical, regime);
+    let mut found: Vec<(u64, u64)> = Vec::new();
+    let (first, last) = (page.wrapping_sub(REACH), page.wrapping_add(REACH));
+    let mut va = first;
+    while va.wrapping_sub(first) < last.wrapping_sub(first) {
+        let taken = used.iter().find(|(at, len)| va.wrapping_sub(*at) < *len);
+        // The end of what is the same as here.
+        let block = |bits: u32| (va | ((1 << bits) - 1)).wrapping_add(1);
+        let (is_hole, end) = if !is_usable(page, va) {
+            (false, block(PAGE.trailing_zeros()))
+        } else if let Some((at, len)) = taken {
+            (false, at + len)
+        } else {
+            match walker.walk(va, false) {
+                Ok(leaf) => (false, block(leaf.bits)),
+                Err(fault) if fault.reason == Reason::Translation => {
+                    let below = 3 - u32::from(fault.level);
+                    (true, block(bits + below * (bits - 3)))
+                }
+                Err(_) => (false, block(bits)),
+            }
+        };
+        let len = end.wrapping_sub(va).min(last.wrapping_sub(va));
+        if is_hole {
+            match found.last_mut() {
+                Some((at, before)) if *at + *before == va => *before += len,
+                _ => found.push((va, len)),
+            }
+        }
+        va = va.wrapping_add(len);
+    }
+    let parts = found.into_iter().flat_map(|(at, len)| {
+        (at..at + len)
+            .step_by(REGION as usize)
+            .map(move |part| (part, (at + len - part).min(REGION)))
+    });
+    let mut parts: Vec<_> = parts.filter(|(_, len)| *len >= SHORTEST).collect();
+    parts.sort_by_key(|(_, len)| core::cmp::Reverse(*len));
+    parts
+}
+
+/// Whether stubs for the code at `page` may be at `at`, if nothing is mapped there.
+fn is_usable(page: u64, at: u64) -> bool {
+    // The CPU has 48 bits of each half, and one slot is the monitor's.
+    let extended = (at << 16) as i64 >> 16 == at as i64;
+    // Where only 47 are the system's, the other view is behind the end.
+    let same_half = (at ^ page) & (1 << 63 | OTHER) == 0;
+    let inside = (PAGE..0u64.wrapping_sub(REGION)).contains(&at);
+    extended && same_half && inside && at >> 39 & 511 != SLOT as u64
+}
+
 /// The address of a region for the code at `page` of `owner`, made if there is none yet. `None`: there is no room, so
 /// words that need a stub trap. This vCPU has no lock.
 pub(crate) fn near(regime: &Regime, owner: Owner, page: u64) -> Option<u64> {
     if let Some(at) = known(owner, page) {
         return Some(at);
     }
-    let place = (owner, page >> 27);
+    let place = (owner, page / REGION);
     if REGIONS.lock().hopeless.contains(&place) {
         return None;
     }
-    if REGIONS.lock().pages >= MOST_PAGES {
+    if REGIONS.lock().pages >= most_pages() {
         forget_all();
     }
+    // One that somebody else's stubs are in already.
+    let (others, used): (Vec<_>, Vec<_>) = {
+        let regions = REGIONS.lock();
+        let used: Vec<_> = regions.used(owner).collect();
+        let others = regions.all.iter().filter(|region| {
+            reaches(page, region.at, region.len)
+                && region.has_room()
+                && !used
+                    .iter()
+                    .any(|(at, len)| region.at < at + len && *at < region.at + region.len)
+        });
+        (others.map(|region| (region.at, region.len)).collect(), used)
+    };
+    let shared = others.into_iter().find(|&(at, len)| {
+        is_usable(page, at) && is_usable(page, at + len - 1) && claim(regime, owner, at, len)
+    });
+    if let Some((at, _)) = shared {
+        return Some(at);
+    }
+    // Then one far from the code, whose end is likelier to grow, and at a place whose table there is not even: it changes less
+    // often than an entry among others.
     let middle = page & !(REGION - 1);
-    let candidates = (1..=REACH / REGION).flat_map(|n| {
+    let blocks = (1..REACH / REGION).flat_map(|n| {
         [
             middle.wrapping_add(n * REGION),
             middle.wrapping_sub(n * REGION),
         ]
     });
-    let usable = |&at: &u64| {
-        // The CPU has 48 bits of each half, and one slot is the monitor's.
-        let extended = (at << 16) as i64 >> 16 == at as i64;
-        // Where only 47 are the system's, the other view is behind the end.
-        let same_half = (at ^ page) & (1 << 63 | OTHER) == 0;
-        extended && same_half && at != 0 && at >> 39 & 511 != SLOT as u64
-    };
-    let mut candidates: Vec<u64> = candidates.filter(usable).collect();
-    // One that somebody else's stubs are in already, then one far from the code, whose end is likelier to grow.
-    {
-        let regions = REGIONS.lock();
-        let shared = |at: &u64| regions.all.iter().any(|region| region.at == *at);
-        candidates.sort_by_key(|at| (!shared(at), at.abs_diff(middle) < REACH / 4));
-    }
-    // Best is a place whose table there is not even: it changes less often than an entry among others.
+    let mut blocks: Vec<u64> = blocks.filter(|&at| is_usable(page, at)).collect();
+    blocks.sort_by_key(|at| at.abs_diff(middle) < REACH / 4);
     let is_block =
         |entries: &[(u64, u64)]| entries.iter().map(|(_, len)| len / 8).sum::<u64>() <= 4;
-    for blocks in [true, false] {
-        for &at in &candidates {
-            let entries = free(regime, at);
-            if entries.is_some_and(|entries| is_block(&entries) == blocks)
-                && claim(regime, owner, at)
-            {
-                return Some(at);
-            }
+    for at in blocks {
+        let entries = free(regime, at, REGION);
+        if entries.is_some_and(|entries| is_block(&entries)) && claim(regime, owner, at, REGION) {
+            return Some(at);
+        }
+    }
+    for (at, len) in holes(regime, page, &used) {
+        if claim(regime, owner, at, len) {
+            return Some(at);
         }
     }
     let mut regions = REGIONS.lock();
-    if regions.hopeless.len() == 64 {
+    if regions.hopeless.len() == 1024 {
         regions.hopeless.clear();
     }
     regions.hopeless.push(place);
@@ -252,37 +338,40 @@ pub(crate) fn known(owner: Owner, page: u64) -> Option<u64> {
     let found = regions
         .uses
         .iter()
-        .filter(|one| one.owner == owner && one.at.abs_diff(page) <= REACH)
+        .filter(|one| one.owner == owner && reaches(page, one.at, one.len))
         .filter(|one| one.state == State::Open);
-    let room = |region: &Region| u64::from(region.next) * 4 + PAGE < REGION;
     let has_room = |at: &u64| {
         let mut all = regions.all.iter();
-        all.any(|region| region.at == *at && room(region))
+        all.any(|region| region.at == *at && region.has_room())
     };
     found.map(|one| one.at).find(has_room)
 }
 
-/// Watches what says that the region at `at` is free, and takes it if that is still so.
-fn claim(regime: &Regime, owner: Owner, at: u64) -> bool {
-    let Some(watched) = free(regime, at) else {
+/// Watches what says that these bytes are free, and takes them for a region if that is still so.
+fn claim(regime: &Regime, owner: Owner, at: u64, len: u64) -> bool {
+    let Some(watched) = free(regime, at, len) else {
         return false;
     };
     {
         let mut regions = REGIONS.lock();
-        let taken = |one: &Use| one.owner == owner && one.at == at;
-        if regions.uses.iter().any(taken) || !regions.mark(&watched) {
+        let is_taken = regions
+            .used(owner)
+            .any(|(other, n)| other < at + len && at < other + n);
+        let is_another = |region: &Region| region.at == at && region.len != len;
+        if is_taken || regions.all.iter().any(is_another) || !regions.mark(&watched) {
             return false;
         }
         regions.uses.push(Use {
             owner,
             at,
+            len,
             state: State::Asked,
             watched: watched.clone(),
         });
     }
     // Who writes there asks from now on, and who was about to has done it.
     tables::clear_all();
-    let still = free(regime, at).as_ref() == Some(&watched);
+    let still = free(regime, at, len).as_ref() == Some(&watched);
     let mut regions = REGIONS.lock();
     let asked = |one: &Use| one.owner == owner && one.at == at && one.state == State::Asked;
     let Some(n) = regions.uses.iter().position(asked) else {
@@ -295,10 +384,13 @@ fn claim(regime: &Regime, owner: Owner, at: u64) -> bool {
     }
     regions.uses[n].state = State::Open;
     if !regions.all.iter().any(|region| region.at == at) {
-        let (word, bit) = place(at);
-        word.fetch_or(bit, AcqRel);
+        for end in [at, at + len - 1] {
+            let (word, bit) = place(end);
+            word.fetch_or(bit, AcqRel);
+        }
         regions.all.push(Region {
             at,
+            len,
             pages: Vec::new(),
             next: (OWN_PAGES * PAGE / 4) as u32,
             fresh: (OWN_PAGES * PAGE / 4) as u32,
@@ -308,7 +400,27 @@ fn claim(regime: &Regime, owner: Owner, at: u64) -> bool {
     true
 }
 
+impl Region {
+    fn has_room(&self) -> bool {
+        u64::from(self.next) * 4 + PAGE < self.len
+    }
+}
+
 impl Regions {
+    /// The addresses and lengths of the regions that `owner` uses, whatever their state.
+    fn used(&self, owner: Owner) -> impl Iterator<Item = (u64, u64)> {
+        let its = self.uses.iter().filter(move |one| one.owner == owner);
+        its.map(|one| (one.at, one.len))
+    }
+
+    /// The region that `va` is in, and the use that `owner` makes of it.
+    fn around(&self, owner: Owner, va: u64) -> Option<(&Region, &Use)> {
+        let mut uses = self.uses.iter();
+        let one = uses.find(|one| one.owner == owner && va.wrapping_sub(one.at) < one.len)?;
+        let region = self.all.iter().find(|region| region.at == one.at)?;
+        Some((region, one))
+    }
+
     /// Marks the pages of these entries. False: one is not among those that can be, and none may be used.
     fn mark(&mut self, entries: &[(u64, u64)]) -> bool {
         for &(first, len) in entries {
@@ -409,7 +521,7 @@ pub(crate) fn add<const N: usize>(at: u64, pc: u64, stub: &Stub<N>, made: Made) 
         first = first.next_multiple_of(words_a_page);
     }
     let own = OWN_PAGES as usize * words_a_page;
-    if first + stub.len() > (REGION / 4) as usize {
+    if first + stub.len() > (region.len / 4) as usize {
         return None;
     }
     while region.pages.len() * words_a_page < first + stub.len() - own {
@@ -479,10 +591,7 @@ pub(crate) fn stub_at(owner: Owner, pc: u64) -> Option<Inside> {
         return None;
     }
     let regions = REGIONS.lock();
-    let at = pc & !(REGION - 1);
-    let mut uses = regions.uses.iter();
-    let one = uses.find(|one| one.owner == owner && one.at == at)?;
-    let region = regions.all.iter().find(|region| region.at == at)?;
+    let (region, one) = regions.around(owner, pc)?;
     let offset = ((pc - region.at) / 4) as u32;
     let after = region.entries.partition_point(|entry| entry.at <= offset);
     let entry = region.entries[..after].last()?;
@@ -499,7 +608,7 @@ pub(crate) fn stub_at(owner: Owner, pc: u64) -> Option<Inside> {
         stub,
         index,
         of: entry.pc,
-        region: at,
+        region: region.at,
         open: one.state == State::Open,
     })
 }
@@ -514,13 +623,15 @@ pub(crate) fn is_open(owner: Owner, at: u64) -> bool {
 /// The physical address of the page of stubs at `va` for `owner`, if there is one. This vCPU has its tables locked.
 pub(crate) fn page(owner: Owner, va: u64) -> Option<u64> {
     let (word, bit) = place(va);
-    let at = va & !(REGION - 1);
-    if word.load(Acquire) & bit == 0 || !is_open(owner, at) {
+    if word.load(Acquire) & bit == 0 {
         return None;
     }
     let regions = REGIONS.lock();
-    let region = regions.all.iter().find(|region| region.at == at)?;
-    let page = ((va - at) / PAGE).checked_sub(OWN_PAGES)?;
+    let (region, one) = regions.around(owner, va)?;
+    if one.state != State::Open {
+        return None;
+    }
+    let page = ((va - region.at) / PAGE).checked_sub(OWN_PAGES)?;
     let words = region.pages.get(page as usize)?;
     Some(words.physical())
 }

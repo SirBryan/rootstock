@@ -12,6 +12,7 @@ mod interrupts;
 mod keys;
 mod order;
 mod paging;
+mod pieces;
 mod pointers;
 mod psci;
 mod recode;
@@ -72,6 +73,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "wakes" => wakes::run(),
         "whole" => whole::run(),
         "keys" => keys::run(),
+        "pieces" => pieces::run(),
         "handoff" => handoff::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),

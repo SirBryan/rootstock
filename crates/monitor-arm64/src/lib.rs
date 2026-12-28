@@ -36,7 +36,7 @@ pub struct Boot {
     /// system reads the machine's.
     pub counter_hz: u64,
     /// Not 0: the system has FEAT_LSE2, so 16 aligned bytes are loaded and stored in one step. On a CPU without it each such
-    /// store, but to the stack, then takes some 25 cycles more, and it has to be one that loads them in one step, as a Cortex-A72.
+    /// store, but to the stack, then takes up to 37 cycles more, and it has to be one that loads them in one step, as a Cortex-A72.
     pub lse2: u64,
 }
 

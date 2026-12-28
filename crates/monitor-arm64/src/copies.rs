@@ -15,14 +15,16 @@ use inplace::{Fate, Guest, can_stay, load_through, loop_around, vet_page};
 
 use crate::lock::Lock;
 use crate::memory::{self, PAGE};
-use crate::regions::Made;
+use crate::regions::{Made, Owner};
 use crate::start::HERE;
-use crate::{regions, tables, way};
+use crate::{regions, start, tables, way};
 
 /// What stands for a word that the monitor does: undefined on every CPU.
 pub(crate) const TRAP: u32 = 0;
-/// More copies than this, and all go: 128 MiB of them.
-const MOST: usize = 32768;
+/// More copies than this, half of the monitor's memory, and all go. An hour of macOS runs some 90,000 pages.
+fn most() -> usize {
+    (start::boot().own / 2 / PAGE) as usize
+}
 
 /// A page of the monitor's own.
 #[repr(C, align(4096))]
@@ -134,7 +136,7 @@ fn whose(guest: &Guest) -> u8 {
 
 /// Makes room for more copies, if there is none. No vCPU's tables are locked by this one.
 pub(crate) fn make_room() {
-    if ALL.lock().held.len() >= MOST {
+    if ALL.lock().held.len() >= most() {
         forget_all();
     }
 }
@@ -159,8 +161,14 @@ pub(crate) enum Needed {
 }
 
 /// What to run for the page at `frame` at the address `va`. The page is the system's memory. This vCPU has its tables
-/// locked, and the region is in use.
-pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Code, Needed> {
+/// locked, and the region is in use, by `owner`.
+pub(crate) fn get(
+    frame: u64,
+    va: u64,
+    guest: &Guest,
+    stubs: Stubs,
+    owner: Option<Owner>,
+) -> Result<Code, Needed> {
     let whose = whose(guest);
     // A page without stubs is the same with any region.
     let places = match stubs {
@@ -176,6 +184,17 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Co
             Some(Held::Copy { words, .. }) => return Ok(Code::Copy(words.physical())),
             Some(Held::Wanted(before)) => (is_wanted, had_loop) = (true, *before),
             None => {}
+        }
+    }
+    // One whose stubs are in a region that is full by now. Another one would take their room once more.
+    if let Some(owner) = owner {
+        let of_it = (frame, va, whose, 2)..=(frame, va, whose, u64::MAX);
+        for (&(_, _, _, at), held) in all.held.range(of_it) {
+            if let Held::Copy { words, .. } = held
+                && regions::is_open(owner, at)
+            {
+                return Ok(Code::Copy(words.physical()));
+            }
         }
     }
     // Looked at under the lock, so that no copy with the old answer comes after `distrust_fpcr` or `see_clrex`.

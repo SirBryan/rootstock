@@ -1,0 +1,6 @@
+as in macOS: 0x423778ded74d0bb3
+# as in macOS: a call took 42 ns the first time, then 41
+as in macOS, the gaps: 0xe44c1ad46f43d2e7
+as in macOS, all but the gaps once more: 0x8bf6ff56c7003ac0
+far apart: 0x05163c8082aa13e7
+# far apart: a call took 41 ns the first time, then 43

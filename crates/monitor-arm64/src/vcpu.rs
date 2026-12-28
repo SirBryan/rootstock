@@ -211,7 +211,11 @@ impl Runner {
         let lacks_page =
             matches!(stop, Stop::Exception { esr, far } if lacks(esr, far, inside.region));
         // Whoever takes all mappings away counts on it that a loop is left then: its code may be gone.
-        if lacks_page && inside.open && self.map_stubs(owner, pc) && !inside.stub.is_loop() {
+        if lacks_page
+            && inside.open
+            && self.map_stubs(owner, pc, inside.region)
+            && !inside.stub.is_loop()
+        {
             return Left::Inside;
         }
         let left = if lacks_page {
@@ -256,9 +260,8 @@ impl Runner {
         }
     }
 
-    /// Maps the page of stubs at `pc`, and the vCPU's data in its region. False: there is none any more.
-    fn map_stubs(&mut self, owner: Owner, pc: u64) -> bool {
-        let region = pc & !(regions::REGION - 1);
+    /// Maps the page of stubs at `pc`, and the vCPU's data in its region, the one at `region`. False: there is none any more.
+    fn map_stubs(&mut self, owner: Owner, pc: u64, region: u64) -> bool {
         tables::of(self.system.number, |tables| {
             let Some(page) = regions::page(owner, pc) else {
                 return false;
@@ -504,7 +507,7 @@ impl Runner {
                     return Ok(Err(Needed::Stubs));
                 }
                 Ok(
-                    copies::get(frame, va, &guest, stubs).map(|code| match code {
+                    copies::get(frame, va, &guest, stubs, owner).map(|code| match code {
                         Code::Copy(copy) => tables.map_copy(va, &leaf, copy),
                         Code::Itself => {
                             let loads = !leaf.allows.device
@@ -993,7 +996,7 @@ impl Runner {
 fn lacks(esr: u64, far: u64, region: u64) -> bool {
     match esr >> 26 & 63 {
         class::FETCH => true,
-        class::DATA => far & !(regions::REGION - 1) == region,
+        class::DATA => far.wrapping_sub(region) < regions::OWN_PAGES * PAGE,
         _ => false,
     }
 }
