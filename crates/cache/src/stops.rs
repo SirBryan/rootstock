@@ -94,6 +94,17 @@ impl Stops {
         true
     }
 
+    /// The byte that belongs at a place in a unit, which is at `at` in the code. As there, a stop's `int3` is only where the list says so.
+    #[cfg(feature = "checks")]
+    pub(crate) fn behind(&self, slot: u32, inside: u32, code: &Entries, at: u32) -> u8 {
+        let of = self.of.lock();
+        let stop = of.get(&slot).and_then(|its| {
+            let n = its.binary_search_by_key(&inside, |stop| stop.host());
+            its.get(n.ok()?)
+        });
+        stop.map_or_else(|| code.byte(at), |stop| stop.byte())
+    }
+
     fn add(&self, slot: u32, stops: Vec<Stop>) {
         self.count.fetch_add(stops.len(), Ordering::Relaxed);
         self.of.lock().insert(slot, stops.into_boxed_slice());

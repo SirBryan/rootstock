@@ -201,12 +201,14 @@ impl Cache {
     pub unsafe fn pass_jump(&self, host: u64) -> bool {
         const BEFORE: u32 = CALL_NEXT.len() as u32 - 1;
         // SAFETY: the caller's word.
-        let Some((_, level, unit, inside)) = (unsafe { self.left.place(host) }) else {
+        let Some((slot, level, unit, inside)) = (unsafe { self.left.place(host) }) else {
             return false;
         };
         let code = &self.codes[level];
+        // While this vCPU was between the two, another may have had the call stopped at.
+        let byte = |inside| self.stops.behind(slot, inside, code, unit + inside);
         let is_jump = inside >= BEFORE
-            && (0..BEFORE).all(|n| code.byte(unit + inside - BEFORE + n) == CALL_NEXT[n as usize]);
+            && (0..BEFORE).all(|n| byte(inside - BEFORE + n) == CALL_NEXT[n as usize]);
         if is_jump {
             code.store_byte(unit + inside, JMP);
         }

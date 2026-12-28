@@ -3447,6 +3447,37 @@ impl TwoBranches {
 const INT3: u8 = x86::INT3;
 
 #[test]
+fn a_vcpu_between_a_stubs_call_and_its_jump_goes_on_though_the_call_is_stopped_at() {
+    let mut two = TwoBranches::new();
+    // Word 2, where a branch goes on, begins with the call.
+    let unit = &mut two.unit;
+    let stub = [unit::CALL_NEXT.as_slice(), &[0; 4], &[0x90; 6]].concat();
+    unit.code.splice(16..24, stub);
+    for row in &mut unit.side[3..] {
+        row.host += 8;
+    }
+    unit.exits[0].host += 8;
+    unit.relocs = vec![Reloc::Stub {
+        at: 22,
+        id: Stub::Svc,
+    }];
+    let page = key(1, A);
+    let placed = two.b.place(page, &two.unit).unwrap();
+    let cache = &two.b.cache;
+    cache.stop_at_jumps(placed.unit);
+    two.stop(&page, &Notes::new(&two.words));
+    let there = |at| u8::from_le_bytes(read(placed.host + at));
+    assert_eq!([16, 21].map(there), [INT3; 2]);
+    // SAFETY: this thread alone uses the cache, and hasn't been quiet since it placed the unit.
+    let pass_jump = |at| unsafe { cache.pass_jump(placed.host + at) };
+    assert!(pass_jump(21));
+    assert!(!pass_jump(16), "that is the other kind");
+    // SAFETY: the same.
+    assert!(unsafe { cache.pass(placed.host + 16) });
+    assert_eq!([16, 21].map(there), [CALL, JMP]);
+}
+
+#[test]
 fn a_page_says_which_ways_its_branches_took() {
     let two = TwoBranches::new();
     let (b, page, mut known) = (&two.b, key(1, A), Notes::new(&two.words));
