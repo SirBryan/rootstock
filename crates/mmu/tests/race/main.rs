@@ -95,9 +95,9 @@ mod tests {
             true
         }
 
-        /// Between two ARM instructions.
+        /// Between two ARM instructions. One that came while the last was attended to comes before the next instruction too.
         fn boundary(&mut self) {
-            if self.on.interrupted() {
+            while self.on.interrupted() {
                 self.shadow.answer(&self.on);
             }
         }
@@ -795,6 +795,7 @@ mod tests {
         let counts = Counts {
             kept,
             written,
+            given_up: w.given_up as u64,
             ..w.guest.counts
         };
         end.map(|()| (counts, w.steps))

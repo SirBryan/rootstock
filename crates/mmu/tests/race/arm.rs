@@ -311,6 +311,8 @@ pub(crate) struct Counts {
     pub(crate) alone: u64,
     /// A `dsb` did not wait for a CPU that was asked and stood still.
     pub(crate) held: u64,
+    /// A high half went as it had too many frames.
+    pub(crate) given_up: u64,
     pub(crate) reused_tables: u64,
     /// Programs that came to a library or left it, had rights behind their link changed, got another table of level 2 or another
     /// root, and came back after they had been retired; blocks that were split, and parts of these taken away.
@@ -336,6 +338,7 @@ impl Counts {
         self.joined += other.joined;
         self.alone += other.alone;
         self.held += other.held;
+        self.given_up += other.given_up;
         self.reused_tables += other.reused_tables;
         for (own, other) in self.shapes.iter_mut().zip(other.shapes) {
             *own += other;

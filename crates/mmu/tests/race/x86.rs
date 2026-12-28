@@ -129,7 +129,9 @@ pub(crate) struct Cpu {
     pub(crate) interrupt: bool,
     /// It is off its CPU, between two ARM instructions.
     held: bool,
-    /// Somebody relies on that, so the interrupt comes before the next instruction.
+    /// It is in the monitor, on its way to the next ARM instruction. An interrupt that waits comes before that one.
+    inside: bool,
+    /// Somebody relies on one of the two, so the interrupt comes before the next instruction.
     known: bool,
     done: bool,
     pub(crate) stalled_until: u64,
@@ -225,6 +227,7 @@ impl Machine {
             tag: 0,
             interrupt: false,
             held: false,
+            inside: true,
             known: false,
             done: false,
             stalled_until: 0,
@@ -629,6 +632,13 @@ impl<'a> On<'a> {
         self.moment(false)
     }
 
+    /// The same for what only the monitor does.
+    fn own_step(&self) -> MutexGuard<'a, World> {
+        let mut w = self.step();
+        w.cpus[self.cpu].inside = true;
+        w
+    }
+
     fn moment(&self, waiting: bool) -> MutexGuard<'a, World> {
         let (machine, cpu) = (self.machine, self.cpu);
         let mut w = machine.go_on(machine.world());
@@ -664,6 +674,7 @@ impl<'a> On<'a> {
         self.machine.world().cpus[self.cpu].held = true;
         let mut w = self.step();
         w.cpus[self.cpu].held = false;
+        w.cpus[self.cpu].inside = false;
         let known = core::mem::take(&mut w.cpus[self.cpu].known);
         let rate = w.rates.interrupt;
         let now = w.cpus[self.cpu].interrupt && (known || w.random.one_in(rate));
@@ -677,7 +688,7 @@ impl<'a> On<'a> {
 
 impl Tables for On<'_> {
     fn read(&self, at: u64) -> Option<u64> {
-        let mut w = self.step();
+        let mut w = self.own_step();
         w.reads += 1;
         let own = w.cpus[self.cpu].buffer.iter().rev();
         let waiting = own
@@ -692,29 +703,29 @@ impl Tables for On<'_> {
 
 impl Hardware for On<'_> {
     fn load(&self, word: usize) -> u64 {
-        self.step().load(self.cpu, word)
+        self.own_step().load(self.cpu, word)
     }
 
     fn store(&self, word: usize, value: u64) {
-        let mut w = self.step();
+        let mut w = self.own_step();
         w.note(|| format!("cpu {}: word {word:#x} = {value:#x}", self.cpu));
         w.push(self.cpu, Pending::Word(word, value));
     }
 
     fn clear(&self, word: usize, words: usize) {
-        let mut w = self.step();
+        let mut w = self.own_step();
         w.note(|| format!("cpu {}: words {word:#x} + {words:#x} = 0", self.cpu));
         w.store_many(self.cpu, word, &vec![0; words]);
     }
 
     fn copy(&self, from: usize, to: usize, words: usize) {
-        let mut w = self.step();
+        let mut w = self.own_step();
         let values = w.load_many(self.cpu, from, words);
         w.store_many(self.cpu, to, &values);
     }
 
     fn add(&self, word: usize, value: u64) -> u64 {
-        let mut w = self.step();
+        let mut w = self.own_step();
         w.barrier(self.cpu);
         let old = w.words[word];
         w.note(|| format!("cpu {}: word {word:#x} was {old:#x}, + {value}", self.cpu));
@@ -723,14 +734,14 @@ impl Hardware for On<'_> {
     }
 
     fn fence(&self) {
-        let mut w = self.step();
+        let mut w = self.own_step();
         if w.broken != Broken::Fence {
             w.barrier(self.cpu);
         }
     }
 
     fn gives_up_high(&self) {
-        self.step().given_up += 1;
+        self.own_step().given_up += 1;
     }
 
     fn frame(&self, word: usize) -> u64 {
@@ -739,7 +750,7 @@ impl Hardware for On<'_> {
     }
 
     fn forget(&self, va: u64) {
-        let mut w = self.step();
+        let mut w = self.own_step();
         w.note(|| format!("cpu {}: forget {va:#x}", self.cpu));
         w.barrier(self.cpu);
         if w.broken != Broken::Forget {
@@ -751,7 +762,7 @@ impl Hardware for On<'_> {
     }
 
     fn forget_space(&self) {
-        let mut w = self.step();
+        let mut w = self.own_step();
         w.note(|| format!("cpu {}: forget_space", self.cpu));
         w.barrier(self.cpu);
         if w.broken != Broken::ForgetSpace {
@@ -762,7 +773,7 @@ impl Hardware for On<'_> {
     }
 
     fn forget_all(&self) {
-        let mut w = self.step();
+        let mut w = self.own_step();
         w.note(|| format!("cpu {}: forget_all", self.cpu));
         w.barrier(self.cpu);
         if w.broken != Broken::ForgetAll {
@@ -772,7 +783,7 @@ impl Hardware for On<'_> {
     }
 
     fn use_tables(&self, root: u64, tag: u16, keep: bool) {
-        let mut w = self.step();
+        let mut w = self.own_step();
         w.barrier(self.cpu);
         let (tags, broken) = (w.tags, w.broken);
         w.note(|| {
@@ -792,7 +803,7 @@ impl Hardware for On<'_> {
 
     fn request(&self, cpus: u64) {
         for cpu in (0..64).filter(|cpu| cpus >> cpu & 1 != 0) {
-            let mut w = self.step();
+            let mut w = self.own_step();
             if w.broken != Broken::Request {
                 w.guest.counts.requests += 1;
                 w.note(|| format!("cpu {} asks cpu {cpu}", self.cpu));
@@ -808,11 +819,11 @@ impl Hardware for On<'_> {
     }
 
     fn is_held(&self, cpu: usize) -> bool {
-        let mut w = self.step();
+        let mut w = self.own_step();
         if w.broken == Broken::Held {
             return true;
         }
-        let held = w.cpus[cpu].held && w.cpus[cpu].interrupt;
+        let held = (w.cpus[cpu].held || w.cpus[cpu].inside) && w.cpus[cpu].interrupt;
         if held {
             // The host's switch to another program is a barrier.
             w.barrier(cpu);
