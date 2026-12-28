@@ -95,8 +95,9 @@ extern "C" fn main() {
     });
     say!("run at another address: {} of 200", good.count());
 
-    // EL0, by its own `dc` and `ic`: x1 has the address, w2 the word, and x3 the address to write it at. That is in the page of
-    // the code that writes, and then in another by a second address, among code that a machine may have to replace.
+    // EL0, by its own `dc` and `ic`: x1 has the address to run it at, w2 the word, and x3 the address to write and announce it by.
+    // That is in the page of the code that writes, and then in another by a second address, among code that a machine may have
+    // to replace. If it lets the `ic` through, the CPU knows nothing of what has replaced it.
     set!("sctlr_el1", read!("sctlr_el1") | 1 << 26);
     let c = fresh(1);
     put(c + 4, 0xdac1_43e5); // xpaci x5
@@ -108,9 +109,9 @@ extern "C" fn main() {
     low.map(OTHER, 3, c, MEMORY | USER);
     let own = [
         0xb900_0062_u32, // str w2, [x3]
-        0xd50b_7b21,     // dc cvau, x1
+        0xd50b_7b23,     // dc cvau, x3
         0xd503_3b9f,     // dsb ish
-        0xd50b_7521,     // ic ivau, x1
+        0xd50b_7523,     // ic ivau, x3
         0xd503_3b9f,     // dsb ish
         0xd503_3fdf,     // isb
         0xd63f_0020,     // blr x1
