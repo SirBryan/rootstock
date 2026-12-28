@@ -171,6 +171,8 @@ pub(crate) struct World {
     /// Words of ARM's tables that were read.
     pub(crate) reads: u64,
     pub(crate) failed: Option<String>,
+    /// Whether [`Machine::run`] will tell what went wrong.
+    is_run: bool,
     pub(crate) trace: Option<VecDeque<String>>,
 }
 
@@ -245,6 +247,7 @@ impl Machine {
                 steps: 0,
                 reads: 0,
                 failed: None,
+                is_run: false,
                 trace: None,
             }),
         }
@@ -257,6 +260,7 @@ impl Machine {
 
     /// Runs `program` on every CPU to its end. The first thing that went wrong, if any.
     pub(crate) fn run(&self, program: impl Fn(On<'_>) + Sync) -> Result<(), String> {
+        self.world().is_run = true;
         std::thread::scope(|scope| {
             for cpu in 0..self.turns.len() {
                 let (program, on) = (&program, On { machine: self, cpu });
@@ -300,7 +304,8 @@ impl Machine {
     }
 
     fn go_on<'a>(&'a self, w: MutexGuard<'a, World>) -> MutexGuard<'a, World> {
-        if w.failed.is_some() {
+        if let Some(why) = &w.failed {
+            assert!(w.is_run, "{why}");
             self.wake(&w);
             drop(w);
             std::panic::resume_unwind(Box::new(Stopped));
@@ -394,6 +399,15 @@ impl World {
             self.drain(cpu, 1);
         }
         self.cpus[cpu].buffer.push_back(store);
+    }
+
+    /// The pages of ARM's tables that all vCPUs keep from being written.
+    pub(crate) fn kept_by_all(&self) -> Vec<usize> {
+        let states = &self.words[self.shape.states()..];
+        let all = states.iter().take(self.shape.pages).enumerate();
+        all.filter(|&(_, word)| (word & 0xff) as usize == self.shape.cpus)
+            .map(|(page, _)| page)
+            .collect()
     }
 
     /// How many pages of ARM's tables all vCPUs keep from being written, and how often one stopped to.
@@ -588,7 +602,9 @@ impl<'a> On<'a> {
         w.steps += 1;
         if w.steps > LIMIT {
             let at: Vec<(u32, bool)> = w.cpus.iter().map(|c| (c.waits_at, c.done)).collect();
-            w.fail(&format!("no end is in sight: waits at line, done: {at:?}"));
+            w.fail(&format!(
+                "limit of steps reached, at {LIMIT}: waits at line, done: {at:?}"
+            ));
         }
         w.hardware();
         let is_slow = w.cpus[cpu].is_slow && w.random.one_in(4);

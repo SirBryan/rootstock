@@ -286,6 +286,7 @@ fn shape() -> Shape {
         log: 1024,
         pages: (MEMORY >> 12) as usize,
         settled: SETTLED,
+        slice: 1024,
     }
 }
 

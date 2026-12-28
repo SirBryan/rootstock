@@ -16,20 +16,25 @@
 //!    walked each time, and there are few.
 //! 3. **A vCPU keeps a page** only when it has no mapping in the tables in use that writes there, nor its TLB.
 //!    The mappings that are [`WITHHELD`] stand for one that ARM lets write. Those that write to a page which the vCPU
-//!    is [to keep](Watch::is_wanted) are listed, and at its next `TLBI` of all they are withheld again. The tables that
-//!    are not in use are gone through before they are used.
-//! 4. **Whoever finds a table the same several times** says so in a log, which each vCPU reads now and then,
-//!    as it costs a look at all its mappings. A page that is written again and again is no table, or a busy one: nobody
-//!    keeps it until it is asked for once more.
+//!    is [to keep](Watch::is_wanted) are listed, and at its next `TLBI` of all they are withheld again.
+//! 4. **Whoever finds a table the same many times** says so in a log, which each vCPU reads now and then. To keep a page costs
+//!    a [pass](Pass) over all the vCPU's mappings, so one begins once the comparisons have cost as much. A page that is
+//!    written again and again is no table, or a busy one: the vCPU [lets go](LetGo) of it, for longer each time, and remembers which
+//!    mappings write there, so that it needs no pass to take it up again.
+//! 5. **A pass goes in slices**, as the vCPU hears no interrupt meanwhile: one at each `TLBI` of all, change of tables or sleep. From
+//!    its beginning new entries are withheld from its pages. Not before it has been through all tables and the TLB is empty are
+//!    they kept, and until then nobody counts on them.
 //!
 //! **Devices** are not seen when they write. A table that something leads to is written by a CPU alone. What a device has
 //! written before that is no matter: nothing here has been compared with it.
 use super::{
-    ABOUT, ADDRESS, ARM_GLOBAL, HIGH, Hardware, LARGE, LARGE_BITS, LOW, NoFrame, PAGE_BITS,
+    ABOUT, ADDRESS, ARM_GLOBAL, Hardware, LARGE, LARGE_BITS, LINE, LINK, NONE, NoFrame, PAGE_BITS,
     PART_OF, PRESENT, SEEN, SPLIT, STATE, Shadow, TOP, USED, USER, View, WORDS, WRITE, is_high,
-    ones, size,
+    many, ones, size,
 };
 use crate::walk::LastTable;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 /// Ours, in an x86 entry: ARM lets it be written, and the CPU is to ask first.
 pub(super) const WITHHELD: u64 = 1 << 10;
@@ -48,6 +53,13 @@ const OPEN: usize = 16;
 pub(super) const IN_ONE: usize = 2;
 /// The address of an access by hand.
 const BY_HAND: u64 = u64::MAX;
+/// Pages that one pass is for. The others wait for the next one.
+const IN_PASS: usize = 1024;
+/// What comparing an ARM table's page with ours looks at: 64 lines of ARM's, and those with entries of four of ours.
+const COMPARED: u64 = 128;
+/// Pages that this vCPU has let go of and can take up again without a pass, and mappings that write to each.
+const LET_GO: usize = 32;
+const MAPS: usize = 4;
 /// Pages, and bits of a word, in 2 MiB.
 const PAGES: usize = 1 << (LARGE_BITS - PAGE_BITS);
 const BITS: usize = u64::BITS as usize;
@@ -66,6 +78,47 @@ struct Open {
     pages: u32,
 }
 
+/// A look at all of the vCPU's tables, those in use and the others, for mappings that write to some pages.
+#[derive(Debug)]
+struct Pass {
+    /// Sorted. None: no pass is under way. There is room for all from the start, as nobody may wait for the heap here.
+    pages: Vec<u32>,
+    /// The high half's next frame and those behind it in their list. New ones come in front of it, and have nothing to look at.
+    high: u64,
+    /// Then the same of the set of that number, and all of the sets above it.
+    set: usize,
+    low: u64,
+    /// Lines of eight entries that it has looked at.
+    lines: u64,
+}
+
+/// A page that is to be kept, and isn't for a while as it was written again and again. Only the mappings here write to it, so it can be
+/// kept once they are withheld.
+#[derive(Clone, Copy, Debug)]
+struct LetGo {
+    /// `u32::MAX` for a place that is free.
+    page: u32,
+    /// How often it was let go of.
+    times: u32,
+    /// Whether it is now, and up to which turn.
+    now: bool,
+    until: u64,
+    /// The addresses of the mappings, all in the high half.
+    maps: [u64; MAPS],
+    count: usize,
+}
+
+impl LetGo {
+    const FREE: LetGo = LetGo {
+        page: u32::MAX,
+        times: 0,
+        now: false,
+        until: 0,
+        maps: [0; MAPS],
+        count: 0,
+    };
+}
+
 #[derive(Debug)]
 pub(super) struct Watch {
     /// Where the vCPU's bits begin, the pages' words, and the shared log.
@@ -75,17 +128,22 @@ pub(super) struct Watch {
     pages: usize,
     cpus: u64,
     settled: u32,
-    open: [Open; OPEN],
+    /// Mappings that write to pages that are to be kept. On the heap, as [`Shadow`] is handed on by value: its room is taken once, when
+    /// the vCPU starts, and a `TLBI` only reads and writes it.
+    open: Box<[Open; OPEN]>,
     count: usize,
     /// Pages that were written between the last two `TLBI`s of all.
     before: [u32; OPEN],
-    /// Up to where the log is read, and how many `TLBI`s of all are to come before the next look.
+    /// Up to where the log is read.
     read: u64,
-    left: u32,
-    /// How often [`Shadow::keep_for_others`] left it at that.
-    waited: u32,
-    /// How often mappings were looked through. A set that was not used since holds some that it shouldn't.
-    pub(super) looks: u64,
+    /// How many `TLBI`s of all there were.
+    turns: u64,
+    pass: Pass,
+    /// A pass has withheld mappings that the TLB may still have as they were.
+    is_behind: bool,
+    /// How many lines the last one looked at.
+    price: u64,
+    let_go: Box<[LetGo; LET_GO]>,
 }
 
 impl Watch {
@@ -99,17 +157,25 @@ impl Watch {
             pages: shape.pages,
             cpus: shape.cpus as u64,
             settled: shape.settled,
-            open: [Open {
+            open: many(Open {
                 va: BY_HAND,
                 page: 0,
                 pages: 0,
-            }; OPEN],
+            }),
             count: 0,
             before: [u32::MAX; OPEN],
             read: 0,
-            left: 0,
-            waited: 0,
-            looks: 0,
+            turns: 0,
+            pass: Pass {
+                pages: Vec::with_capacity(IN_PASS),
+                high: NONE,
+                set: 0,
+                low: NONE,
+                lines: 0,
+            },
+            is_behind: false,
+            price: 0,
+            let_go: many(LetGo::FREE),
         }
     }
 
@@ -162,6 +228,21 @@ impl Watch {
         }
         self.ask(h, page);
         0
+    }
+
+    /// Whether it cost as much to compare the pages that were asked for so often as all vCPUs' passes would. Each was
+    /// [compared some times](Self::found) before, and is asked for again until it is kept.
+    fn pays(&self, asked: u64) -> bool {
+        let compared = asked * u64::from(self.settled) * COMPARED;
+        asked != 0 && compared >= self.price * self.cpus
+    }
+
+    fn has_pass(&self) -> bool {
+        !self.pass.pages.is_empty()
+    }
+
+    fn is_in_pass(&self, page: u32) -> bool {
+        self.pass.pages.binary_search(&page).is_ok()
     }
 
     fn wanted(&self, page: usize) -> (usize, u64) {
@@ -217,12 +298,80 @@ impl Watch {
         })
     }
 
-    /// Lets go of a page for good.
-    fn forget<H: Hardware>(&self, h: &H, page: usize) {
+    /// Lets go of a page, each time for twice as long.
+    fn let_go<H: Hardware>(&mut self, h: &H, page: usize) {
+        const MOST: u32 = 20;
+        if !is_set(h, self.wanted(page)) {
+            return;
+        }
+        let of_page = |old: &LetGo| old.page == page as u32;
+        let place = self.let_go.iter().position(of_page).or_else(|| {
+            let all = self.let_go.iter().enumerate();
+            all.min_by_key(|(_, old)| (old.now, old.until))
+                .map(|(n, _)| n)
+        });
+        let Some(place) = place else {
+            return;
+        };
+        let old = self.let_go[place];
+        if !of_page(&old) && old.now {
+            self.forget(h, old.page as usize);
+        }
+        let times = if of_page(&old) { old.times } else { 0 };
+        self.let_go[place] = LetGo {
+            page: page as u32,
+            times: (times + 1).min(MOST),
+            now: true,
+            until: self.turns + (u64::from(self.settled) << times),
+            maps: [0; MAPS],
+            count: 0,
+        };
+    }
+
+    /// The place of a page that this vCPU has let go of for now.
+    fn is_let_go(&self, page: u32) -> Option<usize> {
+        let mut all = self.let_go.iter();
+        all.position(|old| old.now && old.page == page)
+    }
+
+    /// Doesn't want to keep a page any more. After this it takes a pass to do so.
+    fn forget<H: Hardware>(&mut self, h: &H, page: usize) {
+        let of_page = |old: &&mut LetGo| old.page == page as u32;
+        if let Some(old) = self.let_go.iter_mut().find(of_page) {
+            *old = LetGo::FREE;
+        }
         set(h, self.wanted(page), false);
         let whole = (page / PAGES * PAGES, PAGES);
         if self.which(h, whole, Watch::wanted).next().is_none() {
             set(h, self.large(page), false);
+        }
+    }
+
+    /// No table has a mapping any more that writes to a page, so it is kept. `all`: as for [`Shadow::keep_again`].
+    ///
+    /// The TLB may not have one either, and this is the one place that sees to it for all ways here: whoever withholds a mapping takes it
+    /// out of the TLB at once, or says that the TLB is behind.
+    fn keep<H: Hardware>(&mut self, h: &H, page: usize, all: bool) {
+        if core::mem::take(&mut self.is_behind) {
+            h.forget_all();
+        }
+        assert!(
+            is_set(h, self.wanted(page)),
+            "new mappings may write to a page that is kept"
+        );
+        set(h, self.kept(page), true);
+        h.add(self.states + page, 1);
+        if all && let Some(place) = self.before.iter_mut().find(|old| **old == u32::MAX) {
+            *place = page as u32;
+        }
+    }
+
+    /// The high half's frames are given back, or those of a set.
+    pub(super) fn dropped(&mut self, set: Option<usize>) {
+        match set {
+            None => self.pass.high = NONE,
+            Some(set) if set == self.pass.set => self.pass.low = NONE,
+            Some(_) => {}
         }
     }
 
@@ -333,133 +482,204 @@ impl Shadow {
     /// A `TLBI` of all for this vCPU alone begins: what was written since the last one is kept again, and more pages
     /// now and then.
     pub(super) fn watch_again<H: Hardware>(&mut self, h: &H) {
+        self.watch.turns += 1;
         self.keep_again(h, true);
-        if let Some(left) = self.watch.left.checked_sub(1) {
-            self.watch.left = left;
-            return;
+        if self.watch.has_pass() {
+            self.go_on_with_pass(h);
+        } else {
+            self.keep_more(h);
         }
-        self.watch.left = self.watch.settled - 1;
-        self.keep_more(h);
     }
 
     /// The set in use is about to give way to another, or the vCPU to sleep: keeps again what was written, if the last `TLBI`s would
-    /// have [had use](super::origins) for it, and what others have asked for since. That costs a look at all mappings, so it waits
-    /// until there is more, or it has waited long.
+    /// have [had use](super::origins) for it, and what others have asked for since.
     pub(super) fn keep_for_others<H: Hardware>(&mut self, h: &H) {
-        const MORE: u64 = 32;
-        const LONG: u32 = 64;
+        let goes_on = self.watch.has_pass();
+        self.go_on_with_pass(h);
         if !core::mem::take(&mut self.origins.is_open) {
             return;
         }
         self.keep_again(h, false);
-        let more = h.load(self.watch.log) - self.watch.read;
-        self.watch.waited += 1;
-        if more >= MORE || more != 0 && self.watch.waited >= LONG {
-            self.watch.waited = 0;
+        if !goes_on {
             self.keep_more(h);
         }
     }
 
     /// No mapping in use writes any more to a page that this vCPU is to keep, so it does. `all`: a `TLBI` of all
-    /// has begun, and pages that were written after the one before too are given up.
+    /// has begun, and pages that were written after the one before too are let go of.
     pub(super) fn keep_again<H: Hardware>(&mut self, h: &H, all: bool) {
-        let open = self.watch.open;
-        let open = &open[..self.watch.count];
-        self.watch.count = 0;
-        let view = self.view(h);
-        for &Open { va, .. } in open.iter().filter(|open| open.va != BY_HAND) {
-            let mut found = false;
-            view.visit(
-                h,
-                (self.root_of(va), TOP),
-                0,
-                (va, va),
-                &mut |word, entry, _| {
-                    if entry & WRITE != 0 && self.watch.is_wanted(h, entry) {
-                        h.store(word, withheld(entry));
-                        found = true;
-                    }
-                },
-            );
-            if found {
-                h.forget(va);
+        let open = *self.watch.open;
+        let open = &open[..core::mem::take(&mut self.watch.count)];
+        if all {
+            let before = core::mem::replace(&mut self.watch.before, [u32::MAX; OPEN]);
+            let is_open = |page: u32| {
+                let mut all = open.iter();
+                all.any(|open| (open.page..open.page + open.pages).contains(&page))
+            };
+            for page in before.into_iter().filter(|&page| is_open(page)) {
+                self.watch.let_go(h, page as usize);
             }
         }
-        let (mut now, mut count) = ([u32::MAX; OPEN], 0);
-        let watch = &self.watch;
-        for &Open { page, pages, .. } in open {
-            for page in watch.which(h, (page as usize, pages as usize), Watch::wanted) {
-                if is_set(h, watch.kept(page)) {
-                    continue;
-                }
-                if all && watch.before.contains(&(page as u32)) {
-                    watch.forget(h, page);
-                    continue;
-                }
-                set(h, watch.kept(page), true);
-                h.add(watch.states + page, 1);
-                if let Some(place) = now.get_mut(count) {
-                    *place = page as u32;
-                    count += 1;
-                }
+        for &Open { va, page, pages } in open {
+            if va == BY_HAND {
+                continue;
             }
+            let place = if pages == 1 {
+                self.watch.is_let_go(page)
+            } else {
+                None
+            };
+            let Some(place) = place else {
+                self.withhold_at(h, va);
+                continue;
+            };
+            let old = &mut self.watch.let_go[place];
+            if old.maps[..old.count].contains(&va) {
+                continue;
+            }
+            // One of the low half is out of reach once another set is in use.
+            if !is_high(va) || old.count == MAPS {
+                self.watch.forget(h, page as usize);
+                continue;
+            }
+            old.maps[old.count] = va;
+            old.count += 1;
         }
         if all {
-            self.watch.before = now;
+            for place in 0..LET_GO {
+                let old = self.watch.let_go[place];
+                if old.now && old.until <= self.watch.turns {
+                    self.watch.let_go[place].now = false;
+                    for &va in &old.maps[..old.count] {
+                        self.withhold_at(h, va);
+                    }
+                    self.watch.keep(h, old.page as usize, all);
+                }
+            }
+        }
+        for &Open { page, pages, .. } in open {
+            for some in (page..page + pages).step_by(BITS) {
+                let some = (some as usize, BITS.min(pages as usize));
+                let mut wanted = [usize::MAX; BITS];
+                let which = self.watch.which(h, some, Watch::wanted);
+                wanted
+                    .iter_mut()
+                    .zip(which)
+                    .for_each(|(to, page)| *to = page);
+                for page in wanted.into_iter().take_while(|&page| page != usize::MAX) {
+                    // Of a page that a pass is for there may be other mappings that write, which it has yet to come to.
+                    if !is_set(h, self.watch.kept(page))
+                        && !self.watch.is_in_pass(page as u32)
+                        && self.watch.is_let_go(page as u32).is_none()
+                    {
+                        self.watch.keep(h, page, all);
+                    }
+                }
+            }
         }
     }
 
-    /// Keeps the pages that somebody has asked for.
+    /// Withholds the mapping of `va` in the tables in use, if it writes to what this vCPU is to keep.
+    fn withhold_at<H: Hardware>(&self, h: &H, va: u64) {
+        let mut found = false;
+        let root = (self.root_of(va), TOP);
+        self.view(h)
+            .visit(h, root, 0, (va, va), &mut |word, entry, _| {
+                if entry & WRITE != 0 && self.watch.is_wanted(h, entry) {
+                    h.store(word, withheld(entry));
+                    found = true;
+                }
+            });
+        // If a pass has withheld it before, the TLB is behind.
+        if found {
+            h.forget(va);
+        }
+    }
+
+    /// Begins a pass, if it pays and somebody has asked for pages that this vCPU isn't to keep yet.
     fn keep_more<H: Hardware>(&mut self, h: &H) {
         let head = h.load(self.watch.log);
+        if !self.watch.pays(head - self.watch.read) {
+            return;
+        }
         let from = self.watch.read.max(head.saturating_sub(WANTED as u64));
         self.watch.read = head;
-        let log = self.watch.log + 1;
-        let asked = || {
-            (from..head).filter_map(move |number| {
-                let page = h.load(log + number as usize % WANTED);
-                page.checked_sub(1).map(|page| page as usize)
-            })
-        };
-        let mut more = false;
-        for page in asked() {
+        for number in from..head {
+            if self.watch.pass.pages.len() == IN_PASS {
+                self.watch.read = number;
+                break;
+            }
+            let page = h.load(self.watch.log + 1 + number as usize % WANTED);
+            // Others may have written over the log meanwhile. What was lost there is asked for again.
+            let Some(page) = (page as usize).checked_sub(1) else {
+                continue;
+            };
             if !is_set(h, self.watch.wanted(page)) {
                 set(h, self.watch.wanted(page), true);
                 set(h, self.watch.large(page), true);
-                more = true;
+                self.watch.pass.pages.push(page as u32);
             }
         }
-        if more {
-            self.watch.looks += 1;
-            let set_in_use = self.now;
-            self.withhold(h, self.high_root, HIGH);
-            self.withhold_low(h, set_in_use);
-            h.forget_all();
+        let pass = &mut self.watch.pass;
+        pass.pages.sort_unstable();
+        (pass.high, pass.set, pass.low) = (self.high_frames, 0, self.sets[0].frames);
+        pass.lines = 0;
+        self.go_on_with_pass(h);
+    }
+
+    /// The next slice of a pass, if one is under way. The last one ends it.
+    fn go_on_with_pass<H: Hardware>(&mut self, h: &H) {
+        if !self.watch.has_pass() {
+            return;
         }
-        // Others may have written over the log meanwhile. What was lost there is asked for again.
-        for page in asked() {
-            if is_set(h, self.watch.wanted(page)) && !is_set(h, self.watch.kept(page)) {
-                set(h, self.watch.kept(page), true);
-                h.add(self.watch.states + page, 1);
+        let until = self.watch.pass.lines + self.shape.slice;
+        while self.watch.pass.lines < until {
+            let pass = &mut self.watch.pass;
+            let next = if pass.high == NONE {
+                &mut pass.low
+            } else {
+                &mut pass.high
+            };
+            let frame = *next;
+            if frame != NONE {
+                *next = h.load(self.about + ABOUT * frame as usize + LINK);
+                self.withhold(h, frame as usize);
+            } else if pass.set + 1 < self.shape.sets {
+                pass.set += 1;
+                pass.low = self.sets[pass.set].frames;
+            } else {
+                self.end_pass(h);
+                return;
             }
         }
     }
 
-    /// Withholds what a set shouldn't have, if pages came to be kept since it was used. The TLB has nothing of it
-    /// then: it was emptied when they did.
-    pub(super) fn withhold_low<H: Hardware>(&mut self, h: &H, set: usize) {
-        if core::mem::replace(&mut self.sets[set].looks, self.watch.looks) != self.watch.looks {
-            self.withhold(h, self.sets[set].root, LOW);
+    /// No table has a mapping any more that writes to the pages of a pass, but for those that were opened since its beginning, which are
+    /// listed. None of them can have been let go of meanwhile: that takes a page that was kept, and those of a pass were not even to be.
+    fn end_pass<H: Hardware>(&mut self, h: &H) {
+        self.watch.price = self.watch.pass.lines;
+        self.keep_again(h, false);
+        let mut pages = core::mem::take(&mut self.watch.pass.pages);
+        for page in pages.drain(..) {
+            debug_assert!(self.watch.is_let_go(page).is_none());
+            self.watch.keep(h, page as usize, false);
         }
+        self.watch.pass.pages = pages;
     }
 
-    fn withhold<H: Hardware>(&self, h: &H, root: usize, part: (u64, u64)) {
-        self.view(h)
-            .visit(h, (root, TOP), 0, part, &mut |word, entry, _| {
-                if entry & WRITE != 0 && self.watch.is_wanted(h, entry) {
-                    h.store(word, withheld(entry));
-                }
-            });
+    /// Withholds what a table shouldn't have.
+    fn withhold<H: Hardware>(&mut self, h: &H, frame: usize) {
+        let filled = h.load(self.filled(frame));
+        for word in ones(filled).flat_map(|line| line * LINE..(line + 1) * LINE) {
+            let word = self.word(frame, word);
+            let entry = h.load(word);
+            // One that leads to another table of ours is for no page of the ARM system's memory.
+            if entry & (PRESENT | WRITE) == PRESENT | WRITE && self.watch.is_wanted(h, entry) {
+                h.store(word, withheld(entry));
+                self.watch.is_behind = true;
+            }
+        }
+        self.watch.pass.lines += 1 + u64::from(filled.count_ones());
     }
 
     /// The entry in place of `old` for a store to `va` that is about to go through, where `new` writes to what this

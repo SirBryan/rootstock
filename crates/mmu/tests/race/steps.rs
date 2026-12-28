@@ -32,6 +32,7 @@ pub(crate) fn machine_of(seed: u64, tags: bool, frames: usize, cpus: usize) -> (
         log: 8,
         pages: PAGES_OF_TABLES,
         settled: 2,
+        slice: 256,
     };
     let never = usize::MAX;
     let rates = Rates {
@@ -1419,6 +1420,416 @@ fn tables_that_were_not_in_use_may_not_write_unseen_either() {
     }
 }
 
+impl One<'_> {
+    /// How many vCPUs keep the page with ARM's entry for `KERNEL`. No mapping writes there then, in whichever tables are in use.
+    fn keepers(&self) -> u64 {
+        let mut w = self.on.machine.world();
+        let at = w.guest.entry_of(0, KERNEL);
+        // The CPU loads into its TLB whatever its tables have by now.
+        let writes = WINDOWS.map(|window| {
+            let va = window + (at - TABLES_AT);
+            w.translate(0, va, true, false, true).is_some()
+        });
+        let keepers = w.keepers(at);
+        assert!(
+            keepers == 0 || writes == [false; 3],
+            "a store goes through unseen"
+        );
+        keepers
+    }
+
+    /// How many `TLBI`s of all it takes until it is kept.
+    fn until_kept(&mut self) -> u32 {
+        for looks in 0..200 {
+            if self.keepers() == 1 {
+                return looks;
+            }
+            self.look();
+        }
+        panic!("it is never kept")
+    }
+}
+
+/// While the vCPU goes through its tables for mappings that write to some pages, a table at a time, anything may happen.
+#[test]
+fn a_store_is_found_whatever_came_between_two_looks_at_the_tables() {
+    let low = WINDOWS[2];
+    let entry = MEMORY | OPEN;
+    type Act = fn(&mut One<'_>);
+    let acts: [Act; 12] = [
+        |one| {
+            one.write(Some(WINDOWS[0]), KERNEL + PAGE, 0);
+        },
+        |one| {
+            one.write(Some(WINDOWS[1]), KERNEL + PAGE, 0);
+        },
+        |one| {
+            one.write(Some(WINDOWS[2]), KERNEL + PAGE, 0);
+        },
+        |one| {
+            one.write(None, KERNEL + PAGE, 0);
+        },
+        // The next tables in use have a mapping that writes too, from before or from now.
+        |one| {
+            one.enter(1);
+            one.write(Some(WINDOWS[2]), KERNEL + PAGE, 0);
+        },
+        |one| {
+            one.write(Some(WINDOWS[2]), KERNEL + PAGE, 0);
+            one.enter(1);
+        },
+        // All tables go, those that all spaces have, or those of the first one.
+        |one| {
+            one.shadow.drop_all(&one.on);
+            one.write(Some(WINDOWS[0]), KERNEL + PAGE, 0);
+            one.write(Some(WINDOWS[2]), KERNEL + PAGE, 0);
+        },
+        |one| {
+            one.invalidate(None, !0 << 47, 1 << 47);
+            one.shadow.invalidate(&one.on, Op::All);
+            one.shadow.finish(&one.on, 0);
+            one.write(Some(WINDOWS[1]), KERNEL + PAGE, 0);
+        },
+        |one| {
+            // There is room for three, and the third space has no window of its own.
+            for space in [2, 3, 1, 2, 0] {
+                one.enter(space);
+                let window = if space == 2 { 0 } else { 2 };
+                one.write(Some(WINDOWS[window]), KERNEL + PAGE, 0);
+            }
+        },
+        |one| {
+            one.shadow.sleep(&one.on);
+            one.shadow.wake(&one.on);
+        },
+        // What was written is still open when the next tables have been gone through, which may have been the last. The CPU asks, as its TLB
+        // has forgotten that it may write there.
+        |one| {
+            one.on.forget_all();
+            one.write(Some(WINDOWS[0]), KERNEL + PAGE, 0);
+            one.enter(1);
+        },
+        |one| {
+            one.on.forget_all();
+            one.write(Some(WINDOWS[1]), KERNEL + PAGE, 0);
+            one.shadow.sleep(&one.on);
+            one.shadow.wake(&one.on);
+        },
+    ];
+    for (n, act) in acts.iter().enumerate() {
+        for place in 0.. {
+            let (machine, mut shape) = machine(true, 60);
+            shape.slice = 1;
+            let mut one = One::new(&machine, shape);
+            one.set(KERNEL, entry);
+            // Mappings that write, in each of the tables.
+            for space in [1, 0] {
+                one.enter(space);
+                one.touch(KERNEL);
+                for window in WINDOWS {
+                    one.write(Some(window), KERNEL + PAGE, 0);
+                }
+            }
+            for _ in 0..place {
+                one.look();
+            }
+            if one.keepers() == 1 {
+                assert!(place > 8, "it was over after {place}");
+                break;
+            }
+            act(&mut one);
+            one.keepers();
+            for space in [0, 1, 0] {
+                // Nobody asks for it unless there is something from it.
+                one.touch(KERNEL);
+                one.until_kept();
+                one.enter(space);
+                one.keepers();
+                one.touch(KERNEL);
+                one.until_kept();
+                for window in [WINDOWS[0], low] {
+                    let faults = one.write(Some(window), KERNEL, 0);
+                    assert!(faults > 0, "{n} at {place}: nobody asked before a store");
+                    one.look();
+                    assert_eq!(one.reach(KERNEL), None, "{n} at {place}");
+                    one.set(KERNEL, entry);
+                    one.touch(KERNEL);
+                    one.until_kept();
+                    one.look();
+                }
+            }
+        }
+    }
+}
+
+/// While the vCPU goes through its tables for another page, one that is kept already is written, by a mapping that may be gone through
+/// before or after that. Nobody may say then that it is kept while the TLB still lets it be written.
+#[test]
+fn a_page_that_is_kept_is_written_while_another_comes_to_be() {
+    // What comes behind the store: a `TLBI` of all, or a change of space, for which others keep pages again.
+    for (way, goes) in (0..3).flat_map(|way| [(way, false), (way, true)]) {
+        let mut met = 0;
+        for place in 0..60 {
+            let (machine, mut shape) = machine(true, 60);
+            shape.slice = 1;
+            let mut one = One::new(&machine, shape);
+            let library = TABLES_AT + 40 * PAGE;
+            for space in [0, 1] {
+                let link = link_of(&machine, space);
+                let library = [(link, library | 3), (library, MEMORY | GLOBAL)];
+                machine.world().tables.extend(library);
+            }
+            one.set(KERNEL, MEMORY | OPEN);
+            one.touch(KERNEL);
+            for window in WINDOWS {
+                one.write(Some(window), KERNEL + PAGE, 0);
+            }
+            one.until_kept();
+            // The table of the library is the other page.
+            one.touch(COMMON);
+            for _ in 0..place {
+                one.look();
+            }
+            met += u32::from(machine.world().keepers(library) == 0);
+            for _ in 0..3 {
+                one.write(Some(WINDOWS[way]), KERNEL + PAGE, 0);
+                one.invalidate(Some(ENDED), COMMON, 1 << 25);
+                if goes {
+                    one.enter(1);
+                    one.keepers();
+                    one.touch(COMMON);
+                    one.enter(0);
+                } else {
+                    one.look();
+                }
+                one.keepers();
+            }
+            for _ in 0..60 {
+                one.look();
+                one.keepers();
+            }
+        }
+        assert!(met > 10, "it is under way at {met} places");
+    }
+}
+
+/// To watch a table takes a look at all of ours. If the kernel writes to it all the time, that is for nothing.
+#[test]
+fn a_page_that_is_written_all_the_time_is_watched_ever_more_seldom() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.set(KERNEL, MEMORY | OPEN);
+    one.touch(KERNEL);
+    let faults = (0..1000).map(|_| {
+        // What it says is the same as before.
+        let faults = one.write(Some(WINDOWS[0]), KERNEL, MEMORY | OPEN);
+        one.look();
+        faults
+    });
+    let faults: usize = faults.sum();
+    assert!((4..30).contains(&faults), "{faults}");
+    // Not written any more, it is watched again.
+    for _ in 0..4000 {
+        one.look();
+    }
+    assert_eq!(one.keepers(), 1);
+}
+
+/// The kernel gets another table of the last level, the `n`th. Where it is, and what it is for.
+fn another_table(machine: &Machine, n: u64) -> (u64, u64) {
+    let (table, va) = (TABLES_AT + (40 + n) * PAGE, KERNEL + ((100 + n) << 25));
+    let mut w = machine.world();
+    let is_free = |at: u64| !w.tables.contains_key(&at);
+    assert!(
+        (table..table + PAGE).step_by(8).all(is_free),
+        "it is in use"
+    );
+    let link = w.guest.table_above(0, KERNEL) + (va >> 25 & 0x7ff) * 8;
+    w.tables.insert(link, table | 3);
+    (table, va)
+}
+
+/// Such a page is let go for a while, and what writes to it meanwhile may not do so once it is watched again.
+#[test]
+fn a_page_that_was_written_all_the_time_has_no_mapping_left_that_writes() {
+    let ways = [0, 2, 5, 7].map(|aliases| [(aliases, false), (aliases, true)]);
+    for (aliases, has_low) in ways.into_iter().flatten() {
+        let how = format!("{aliases} aliases, by the low half: {has_low}");
+        let (machine, mut shape) = machine(true, 100);
+        shape.slice = 1;
+        let mut one = One::new(&machine, shape);
+        // Two tables that are written. The kernel has them in its windows to all, and at pages of their own that lead now to the one and now
+        // to the other.
+        let first = machine.world().guest.entry_of(0, KERNEL);
+        let (second, second_va) = another_table(&machine, 0);
+        let tables = [first, second];
+        let alias = |n: u64| KERNEL + (100 + n) * PAGE;
+        let leads_to = |n: u64, turn: u64| usize::from((n + turn).is_multiple_of(3));
+        let lead = |one: &One<'_>, turn: u64| {
+            for n in 0..aliases {
+                let table = tables[leads_to(n, turn)] / PAGE * PAGE;
+                one.set(alias(n), table | OPEN);
+            }
+        };
+        let windows = &WINDOWS[..if has_low { 3 } else { 2 }];
+        lead(&one, 0);
+        machine
+            .world()
+            .tables
+            .extend([(first, MEMORY | OPEN), (second, MEMORY | OPEN)]);
+        let (mut turn, mut kept, mut others) = (0, [0; 2], vec![KERNEL, second_va]);
+        for round in 0..600 {
+            // Twice in a row now and then, by all or by some of them, so that others come while it is let go. And once more by all when the
+            // same addresses have come to lie in other tables of ours.
+            let comes = |n: u64| match round % 50 {
+                0 | 1 => round < 100 || (n + round / 50) % 3 == round % 2,
+                when => when == 12 || when == 36,
+            };
+            // The second one oftener, so that their times are over at different rounds.
+            if matches!(round % 50, 30 | 31) {
+                one.write_at(Some(windows[0]), second, MEMORY | OPEN);
+            }
+            for (_, &window) in (0..).zip(windows).filter(|&(n, _)| comes(n)) {
+                for at in tables {
+                    one.write_at(Some(window), at, MEMORY | OPEN);
+                }
+            }
+            for n in (0..aliases).filter(|&n| comes(n + 3)) {
+                let at = tables[leads_to(n, turn)];
+                let window = alias(n) - (at / PAGE * PAGE - TABLES_AT);
+                one.write_at(Some(window), at, MEMORY | OPEN);
+            }
+            match round % 50 {
+                // Another program for a while. What the first one has in the low half is out of reach then.
+                14 if round % 100 == 64 => one.enter(1),
+                40 if round % 100 == 90 => one.enter(0),
+                5 | 20 | 33 => {
+                    turn += 1;
+                    lead(&one, turn);
+                    one.invalidate(None, KERNEL, 1 << 25);
+                }
+                // One more table comes, and to watch it the vCPU goes through all of its own, one at a time. That is under way when
+                // the time of the two is over, but not always, as it withholds what was forgotten too.
+                2 if round % 100 == 2 => {
+                    let (table, va) = another_table(&machine, 1 + round / 50);
+                    machine.world().tables.insert(table, MEMORY | OPEN);
+                    others.push(va);
+                }
+                // All of the high half has to come again, in another order.
+                7 => {
+                    one.invalidate(None, !0 << 47, 1 << 47);
+                    others.rotate_left(1);
+                }
+                _ => {}
+            }
+            machine.world().steps = 0;
+            others.iter().for_each(|&va| one.touch(va));
+            one.look();
+            // The CPU loads into its TLB whatever its tables have by now.
+            let mut w = machine.world();
+            let mut reached = Vec::new();
+            for place in [
+                0,
+                second / PAGE * PAGE - TABLES_AT,
+                first / PAGE * PAGE - TABLES_AT,
+            ] {
+                reached.extend(windows.iter().map(|window| window + place));
+            }
+            reached.extend((0..aliases).map(alias));
+            let part = first % PAGE;
+            assert_eq!(second % PAGE, part, "both in the same part of a page");
+            let reached: Vec<_> = (reached.into_iter())
+                .filter_map(|page| w.translate(0, page + part, true, false, true))
+                .collect();
+            for (table, kept) in tables.iter().zip(&mut kept) {
+                let is_kept = w.keepers(*table) == 1;
+                let writes = reached.contains(&(table + MEMORY_MOVED));
+                assert!(
+                    !is_kept || !writes,
+                    "{how}, round {round}: a store goes unseen"
+                );
+                *kept += u32::from(is_kept);
+            }
+        }
+        assert!(
+            kept.iter().all(|&rounds| rounds > 100),
+            "{how}: kept in {kept:?}"
+        );
+    }
+}
+
+/// There is a place for 32 such pages. One that gives way to another may still be written.
+#[test]
+fn more_pages_are_written_all_the_time_than_are_noted() {
+    let (machine, shape) = machine(true, 100);
+    let mut one = One::new(&machine, shape);
+    // Tables of the kernel's side by side, of which each takes four pages.
+    let mut pages = Vec::new();
+    for n in 0..9 {
+        let (table, va) = another_table(&machine, n);
+        for part in 0..4 {
+            let at = table + (part << 12);
+            machine.world().tables.insert(at, MEMORY | OPEN);
+            one.touch(va + part * 512 * PAGE);
+            pages.push(at);
+        }
+    }
+    let look = |one: &mut One<'_>| {
+        machine.world().steps = 0;
+        one.look();
+        let mut w = machine.world();
+        for &at in &pages {
+            let writes = |to: u64| w.translate(0, to, true, false, true).is_some();
+            let writes = WINDOWS[..2]
+                .iter()
+                .map(|window| window + (at - TABLES_AT))
+                .any(writes);
+            assert!(w.keepers(at) == 0 || !writes, "{at:x} is written unseen");
+        }
+    };
+    let are_kept = || pages.iter().all(|&at| machine.world().keepers(at) == 1);
+    for _ in 0..200 {
+        look(&mut one);
+    }
+    assert!(are_kept());
+    // Each time one is let go it is for longer, so in the end all are at once. They come by another window then.
+    for round in 0..12 {
+        for some in pages.chunks(12) {
+            for _ in 0..2 {
+                for &at in some {
+                    one.write_at(Some(WINDOWS[round / 9]), at, MEMORY | OPEN);
+                }
+                look(&mut one);
+            }
+        }
+    }
+    for _ in 0..10_000 {
+        look(&mut one);
+    }
+    assert!(are_kept());
+}
+
+#[test]
+fn a_page_is_watched_once_the_looks_at_it_cost_as_much() {
+    let looks = [0, 14].map(|tables| {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        for n in 0..tables * 128 {
+            one.set(NEAR + n * PAGE, MEMORY | OPEN);
+            one.touch(NEAR + n * PAGE);
+        }
+        one.touch(WINDOWS[0]);
+        // The first time it isn't known yet what it costs.
+        one.settle();
+        one.settle();
+        one.set(KERNEL, MEMORY | OPEN);
+        one.touch(KERNEL);
+        one.until_kept()
+    });
+    // Each of those tables has 64 lines and a word that says so, and one look goes by some 128.
+    assert!(looks[0] < 6 && (7..14).contains(&looks[1]), "{looks:?}");
+}
+
 #[test]
 fn what_comes_from_another_table_meanwhile_is_compared() {
     let (machine, shape) = machine(true, 60);
@@ -2040,10 +2451,12 @@ fn libraries_come_to_stay_as_programs_change() {
         let before = machine.world().reads;
         one.invalidate(Some(ENDED), COMMON, 1 << 25);
         looks += usize::from(machine.world().reads != before);
+        let is_kept = machine.world().keepers(library) == 1;
+        assert!(is_kept || round % 100 < 20 || round % 100 == 99, "{round}");
     }
     assert_eq!(gone, 2, "once for each space");
     // While everyone keeps it, and nobody has written to it, the entries are not looked at.
-    assert!((60..120).contains(&looks), "{looks} times of 300");
+    assert!((3..120).contains(&looks), "{looks} times of 300");
 }
 
 /// A block is for many times what a table is for, and a `TLBI` may name any address in it.

@@ -350,6 +350,10 @@ mod tests {
                         if pa != at + MEMORY_MOVED {
                             w.fail("a store to a table goes elsewhere");
                         }
+                        // The next one that compares this table would find that nobody has written there.
+                        if w.keepers(at) == w.cpus.len() as u64 {
+                            w.fail("a store to a table goes unseen");
+                        }
                         stores.iter().for_each(|s| w.push(on.cpu, s.clone()));
                         return;
                     }
@@ -618,8 +622,25 @@ mod tests {
             self.enter(space);
         }
 
+        /// The CPU loads into its TLB what its tables have for some of the pages that all vCPUs keep: it can't write there.
+        fn look_at_kept(&self) {
+            let mut w = self.on.step();
+            let kept = w.kept_by_all();
+            for _ in 0..kept.len().min(8) {
+                let at = 0x1000_0000 + ((kept[w.random.below(kept.len())] as u64) << 12);
+                for window in WINDOWS {
+                    let to = window + (at - 0x1000_0000);
+                    let reached = w.translate(self.on.cpu, to, true, false, true);
+                    if reached == Some(at + MEMORY_MOVED) {
+                        w.fail("a table that all vCPUs keep can be written");
+                    }
+                }
+            }
+        }
+
         fn act(&mut self) {
             self.boundary();
+            self.look_at_kept();
             self.follow_moves();
             let dice = self.below(8);
             if dice < self.on.step().rates.all {
@@ -679,6 +700,7 @@ mod tests {
             log: random.pick(&[4, 16, 64]),
             pages: PAGES_OF_TABLES,
             settled: random.pick(&[1, 1, 2]),
+            slice: random.pick(&[1, 1, 4, 256]),
         };
         let rates = Rates {
             switch: random.pick(&[2, 6, 20, 60]),

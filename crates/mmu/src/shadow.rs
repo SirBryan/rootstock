@@ -136,9 +136,12 @@ pub struct Shape {
     pub log: usize,
     /// Of the ARM system's memory, 4 KiB each, those of which it is known when they are written, a multiple of 512.
     pub pages: usize,
-    /// After so many `TLBI`s of all that found one of ARM's tables unchanged it is worth knowing when it is written,
-    /// and a vCPU looks as seldom for more of those. At least 1.
+    /// After so many `TLBI`s of all that found one of ARM's tables unchanged it is worth knowing when it is written. At
+    /// least 1.
     pub settled: u32,
+    /// To watch more tables, a vCPU goes through all of its own, so many lines of eight entries at a time or a table's more. It
+    /// hears no interrupt meanwhile.
+    pub slice: u64,
 }
 
 /// Address spaces a vCPU can keep tables for.
@@ -448,8 +451,6 @@ struct Set {
     /// A `TLBI` for this vCPU alone was about this part of the low half, first and last address, while the set
     /// was not in use: what it has there is compared with ARM's tables before it is used again.
     doubtful: Option<(u64, u64)>,
-    /// As [`Watch::looks`] was when it was last looked through.
-    looks: u64,
 }
 
 /// One vCPU's tables, for that vCPU alone. It is handed on by value on a stack of the monitor, once for each function on the
@@ -567,7 +568,6 @@ impl Shadow {
             closed: false,
             kernels: false,
             doubtful: None,
-            looks: 0,
         };
         let mut s = Shadow {
             shape,
@@ -736,6 +736,7 @@ impl Shadow {
     fn empty<H: Hardware>(&mut self, h: &H, set: usize) {
         let root = self.sets[set].root;
         self.clear(h, root, !UPPER);
+        self.watch.dropped(Some(set));
         let list = core::mem::replace(&mut self.sets[set].frames, NONE);
         self.release_all(h, list);
         self.sets[set].kernels = false;
@@ -753,6 +754,7 @@ impl Shadow {
         if self.sets[self.now].key.is_some() {
             self.renew_high(h, self.now);
         }
+        self.watch.dropped(None);
         let list = core::mem::replace(&mut self.high_frames, NONE);
         self.release_all(h, list);
         h.forget_all();
@@ -917,7 +919,6 @@ impl Shadow {
             (new.key, new.root, new.frames, new.high) = (Some(key), root, NONE, 0);
             (new.closed, new.kernels) = (false, false);
             new.followed = self.for_all_count;
-            new.looks = self.watch.looks;
             self.holders[usize::from(key.asid) % GROUPS] |= 1 << place;
             if regret::ON {
                 let used = self.sets.iter().filter(|set| set.key.is_some()).count();
@@ -948,7 +949,6 @@ impl Shadow {
             let what = (false, What::All);
             keep &= !self.compare(h, regime, self.sets[set].root, (va, last), what);
         }
-        self.withhold_low(h, set);
         if self.sets[set].high != self.high_time {
             self.renew_high(h, set);
         }

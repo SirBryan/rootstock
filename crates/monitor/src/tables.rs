@@ -47,6 +47,8 @@ pub(crate) fn make(cpus: usize) {
     const LARGE: u64 = 1 << 21;
     /// macOS does some hundred `TLBI`s of all in a second when much is going on.
     const SETTLED: u32 = 32;
+    /// Some 20 to 40 µs if none is in a cache.
+    const SLICE: u64 = 1024;
     let ram = start::boot().ram;
     let pages = if ram.at.is_multiple_of(LARGE) {
         (ram.len / LARGE * LARGE / FRAME) as usize
@@ -63,6 +65,7 @@ pub(crate) fn make(cpus: usize) {
         log: LOG,
         pages,
         settled: SETTLED,
+        slice: SLICE,
     };
     let fits = |frames: &usize| shape(*frames).cpu_words() <= all * 512;
     let shape = shape((1..all).rev().find(fits).unwrap_or_default());

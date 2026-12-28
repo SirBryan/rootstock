@@ -45,6 +45,9 @@ const NOT_YET: &[&str] = &[
     "cache/store/kept.rs FOR_A_WORD",
     "cache/store/kept.rs OUTDATED",
     "cache/store/kept.rs REFUSED",
+    // A page that has no place there, or that is written by more mappings, takes a look at all tables to be watched again.
+    "mmu/shadow/watch.rs LET_GO",
+    "mmu/shadow/watch.rs MAPS",
     "mmu/shadow/watch.rs OPEN",
     "mmu/shadow/watch.rs WANTED",
     // The same for all words of tables under registers that weren't seen for so long.
@@ -162,6 +165,8 @@ const OTHERS: &[(&str, &[&str])] = &[
             "mmu/shadow.rs MANY",
             "mmu/shadow/origins.rs PARTS",
             "mmu/shadow/places.rs MOST_UPPER",
+            "mmu/shadow/watch.rs IN_PASS",
+            "mmu/shadow/watch.rs MOST",
             "monitor/codes.rs NAMED",
             "monitor/copies.rs LONG",
             "monitor/copies.rs SHORT",
@@ -180,6 +185,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/patience.rs TURNS",
             "monitor/store.rs MOST",
             "monitor/system.rs MOST",
+            "monitor/tables.rs SLICE",
             "monitor/waits.rs TRIES",
             "monitor/walk.rs DEEPEST",
             "monitor/walk.rs GOES",
