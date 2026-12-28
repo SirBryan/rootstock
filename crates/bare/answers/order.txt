@@ -3,7 +3,7 @@ a message of 16 bytes, also over a line's end: 0 wrong
 a zeroed block (MP): 0 wrong
 a store, then a load (SB): 0 wrong
 a store, then a load that may pass it (SB): 0 wrong
-# 9 ways, 2945 times
+# 9 ways, 2135 times
 a load, then a store (LB): 0 wrong
 a message, then a store (S): 0 wrong
 two stores against a store and a load (R): 0 wrong
@@ -21,3 +21,4 @@ a store in the other half of an addition: 0 wrong
 8 bytes at once: 0 wrong
 16 bytes at once: 0 wrong
 each half of 16 bytes at once: 0 wrong
+each 16 of 32 bytes at once: 0 wrong

@@ -10,7 +10,7 @@ use std::env::var;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use litmus::{Reach, Round, SHAPES, Shape, Shared, WORDS};
+use litmus::{BEFORE_END, Reach, Round, SHAPES, Shape, WORDS};
 
 use several::{Machine, starting_at};
 
@@ -19,6 +19,11 @@ fn setting(name: &str, default: usize) -> usize {
     value.transpose().ok().flatten().unwrap_or(default)
 }
 
+/// What a run's memory lies in, over the end of a page.
+#[repr(C, align(4096))]
+struct Pages([u8; 2 * PAGE]);
+const PAGE: usize = 4096;
+
 /// Runs one variant so many times.
 fn run(shape: &Shape, choice: usize, count: usize) -> Vec<Round> {
     let mut words = vec![0; WORDS * shape.vcpus()];
@@ -26,9 +31,9 @@ fn run(shape: &Shape, choice: usize, count: usize) -> Vec<Round> {
         shape.code(choice, vcpu, words);
     }
     let machine = Machine::new(words);
-    let mut shared = Box::new(Shared::ZERO);
+    let mut pages = Box::new(Pages([0; 2 * PAGE]));
     let mut rounds = vec![Round::default(); count];
-    let shared = (&raw mut *shared).addr() as u64;
+    let shared = ((&raw mut *pages).addr() + PAGE - BEFORE_END) as u64;
     let reach = Reach {
         shared,
         tested: shared,

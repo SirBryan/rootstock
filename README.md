@@ -33,7 +33,7 @@ It needs [rustup](https://rustup.rs), which installs the toolchain `rust-toolcha
 | AMD Zen 4 | Every test, and macOS 26 and 27 |
 | Intel Core, 13th generation | Every test, and macOS 26 |
 | Intel Core Ultra 9 | Translated programs in a process, no virtual machine |
-| AMD Zen 2 and Zen 3 | **Nothing.** The guest is promised that 8 bytes anywhere inside 16 aligned ones are read and written at once. AMD promises it for 8 aligned bytes only. The litmus test "8 bytes at once" (`cargo xtask vm bare`) has to pass there before we call them supported |
+| AMD Zen 2 and Zen 3 | **Nothing.** The guest is promised that 8 bytes anywhere inside 16 aligned ones are read and written at once. AMD promises it for 8 aligned bytes only. The litmus test "8 bytes at once" (`cargo xtask vm bare`) and `WHOLE_MS=5000 cargo nextest run -p xlate --test whole` have to pass there before we call them supported |
 | Any other | Nothing |
 
 The host's time-stamp counter has to be steady: where Linux keeps time by something else, as on some laptops, the start is refused and says so.

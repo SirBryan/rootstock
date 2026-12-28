@@ -1519,15 +1519,23 @@ pub(crate) const LOAD_HALVES: &[Way] = &[
             0xd280_0107, // mov x7, #8
             0xad40_04c0, // ldp q0, q1, [x6]
             0x4e08_3c08, // mov x8, v0.d[0]
-            0x4e18_3c29, // mov x9, v1.d[1]
             0x9100_0508, // add x8, x8, #1
             0xf100_051f, // cmp x8, #1
             0x9a8a_954a, // cinc x10, x10, hi
-            0x9100_0529, // add x9, x9, #1
-            0xf100_053f, // cmp x9, #1
+            0x4e18_3c08, // mov x8, v0.d[1]
+            0x9100_0508, // add x8, x8, #1
+            0xf100_051f, // cmp x8, #1
+            0x9a8a_954a, // cinc x10, x10, hi
+            0x4e08_3c28, // mov x8, v1.d[0]
+            0x9100_0508, // add x8, x8, #1
+            0xf100_051f, // cmp x8, #1
+            0x9a8a_954a, // cinc x10, x10, hi
+            0x4e18_3c28, // mov x8, v1.d[1]
+            0x9100_0508, // add x8, x8, #1
+            0xf100_051f, // cmp x8, #1
             0x9a8a_954a, // cinc x10, x10, hi
             0xd100_04e7, // sub x7, x7, #1
-            0xb5ff_fec7, // cbnz x7, -10
+            0xb5ff_fdc7, // cbnz x7, -18
         ],
     },
     Way {
@@ -1562,6 +1570,55 @@ pub(crate) const LOAD_HALVES: &[Way] = &[
             0x9a8a_954a, // cinc x10, x10, hi
             0xd100_04e7, // sub x7, x7, #1
             0xb5ff_fec7, // cbnz x7, -10
+        ],
+    },
+];
+
+/// Stores as `STORE_16` does, of two registers of 16 bytes.
+pub(crate) const STORE_TWO_16: &[Way] = &[Way {
+    name: "stp q",
+    words: &[
+        0x4e08_0c60, // dup v0.2d, x3
+        0x6f00_e401, // movi v1.2d, #0000000000000000
+        0xd280_0107, // mov x7, #8
+        0xad00_00c0, // stp q0, q0, [x6]
+        0xad00_04c1, // stp q1, q1, [x6]
+        0xd100_04e7, // sub x7, x7, #1
+        0xb5ff_ffa7, // cbnz x7, -3
+    ],
+}];
+
+/// Counts the 16 bytes of 32 that are of two stores.
+pub(crate) const LOAD_TWO_16: &[Way] = &[
+    Way {
+        name: "ldp q",
+        words: &[
+            0xd280_0107, // mov x7, #8
+            0xad40_04c0, // ldp q0, q1, [x6]
+            0x4e08_3c08, // mov x8, v0.d[0]
+            0x4e18_3c09, // mov x9, v0.d[1]
+            0xeb09_011f, // cmp x8, x9
+            0x9a8a_054a, // cinc x10, x10, ne
+            0x4e08_3c28, // mov x8, v1.d[0]
+            0x4e18_3c29, // mov x9, v1.d[1]
+            0xeb09_011f, // cmp x8, x9
+            0x9a8a_054a, // cinc x10, x10, ne
+            0xd100_04e7, // sub x7, x7, #1
+            0xb5ff_fec7, // cbnz x7, -10
+        ],
+    },
+    Way {
+        name: "two ldp",
+        words: &[
+            0xd280_0107, // mov x7, #8
+            0xa940_24c8, // ldp x8, x9, [x6]
+            0xeb09_011f, // cmp x8, x9
+            0x9a8a_054a, // cinc x10, x10, ne
+            0xa941_24c8, // ldp x8, x9, [x6, #16]
+            0xeb09_011f, // cmp x8, x9
+            0x9a8a_054a, // cinc x10, x10, ne
+            0xd100_04e7, // sub x7, x7, #1
+            0xb5ff_ff27, // cbnz x7, -7
         ],
     },
 ];

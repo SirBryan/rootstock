@@ -56,7 +56,7 @@ pub struct Round {
 pub struct Shape {
     pub name: &'static str,
     parts: &'static [Part],
-    /// Where `X` is, in bytes from the start of its cache line.
+    /// Where `X` is, in bytes from the start of its cache line of 128, the last of a page.
     offsets: &'static [u8],
     /// Whether an outcome is the one that the shape asks about.
     pub is_it: fn(&Round) -> bool,
@@ -64,13 +64,11 @@ pub struct Shape {
     pub allowed: bool,
 }
 
-/// The memory of a run. It lies in one page. All zeros is how it starts.
-#[repr(C, align(2048))]
-pub struct Shared([u8; 2048]);
-
-impl Shared {
-    pub const ZERO: Shared = Shared([0; 2048]);
-}
+/// The bytes of memory that a run has. They start as zeros, and as [`BEFORE_END`] says.
+pub const SHARED: usize = 2048;
+/// So many bytes before the end of a page the memory begins: `X`'s line is the last one there, and what goes over its end is in the
+/// next page.
+pub const BEFORE_END: usize = LINE as usize;
 
 const Y: u64 = 256;
 const Z: u64 = 512;
@@ -83,7 +81,7 @@ const LINE: u64 = 128;
 /// Where a vCPU reaches the memory.
 #[derive(Clone, Copy)]
 pub struct Reach {
-    /// The [`Shared`], for what the vCPUs need to meet.
+    /// The memory of [`SHARED`] bytes, for what the vCPUs need to meet.
     pub shared: u64,
     /// The same memory for what is tested, maybe at another address.
     pub tested: u64,

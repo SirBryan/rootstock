@@ -3,8 +3,9 @@
 //! The names in brackets are those that the literature on litmus tests has.
 
 use crate::ways::{
-    ADD, ADD_16, BULK, LOAD_2, LOAD_4, LOAD_8, LOAD_16, LOAD_HALVES, RR, RW, SAME, STORE_2,
-    STORE_4, STORE_8, STORE_16, STORE_HALVES, W, W_IN_8, WR, WR_LOOSE, WW, ZERO,
+    ADD, ADD_16, BULK, LOAD_2, LOAD_4, LOAD_8, LOAD_16, LOAD_HALVES, LOAD_TWO_16, RR, RW, SAME,
+    STORE_2, STORE_4, STORE_8, STORE_16, STORE_HALVES, STORE_TWO_16, W, W_IN_8, WR, WR_LOOSE, WW,
+    ZERO,
 };
 use crate::{Part, Place, Round, Shape, Way};
 use Place::{X, XHigh, Y, Z};
@@ -169,6 +170,14 @@ pub const SHAPES: &[Shape] = &[
     torn(
         "each half of 16 bytes at once",
         &[ones(STORE_HALVES), ones(LOAD_HALVES)],
-        &[0, 8, 24, 40, 56],
+        // The last goes over the end of a page.
+        &[0, 8, 24, 40, 56, 120],
+    ),
+    // As LSE2 has it. Without it only the halves of each register are promised, which the one before asks for.
+    // ST1 and LD1 aren't among them: ARM promises each lane of theirs, and by hand they are done one by one.
+    torn(
+        "each 16 of 32 bytes at once",
+        &[ones(STORE_TWO_16), ones(LOAD_TWO_16)],
+        &[0, 16, 48, 112],
     ),
 ];

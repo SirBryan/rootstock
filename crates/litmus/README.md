@@ -7,8 +7,8 @@ A shape, such as "a store, then a load" on each of two vCPUs, says who does what
 ([shapes.rs](src/shapes.rs)). For each part there is a list of ways to do it ([ways.rs](src/ways.rs)), one for every
 instruction that keeps the order the shape needs: `dmb`, `dsb`, `stlr` with `ldar`, `ldapr`, the atomics and exclusives
 with acquire and release, dependencies. Any way goes with any other, so a shape has up to some thousand variants. More
-shapes are about single accesses: that nobody sees half of one, wherever it lies inside 16 bytes, and that no store is
-lost beside an atomic.
+shapes are about single accesses: that nobody sees a part of one, wherever it lies inside 16 bytes, nor a part of any 8
+bytes of a wider one, over the end of a page too, and that no store is lost beside an atomic.
 
 What is forbidden is taken from the architecture. A run on a chip shows only that no rule here is too strict.
 

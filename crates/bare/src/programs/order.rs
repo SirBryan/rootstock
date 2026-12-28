@@ -4,6 +4,9 @@
 //! vCPUs at other addresses of the same memory. To the architecture they are all alike, but a machine may
 //! do accesses to a page of the low half that EL0 may not touch, or by an address with a tag, in another way.
 //!
+//! **Over a page's end.** The memory for EL0 is two pages that lie the other way round than their addresses, so what goes over the end
+//! of the first is in two places. EL1 has them in a row.
+//!
 //! **Eight programs**, one for each level and choice of addresses. As one it took longer than any test beside it.
 //!
 //! A test has up to 4 vCPUs. On 8, two sets of them run it at the same time, each in memory of its own.
@@ -13,7 +16,7 @@ use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 
-use litmus::{Reach, Registers, Round, SHAPES, Shape, Shared, VCPUS, WORDS};
+use litmus::{BEFORE_END, Reach, Registers, Round, SHAPES, Shape, VCPUS, WORDS};
 
 use crate::cpu::{enter, user};
 use crate::mmu::{Granule, MEMORY, READ_ONLY, Tables, USER, climb, fresh, reach, use_low};
@@ -31,6 +34,9 @@ const LOW: u64 = 0x10_0000_0000;
 const USERS: u64 = 0x10_1000_0000;
 const USERS_CODE: u64 = 0x10_2000_0000;
 const USERS_ROUNDS: u64 = 0x10_3000_0000;
+const PAGE: u64 = 1 << 14;
+/// Where a run's memory begins in two pages.
+const FIRST: u64 = PAGE - BEFORE_END as u64;
 /// Of an address, which is as good without it.
 const TAG: u64 = 0x5a << 56;
 
@@ -127,10 +133,12 @@ extern "C" fn main() {
     let code = fresh(1);
     low.map(USERS_CODE, 3, code, MEMORY | USER | READ_ONLY);
     let sets: [Memory; SETS] = array::from_fn(|set| {
-        let (shared, rounds) = (fresh(1), fresh(pages));
+        let (shared, rounds) = (fresh(2), fresh(pages));
         let at = (set as u64) << 21;
-        low.map(LOW + at, 3, shared, MEMORY);
-        low.map(USERS + at, 3, shared, MEMORY | USER);
+        for (page, other) in [(0, PAGE), (PAGE, 0)] {
+            low.map(LOW + at + page, 3, shared + page, MEMORY);
+            low.map(USERS + at + page, 3, shared + other, MEMORY | USER);
+        }
         for page in (0..pages).map(|n| n << 14) {
             low.map(USERS_ROUNDS + at + page, 3, rounds + page, MEMORY | USER);
         }
@@ -172,7 +180,8 @@ extern "C" fn main() {
 
 /// What one set of vCPUs has for itself.
 struct Memory {
-    shared: *mut Shared,
+    /// Two pages. A run's memory begins at `FIRST` in them.
+    shared: *mut [u8; 2 * PAGE as usize],
     rounds: *mut Round,
     /// Where it is behind `LOW`, `USERS` and `USERS_ROUNDS`.
     at: u64,
@@ -190,12 +199,12 @@ fn race(sets: &[Memory; SETS], shape: &Shape, choice: usize, mode: &Mode) -> usi
         let elsewhere = mode.elsewhere >> vcpu & 1 != 0;
         for (set, memory) in sets.iter().enumerate() {
             let (shared, rounds) = match mode.user {
-                true => (USERS + memory.at, USERS_ROUNDS + memory.at),
-                false => (memory.shared as u64, memory.rounds as u64),
+                true => (USERS + memory.at + FIRST, USERS_ROUNDS + memory.at),
+                false => (memory.shared as u64 + FIRST, memory.rounds as u64),
             };
             let tested = match (elsewhere, mode.user) {
                 (false, _) => shared,
-                (true, false) => LOW + memory.at,
+                (true, false) => LOW + memory.at + FIRST,
                 (true, true) => shared | TAG,
             };
             let reach = Reach {
@@ -222,8 +231,8 @@ fn race(sets: &[Memory; SETS], shape: &Shape, choice: usize, mode: &Mode) -> usi
     // SAFETY: waits for these.
     unsafe { asm!("dsb ish", "isb") };
     for memory in sets {
-        // SAFETY: zeros are a `Shared`, and the others wait.
-        unsafe { memory.shared.write(Shared::ZERO) };
+        // SAFETY: the two pages, and the others wait.
+        unsafe { memory.shared.write_bytes(0, 1) };
     }
     DONE.store(0, SeqCst);
     PART.store(shape.vcpus(), SeqCst);
