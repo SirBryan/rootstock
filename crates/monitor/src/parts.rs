@@ -15,6 +15,7 @@
 //! with, and one that comes out as another is counted among those too.
 //!
 //! Of a unit whose parts all came the same, the words it was made from and its entries have to be those of its parts, or more.
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::ops::Bound::{Excluded, Unbounded};
@@ -279,16 +280,7 @@ pub(crate) fn make(
     let (mut used, mut entries) = (Words::NONE, BTreeMap::new());
     for (at, &host) in parts.iter().enumerate() {
         let end = parts.get(at + 1).copied().unwrap_or(u32::MAX);
-        let mut later = Words::NONE;
-        (first[at..].iter().flatten()).for_each(|&word| later.add(word));
-        let guess = Guess {
-            // No other unit began then at a word that it has code for, though one may now.
-            own: has(all, host),
-            // Where it says itself that it ended, of a page without units before, and of one with some.
-            ends: [ended(all, host..end), before.clone(), but_for(now, &later)],
-            tagged,
-            ways,
-        };
+        let guess = Guess::of(all, host..end, (&before, &first[at..], now), (tagged, ways));
         // It was asked for at one of the words that it is entered at, most often the first.
         let mut asked: Vec<_> = all.entries.iter().collect();
         asked.retain(|entry| (host..end).contains(&entry.host));
@@ -344,6 +336,7 @@ pub(crate) fn make(
 
 /// Makes a part again as this start did, if it has made it, or one of the same words of another page: that one may have had other words
 /// where this unit has none. `own` has the words at which no unit began that it knew of.
+#[inline(never)]
 fn as_known(
     (digest, ctx, word): (PageDigest, Ctx, u32),
     own: &Words,
@@ -385,16 +378,45 @@ fn as_known(
 
 /// What an earlier start may have known as it made a part.
 struct Guess<'a> {
+    /// The words that it has code for: no other unit began at one of them then, though one may now.
     own: Words,
+    /// Where it says itself that it ended, of a page without units before, and of one with some.
     ends: [Words; 3],
     tagged: &'a [u16],
     ways: Option<&'a Seen>,
 }
 
-impl Guess<'_> {
+impl<'a> Guess<'a> {
+    /// `before` are the words where the parts before this one begin, `later` those of this one and of the others, `now` where units begin now.
+    ///
+    /// Each of these lists takes 512 bytes. So they are in the heap, and what it takes to make them leaves the stack before the
+    /// translator needs it.
+    #[inline(never)]
+    fn of(
+        all: &Unit,
+        part: Range<u32>,
+        (before, later, now): (&Words, &[Option<u32>], &Words),
+        (tagged, ways): (&'a [u16], Option<&'a Seen>),
+    ) -> Box<Guess<'a>> {
+        let own = has(all, part.start);
+        let mut but = own.clone();
+        later.iter().flatten().for_each(|&word| but.add(word));
+        let ends = [
+            but_for(&ended(all, part), &own),
+            but_for(before, &own),
+            but_for(now, &but),
+        ];
+        Box::new(Guess {
+            own,
+            ends,
+            tagged,
+            ways,
+        })
+    }
+
     /// Makes the part again with that. It `came` as something else with what this start knows.
     fn made(&self, came: Came, again: &mut dyn FnMut(&Hints<'_>) -> Came) -> Came {
-        let ends = self.ends.each_ref().map(|ends| but_for(ends, &self.own));
+        let ends = &self.ends;
         let those = |at: &usize| !ends[..*at].contains(&ends[*at]);
         let ends = || (0..ends.len()).filter(those).map(|at| &ends[at]);
         let tagged = &[self.tagged, &[]][..1 + usize::from(!self.tagged.is_empty())];
