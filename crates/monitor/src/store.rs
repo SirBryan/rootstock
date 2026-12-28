@@ -14,7 +14,7 @@ use crate::counts::{self, What};
 use crate::layout::PAGE;
 use crate::lock::Lock;
 use crate::shares::Shares;
-use crate::{better, heap, hearing, log, noted, start, x86};
+use crate::{apart, better, heap, hearing, log, noted, start, x86};
 
 /// Of the file no more than this is used.
 const STORE_MAX: u64 = 64 << 30;
@@ -140,6 +140,8 @@ pub(crate) fn finish(kept: &Kept<'_>) {
     let until = Disk.now() + MOST;
     let all = loop {
         let all = kept.save();
+        // It may wait for this one's TLB with that.
+        apart::flush();
         while !FILE.ready() {
             core::hint::spin_loop();
         }

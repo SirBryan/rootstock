@@ -18,6 +18,9 @@ static FLUSHES: Flushes<{ abi::MAX_CPUS as usize }> = Flushes::new();
 static WINDOW: AtomicU64 = AtomicU64::new(NOWHERE);
 const NOWHERE: u64 = 1 << 63;
 
+/// In seconds, for other vCPUs to come by: longer than a full host has made anybody wait. Then one of them never will, and that is a mistake of ours.
+const MOST: u64 = 100;
+
 /// We are on our own page tables: the window is where `l` says.
 pub(crate) fn moved(l: &layout::Layout) {
     WINDOW.store(l.joined, Relaxed);
@@ -42,11 +45,17 @@ pub(crate) fn page(at: u64) -> Option<u64> {
 }
 
 /// So many frames one behind the other, where there is no such block. `None`: there are not as many.
+///
+/// It may wait until all other vCPUs have emptied their TLBs, and whoever calls may hold any lock but those of the pieces and the frames. Nobody
+/// waits for this one in turn without doing that: every wait for a vCPU or a lock is made of [turns](patience::pause_for_unknown), and
+/// each some turns [empties the TLB](flush), here too, so several may wait at once. Translated code and sleep end at the interrupt
+/// that asks for it, and one that has stopped for the VMM is [away](away). An interrupt for this vCPU, or a wish of the VMM's that it stops, is
+/// noted meanwhile, and attended to behind this.
 pub(crate) fn take(count: u64) -> Option<*mut u8> {
     if WINDOW.load(Relaxed) == NOWHERE {
         return None;
     }
-    let mut until = None;
+    let mut waits = None;
     loop {
         let (first, is_full) = {
             let mut pieces = JOINED.lock();
@@ -62,6 +71,9 @@ pub(crate) fn take(count: u64) -> Option<*mut u8> {
             // Of memory there is as much as there is. What waits is addresses.
             (first, frames.left() < count || pieces.waiting() == 0)
         };
+        if let (Some((since, _)), true) = (waits, first.is_some() || is_full) {
+            waited(since);
+        }
         if let Some(first) = first {
             regret::thrown(Bound::Joined, count);
             return Some((WINDOW.load(Relaxed) + first * FRAME) as *mut u8);
@@ -69,10 +81,16 @@ pub(crate) fn take(count: u64) -> Option<*mut u8> {
         if is_full {
             return None;
         }
-        // What waits may be enough. Every other vCPU comes by soon, whatever it does or waits for, but not in a machine that is
-        // being stopped.
+        // What waits may be enough. Every other vCPU comes by, whatever it does or waits for, but the host may let one stand for seconds, or a
+        // device of the VMM's. Most of who asks here can't do without. What can waits no longer than it may keep its vCPU.
         let now = x86::rdtsc();
-        if now >= *until.get_or_insert(now + start::boot().tsc_hz / 4) {
+        let most = match idle::may_give_up() {
+            true => start::boot().tsc_hz / 4,
+            false => start::boot().tsc_hz * MOST,
+        };
+        let (since, until) = *waits.get_or_insert((now, now + most));
+        if now >= until {
+            waited(since);
             return None;
         }
         settle(true);
@@ -115,6 +133,13 @@ pub(crate) fn come() {
     FLUSHES.come(percpu::me().number as usize, x86::empty_tlb);
 }
 
+/// Does `run`, in which this vCPU stands for as long as the VMM likes and uses no joined piece. Others may need addresses before they can stop too.
+pub(crate) fn away(run: impl FnOnce()) {
+    FLUSHES.leave(percpu::me().number as usize);
+    run();
+    come();
+}
+
 /// Empties this vCPU's TLB if addresses of joined pieces wait for that. Any moment will do. Whether it did.
 #[inline(always)]
 pub(crate) fn flush() -> bool {
@@ -136,9 +161,24 @@ pub(crate) fn pass() {
 /// As it was when a large piece was last asked for in single frames: those left, those in use as such pieces, and the pages whose addresses wait.
 static TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// For the message of a crash and the line of each [`minute`](crate::minute).
+/// For the message of a crash.
 pub(crate) fn told() -> [u64; 3] {
     TOLD.each_ref().map(|told| told.load(Relaxed))
+}
+
+/// How often somebody had to wait for addresses, and for how many cycles at most, since the last [`stands`].
+static WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn waited(since: u64) {
+    WAITED[0].fetch_add(1, Relaxed);
+    WAITED[1].fetch_max(x86::rdtsc().saturating_sub(since), Relaxed);
+}
+
+/// For the line of each [`minute`](crate::minute): the frames in use as such pieces, how often somebody waited for addresses since the last
+/// time, and for how many cycles at most.
+pub(crate) fn stands() -> [u64; 3] {
+    let [often, longest] = WAITED.each_ref().map(|waited| waited.swap(0, Relaxed));
+    [JOINED.lock().used(), often, longest]
 }
 
 /// Whether a large piece is to be joined though there may be a block for it. With `checks` every third one is: a heap is rarely so full in a test. Not in

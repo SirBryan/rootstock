@@ -260,7 +260,7 @@ fn park(number: u32, how: Parked<'_>) {
         // SAFETY: this vCPU's own, before the call.
         unsafe { vcpus::show(number, park, vcpu) };
         suspend::stopped(number, park, how);
-        hearing::stopped(|| x86::call_vmm(abi::Call::Parked));
+        hearing::stopped(|| apart::away(|| x86::call_vmm(abi::Call::Parked)));
     }
 }
 
@@ -268,7 +268,7 @@ fn park(number: u32, how: Parked<'_>) {
 pub(crate) fn park_own(park: u32) {
     // SAFETY: this vCPU's own, before the call, and `make` made room for it.
     unsafe { vcpus::show(start::boot().cpus, park, None) };
-    x86::call_vmm(abi::Call::Parked);
+    apart::away(|| x86::call_vmm(abi::Call::Parked));
 }
 
 /// One vCPU's side of [`Host`].

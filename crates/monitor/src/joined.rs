@@ -34,7 +34,7 @@ const PRESENT: u64 = 1;
 const WAITS: u64 = 1 << 1;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
-/// Of a vCPU that has not come yet, and may never do, or that there is none of. Nobody waits for it, so nobody has to know how many
+/// Of a vCPU that has not come yet, and may never do, that has left, or that there is none of. Nobody waits for it, so nobody has to know how many
 /// there are.
 const AWAY: u64 = u64::MAX;
 
@@ -67,8 +67,8 @@ impl<const CPUS: usize> Flushes<CPUS> {
     }
 
     /// vCPU `cpu`, the one that calls, is about to use pieces for the first time. Nobody has waited for it, so its TLB may have any entry
-    /// that ever was, and is emptied with `flush`. By the rule of [`Flushes::ask`] that is after it has said that it is there. It has come
-    /// for good then, whether it sleeps, is stopped or parks.
+    /// that ever was, and is emptied with `flush`. By the rule of [`Flushes::ask`] that is after it has said that it is there. It is there
+    /// then, whether it sleeps or the host has no CPU for it, until it [leaves](Flushes::leave).
     pub(crate) fn come(&self, cpu: usize, flush: impl FnOnce()) {
         step();
         self.done[cpu].store(0, SeqCst);
@@ -79,6 +79,12 @@ impl<const CPUS: usize> Flushes<CPUS> {
         flush();
         step();
         self.done[cpu].store(asked, SeqCst);
+    }
+
+    /// vCPU `cpu`, the one that calls, uses no pieces before it [comes](Flushes::come) again, so nobody waits for it.
+    pub(crate) fn leave(&self, cpu: usize) {
+        step();
+        self.done[cpu].store(AWAY, SeqCst);
     }
 
     /// Has vCPU `cpu`, the one that calls, empty its TLB with `flush` if somebody has asked. Whether it did.

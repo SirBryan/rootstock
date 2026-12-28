@@ -75,6 +75,8 @@ fn meet() {
     let round = HERE.fetch_add(1, AcqRel) / cpus;
     let since = x86::rdtsc();
     while HERE.load(Acquire) / cpus == round {
+        // Who has not come yet may need the addresses of large pieces.
+        apart::pass();
         core::hint::spin_loop();
         if x86::rdtsc().saturating_sub(since) / start::boot().tsc_hz >= MOST {
             let late = |cpu: &u32| CAME[*cpu as usize].load(Relaxed) <= round;
@@ -187,6 +189,7 @@ fn crumbs(number: u32) {
             }
             READ.fetch_add(1, AcqRel);
         }
+        stands(number);
         return;
     }
     apart::in_crumbs(|| {
@@ -207,7 +210,44 @@ fn crumbs(number: u32) {
             drop(piece);
             apart::pass();
         }
+        stands(number);
     });
+}
+
+/// The addresses of large pieces run out while the last vCPU stands and empties no TLB. The others wait for it, more than one at once, and
+/// one of them has a lock that they all want. If it stands because the VMM has stopped it, nobody waits: it goes on only once they are through.
+fn stands(number: u32) {
+    /// In quarters of a second. The host has let one stand for nearly two seconds.
+    const LONG: u64 = 4;
+    /// Some eleven pages of the 64 MiB, which are enough for 1,489 of them.
+    const PIECE: usize = 44 << 10;
+    const PIECES: u32 = 6000;
+    static WANTED: crate::lock::Lock<()> = crate::lock::Lock::new(());
+    static THROUGH: AtomicU32 = AtomicU32::new(0);
+    let last = start::boot().cpus - 1;
+    for (round, is_stopped) in (1..).zip([false, true]) {
+        meet();
+        if number == last && last != 0 {
+            let since = x86::rdtsc();
+            let stand = |is_over: &dyn Fn() -> bool| {
+                while !is_over() {
+                    core::hint::spin_loop();
+                }
+            };
+            if is_stopped {
+                apart::away(|| stand(&|| THROUGH.load(Acquire) == last * round));
+            } else {
+                stand(&|| x86::rdtsc() - since >= start::boot().tsc_hz / 4 * LONG);
+            }
+            continue;
+        }
+        for n in 0..PIECES / last.max(1) {
+            let _held = (n % 2 == 0).then(|| WANTED.lock());
+            drop(core::hint::black_box(Vec::<u8>::with_capacity(PIECE)));
+        }
+        THROUGH.fetch_add(1, AcqRel);
+    }
+    meet();
 }
 
 /// However many vCPUs have memory for reads of the file at once, what is to be free stays so. Once all is had, one piece is given back again and

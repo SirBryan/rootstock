@@ -1,7 +1,7 @@
 //! A line a minute: for how much of it the vCPUs had something to do, and for how much the host had no CPU for them. Where macOS stutters
 //! on somebody else's machine, this says whether the machine was full, and with whose work, as nothing else in a log does.
 //! It also says how much of the heap is left and how large the largest block of that is: only after hours small pieces may lie everywhere, so
-//! that large ones are [joined](crate::joined) from single frames. And how much was left at the least: a heap that nearly ran out is no
+//! that large ones are [joined](crate::joined) from single frames, and how often somebody [waited](crate::apart::take) for one, and how long. And how much was left at the least: a heap that nearly ran out is no
 //! different from others a moment later.
 //!
 //! A vCPU that begins to rest adds nothing until it is over, so a minute may lack up to one rest of each.
@@ -107,11 +107,12 @@ mod told {
         SECONDS.store(0, Relaxed);
         let kib = |frames: u64| frames * FRAME / 1024;
         let [left, least, largest] = heap::stands().map(kib);
-        let [_, joined, _] = apart::told();
+        let [joined, waits, longest] = apart::stands();
         log::log!(
-            "monitor: the minute until {} ms after the start: the vCPUs had something to do for {busy} % of it, and the host had no CPU for them for {taken} %, {worst} % in the worst second; the heap has {left} KiB left and had {least} at the least, the largest block {largest} KiB, and joined pieces had {} KiB when one was last made",
+            "monitor: the minute until {} ms after the start: the vCPUs had something to do for {busy} % of it, and the host had no CPU for them for {taken} %, {worst} % in the worst second; the heap has {left} KiB left and had {least} at the least, the largest block {largest} KiB, and {} KiB are in large pieces of single frames, whose addresses were waited for {waits} times, {} ms at most",
             hearing::since_start(),
-            kib(joined)
+            kib(joined),
+            longest * 1000 / second
         );
     }
 }

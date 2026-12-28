@@ -41,10 +41,12 @@ enum Do {
     Pass,
     /// Uses pieces from now on. Until then nobody waits for it, but its TLB takes what it finds.
     Come,
+    /// Uses none until it comes again. Its TLB still takes what it finds.
+    Leave,
     /// Something is to be read there soon, thinks this vCPU, or that one: an NMI's handler reads as well.
     Look(usize),
 }
-use Do::{Come, Look, Pass, Use};
+use Do::{Come, Leave, Look, Pass, Use};
 
 struct World {
     flushes: Flushes<CPUS>,
@@ -170,6 +172,10 @@ impl World {
                 self.settle(&mut heap);
             }
             Pass => self.pass(cpu),
+            Leave => {
+                self.has_come[cpu].set(false);
+                self.flushes.leave(cpu);
+            }
             Look(cpu) => self.look(cpu),
         }
     }
@@ -192,7 +198,10 @@ fn went(does: [&[Do]; CPUS], plant: Plant, choice: Choice) -> Ran {
         plant,
         is_missed: Cell::new(false),
     };
-    let is_there = |cpu: &usize| !does[*cpu].iter().any(|what| matches!(what, Come));
+    let is_there = |cpu: &usize| {
+        let first = does[*cpu].iter().find(|what| matches!(what, Come | Leave));
+        !matches!(first, Some(Come))
+    };
     (0..CPUS).filter(is_there).for_each(|cpu| world.come(cpu));
     let tasks = (0..).zip(does).map(|(cpu, list)| {
         let world = &world;
@@ -215,7 +224,7 @@ fn went(does: [&[Do]; CPUS], plant: Plant, choice: Choice) -> Ran {
 
 /// Any of them may be asleep, or stopped by the host, for as long as the others get some way: that is up to the order. An NMI's reads come from the list
 /// of another vCPU, at any step.
-const HISTORIES: [[&[Do]; CPUS]; 5] = [
+const HISTORIES: [[&[Do]; CPUS]; 6] = [
     [
         &[Use, Pass, Use, Pass],
         &[Look(1), Pass, Pass],
@@ -233,6 +242,12 @@ const HISTORIES: [[&[Do]; CPUS]; 5] = [
     ],
     // One that sleeps all the time has what the first piece's addresses were.
     [&[Use, Pass, Use, Pass, Use], &[Pass, Pass], &[Look(2)]],
+    // One that parks, is there again, and parks once more.
+    [
+        &[Use, Pass, Use, Pass, Use],
+        &[Pass, Look(2), Pass],
+        &[Look(2), Leave, Look(2), Come, Look(2), Leave, Come, Pass],
+    ],
     // One that comes late.
     [
         &[Use, Pass, Use, Pass],

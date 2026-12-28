@@ -321,16 +321,21 @@ pub(crate) fn or_give_up<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
-/// The heap had nothing for whoever asked just now. If that is [such a part](or_give_up), this does not come back: the vCPU goes on with its own,
-/// and the next one that has nothing to do begins the work anew. What the part had in memory stays taken, once and never again.
-pub(crate) fn give_up() {
+/// Whether whoever calls is [such a part](or_give_up).
+pub(crate) fn may_give_up() -> bool {
     let here = 0u8;
     let at = &raw const here as usize;
     let stack = IDLE.stack.get() as usize;
-    let is_work = (stack..stack + size_of::<Stack>()).contains(&at);
-    if !is_work || !IDLE.may_end.replace(false) {
+    (stack..stack + size_of::<Stack>()).contains(&at) && IDLE.may_end.get()
+}
+
+/// The heap had nothing for whoever asked just now. If that is [such a part](or_give_up), this does not come back: the vCPU goes on with its own,
+/// and the next one that has nothing to do begins the work anew. What the part had in memory stays taken, once and never again.
+pub(crate) fn give_up() {
+    if !may_give_up() {
         return;
     }
+    IDLE.may_end.set(false);
     better::end();
     let mut nowhere = 0;
     x86::interrupts_off();
