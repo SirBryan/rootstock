@@ -147,6 +147,10 @@ beside the types hold that. Accesses by another base register don't count, and a
 table tells where each register is in between. An instruction that needs more than the scratch registers (`cmpxchg16b`) first stores what is in the others to its place in `Cpu`, as a row of its own, and
 goes on in a row whose map says so.
 
+**What a unit has in a host register, its place in `Cpu` says nothing about**, whatever was stored there last. Outside of units there are two exceptions, where the place is the only copy and nobody may write to it:
+- **On the way to ring 3 by `sysretq`**, which leaves its own value in SP's home. The host stores SP in its place before, and the code that `sysretq` goes to loads it from there. An interrupt may stop the vCPU in between.
+- **In a stub that a unit calls with a register in its place**, as the map of the call's row says.
+
 **A unit's own registers.** What a unit puts into them it takes from the vCPU and gives back there itself. For each part of the unit (all of it, or a loop) `xlate::maps` picks the
 registers that have a home in it. A home that the plan gave to another register may be taken as well, if that pays for the two moves at each border. Then, at each place in the code:
 - **A register is loaded where it is read before it is written**, and not at a border because the unit may want it later. A register that is written first is never loaded.
