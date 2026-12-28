@@ -195,6 +195,7 @@ pub(super) fn run(number: u32) -> ! {
             ("scratch registers", scratch),
             ("return stack", return_stack),
             ("full stack", full_stack),
+            ("interruptions at once", interruptions_at_once),
             ("interruptions", interruptions),
             ("interruptions everywhere", interruptions_everywhere),
             ("stops", stops),
@@ -725,6 +726,38 @@ fn full_stack(b: &mut Bench) {
 /// has more vCPUs than CPUs.
 fn mine(b: &Bench, rounds: u64) -> impl Iterator<Item = u64> + use<> {
     (b.number().into()..rounds).step_by(start::boot().cpus as usize)
+}
+
+/// An interrupt that waits already is taken right behind the instruction that lets them in, on the way to code and on the way back
+/// from a fault there: before the code's first instruction, with the registers and flags that this was to have. To EL0 that is
+/// between `sysret`, which leaves its own values in two of them, and what loads these.
+fn interruptions_at_once(b: &mut Bench) {
+    const PAGE_FAULT: u64 = 14;
+    // push rsi; inc r8; jmp back
+    let endless = Bytes::of(&[0x56])
+        .then(&[0x49, 0xff, 0xc0])
+        .then(&[0xeb, 0xfb]);
+    let expected = b.frame(endless);
+    for faults in [false, true] {
+        let mut frame = expected.clone();
+        if faults {
+            // The push finds no room, and starts again in an empty stack.
+            frame.gpr[4] = vcpus::returns(b.number(), b.el).start;
+            me().hook.set(Some(|f| {
+                if f.vector == PAGE_FAULT {
+                    apic::timer_waits();
+                }
+                false
+            }));
+        } else {
+            apic::timer_waits();
+        }
+        let before = taken(apic::TIMER);
+        assert_eq!(b.enter(&mut frame), Left::Interrupted);
+        me().hook.set(None);
+        assert_eq!(taken(apic::TIMER) - before, 1);
+        same(&frame, &expected);
+    }
 }
 
 /// An interrupt finds an exact state wherever it comes.

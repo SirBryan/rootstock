@@ -21,6 +21,9 @@ pub(crate) const LOOK: u8 = 0xe3;
 pub(crate) const SPURIOUS: u8 = 0xff;
 
 const TASK_PRIORITY: u32 = 0x808;
+/// The first of eight registers with a bit for each vector that waits to be taken.
+#[cfg(feature = "selftest")]
+const WAITING: u32 = 0x820;
 const END: u32 = 0x80b;
 const SPURIOUS_VECTOR: u32 = 0x80f;
 const COMMAND: u32 = 0x830;
@@ -146,6 +149,17 @@ const fn kind(vector: u8) -> fn(Them) -> What {
 pub(crate) fn order() {
     // SAFETY: every x86-64 CPU has both, and they only order memory accesses.
     unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+}
+
+/// Has [`TIMER`] wait to be taken, as interrupts are off.
+#[cfg(feature = "selftest")]
+pub(crate) fn timer_waits() {
+    deadline(x86::rdtsc());
+    let (register, bit) = (WAITING + u32::from(TIMER) / 32, TIMER % 32);
+    // SAFETY: only reads which interrupts wait.
+    while unsafe { rdmsr(register) } >> bit & 1 == 0 {
+        core::hint::spin_loop();
+    }
 }
 
 /// Has [`TIMER`] come again and again, some milliseconds apart, or no more. A single one may come before the
