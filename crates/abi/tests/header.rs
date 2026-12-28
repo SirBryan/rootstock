@@ -113,4 +113,8 @@ fn devices_are_moved_out_of_the_low_addresses() {
     };
     assert_eq!(b.guest_physical(0x1000_0000), (1 << 38) + 0x1000_0000);
     assert_eq!(b.guest_physical(0x1_0000_0000), 0x1_0000_0000);
+    // And back. macOS has all its memory above them, Linux has some below.
+    for arm in [0, 0x4000_0000, 0xffff_ffff, 0x1_0000_0000, 0x3f_ffff_ffff] {
+        assert_eq!(b.arm_physical(b.guest_physical(arm)), arm);
+    }
 }

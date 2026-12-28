@@ -4,6 +4,7 @@
 extern crate std;
 
 mod changes;
+mod faults;
 mod rooms;
 mod slots;
 
@@ -35,9 +36,10 @@ const ADD: u32 = 1;
 /// To a word of the page.
 const B: u32 = 2;
 const SVC: u32 = 3;
-/// From where X0 points. With an operand it is allowed for this one access alone, as LDTR is at EL1.
+/// From where X0 points. With 1 it is allowed for this one access alone, as LDTR is at EL1. With 2 its code counts on something behind
+/// the access that it has made before, and that nobody gives back to a vCPU that was away.
 const LOAD: u32 = 4;
-/// `Stub::Op`: X3 += X0.
+/// `Stub::Op`: X3 += X0, or with an operand the register += X0.
 const OP: u32 = 5;
 const MRS: u32 = 6;
 /// To a word of the page, by its address.
@@ -60,6 +62,8 @@ const FILL: u32 = 15;
 const TAKE: u32 = 16;
 /// As [`BR`], by a pointer that couldn't be read when the unit was made: it asks for one that knows it.
 const STUB: u32 = 17;
+/// As [`ADD`], but in one row with the [`LOAD`] behind it, whose code comes first. If the host has asked for that, they are done one by one.
+const ADD_LOAD: u32 = 18;
 
 /// The instruction after which FPCR is not 0 any more.
 const FPCR_AT: u32 = 18;
@@ -122,8 +126,9 @@ fn expected(program: &[u32], (pc, mut x): Seen) -> Vec<Seen> {
         let register = (program[pc] & 31) as usize;
         pc += 1;
         match op {
-            ADD => x[register] += operand,
+            ADD | ADD_LOAD => x[register] += operand,
             LOAD | MEM => x[register] = memory(x[0]),
+            OP if operand != 0 => x[register] += x[0],
             OP | FLOAT | FLOAT_ADD => x[3] += x[0],
             MRS if program[pc - 1] >> 5 & 0xffff == FPCR => x[register] = 1 << 25 | 1 << 22,
             MRS if program[pc - 1] >> 5 & 0xffff == FPSR => x[register] = 1 << 27 | 1,
@@ -202,6 +207,9 @@ const TO_SLOT: u8 = 10;
 const FROM_SLOT: u8 = 11;
 /// A host register gets a number.
 const SET: u8 = 12;
+/// What only the code up to [`WITH_HALF`] needs, as the upper half of a vector register, and that.
+const HALF: u8 = 13;
+const WITH_HALF: u8 = 14;
 const ZF: u64 = 1 << 6;
 
 /// What a unit has behind the code of a load.
@@ -334,7 +342,16 @@ impl Translate for Translator {
                     out.code.extend([RAISE, ADDI, register, (next >> 5) as u8]);
                     len = 2;
                 }
-                ADD => {
+                ADD_LOAD if !hints.tagged.contains(&(at as u16)) => {
+                    let next = words[at as usize + 1];
+                    assert_eq!(next >> 24, LOAD);
+                    let to = self.home(next & 31);
+                    out.code.extend([LOADR, 0, self.home(0), ADDI]);
+                    out.code
+                        .extend([self.home(register), operand as u8, MOVE, to, 0]);
+                    len = 2;
+                }
+                ADD | ADD_LOAD => {
                     out.code.extend([ADDI, self.home(register), operand as u8]);
                     commit = 3;
                 }
@@ -343,6 +360,12 @@ impl Translate for Translator {
                     out.code
                         .extend([LOAD_OPENED, 0, self.home(0), MOVE, register, 0]);
                     commit = 3;
+                }
+                LOAD if operand == 2 => {
+                    let register = self.home(register);
+                    out.code
+                        .extend([HALF, LOADR, 0, self.home(0), WITH_HALF, register, 0]);
+                    commit = 2;
                 }
                 LOAD => {
                     // As if its first byte were a store, so that an interrupt waits while it loads.
@@ -424,7 +447,7 @@ impl Translate for Translator {
                 len,
                 ..row(&out.code, commit)
             });
-            if op == ADD || opens {
+            if [ADD, ADD_LOAD].contains(&op) && len == 1 || opens {
                 // A row of its own for what comes after the instruction, which must not be done again.
                 out.side.push(row(&out.code, 0));
                 out.code.push(if opens { SHUT } else { NOP });
@@ -448,9 +471,10 @@ impl Translate for Translator {
         self.middles && on.contains(&(word >> 24))
     }
 
-    fn operate(&mut self, number: u16, cpu: &mut Cpu, _: u32) {
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
         assert!([0, 7].contains(&number));
-        cpu.x[3] += cpu.x[0];
+        let is_x3 = word >> 5 & 0xffff == 0;
+        cpu.x[if is_x3 { 3 } else { word as usize & 31 }] += cpu.x[0];
     }
 
     fn access(
@@ -562,6 +586,8 @@ struct Machine<'a> {
     change: Option<(u32, &'static [u32], bool)>,
     /// The unit has just asked for a write of a system register, and whether the host was given it.
     writes: Option<bool>,
+    /// The unit has what [`HALF`] makes.
+    has_half: bool,
     /// Who hears that the others are called.
     calls: Option<Sender<()>>,
 }
@@ -628,6 +654,7 @@ impl Machine<'_> {
         }
         // As if this stay had called something.
         *returns -= 16;
+        self.has_half = false;
         // The runtime does a write of FPSR by itself.
         if self.writes.take() == Some(false) {
             frame.eflags &= !Frame::OPEN;
@@ -691,7 +718,12 @@ impl Machine<'_> {
                     gpr[a] = memory(gpr[b]);
                     frame.rip += 3;
                 }
-                MOVE => {
+                HALF => {
+                    self.has_half = true;
+                    frame.rip += 1;
+                }
+                MOVE | WITH_HALF => {
+                    assert!(op == MOVE || self.has_half, "it was made before the fault");
                     gpr[a] = gpr[b];
                     frame.rip += 3;
                 }
@@ -907,8 +939,9 @@ impl Host for Machine<'_> {
 
     fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {
         self.moment();
-        to.copy_from_slice(&memory(va).to_le_bytes());
-        true
+        to.copy_from_slice(&memory(va).to_le_bytes()[..to.len()]);
+        // What a LOAD reads is there once the host has seen to it.
+        va >= PAGE - 16 || self.mapped.contains(&va)
     }
 
     fn is_shared(&mut self, _: &Vcpu, _: u64) -> bool {
@@ -946,6 +979,7 @@ impl Host for Machine<'_> {
     fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault {
         self.check(vcpu);
         assert_eq!(word, self.at(vcpu.cpu.pc), "the one at `pc`");
+        assert!([LOAD, MEM].contains(&(word >> 24)), "no access of its own");
         assert_eq!((va, write), (vcpu.cpu.x[0], false));
         if self.device && !core::mem::take(&mut self.failed) {
             self.by_hand += 1;
@@ -1340,6 +1374,7 @@ fn ready<T>(
         ctx: Ctx(0),
         change: None,
         writes: None,
+        has_half: false,
         calls: None,
     };
     let mut vcpu = Vcpu::RESET;

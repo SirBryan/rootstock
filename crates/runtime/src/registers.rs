@@ -774,6 +774,10 @@ mod tests {
             assert_eq!(has_flags(&cpu, FlagsAt::Logic), logic, "{nzcv:04b}");
             assert_eq!(has_flags(&cpu, compared), compare, "{nzcv:04b}");
             assert!(!has_flags(&cpu, FlagsAt::SavedAnd(HostFlags(1))));
+            for (flags, are_there) in [(FlagsAt::Logic, logic), (compared, compare)] {
+                let general = [Homes::NONE; 16];
+                assert_eq!(Homes { general, flags }.have_flags(&cpu), are_there);
+            }
         }
     }
 }
