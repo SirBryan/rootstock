@@ -26,7 +26,7 @@ pub struct Page<'a> {
 pub enum Renewed {
     /// So many units stand for the page now, which can be entered wherever the old ones could.
     Units(usize),
-    /// Nothing that is known changes any.
+    /// Nothing that is known changes any, so nothing was written.
     Same,
     /// The translator asked for memory outside of the page, a table of a switch for one, which whoever has time for this can't
     /// read. The old ones were made with it, and stay.
@@ -110,6 +110,10 @@ pub fn renew(
         };
         image.entries().for_each(|word| there.add(word));
         units.push(image);
+    }
+    breathe();
+    if before.are(&units) {
+        return Renewed::Same;
     }
     breathe();
     if kept.renew(digest, page.ctx, &before, &units) {

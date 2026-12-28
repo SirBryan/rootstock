@@ -22,7 +22,7 @@ use super::{
 };
 use crate::lock::Lock;
 use crate::{Image, REGION_PAGES};
-use image::block;
+use image::{block, join};
 
 /// The file, and what is to be done with it.
 pub trait Sink: File {
@@ -654,6 +654,30 @@ pub struct Units {
     pub list: Vec<Image>,
     /// What was made later has this age, or more.
     end: u32,
+}
+
+impl Units {
+    /// Whether these are the same, or would be the same record in the file, so that [`Kept::renew`] would change nothing.
+    #[must_use]
+    pub fn are(&self, units: &[Image]) -> bool {
+        let is_there = |unit: &Image| self.list.iter().any(|its| its.bytes() == unit.bytes());
+        if self.list.len() == units.len() && units.iter().all(is_there) {
+            return true;
+        }
+        let Some((first, others)) = self.list.split_first() else {
+            return false;
+        };
+        let is_one = others
+            .iter()
+            .all(|unit| Arc::ptr_eq(unit.record(), first.record()));
+        is_one && {
+            // As the batch gets them.
+            let units: Vec<Image> = units.iter().rev().cloned().collect();
+            let mut bytes = Vec::new();
+            join(&units, &mut bytes);
+            bytes == **first.record()
+        }
+    }
 }
 
 /// Those for one word.

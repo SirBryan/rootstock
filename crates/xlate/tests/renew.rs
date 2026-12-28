@@ -96,6 +96,7 @@ fn a_page_made_again_has_its_entries_and_what_never_ran_behind_the_rest() {
         assert_eq!(again(&kept, &words, ways), Renewed::Same);
     }
     assert_eq!(again(&kept, &words, [&[], &[1]]), Renewed::Units(2));
+    assert_eq!(again(&kept, &words, [&[], &[1]]), Renewed::Same);
     // The file has a page's units as one, and they are made again from that as well.
     let is_right = |kept: &Kept<'_>| {
         let unit = |word| kept.unit(PageDigest::of(&words), Ctx(0), word, &words);
@@ -111,6 +112,11 @@ fn a_page_made_again_has_its_entries_and_what_never_ran_behind_the_rest() {
     let next = open(&file);
     is_right(&next);
     assert_eq!(again(&next, &words, [&[1], &[1]]), Renewed::Same);
+    let written = file.written();
+    assert_eq!(again(&next, &words, [&[], &[1]]), Renewed::Same);
+    assert!(next.save() && next.save());
+    assert_eq!(file.written(), written, "the same units go there once");
+    assert_eq!(again(&next, &words, [&[1], &[]]), Renewed::Units(2));
     assert_eq!(again(&next, &words, [&[], &[1]]), Renewed::Units(2));
     assert!(next.save() && next.save());
     is_right(&open(&file));
@@ -120,12 +126,16 @@ fn a_page_made_again_has_its_entries_and_what_never_ran_behind_the_rest() {
 fn a_loop_made_again_is_left_where_a_region_is_entered() {
     // sub x0, x0, #1; cbz x1, to the ret; cbnz x0, to 0; ret
     let words = page(&[0xd100_0400, 0xb400_0041, 0xb5ff_ffc0, RET]);
-    for (splits, is_left) in [(&[][..], false), (&[0], true)] {
+    // Without a region the way that is known changes nothing.
+    for (splits, is_left, renewed) in [
+        (&[][..], false, Renewed::Same),
+        (&[0], true, Renewed::Units(1)),
+    ] {
         let file = InMemory::new(1 << 24);
         let kept = open(&file);
         keep(&kept, &words, 0, &[], &mut NoPeek).unwrap();
         let came = again_split(&kept, &words, [&[1], &[]], splits);
-        assert_eq!(came, Renewed::Units(1));
+        assert_eq!(came, renewed);
         // The next start has it.
         assert!(kept.save() && kept.save());
         let next = open(&file);
