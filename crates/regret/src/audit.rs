@@ -290,6 +290,7 @@ const OTHERS: &[(&str, &[&str])] = &[
     (
         "The machine does not start with more, or ends there",
         &[
+            "monitor/idle.rs MOST",
             "monitor/layout.rs RAM_END",
             "monitor/percpu.rs len",
             "monitor/store.rs STORE_MAX",

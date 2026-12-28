@@ -114,7 +114,7 @@ pub(crate) fn deepest() -> usize {
     (WORDS - unused) * 8
 }
 
-/// Crashes if a step of the work takes more than a second, and says which: it would wait for something that never comes.
+/// Crashes if a step of the work takes more than ten seconds, and says which: it would wait for something that never comes.
 /// Those look that would do the work, so it takes a second vCPU.
 #[cfg(feature = "checks")]
 mod watch {
@@ -125,6 +125,10 @@ mod watch {
     };
 
     use crate::{log, patience, percpu, start, x86};
+
+    /// In seconds. KVM tells that a vCPU had no CPU only once it has one again, and never that the host had it wait for something else. So on a
+    /// full host a step may seem to take as long as the host lets a thread stand.
+    const MOST: u64 = 10;
 
     /// How many steps have begun, where the last one did, and which vCPU is at it.
     static STEPS: AtomicU64 = AtomicU64::new(0);
@@ -168,12 +172,14 @@ mod watch {
         let length = LENGTH.load(Relaxed) + (now - last).min(second / 10);
         LENGTH.store(length, Relaxed);
         let without = stolen.saturating_sub(STOLEN.load(Relaxed)) / 1000 * (second / 1_000_000);
-        if length.saturating_sub(without) > second {
+        if length.saturating_sub(without) > MOST * second {
             // SAFETY: it is null or what `step` has put there, which lives for good.
             let at = unsafe { AT.load(Relaxed).as_ref() };
             log::crash(format_args!(
-                "a step of the work that can wait takes more than a second on vCPU {}, since {at:?}",
-                WORKER.load(Relaxed)
+                "a step of the work that can wait takes {} ms on vCPU {} so far, and it had no CPU for {} ms more, since {at:?}",
+                (length - without) / (second / 1000),
+                WORKER.load(Relaxed),
+                without / (second / 1000)
             ));
         }
     }
