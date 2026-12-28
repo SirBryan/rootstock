@@ -3,6 +3,8 @@
 //! the end and wherever the host is asked in between.
 extern crate std;
 
+mod changes;
+mod rooms;
 mod slots;
 
 use alloc::vec;
@@ -11,6 +13,7 @@ use core::ptr::NonNull;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::mpsc::Sender;
 
 use cache::store::{Act, File, Identity, InMemory, Profile, Room, Sink};
 use cache::{Area, Asked, Gates, Level, Mapping, MarkSet};
@@ -555,6 +558,12 @@ struct Machine<'a> {
     /// Both were good at some entry.
     both_ready: bool,
     ctx: Ctx,
+    /// At this one of the moments of a run another vCPU writes this program to the page, and may be the first to look for code there.
+    change: Option<(u32, &'static [u32], bool)>,
+    /// The unit has just asked for a write of a system register, and whether the host was given it.
+    writes: Option<bool>,
+    /// Who hears that the others are called.
+    calls: Option<Sender<()>>,
 }
 
 const SENTINEL: u64 = 0x7000;
@@ -575,6 +584,36 @@ impl Machine<'_> {
         self.program[(pc - PAGE) as usize / 4]
     }
 
+    /// Another vCPU may write to the page between two things that the runtime does.
+    fn moment(&mut self) {
+        let Some((left, program, looks)) = &mut self.change else {
+            return;
+        };
+        *left -= 1;
+        if *left == 0 {
+            let looks = *looks;
+            self.program = program;
+            self.change = None;
+            self.cache.drop_frame(FRAME);
+            if looks {
+                let mut words = vec![0; PAGE_WORDS];
+                words[..self.program.len()].copy_from_slice(self.program);
+                let key = Key {
+                    frame: cache::frame(FRAME, PAGE_WORDS),
+                    va_page: PAGE,
+                    ctx: self.ctx,
+                };
+                let cache = self.cache;
+                cache.quiet(1);
+                cache.go_to(1, self.space);
+                let since = cache.now();
+                let _ = cache.compare(FRAME, since, &words);
+                let _ = cache.find(1, &key, 0, since, |pages| self.look(pages));
+                cache.away(1);
+            }
+        }
+    }
+
     fn leave_unit(&mut self) {
         if let Some((_, left)) = &mut self.recalled {
             *left = true;
@@ -589,6 +628,10 @@ impl Machine<'_> {
         }
         // As if this stay had called something.
         *returns -= 16;
+        // The runtime does a write of FPSR by itself.
+        if self.writes.take() == Some(false) {
+            frame.eflags &= !Frame::OPEN;
+        }
         loop {
             if self.steps == self.interrupt_at {
                 self.interrupt_at = u64::MAX;
@@ -703,8 +746,15 @@ impl Machine<'_> {
                         let stub = STUBS[stub as usize];
                         self.lost = self.loses && stub == Stub::Moved;
                         // Behind the others the unit goes on.
-                        if matches!(stub, Stub::Link | Stub::Lookup | Stub::Walk) {
+                        let leaves = matches!(stub, Stub::Link | Stub::Lookup | Stub::Walk);
+                        if leaves {
                             self.leave_unit();
+                        }
+                        self.writes = (stub == Stub::SysWrite).then_some(false);
+                        // As EL1's code has the pages of programs open. That is not for the next unit, nor for what follows a
+                        // write, which may be one of PAN.
+                        if leaves || self.writes.is_some() {
+                            frame.eflags |= Frame::OPEN;
                         }
                         frame.rip = self.called;
                         return Left::Stub(stub);
@@ -802,6 +852,7 @@ impl Host for Machine<'_> {
     fn space(&mut self, _: &Vcpu) -> SpaceId {
         self.lookups.set(self.lookups.get() + 1);
         self.cache.go_to(0, self.space);
+        self.moment();
         self.space
     }
 
@@ -809,6 +860,7 @@ impl Host for Machine<'_> {
         if va & !0x3fff != PAGE {
             return Err(Fault(4));
         }
+        self.moment();
         self.walks += 1;
         if core::mem::take(&mut self.lost) {
             return Err(Fault(4));
@@ -835,16 +887,26 @@ impl Host for Machine<'_> {
     ) -> Result<(), Fault> {
         assert_eq!(page.frame, FRAME);
         self.copies += 1;
+        self.moment();
         to[..self.program.len()].copy_from_slice(self.program);
         if self.changes > 0 {
             self.changes -= u32::from(self.changes != EVER);
             self.cache.drop_frame(FRAME);
             assert!(self.copies < 1000, "it copies the page for ever");
         }
+        self.moment();
         Ok(())
     }
 
+    fn part<T>(&mut self, _: Part, run: impl FnOnce() -> T) -> T {
+        self.moment();
+        let done = run();
+        self.moment();
+        done
+    }
+
     fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {
+        self.moment();
         to.copy_from_slice(&memory(va).to_le_bytes());
         true
     }
@@ -907,6 +969,7 @@ impl Host for Machine<'_> {
 
     fn sys_write(&mut self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<Next> {
         self.check(vcpu);
+        self.writes = Some(true);
         assert_eq!((register, self.written.replace(value)), (SysReg(9), None));
         // As a write that chooses another stack pointer changes SP.
         vcpu.cpu.x[0] += 1;
@@ -962,8 +1025,11 @@ impl Host for Machine<'_> {
         true
     }
 
-    /// There is none.
-    fn call_others(&mut self) {}
+    fn call_others(&mut self) {
+        if let Some(calls) = &self.calls {
+            calls.send(()).unwrap();
+        }
+    }
 }
 
 impl Memory for Machine<'_> {
@@ -1272,6 +1338,9 @@ fn ready<T>(
         recalled: None,
         both_ready: false,
         ctx: Ctx(0),
+        change: None,
+        writes: None,
+        calls: None,
     };
     let mut vcpu = Vcpu::RESET;
     vcpu.cpu.x[19] = X19;
