@@ -234,7 +234,6 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/copies.rs TURN",
             "monitor/follow.rs AT_HAND",
             "monitor/follow.rs DOORS",
-            "monitor/frames.rs LOOKS",
             "monitor/host.rs TRIES",
             "monitor/hot.rs MOST",
             "monitor/lock.rs MOST",
