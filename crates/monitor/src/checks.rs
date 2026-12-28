@@ -25,8 +25,8 @@
 //!
 //! What it does not see: registers and flags on the way in, and a translation that is wrong each time. The tests of `xlate` and
 //! the program `endings` of `bare` are for those. Nor a `dsb` that ends too early: a vCPU that goes on in old code meanwhile
-//! enters nothing, so nobody looks. So a run without a line here says nothing of that. The programs `recode` and `straddle` of
-//! `bare` do, whose own answers would be others.
+//! enters nothing, so nobody looks. So a run without a line here says nothing of that. The programs `recode`, `straddle` and
+//! `allocator` of `bare` do, whose own answers would be others. For them some requests are [late](held_back) here.
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 #[cfg(feature = "selftest")]
@@ -46,6 +46,7 @@ use crate::{code, guest, store};
 use again::Came;
 
 pub(crate) mod again;
+pub(crate) mod held_back;
 
 /// Every so many entries to EL0, and to EL1.
 const EVERY: [u64; 2] = [4, 16];

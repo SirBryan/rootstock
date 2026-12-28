@@ -165,6 +165,10 @@ pub(crate) fn pause_for(wanted: impl Fn(u32) -> bool) {
 /// if it takes interrupts: KVM marks it only once it is out of the guest, takes the mark away before it looks for
 /// interrupts, and delivers those as it lets it in. `sti` and `iretq` with one waiting run no instruction of a unit either.
 pub(crate) fn is_held(cpu: usize) -> bool {
+    #[cfg(feature = "checks")]
+    if crate::checks::held_back::has_to_ask(cpu) {
+        return false;
+    }
     // The interrupt is there for KVM to see before the mark is read. Most sends leave the machine, and KVM has done them before it comes back.
     // But some CPUs send by themselves, in a WRMSR that no later load waits for: Intel's with IPI virtualization to a single vCPU, AMD's with
     // x2AVIC to any. That sets the vector's bit in the memory that KVM or the CPU looks at before it lets the vCPU in, and doing so is a part of
@@ -228,6 +232,8 @@ pub(crate) fn nap_for_unknown() {
 /// Whether it is time to see who runs.
 fn turn() -> bool {
     may_wait();
+    #[cfg(feature = "checks")]
+    crate::checks::held_back::turn();
     core::hint::spin_loop();
     let turns = me().turns.get().wrapping_add(1);
     me().turns.set(turns);

@@ -13,7 +13,7 @@ use crate::layout;
 use crate::lock::Once;
 use crate::paging::ADDRESS;
 use crate::x86::{self, CR4_PCIDE};
-use crate::{apic, guest, heap, log, patience, shares, start};
+use crate::{guest, heap, log, patience, shares, start};
 
 /// 64 bits of a table.
 const WORD: u64 = 8;
@@ -208,7 +208,10 @@ impl Hardware for Here {
     }
 
     fn request(&self, cpus: u64) {
-        apic::send_set(cpus, apic::REQUEST);
+        #[cfg(feature = "checks")]
+        crate::checks::held_back::request(cpus);
+        #[cfg(not(feature = "checks"))]
+        crate::apic::send_set(cpus, crate::apic::REQUEST);
     }
 
     fn pause(&self) {

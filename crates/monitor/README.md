@@ -33,7 +33,8 @@ translated code it compares the marks, the space and the return stack with ARM's
 table with what they are to be. It makes each new unit twice, and units that are there once more, so that what the translation
 file has brought is compared too. The feature `checks` does the same with any other guest, and says in lines with `checks:`
 what is wrong and how much it has compared. Every third large piece of memory is one [whose frames don't lie together](src/joined.rs) then,
-which is seldom needed otherwise. What it can't see is said in [`checks.rs`](src/checks.rs).
+which is seldom needed otherwise. One in 64 of the requests for which a `dsb` waits is sent [20 to 50 us late](src/checks/held_back.rs), so that one
+that doesn't wait is seen. What it can't see is said in [`checks.rs`](src/checks.rs).
 
 It looks at every fourth entry to EL0 and every sixteenth to EL1, so what is wrong for a few milliseconds may pass unseen, and a
 run without a line says less than it seems. `cargo xtask vm --checks the_checks_tell` shows that they find what they are there
