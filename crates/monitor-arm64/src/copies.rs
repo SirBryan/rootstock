@@ -10,8 +10,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
-use a64::decode;
-use inplace::{Fate, Guest, can_stay, load_through, loop_around, vet_page};
+use inplace::{Fate, Guest, can_stay, is_as_program, load_through, loop_around, vet_page};
 
 use crate::lock::Lock;
 use crate::memory::{self, PAGE};
@@ -21,6 +20,7 @@ use crate::{regions, start, tables, way};
 
 /// What stands for a word that the monitor does: undefined on every CPU.
 pub(crate) const TRAP: u32 = 0;
+pub(crate) const ERET: u32 = 0xd69f_03e0;
 /// More copies than this, half of the monitor's memory, and all go. An hour of macOS runs some 90,000 pages.
 fn most() -> usize {
     (start::boot().own / 2 / PAGE) as usize
@@ -222,12 +222,14 @@ pub(crate) fn get(
         words.0[n] = match fate {
             Fate::Same => return true,
             Fate::Word(new) => new,
+            // As undefined at EL0, and known at once where the CPU stops at it.
+            Fate::Trap if page.0[n] == ERET => ERET,
             Fate::Trap => TRAP,
             Fate::Stub(stub) => {
                 has_stubs = true;
                 let word = page.0[n];
-                let as_program = || decode(word).access().is_some_and(|access| access.user);
-                if guest.kernel.is_some() && !tables::is_kernel_kept_out() && as_program() {
+                let as_program = guest.kernel.is_some() && is_as_program(word);
+                if as_program && !tables::is_kernel_kept_out() {
                     needed = Some(Needed::ProgramsAlone);
                 }
                 match stubs {
@@ -237,8 +239,9 @@ pub(crate) fn get(
                     }
                     Stubs::Nowhere => TRAP,
                     Stubs::At(at) => {
-                        // Those of a kernel are not worth the look: they wait, or are done after a round or two.
-                        if stub.borrows() && guest.kernel.is_none() {
+                        // Of a kernel's only its copies to and from programs are worth the look. The others wait, or are
+                        // done after a round or two.
+                        if stub.borrows() && guest.kernel.is_none() || as_program {
                             in_loops.push(n);
                         }
                         let made = Made::One(word, *guest);

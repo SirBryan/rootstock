@@ -31,8 +31,8 @@ pub struct Loop {
 }
 
 /// The largest loop around the word number `at` of a page that can be done whole, and where that is worth it: `at` has a
-/// stub that borrows registers, or is a load that goes through the other view, whose way to its stub and back takes longer than
-/// the rest of it.
+/// stub that borrows registers, or is a load that goes through the other view or a kernel's access with a program's rights,
+/// whose way to its stub and back takes longer than the rest of it.
 ///
 /// Its last word is a branch back to its first one. Inside it may branch as it likes, and leave by any branch. It has no
 /// call, nothing that depends on where it is, and nothing that traps. The words that `through` is true of are loads that
@@ -65,6 +65,12 @@ pub fn loop_around(
             stub,
         })
     })
+}
+
+/// Whether `word` is LDTR, STTR or one of their like.
+#[must_use]
+pub fn is_as_program(word: u32) -> bool {
+    decode(word).access().is_some_and(|access| access.user)
 }
 
 /// Where an instruction goes.
@@ -148,8 +154,10 @@ fn whole(
             _ => {}
         }
     }
-    let has_load = range.clone().any(&goes_through);
-    if generals == 0 && !has_load || !has_free(taken, generals, vectors) {
+    // A kernel's accesses as a program borrow nothing, and yet the way there and back is most of them.
+    let has_way = range.clone().any(&goes_through)
+        || guest.kernel.is_some() && words.iter().any(|&word| is_as_program(word));
+    if generals == 0 && !has_way || !has_free(taken, generals, vectors) {
         return None;
     }
 

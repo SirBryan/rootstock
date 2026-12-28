@@ -168,7 +168,7 @@ it next runs. The place is chosen where not even a table is, so this happens whe
 | `MRS` and `MSR` of SP_EL0 | First looks at SPSel, as the name is undefined while that is the stack pointer in use |
 | `MSR DAIFSet`, `MSR DIT`; `MRS DAIF` | Changes or reads PSTATE's word |
 | `MSR DAIFClr`, `MSR DAIF` | Writes PSTATE's word, then looks whether an interrupt waits: if one does, a word that traps asks the monitor (`Way::Asks`) |
-| `LDTR`, `STTR` | In the low half the plain instruction, where EL1's tables then have only pages that programs may touch too: what the kernel alone may touch there is done by hand. In the high half it traps |
+| `LDTR`, `STTR` | In the low half the plain instruction, where EL1's tables then have only pages that programs may touch too: what the kernel alone may touch there is done by hand. In the high half it traps. A small loop of them, as a kernel copies to and from programs, is done whole in one stub |
 | `DC` by address | Goes through at EL0 as it is |
 
 **The check behind an authentication.** Without FEAT_FPAC a failed `AUT` gives a wrong pointer, and compilers find out by `MOV b, a`, `XPAC b`, `CMP a, b`. No `AUT` fails here, so in just this sequence, on
@@ -350,6 +350,23 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   later. All vCPUs' together have a quarter of the monitor's memory, each the same. When a vCPU has no more, the tables of the address space that it left the longest time ago go, then those of the one in use. The kernel's half goes only
   when it leaves the others less than 4 MiB, or half of all if that is less. So whoever needs room finds it. A macOS kernel's half is some 21 MiB on each vCPU: with 8 of them the monitor needs 800 MiB for the tables to hold it and some
   programs.
+- **A system call** is two exceptions, `SVC` and `ERET`, and each goes by the monitor, which changes the tables and hands it on. In Linux with 4 KiB pages, 1 vCPU, on a Cortex-A72 at 1.8 GHz, `dist`, 2026-12-28, beside an ordinary
+  machine of KVM with the same kernel and image; the programs are busybox's:
+
+  | | Ordinary | Monitor |
+  |---|---|---|
+  | `getpid` | 0.29 µs | 0.98 µs |
+  | `read` of 1 byte of /dev/zero | 0.32 µs | 1.01 µs |
+  | The same of 4 KiB | 0.91 µs | 2.19 µs |
+  | `find` five times over 20,000 files, by name and size | 0.37 s | 0.54 s |
+  | `grep -r` over them | 0.41 s | 0.63 s |
+  | `dd` of 64 MiB by 512 bytes | 0.86 s | 1.25 s |
+  | `dd` of 6 MiB by 16 bytes | 0.68 s | 1.51 s |
+  | `cp` of 64 MiB, eight times | 0.61 s | 0.65 s |
+  | A pipe between three programs, 100 MB by 512 bytes | 1.30 s | 2.14 s |
+  | The same, 400 MB by 4 KiB | 4.06 s | 6.10 s |
+  | 300 programs started and ended | 0.10 s | 0.39 s |
+
 - **What still traps** at half a microsecond or more: exceptions and `ERET`, `TLBI`, `IC`, the interrupt controller's registers, writes of FPCR and of what changes page tables.
 
 ## 7. How it is checked
@@ -370,7 +387,8 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 
 - The start of a Linux with 4 KiB pages takes 0.154 s to its first program, 1.53 times as long as the 0.101 s of an ordinary virtual machine. The mark was 1.3, and is missed. About 45 ms are the monitor's own part, 26
   of them the first run of about 1400 pages of code: 14 µs for one that runs itself, most of it for memory that nobody has touched before, and 30 to 60 for a copy. Many small steps would be needed for the rest.
-- A new page of a program costs 15 µs, which is most of what lua, sqlite and tcc lose (section 1). None of what was tried helps much:
+- A new page of a program costs 15 µs, which is most of what lua, sqlite and tcc lose (section 1). In a system with pages of 16 KiB, as arm64e programs have, there are a quarter as many, and it is 1.1 % of sqlite's time, 2.1 of
+  lua's, 2.4 of tcc's and 2.8 of python's, reckoned from their number. None of what was tried helps much:
   - Letting a `TLBI` for one page drop one page of our tables, and not the 64 KiB around it: lua 4 % faster, nothing for tcc and python. Not done.
   - Mapping what the system has just mapped at its `ERET`, before the access comes again: nothing at a start.
   - Mapping 64 KiB at once: nothing, as the pages around are new as well.

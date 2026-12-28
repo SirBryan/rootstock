@@ -36,6 +36,6 @@ pub use calls::call;
 pub use done::operate;
 pub use fate::{Fate, Guest, PAGE_WORDS, Tags, Thread, can_stay, is_check, silent, vet, vet_page};
 pub use kernel::{Kernel, Register};
-pub use loops::{LOOP_WORDS, Loop, loop_around};
+pub use loops::{LOOP_WORDS, Loop, is_as_program, loop_around};
 pub use stub::{Place, Restore, Stub, Way, save};
 pub use through::{EDGE, OTHER, load_through};

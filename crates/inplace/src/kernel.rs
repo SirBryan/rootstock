@@ -32,6 +32,8 @@ pub enum Register {
     Is(u16),
 }
 
+/// Of LDTR and STTR: without it they are LDUR and STUR.
+const UNPRIVILEGED: u32 = 1 << 11;
 const DAIF: (u32, u32) = (6, 4);
 const DIT: (u32, u32) = (24, 1);
 const SSBS: (u32, u32) = (12, 1);
@@ -58,9 +60,10 @@ pub(crate) fn vet(word: u32, inst: &Inst, kernel: &Kernel) -> Option<Fate> {
             addr: Addr::Imm { rn, off, .. },
             ..
         } => {
-            // Below address 0 is the kernel's half.
-            if rn == Reg::SP || off < 0 {
+            if rn == Reg::SP {
                 Fate::Trap
+            } else if off < 0 {
+                Fate::Stub(as_program_below(word, inst, rn, off))
             } else {
                 Fate::Stub(as_program(word, rn))
             }
@@ -87,15 +90,30 @@ fn clean(op: SysOp, rt: Reg) -> Option<Fate> {
 }
 
 /// LDTR and STTR: every page of the low half that EL1 has here is a program's too, so there the plain instruction
-/// with the same offset does it. In the high half it is the host's to do.
+/// with the same offset does it. In the high half it is the host's to do. A copy to a program is a loop of these, which
+/// takes them in.
 fn as_program(word: u32, rn: Reg) -> Stub {
-    const UNPRIVILEGED: u32 = 1 << 11;
     let mut b = Builder::new(Mask::default(), 0, 0);
-    b.push(At::Before, asm::tbnz_high(rn, 55, 3));
-    b.push(At::Before, word & !UNPRIVILEGED);
-    b.back();
+    b.push(At::Before, asm::tbz_high(rn, 55, 2));
     b.push(At::Before, asm::UDF);
-    b.done()
+    b.push(At::Before, word & !UNPRIVILEGED);
+    b.finish()
+}
+
+/// The same with an offset below 0, which can lead from the low half to the high one: the address itself is looked at.
+fn as_program_below(word: u32, inst: &Inst, rn: Reg, off: i32) -> Stub {
+    const OFFSET: u32 = 0x1ff << 12;
+    const BASE: u32 = 0x1f << 5;
+    let mut b = Builder::new(inst.uses() | inst.defs(), 1, 0);
+    let at = b.x(0);
+    b.push(At::Before, asm::add_imm(at, rn, off));
+    b.push(At::Before, asm::tbz_high(at, 55, 2));
+    b.push(At::Before, asm::UDF);
+    b.push(
+        At::Before,
+        word & !(UNPRIVILEGED | OFFSET | BASE) | u32::from(at.0) << 5,
+    );
+    b.finish()
 }
 
 fn read(kernel: &Kernel, rt: Reg, reg: SysReg) -> Option<Fate> {

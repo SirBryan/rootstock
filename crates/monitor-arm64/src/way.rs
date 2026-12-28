@@ -419,14 +419,15 @@ impl Allowed {
         const EL0_SP: u64 = 1 << 4;
         const DC_ZVA: u64 = 1 << 14;
         const WFE: u64 = 1 << 18;
-        /// DC by address, whose words in a program trap by themselves.
-        const DC: u64 = 1 << 26;
+        /// DC by address, and IC. No page with such a word of a program's, or with a kernel's IC, runs itself: they trap in a
+        /// copy. So this is the same at both levels, and a system call changes nothing here.
+        const CACHES: u64 = 1 << 26;
         let mut allowed = if el0 {
             sctlr & (EL0_SP | DC_ZVA | WFE)
         } else {
-            DC_ZVA | WFE | DC | if sctlr & EL1_SP != 0 { EL0_SP } else { 0 }
+            DC_ZVA | WFE | if sctlr & EL1_SP != 0 { EL0_SP } else { 0 }
         };
-        allowed |= sctlr & ALIGNED;
+        allowed |= CACHES | sctlr & ALIGNED;
         if sctlr & MMU == 0 {
             allowed = allowed & !DC_ZVA | ALIGNED;
         }
@@ -437,6 +438,19 @@ impl Allowed {
         // SAFETY: none of these bits is about EL1.
         unsafe { write!("sctlr_el1", crate::start::SCTLR | self.0) };
     }
+}
+
+/// The word that the CPU has at `va` now, whether it is the guest's or stands in a copy.
+pub(crate) fn fetched(va: u64) -> Option<u32> {
+    const FAILED: u64 = 1;
+    let found: u64;
+    // SAFETY: it only asks the CPU how it translates an address.
+    unsafe {
+        asm!("at s1e1r, {}", "isb", "mrs {}, par_el1", in(reg) va, out(reg) found, options(nostack, preserves_flags));
+    };
+    let at = found & 0xf_ffff_f000 | va & 0xffc;
+    // SAFETY: the tables lead to nothing but memory, which stays readable here, whoever has it by now.
+    (found & FAILED == 0).then(|| unsafe { load(crate::start::at(at), 4) as u32 })
 }
 
 /// Sleeps until there is an interrupt, which stays masked.

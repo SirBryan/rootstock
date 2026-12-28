@@ -13,7 +13,7 @@ use runtime::{Reach, Undone};
 use state::{Cpu, Flags, Vcpu};
 use unit::Ctx;
 
-use crate::copies::{Code, Needed, Stubs, TRAP, Words};
+use crate::copies::{Code, ERET, Needed, Stubs, TRAP, Words};
 use crate::memory::{self, ByHand, PAGE, Rights, at_el0, instruction, ram, walk};
 use crate::regions::{self, Inside, Owner};
 use crate::start::CPUS;
@@ -431,6 +431,12 @@ impl Runner {
             class::MISALIGNED_SP => self.raise(Trap::MisalignedSp),
             class::FETCH => self.fetch(),
             class::DATA => self.data(esr, far, false),
+            // Every way out of the kernel, so nothing else is asked first.
+            class::UNKNOWN
+                if !at_el0(&self.vcpu) && way::fetched(self.vcpu.cpu.pc) == Some(ERET) =>
+            {
+                self.eret();
+            }
             class::UNKNOWN | class::WAIT | class::FP | class::SYSTEM => {
                 match instruction(&self.regime, &self.vcpu) {
                     Some(word) if self.wants_copy(word) => self.fetch(),
@@ -698,6 +704,15 @@ impl Runner {
         self.vcpu.cpu.pc = self.vcpu.cpu.pc.wrapping_add(4);
     }
 
+    fn eret(&mut self) {
+        let regime = &self.regime;
+        let _ = el1::eret(&mut self.vcpu, |vcpu, pc| {
+            let pc = regime.untag(pc, true);
+            let found = walk(regime, pc, Access::Fetch, Rights::of(regime, vcpu));
+            found.map(|_| ()).map_err(|fault| fault.status())
+        });
+    }
+
     fn unknown(&mut self, word: u32) {
         let (inst, pc) = (decode(word), self.vcpu.cpu.pc);
         if !matches!(inst, Inst::Undefined(_)) {
@@ -729,14 +744,7 @@ impl Runner {
                 imm,
             } => self.hvc(imm),
             Inst::Exc { .. } => self.raise(Trap::Undefined(word)),
-            Inst::Eret { .. } => {
-                let regime = &self.regime;
-                let _ = el1::eret(&mut self.vcpu, |vcpu, pc| {
-                    let pc = regime.untag(pc, true);
-                    let found = walk(regime, pc, Access::Fetch, Rights::of(regime, vcpu));
-                    found.map(|_| ()).map_err(|fault| fault.status())
-                });
-            }
+            Inst::Eret { .. } => self.eret(),
             Inst::Mrs { rt, reg } if !in_the_cpu(reg) => {
                 match self.system.read(&mut self.vcpu, reg) {
                     Some(value) => {

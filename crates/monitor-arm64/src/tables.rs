@@ -232,6 +232,8 @@ pub(crate) struct Tables {
     /// The place in it is a part of the space's number for the TLB.
     sets: [Option<Set>; SETS],
     now: usize,
+    /// The one before `now`: a system call goes to and fro between two.
+    before: usize,
     /// Whether the CPU uses the set at `now`.
     entered: bool,
     clock: u64,
@@ -273,6 +275,7 @@ impl Tables {
         Tables {
             sets: [const { None }; SETS],
             now: 0,
+            before: 0,
             entered: false,
             clock: 0,
             kernel: high_half(),
@@ -305,7 +308,9 @@ impl Tables {
             self.drop_kernel();
         }
         let known = |set: &Option<Set>| set.as_ref().is_some_and(|set| set.key == key);
-        let place = self.sets.iter().position(known).unwrap_or_else(|| {
+        let place = Some(self.before).filter(|&place| known(&self.sets[place]));
+        let place = place.or_else(|| self.sets.iter().position(known));
+        let place = place.unwrap_or_else(|| {
             let used = |set: &Option<Set>| set.as_ref().map_or(0, |set| set.used);
             let place = (0..SETS).min_by_key(|&n| used(&self.sets[n])).unwrap_or(0);
             // The CPU must not use what goes now.
@@ -325,7 +330,10 @@ impl Tables {
         if let Some(set) = &mut self.sets[place] {
             set.used = self.clock;
             let (low, high) = (set.low.physical(), set.high.physical());
-            self.now = place;
+            if place != self.now {
+                self.before = self.now;
+                self.now = place;
+            }
             // SAFETY: it has only what this level of the guest may touch.
             unsafe { way::write!("ttbr0_el1", low | u64::from(asid) << 48) };
             // SAFETY: the same, and the monitor's slot.

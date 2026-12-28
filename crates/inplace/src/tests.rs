@@ -594,18 +594,76 @@ fn an_access_as_a_program_is_a_plain_one_in_the_low_half() {
     assert_eq!(
         text(&stub_for(0xf840_8823, &KERNEL)),
         [
-            "tbnz x1, #55, #12",
-            "ldr x3, [x1, #8]",
-            "b #1048572",
+            "tbz x1, #55, #8",
             "undefined 0x00000000",
+            "ldr x3, [x1, #8]",
+            "b #1048568",
         ]
     );
-    // Below address 0 is the high half: ldtr x3, [x1, #-8]; and one from SP.
-    for word in [0xf85f_8823, 0xf840_8be3] {
-        assert!(matches!(vet(word, &KERNEL), Fate::Trap));
-    }
+    // Below address 0 is the high half: ldtr x16, [x1, #-8]
+    assert_eq!(
+        text(&stub_for(0xf85f_8830, &KERNEL)),
+        [
+            "msr TPIDR_EL0, x17",
+            "sub x17, x1, #8",
+            "tbz x17, #55, #8",
+            "undefined 0x00000000",
+            "ldr x16, [x17]",
+            "mrs x17, TPIDR_EL0",
+            "b #1048556",
+        ]
+    );
+    // From SP.
+    assert!(matches!(vet(0xf840_8be3, &KERNEL), Fate::Trap));
     // A program's own is a plain one anyway.
     assert!(matches!(vet(0xf840_8823, &PROGRAM), Fate::Same));
+}
+
+/// A kernel's copy to a program is a loop that borrows nothing.
+#[test]
+fn a_copy_to_a_program_is_done_whole() {
+    // ldp x7, x8, [x1], #16; sttr x7, [x0]; sttr x8, [x0, #8]; add x0, x0, #16; subs x2, x2, #16; b.ge to the first
+    let copy = [
+        0xa8c1_2027,
+        0xf800_0807,
+        0xf800_8808,
+        0x9100_4000,
+        0xf100_4042,
+        0x54ff_ff6a,
+    ];
+    let around = |guest: &Guest| loop_around(&copy, 1, guest, |_| false);
+    let found = around(&KERNEL).unwrap();
+    assert_eq!(found.words, 0..6);
+    let place = Place {
+        of: 0x10_0000,
+        ..PLACE
+    };
+    let words: Vec<String> = (0..found.stub.len())
+        .map(|i| decode(found.stub.word(i, &place).unwrap()).to_string())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "ldp x7, x8, [x1], #16",
+            "tbz x0, #55, #8",
+            "undefined 0x00000000",
+            "str x7, [x0]",
+            "tbz x0, #55, #8",
+            "undefined 0x00000000",
+            "str x8, [x0, #8]",
+            "add x0, x0, #16",
+            "subs x2, x2, #16",
+            "b.ge #-36",
+            "b #-3145744",
+        ]
+    );
+    // Before the second store the first is done, and no register is away.
+    let Some(Way::Back(restore, 2)) = found.stub.leave(5, |_| 0) else {
+        panic!("{:?}", found.stub.leave(5, |_| 0));
+    };
+    assert_eq!(restore.first(), None);
+    // For a program these are plain stores, which have no stub.
+    assert!(around(&PROGRAM).is_none());
 }
 
 /// `ldp q1, q2, [x0], #32`; `sdot v0.4s, v1.16b, v2.16b`; `subs x1, x1, #1`; `b.ne` to the first.
