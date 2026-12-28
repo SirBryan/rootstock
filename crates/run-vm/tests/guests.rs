@@ -838,6 +838,34 @@ mod tests {
         *state
     }
 
+    /// Whether a monitor that looks, by `cargo xtask vm --checks`, has found nothing wrong. A guest may go on all the same where one has, and
+    /// what a test that passes has said is shown nowhere but with `--success-output=immediate`: then this says how much was compared.
+    fn is_right(outcome: &Outcome) -> bool {
+        const WHAT: [&str; 4] = ["pages,", "returns,", "spaces", "units,"];
+        let mut compared = BTreeMap::new();
+        for line in outcome.log.lines() {
+            // Each vCPU says it now and then, for all that it did so far. So it was that much, and up to twice as much.
+            let Some((_, line)) = line.split_once("checks: cpu ") else {
+                continue;
+            };
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let count = |what| {
+                let two = words.windows(2).find(|two| two[1] == what);
+                two.and_then(|two| two[0].parse::<u64>().ok()).unwrap_or(0)
+            };
+            compared.insert(words[0], WHAT.map(count));
+        }
+        if !compared.is_empty() {
+            let [pages, returns, spaces, units] =
+                [0, 1, 2, 3].map(|n| compared.values().map(|all| all[n]).sum::<u64>());
+            println!(
+                "compared at least {pages} pages, {returns} returns, {spaces} spaces, {units} units"
+            );
+        }
+        let is_wrong = |line: &str| line.contains("checks: WRONG");
+        !outcome.log.lines().any(is_wrong)
+    }
+
     /// Runs what `machine` makes to its end, but suspends it `HOPS` times on the way, and has it go on in another monitor each time, with twice the memory and with as much as at first in turn. `ran` is how
     /// long it ran without that: the moments are spread over it, at random. Gives how often it was, which may be more or less. `look` sees each state.
     fn hop(
@@ -864,6 +892,7 @@ mod tests {
             if outcome.end != End::Suspended {
                 return (outcome, hops);
             }
+            assert!(is_right(&outcome), "{}", outcome.log);
             from = outcome.saved.take();
             from.iter().for_each(&look);
         }
@@ -1612,12 +1641,10 @@ mod tests {
     }
 
     /// The kernels (`Image-*`) of the directory `ROOTSTOCK_LINUX`, which is not part of the repository, and
-    /// its `initramfs.cpio`. `None` if the variable names none, which `cargo xtask vm` says at its end.
-    fn linux() -> Option<(Vec<PathBuf>, Vec<u8>)> {
-        let Some(directory) = std::env::var_os("ROOTSTOCK_LINUX") else {
-            println!("ROOTSTOCK_LINUX names no directory: nothing was tested");
-            return None;
-        };
+    /// its `initramfs.cpio`. Without the variable `cargo xtask vm` leaves out the tests that ask for them, by the `linux_` that their names
+    /// begin with.
+    fn linux() -> (Vec<PathBuf>, Vec<u8>) {
+        let directory = std::env::var_os("ROOTSTOCK_LINUX").expect("a directory with kernels");
         let directory = PathBuf::from(directory);
         let initramfs = std::fs::read(directory.join("initramfs.cpio")).unwrap();
         let files = std::fs::read_dir(&directory)
@@ -1632,7 +1659,7 @@ mod tests {
         let mut kernels: Vec<_> = files.filter(is_kernel).collect();
         kernels.sort();
         assert!(!kernels.is_empty(), "no kernel in {}", directory.display());
-        Some((kernels, initramfs))
+        (kernels, initramfs)
     }
 
     fn number(variable: &str, otherwise: u32) -> u32 {
@@ -1685,13 +1712,16 @@ mod tests {
         regions(log);
     }
 
+    /// Whether it switched itself off, with [nothing wrong](is_right).
+    fn is_well(outcome: &Outcome) -> bool {
+        outcome.end == End::Off && is_right(outcome)
+    }
+
     /// Waits for the line that the first programs of the initramfs end with.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
     fn linux_runs_its_tests_and_switches_itself_off() {
-        let Some((kernels, initramfs)) = linux() else {
-            return;
-        };
+        let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let mut failed = Vec::new();
         // A vCPU without work makes better code: one alone seldom has none.
@@ -1706,7 +1736,7 @@ mod tests {
                 outcome.took
             );
             show_counts(&outcome.log);
-            if outcome.end != End::Off || !outcome.console.contains("guest: all is well") {
+            if !is_well(&outcome) || !outcome.console.contains("guest: all is well") {
                 println!("{}\n{}", outcome.log, outcome.cpus);
                 failed.push(guest);
             }
@@ -1718,9 +1748,7 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
     fn linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end() {
-        let Some((kernels, initramfs)) = linux() else {
-            return;
-        };
+        let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let mut state = seed();
         let mut failed = Vec::new();
@@ -1733,6 +1761,7 @@ mod tests {
                 machine
             };
             let whole = machine().run().unwrap();
+            assert!(is_well(&whole), "{}\n{}", whole.log, whole.cpus);
             assert!(has_left_all(&whole.log), "{guest:?}\n{}", whole.log);
             let ran = whole.ran;
             let mut file = Translated::default();
@@ -1754,7 +1783,7 @@ mod tests {
                 "{guest:?}: {again} units again"
             );
             let well = outcome.console.contains("guest: all is well");
-            if outcome.end != End::Off || !well || !has_left_all(&outcome.log) {
+            if !is_well(&outcome) || !well || !has_left_all(&outcome.log) {
                 println!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
                 failed.push(guest);
             }
@@ -1768,9 +1797,7 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
     fn linux_takes_its_code_from_the_translation_file_that_other_kernels_have_filled() {
-        let Some((kernels, initramfs)) = linux() else {
-            return;
-        };
+        let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let path = new_path("common");
         let mut file = Translated::default();
@@ -1786,7 +1813,7 @@ mod tests {
             );
             let well = outcome.console.contains("guest: all is well");
             let log = format!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
-            assert!(outcome.end == End::Off && well, "{guest:?}\n{log}");
+            assert!(is_well(&outcome) && well, "{guest:?}\n{log}");
             assert!(has_left_all(&log), "{guest:?}\n{log}");
             assert!(
                 again <= file.may_come_again(),
@@ -1810,9 +1837,7 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
     fn linux_answers_what_was_typed_while_the_machine_stood_still() {
-        let Some((kernels, initramfs)) = linux() else {
-            return;
-        };
+        let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         for guest in each(&kernels[..1], &cpus("1,4")) {
             let machine = || start(&monitor, &guest, &initramfs, " guest.shell");
@@ -1825,7 +1850,7 @@ mod tests {
                 }
             });
             let whole = listening.run().unwrap();
-            assert_eq!(whole.end, End::Off, "{}\n{}", whole.log, whole.cpus);
+            assert!(is_well(&whole), "{}\n{}", whole.log, whole.cpus);
             // Long after that it waits for a line. A host with much else to do may be later still, and what is typed before the
             // shell is there is lost: Linux empties the port as it begins to use it.
             let mut after = 2 * shell.expect("it came to a shell") + Duration::from_millis(500);
@@ -1833,6 +1858,7 @@ mod tests {
                 let mut first = machine();
                 first.suspend = Some(after);
                 let first = first.run().unwrap();
+                assert!(is_right(&first), "{}", first.log);
                 let saved = first.saved.expect("nobody ended the shell");
                 if first.console.contains("guest: shell") {
                     break saved;
@@ -1846,7 +1872,7 @@ mod tests {
             println!("{guest:?}: {:?} after {:?}", second.end, second.ran);
             let has_answered = second.console.lines().any(|line| line.trim() == "42");
             assert!(
-                second.end == End::Off && has_answered,
+                is_well(&second) && has_answered,
                 "{}\n{}\n{}",
                 second.console,
                 second.log,
@@ -1859,9 +1885,7 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
     fn linux_runs_with_little_memory_for_the_monitor() {
-        let Some((kernels, initramfs)) = linux() else {
-            return;
-        };
+        let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let path = new_path("little");
         for guest in each(&kernels, &cpus("1,4")) {
@@ -1873,7 +1897,7 @@ mod tests {
                 println!("{guest:?}, start {start_number}: {:?}", outcome.took);
                 let well = outcome.console.contains("guest: all is well");
                 let log = format!("{}\n{}", outcome.log, outcome.cpus);
-                assert!(outcome.end == End::Off && well, "{guest:?}\n{log}");
+                assert!(is_well(&outcome) && well, "{guest:?}\n{log}");
             }
             std::fs::remove_file(&path).unwrap();
         }
@@ -1894,9 +1918,7 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
     fn linux_starts_to_a_shell_that_answers() {
-        let Some((kernels, initramfs)) = linux() else {
-            return;
-        };
+        let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let starts = number("ROOTSTOCK_LINUX_STARTS", 1);
         let mut failed = 0;
@@ -1918,9 +1940,7 @@ mod tests {
                 });
                 let outcome = listening.run().unwrap();
                 match answered {
-                    Some(time)
-                        if outcome.end == End::Off && interrupts.is_some_and(|n| n < 1000) =>
-                    {
+                    Some(time) if is_well(&outcome) && interrupts.is_some_and(|n| n < 1000) => {
                         println!(
                             "{name}, start {n}: a shell after {asked:.2?}, its answer after {time:.2?}, {interrupts:?} interrupts"
                         );

@@ -12,6 +12,9 @@ pub(crate) const GUEST_TARGET: &str = "aarch64-unknown-none-softfloat";
 /// Of the tests that also run on the monitor as users get it: those that look at how much of each stack was used.
 const ON_DIST: &str = "binary(machinery) + test(bare_programs_see)";
 
+/// What the names of those begin with that start Linux.
+const LINUX: &str = "linux_";
+
 /// The test that `.config/nextest.toml` leaves out unless the option is given, as it wants CPUs of its own.
 const ALONE: [&str; 2] = ["--ignore-default-filter", "leaves_enough_of_a_larger_one"];
 
@@ -21,7 +24,8 @@ const ALONE: [&str; 2] = ["--ignore-default-filter", "leaves_enough_of_a_larger_
 /// ARM's tables instead, and the ARM programs fail where it finds something wrong. With `--better` it does that too, and makes second
 /// versions of all code that runs, which no other monitor makes yet. With `--work` units count the ARM instructions they do.
 ///
-/// One test is left out unless it is asked for, [alone](ALONE), and that is said too.
+/// The tests that start Linux are left out if `ROOTSTOCK_LINUX` names no kernels to start, and one test unless it is asked for,
+/// [alone](ALONE). The last lines say so.
 ///
 /// Without `tests` there is a second monitor beside the first, of the profile that users get: more is inlined there, so
 /// its functions take other parts of the stacks. [`ON_DIST`] runs on that one too, and each function's part has a limit.
@@ -43,6 +47,16 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         ["--work", rest @ ..] => ("--features=selftest,work", rest),
         _ => ("--features=selftest", tests),
     };
+    // An empty one names none either: for whoever wants to be without them where it is set.
+    let linux = std::env::var_os("ROOTSTOCK_LINUX").filter(|from| !from.is_empty());
+    let is_all = tests.is_empty();
+    let mut tests = tests.to_vec();
+    if linux.is_none() {
+        if !tests.contains(&"--") {
+            tests.push("--");
+        }
+        tests.extend(["--skip", LINUX]);
+    }
     let programs = target.join(GUEST_TARGET).join("release/bare");
     let test = |monitor: &Path, tests: &[&str]| {
         let mut nextest = Command::new("cargo");
@@ -77,13 +91,13 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             return false;
         }
         let file = target.join(TARGET).join("release/monitor");
-        succeeded("the tests on KVM", test(&file, tests).status())
+        succeeded("the tests on KVM", test(&file, &tests).status())
     };
     let for_both = ["--package=bare", &format!("--target={GUEST_TARGET}")];
     if !build("building the ARM programs", &for_both) {
         return ExitCode::FAILURE;
     }
-    let passed = if tests.is_empty() {
+    let passed = if is_all {
         std::thread::scope(|scope| {
             let beside = scope.spawn(of_users);
             let passed = of_release();
@@ -92,9 +106,8 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     } else {
         of_release()
     };
-    // These tests pass without a system to start, and that must not look like one that started.
-    match std::env::var_os("ROOTSTOCK_LINUX") {
-        None => eprintln!("xtask: Linux: NOT RUN, as ROOTSTOCK_LINUX is not set"),
+    match linux {
+        None => eprintln!("NOT RUN: Linux, as ROOTSTOCK_LINUX isn't set"),
         Some(from) => eprintln!(
             "xtask: Linux: from {}, initramfs {}",
             from.display(),

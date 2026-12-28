@@ -15,7 +15,8 @@ cargo xtask vm      # builds it with its self-tests and runs them in virtual mac
 ```
 
 `cargo xtask vm` needs Linux on x86-64 with `/dev/kvm`. What `cargo build` makes is an ELF file; `run_vm::flat` turns it
-into the flat file a VMM loads.
+into the flat file a VMM loads. The tests that start Linux run only where `ROOTSTOCK_LINUX` names a directory with kernels, as
+[`run-vm`](../run-vm/README.md#tests) says. Elsewhere they are left out, and the last line is `NOT RUN: Linux, as ROOTSTOCK_LINUX isn't set`.
 
 The self-tests are in the monitor itself, behind the feature `selftest`: [`run-vm`'s tests](../run-vm/tests/machinery.rs)
 start it with a test's number and read its log. Built for any other target the crate is an empty program, so that the
