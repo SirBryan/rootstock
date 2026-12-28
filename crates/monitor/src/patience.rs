@@ -2,7 +2,7 @@
 //!
 //! It takes about a microsecond while both run. But the host may have put the other one off its CPU, and then a waiter
 //! that spins keeps a CPU from the very vCPU it waits for, for as long as the host lets a thread run: milliseconds. KVM
-//! marks the vCPUs that do not run, in memory each of them names ("steal time": its documentation, under
+//! marks the vCPUs that could run but have no CPU, in memory each of them names ("steal time": its documentation, under
 //! `virt/kvm/x86`). So a waiter [naps](nap) when whom it waits for has no CPU, and so does one that has just done what it
 //! was asked for, when the waiter has none: it would keep its own as long as the host lets it. A nap takes the vCPU off
 //! its CPU for certain. KVM's hypercall that asks the host to run another one often does nothing.
@@ -32,7 +32,8 @@ struct StealTime {
     /// The ns for which the vCPU could have run but had no CPU.
     stolen: AtomicU64,
     _version: UnsafeCell<[u32; 2]>,
-    /// Not 0 while the vCPU does not run, be it put off or asleep.
+    /// Not 0 while the host has taken its CPU from a vCPU that could go on. One that has halted isn't marked: whether it sleeps
+    /// is for `asleep` to say.
     preempted: AtomicU8,
     _rest: UnsafeCell<[u8; 47]>,
 }
@@ -97,7 +98,7 @@ pub(crate) fn is_asleep(cpu: usize) -> bool {
     ALL[cpu].asleep.load(Relaxed)
 }
 
-/// Has KVM mark this vCPU whenever it does not run, and let it sleep at once when it halts: [`rest()`] has waited by then.
+/// Has KVM mark this vCPU whenever it could run but has no CPU, and let it sleep at once when it halts: [`rest()`] has waited by then.
 pub(crate) fn init() {
     const STEAL_TIME: u32 = 1 << 5;
     const MSR_STEAL_TIME: u32 = 0x4b56_4d03;
