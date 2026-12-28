@@ -268,9 +268,17 @@ impl Watch {
         )
     }
 
-    /// Whether this vCPU is to keep any page of the 2 MiB around physical `at`.
-    pub(super) fn is_near<H: Hardware>(&self, h: &H, at: u64) -> bool {
+    /// Whether this vCPU is to keep any page of the 2 MiB from physical `at` on.
+    fn is_near<H: Hardware>(&self, h: &H, at: u64) -> bool {
         h.page(at).is_some_and(|page| is_set(h, self.large(page)))
+    }
+
+    /// Whether this vCPU is to keep any of so many pages from physical `at` on, all in the same 2 MiB.
+    pub(super) fn is_among<H: Hardware>(&self, h: &H, at: u64, pages: usize) -> bool {
+        h.page(at).is_some_and(|page| {
+            is_set(h, self.large(page))
+                && self.which(h, (page, pages), Watch::wanted).next().is_some()
+        })
     }
 
     /// Whether an entry is for a page that this vCPU is to keep. One of 2 MiB counts as a whole.
@@ -677,11 +685,20 @@ impl Shadow {
     /// Withholds what a table shouldn't have.
     fn withhold<H: Hardware>(&mut self, h: &H, frame: usize) {
         let filled = h.load(self.filled(frame));
+        // Entries side by side mostly lead to the same 2 MiB, and in most of these is nothing to keep.
+        let mut last = (u64::MAX, false);
         for word in ones(filled).flat_map(|line| line * LINE..(line + 1) * LINE) {
             let word = self.word(frame, word);
             let entry = h.load(word);
-            // One that leads to another table of ours is for no page of the ARM system's memory.
-            if entry & (PRESENT | WRITE) == PRESENT | WRITE && self.watch.is_wanted(h, entry) {
+            if entry & (PRESENT | WRITE) != PRESENT | WRITE {
+                continue;
+            }
+            let part = (entry & ADDRESS) >> LARGE_BITS;
+            if last.0 != part {
+                // One that leads to another table of ours is for no page of the ARM system's memory.
+                last = (part, self.watch.is_near(h, part << LARGE_BITS));
+            }
+            if last.1 && self.watch.is_wanted(h, entry) {
                 h.store(word, withheld(entry));
                 self.watch.is_behind = true;
             }

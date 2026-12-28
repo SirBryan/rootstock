@@ -1680,17 +1680,17 @@ impl Shadow {
             self.keep_again(h, false);
         }
         // All that is mapped at once lies in the same 2 MiB, if it is less.
-        let near = leaf.allows.write
-            && (own == LARGE_BITS || self.watch.is_near(h, h.guest_physical(leaf.pa)));
         let all = first..first + (1 << (leaf.bits - own));
+        let among = |pa| self.watch.is_among(h, h.guest_physical(pa), all.len());
+        let is_among = leaf.allows.write && (own == LARGE_BITS || among(leaf.pa));
         // One mapping's entries differ in their addresses alone.
         let value = value(h, leaf, leaf.va, own);
         let of_part = |n: usize| (n as u64) << own;
-        if !near && self.put_all(h, table, all.clone(), value) {
+        if !is_among && self.put_all(h, table, all.clone(), value) {
             // If nothing is at the pages beside it either, they are spared a fault of their own.
             for &(va, pa) in beside.iter().flatten() {
                 let pa = h.guest_physical(pa);
-                if leaf.allows.write && self.watch.is_near(h, pa) {
+                if leaf.allows.write && self.watch.is_among(h, pa, all.len()) {
                     continue;
                 }
                 let first = (va >> own & 511) as usize;
@@ -1705,7 +1705,7 @@ impl Shadow {
             let at = leaf.va + of_part(n);
             let mut new = value + of_part(n);
             let is_split = old & SPLIT != 0 && self.view(h).allowed(h, old) == new;
-            if is_split || near && self.watch.is_wanted(h, new) {
+            if is_split || is_among && self.watch.is_wanted(h, new) {
                 let touched = (va ^ at) >> own == 0;
                 if touched && access == Access::Write {
                     new = self.open(h, (old, new), va);
