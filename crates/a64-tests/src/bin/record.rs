@@ -6,8 +6,8 @@
 //! ```
 //!
 //! NUMBERS is how many case numbers each encoding gets, and GROUP a file of
-//! `crates/a64-tests/answers/`, such as `integer` or `blocks`, or `forms` for the four of those: all of
-//! them, if none is named. It is an ordinary process: no privileges, a few minutes of one core. It prints
+//! `crates/a64-tests/answers/`, such as `integer`, `blocks` or `halves`, or `forms` for the four of those:
+//! all of them, if none is named. It is an ordinary process: no privileges, a few minutes of one core. It prints
 //! the encodings without a recording, and why.
 //!
 //! The second form records nothing. It prints what each instruction of a block does, such as `Memory 7`,
@@ -51,7 +51,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         .parse()?;
     let named: Vec<String> = arguments.collect();
     if let Some(name) = named.iter().find(|name| {
-        !["blocks", "forms"].contains(&name.as_str())
+        !["blocks", "forms", "halves"].contains(&name.as_str())
             && Group::ALL.iter().all(|g| g.name() != **name)
     }) {
         return Err(format!("there is no group {name}").into());
@@ -150,6 +150,9 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     if named.is_empty() || named.iter().any(|name| name == "forms") {
         wrong += forms(&mut chip, &table)?;
     }
+    if named.is_empty() || named.iter().any(|name| name == "halves") {
+        wrong += halves(&mut chip)?;
+    }
     if let Some(complaint) = reserved(&mut chip, &table) {
         wrong += 1;
         println!("WRONG {complaint}");
@@ -234,6 +237,41 @@ fn forms(
         let path = format!("{}/answers/forms-{name}.bin", env!("CARGO_MANIFEST_DIR"));
         fs::write(&path, bytes).map_err(|e| format!("writing {path}: {e}"))?;
     }
+    Ok(wrong)
+}
+
+/// Records the sums of halves, and tells how many go against the model of them.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn halves(chip: &mut dyn a64_tests::Machine) -> Result<u32, Box<dyn Error>> {
+    use std::fs;
+
+    use a64_tests::halves::{Case, RECORDED, digest, file};
+    use a64_tests::{Outcome, WINDOW_AT, WINDOW_BYTES, Window};
+
+    let mut memory = Box::new([0; WINDOW_BYTES]);
+    let mut run = |case: &Case| {
+        let mut state = case.state;
+        let mut window = Window {
+            at: WINDOW_AT,
+            bytes: &mut memory,
+        };
+        (chip.run(&[case.word], &mut state, &mut window), state)
+    };
+    let (mut wrong, mut answers) = (0, Vec::new());
+    for number in 0..RECORDED {
+        let case = Case::new(number);
+        let (outcome, state) = run(&case);
+        if (outcome, state) != (Outcome::Done, case.answer()) || run(&case) != (outcome, state) {
+            wrong += 1;
+            if wrong <= 20 {
+                println!("WRONG {number}, {outcome:x?}: {}", case.tell(&state));
+            }
+        }
+        answers.push(digest(&case, &state));
+    }
+    println!("halves: {RECORDED} cases, {wrong} against the model");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/answers/halves.bin");
+    fs::write(path, file(&answers)).map_err(|e| format!("writing {path}: {e}"))?;
     Ok(wrong)
 }
 

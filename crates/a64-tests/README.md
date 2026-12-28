@@ -12,11 +12,14 @@ let scores = compare(&mut machine, recording(Group::Integer), &Table::new(), |_n
 Each `Score` says how many cases of an encoding ended as on the chip, how many the machine calls undefined, and the
 first that differs, in words. [`xlate`'s test](../xlate/tests/chip.rs) does this with the translator.
 
-Two more kinds of recording have a hash of each answer, and no more:
+Three more kinds of recording have a hash of each answer, and no more:
 
 - **Forms** (`forms-*.bin`): every immediate and operation of each encoding that can be counted out, 1.63 million
   instructions in all, with a byte for each. For what is wrong for one shift or one bit pattern alone.
 - **Blocks** (`blocks.bin`): 36,000 short random programs, for what goes wrong between instructions.
+- **Halves** (`halves.bin`): 65,536 instructions that add products of half-precision numbers, FMLA, FMLAL, FMADD and their kin, with
+  numbers whose sums lie halfway between two others or next to it, are denormal, too large, or cancel. `src/halves.rs` also has an exact
+  model of them, which the recording vouches for; so an implementation can be held to any number of further cases.
 
 `record show` tells what the chip did in one of them.
 
@@ -40,6 +43,6 @@ A change to the cases makes the old recordings useless, and the reader refuses t
 
 - `src/case.rs`, `src/values.rs`, `src/random.rs`: the cases, made from a seed and never stored.
 - `src/answers.rs`: the recordings' form. `src/compare.rs`: the comparison.
-- `src/forms.rs`, `src/block.rs`: the forms and the blocks, with their recordings' forms.
+- `src/forms.rs`, `src/block.rs`, `src/halves.rs`: the forms, the blocks and the sums of halves, with their recordings' forms.
 - `src/places.rs`: whether a translated unit has its registers where its tables say, by its code alone.
 - `src/chip.rs`: running a case on the CPU, on macOS and Linux. `src/found.rs`: running code that is there, from files. `src/table.rs`: the encodings in `spec/a64.tsv`.

@@ -16,6 +16,7 @@ pub mod compare;
 pub mod forms;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 pub mod found;
+pub mod halves;
 pub mod places;
 pub mod random;
 pub mod table;
