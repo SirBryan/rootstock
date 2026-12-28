@@ -1539,8 +1539,7 @@ mod tests {
     }
 
     /// With twice the heap and code for more than twice as long a line, less of the heap was left at the least than in the test above: 0.6 to
-    /// 2.7 MiB of 64 where that had 2.5 to 5.1 of 32. A start is long on a full host, so there is one, and it is run alone:
-    /// `cargo xtask vm --ignore-default-filter leaves_enough_of_a_larger_one`.
+    /// 2.7 MiB of 64 where that had 2.5 to 5.1 of 32.
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn code_that_does_not_fit_in_the_monitors_heap_leaves_enough_of_a_larger_one() {

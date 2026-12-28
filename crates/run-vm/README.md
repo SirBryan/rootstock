@@ -26,9 +26,6 @@ cargo xtask vm                  # all of them
 cargo xtask vm code_of_both     # those with this in their names
 ```
 
-But for one, which fills a large heap of the monitor and wants CPUs of its own: the last lines say how to run it. It is for changes to what
-the monitor keeps in its heap, with `--checks` too.
-
 All of them also run the machinery's tests and the ARM programs on a second monitor beside the first, built as users get it: each
 start ends with a look at how much of every stack was used, and the compiler inlines other functions there.
 
