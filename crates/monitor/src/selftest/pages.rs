@@ -1375,6 +1375,8 @@ fn many_tables(t: &Test, b: &mut Bench) {
 /// translated code only when asked. Some sleep first.
 fn shared_mappings(t: &Test, b: &mut Bench) {
     const ASID: u64 = 0xfff0;
+    /// The word of the reader that is its `svc(WELL)`.
+    const WELL_AT: u64 = 12;
     let last = rounds(60);
     let form = t.form;
     let told = shared();
@@ -1478,7 +1480,17 @@ fn shared_mappings(t: &Test, b: &mut Bench) {
             if sleeps {
                 apic::ticks(true);
             }
-            b.run(pc, &[(6, form.code(told)), (9, last), (10, va)]);
+            let registers = [(6, form.code(told)), (9, last), (10, va)];
+            assert_eq!(b.start(pc, &registers), Stopped::Left);
+            let cpu = &b.vcpu.cpu;
+            let ended = cpu.pc.wrapping_sub(pc) / 4;
+            if ended != WELL_AT {
+                let [told, code, data] = [7, 1, 2].map(|n| cpu.x[n]);
+                // The code is looked at first. If it is old, the data is still from the round before.
+                log::crash(format_args!(
+                    "a reader ended at its word {ended}: page {told} of {last} was told behind the TLBI {tlbi:#x}, high half: {high_half}, and there is the code of {code}, the data of {data}"
+                ));
+            }
             if sleeps {
                 apic::ticks(false);
             }
