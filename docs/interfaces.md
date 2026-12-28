@@ -93,7 +93,9 @@ pub struct Cpu {
     pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read; u64::MAX: the monitor is open
     pub dit: u64,                         // PSTATE.DIT at EL0, as MRS has it; at EL1 it is with the rest in `Private`
     pub seconds: u32,                     // so many more jumps by the second lookup table until one leaves for the first to be written
-    pub away: Apart<101>,                 // so that `work` is 1728 bytes on: see below
+    pub away: Apart<79>,                  // so that `rounds` is 1552 bytes on: see below
+    pub rounds: [u64; 18],                // more of `scratch`, for all rounds of SHA-512 on a block (section 5)
+    pub behind: Apart<4>,                 // so that `work` is 1728 bytes on
     pub work: [Work; 2],                  // ARM instructions of EL0 and EL1, and the stretches they came in: only units of a build with xlate's `work` count
 }
 /// Ring 3 can only read it.
@@ -138,7 +140,7 @@ pub enum Home { Reg(u8), Slot, Smallest(u8) }   // Slot: its place in Cpu. Small
 ```
 
 **No two places of a `Vcpu` that units use are 1,024 bytes apart, or a multiple of that.** A Zen 4 gives a load what was stored last by the same base register with the same lower ten bits of displacement, and begins again
-when it sees the mistake: 20 to 100 cycles, unless it has learned that for this very load. So the fields of `Shown` and `Private` begin where those of `Cpu` end, modulo 1,024, the places of `el1::Place` meet only V8 to V31, and `Cpu::work` two of those and debug registers. Assertions
+when it sees the mistake: 20 to 100 cycles, unless it has learned that for this very load. So the fields of `Shown` and `Private` begin where those of `Cpu` end, modulo 1,024, the places of `el1::Place` meet only V8 to V31, `Cpu::rounds` V16 to V24 and places of theirs, and `Cpu::work` two of the vector registers and debug registers. Assertions
 beside the types hold that. Accesses by another base register don't count, and a Core of the 13th generation has no such distance.
 
 **One plan per machine**, chosen at its start: `Plan::for_macos` where `Boot.firmware` is at 1 MiB, as in Apple's virtual machines, and `Plan::new` for all others. The monitor's log has the plan's number. They differ in two of the eight ARM registers, X8 and X9 for X2 and X21, as Apple's compiler and GCC pass things in others. Translated code and stubs hold for one plan and never ask which. A unit may move registers about inside itself (loops, functions), but is entered and left in the plan, and its side

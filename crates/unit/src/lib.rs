@@ -229,7 +229,7 @@ pub struct Row {
     pub host: u32,
     /// The word it was made from, counted from the request's first.
     pub word: u32,
-    /// How many ARM instructions it is.
+    /// How many ARM instructions it is; `u8::MAX` for that many and more.
     pub len: u8,
     /// Where NZCV is at its start.
     pub flags: FlagsAt,

@@ -16,8 +16,12 @@ pub const HOST_REGS: usize = 256;
 /// Where [`Private::regs`] is.
 const REGS: usize = Vcpu::SAME + offset_of!(Cpu, v) + 8 * 16;
 
-/// All fields of [`Cpu`] are before this, but for `work`. The other parts have what units use of them behind it, modulo [`Vcpu::SAME`].
+/// All fields of [`Cpu`] are before this, but for `rounds` and `work`. The other parts have what units use of them behind it, modulo [`Vcpu::SAME`].
 const USED: usize = 920;
+
+/// Where [`Cpu::rounds`] is, and how many words it has. It meets V16 to V24, which are in registers of a Zen 4.
+const ROUNDS: usize = 1552;
+const SUMS: usize = 18;
 
 /// Where [`Cpu::work`] is. It meets V27 and V28, which are in registers of a Zen 4, and the debug registers among [`Private::regs`].
 const WORK: usize = 1728;
@@ -51,11 +55,15 @@ const _: () = {
         dit: _,
         seconds: _,
         away: _,
+        rounds: _,
+        behind: _,
         work: _,
     } = &Cpu::RESET;
     let end = offset_of!(Cpu, seconds) + size_of::<u32>();
     assert!(end <= USED && offset_of!(Cpu, work) == WORK);
     assert!(WORK == Vcpu::SAME + offset_of!(Cpu, v) + 27 * 16);
+    assert!(offset_of!(Cpu, rounds) == ROUNDS);
+    assert!(ROUNDS == Vcpu::SAME + offset_of!(Cpu, v) + 16 * 16);
     let shown = [offset_of!(Shown, lookup), offset_of!(Shown, cntvct_mul)];
     assert!(shown[0] == USED && shown[1] < Vcpu::SAME);
     let private = [offset_of!(Private, ctx), offset_of!(Private, switched)];
@@ -103,7 +111,11 @@ pub struct Cpu {
     /// How many more jumps to addresses that EL0's first lookup table doesn't have go by the second one alone, until one leaves so that
     /// the first gets the address. It counts down through 0.
     pub seconds: u32,
-    pub away: Apart<{ (WORK - USED) / 8 }>,
+    pub away: Apart<{ (ROUNDS - USED) / 8 }>,
+    /// More such room, for all rounds of SHA-512 on a block at once: their next 16 words with the constants added, and where the
+    /// constants end.
+    pub rounds: [u64; SUMS],
+    pub behind: Apart<{ (WORK - ROUNDS) / 8 - SUMS }>,
     /// What units of EL0 and of EL1 have done, if they count it: they do in builds of `xlate` with the feature `work` alone.
     pub work: [Work; 2],
 }
@@ -256,6 +268,8 @@ impl Cpu {
         dit: 0,
         seconds: 0,
         away: Apart([0; _]),
+        rounds: [0; SUMS],
+        behind: Apart([0; _]),
         work: [Work {
             words: 0,
             stretches: 0,
@@ -328,6 +342,7 @@ mod tests {
             offset_of!(Cpu, v),
             offset_of!(Cpu, qc),
             offset_of!(Cpu, scratch),
+            offset_of!(Cpu, rounds),
         ] {
             assert_eq!(at % 16, 0);
         }
