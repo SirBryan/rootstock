@@ -988,11 +988,11 @@ fn every_form_has_code_for_every_register_and_mode() {
     }
 }
 
-/// FMLA and FMLS of halves.
+/// FMLA and FMLS of halves, and FMLAL and its kind, which add to singles.
 fn halves_multiplied_and_added() -> Vec<u32> {
     let forms = vector_forms();
     let of = |(name, words): (&String, &Vec<u32>)| {
-        let starts = ["fmla H", "fmls H"];
+        let starts = ["fmla H", "fmls H", "fmlal", "fmlsl"];
         let named = starts.iter().any(|start| name.starts_with(start));
         named.then(|| words.clone())
     };
@@ -1007,6 +1007,47 @@ fn sums_of_products_of_halves_never_ask_the_runtime() {
         for features in [Features::default(), Features::AVX512] {
             let unit = alone(word, Ctx(0), &Plan::new(features));
             assert!(unit.relocs.is_empty(), "{}", decode(word));
+        }
+    }
+}
+
+/// Nor does a single tell it from that number: the least normal half less the least product of two halves. The exact model's cases
+/// come by it once in millions.
+#[test]
+fn a_sum_that_a_single_rounds_up_to_the_least_normal_half_is_an_underflow() {
+    const LANES: u128 = 0x0001_0001_0001_0001_0001_0001_0001_0001;
+    // FMLA V0.8H, V1.8H, V2.8H.
+    let word = 0x4e42_0c20;
+    for features in [Features::default(), run_user::features()] {
+        let mut tester = tester(features).unwrap();
+        let mut window = Box::new([0; WINDOW_BYTES]);
+        for (sign, rounding) in [0, 0x8000]
+            .into_iter()
+            .flat_map(|sign| (0..4).map(move |rounding| (sign, rounding)))
+        {
+            let mut before = State {
+                x: [0; 31],
+                sp: 0,
+                pc: CODE_AT,
+                nzcv: 0,
+                v: [0; 32],
+                fpcr: rounding << 22,
+                fpsr: 0,
+            };
+            before.v[..3].copy_from_slice(&[
+                LANES * (0x0400 | sign),
+                LANES * (0x8001 ^ sign),
+                LANES,
+            ]);
+            let (after, _) = expected(&before, &[word]);
+            assert_eq!(after.fpsr, UNDERFLOW | INEXACT);
+            let mut now = before;
+            let mut memory = Window {
+                at: WINDOW_AT,
+                bytes: &mut window,
+            };
+            let outcome = tester.run(&[word], &mut now, &mut memory);
+            assert_eq!((outcome, now), (Outcome::Done, after));
         }
     }
 }

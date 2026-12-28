@@ -14,7 +14,7 @@ use unit::Ctx;
 use super::{AS_MXCSR, DOWN, QUIET, TO_EVEN, TO_ZERO, UP, power};
 use crate::asm::{Cc, Mem, Vop, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
-use crate::vector::{SRAD, SRLD, splat};
+use crate::vector::{SRAD, SRLD, SRLDQ, SRLQ, splat};
 use crate::vop::*;
 
 /// The predicates of `VCMPPS`: the first lets a quiet NaN pass, the others trap for it.
@@ -35,6 +35,11 @@ enum Nearest {
     By(u8),
     /// Ties go away from zero.
     Away,
+}
+
+/// Whether the instruction takes the upper half of its registers.
+const fn is_upper(op: V3Op) -> bool {
+    matches!(op, V3Op::Fmlal2 | V3Op::Fmlsl2)
 }
 
 impl Emitter<'_> {
@@ -97,6 +102,34 @@ impl Emitter<'_> {
                     self.calculate_halves(op, lanes, vd, vn);
                 }
             }
+            Inst::V3 {
+                op: op @ (V3Op::Fmlal | V3Op::Fmlal2 | V3Op::Fmlsl | V3Op::Fmlsl2),
+                lanes,
+                vd,
+                vn,
+                vm,
+                ..
+            } if !self.flushes() => {
+                self.widen_part(u, vm, lanes, is_upper(op));
+                self.accumulate_widened(op, lanes, vd, vn);
+            }
+            Inst::VElem {
+                op: op @ (V3Op::Fmlal | V3Op::Fmlal2 | V3Op::Fmlsl | V3Op::Fmlsl2),
+                lanes,
+                vd,
+                vn,
+                vm,
+                idx,
+                ..
+            } if !self.flushes() => {
+                self.spread_lane(Size::H, u, vm, idx);
+                if lanes == Lanes::Low {
+                    let two = self.asm.constant(u32::MAX.into());
+                    self.asm.vector(VPAND, u, u, two);
+                }
+                self.vector1(VCVTPH2PS, u, u);
+                self.accumulate_widened(op, lanes, vd, vn);
+            }
             Inst::V2 {
                 op,
                 esz: Size::H,
@@ -133,6 +166,25 @@ impl Emitter<'_> {
         }
         let from = self.vector_operand(from);
         self.vector1(VCVTPH2PS.wide_if(lanes == Lanes::Full), to, from);
+    }
+
+    /// `to` = the lower or the upper half of the halves of a register as singles: four, or two with zeros beside them.
+    fn widen_part(&mut self, to: Xmm, from: V, lanes: Lanes, upper: bool) {
+        let n = self.vector_read(from, to);
+        match (lanes, upper) {
+            (Lanes::Full, false) => return self.vector1(VCVTPH2PS, to, n),
+            (Lanes::Full, true) => self.vector_shift(SRLDQ, to, n, 8),
+            (_, false) => {
+                let two = self.asm.constant(u32::MAX.into());
+                self.asm.vector(VPAND, to, n, two);
+            }
+            (_, true) => {
+                // What is above goes, and then what is below.
+                self.vector1(VMOVQ, to, n);
+                self.vector_shift(SRLQ, to, to, 32);
+            }
+        }
+        self.vector1(VCVTPH2PS, to, to);
     }
 
     /// The register = the singles rounded to halves.
@@ -281,6 +333,37 @@ impl Emitter<'_> {
         self.asm.vector(VPADDD.wide_if(wide), w, w, u);
         self.vector_shift(SRLD.wide_if(wide), t, t, 31);
         self.asm.vector(VPOR.wide_if(wide), w, w, t);
+    }
+
+    /// FMLAL, FMLSL and those of the upper half, with the second factor in the second scratch register.
+    ///
+    /// A single has the product as it is, so the sum is rounded once. The NaNs are as in `accumulate_halves`. With FPCR.FZ set the
+    /// runtime does them, as x86 says nothing of a denormal addend beside a NaN.
+    fn accumulate_widened(&mut self, op: V3Op, lanes: Lanes, vd: V, vn: V) {
+        let [t, u, _] = self.vector_scratch();
+        self.widen_part(t, vn, lanes, is_upper(op));
+        if matches!(op, V3Op::Fmlsl | V3Op::Fmlsl2) {
+            // Those of the zeros beside two stay as they are, as in `accumulate_halves`.
+            let counted = if lanes == Lanes::Full { 0 } else { 64 };
+            let signs = self
+                .asm
+                .constant(splat(Size::S, SIGN) & u128::MAX >> counted);
+            self.asm.vector(VXORPS, t, t, signs);
+        }
+        self.asm.vector(VMULPS, t, t, u);
+        let mut addend = self.vector_read(vd, u);
+        if lanes == Lanes::Low {
+            self.vector1(VMOVQ, u, addend);
+            addend = u;
+        }
+        let to = self.vector_dest(vd, t);
+        self.asm.vector(VADDPS, to, addend, t);
+        let size = if lanes == Lanes::Full {
+            Size::Q
+        } else {
+            Size::D
+        };
+        self.vector_write_low(vd, size, to);
     }
 
     /// The Z flag = no single of `value` has any of these bits.
