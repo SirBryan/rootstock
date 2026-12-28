@@ -141,8 +141,9 @@ const fn kind(vector: u8) -> fn(Them) -> What {
     }
 }
 
-/// A write to an x2APIC register serializes nothing, and MFENCE alone lets it overtake.
-fn order() {
+/// A write to an x2APIC register serializes nothing, and MFENCE alone lets it overtake what was written before, or be overtaken by a load
+/// behind it: MFENCE is about loads and stores alone. LFENCE begins once all before it is done on this CPU, and nothing behind it begins before.
+pub(crate) fn order() {
     // SAFETY: every x86-64 CPU has both, and they only order memory accesses.
     unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
 }

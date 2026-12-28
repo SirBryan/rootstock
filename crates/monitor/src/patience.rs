@@ -13,7 +13,6 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{Relaxed, SeqCst},
-    fence,
 };
 
 use crate::counts::{self, What};
@@ -166,8 +165,12 @@ pub(crate) fn pause_for(wanted: impl Fn(u32) -> bool) {
 /// if it takes interrupts: KVM marks it only once it is out of the guest, takes the mark away before it looks for
 /// interrupts, and delivers those as it lets it in. `sti` and `iretq` with one waiting run no instruction of a unit either.
 pub(crate) fn is_held(cpu: usize) -> bool {
-    // The interrupt is there for KVM to see before the mark is read.
-    fence(SeqCst);
+    // The interrupt is there for KVM to see before the mark is read. Most sends leave the machine, and KVM has done them before it comes back.
+    // But some CPUs send by themselves, in a WRMSR that no later load waits for: Intel's with IPI virtualization to a single vCPU, AMD's with
+    // x2AVIC to any. That sets the vector's bit in the memory that KVM or the CPU looks at before it lets the vCPU in, and doing so is a part of
+    // the instruction (Intel's manual, volume 3C, "IPI Virtualization Using Virtual-Interrupt Posting"; AMD's, volume 2, "Interprocessor
+    // Interrupts" of the AVIC). So what is needed is that the WRMSR is done. That takes an LFENCE on Intel's, and on AMD's an MFENCE does it.
+    apic::order();
     ALL[cpu].kvm.preempted.load(SeqCst) != 0
 }
 
