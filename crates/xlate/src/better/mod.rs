@@ -465,6 +465,7 @@ impl Region {
             closes: false,
             end: first.end,
             met: Vec::new(),
+            looked_at: Vec::new(),
         };
         Region {
             turns: turns.count(),
@@ -487,8 +488,10 @@ impl Region {
     /// The code. `keeps` is what [`Code::head`] says.
     #[inline(never)]
     fn code(&self, asked: &Improve<'_>, values: &mut Values, keeps: bool) -> Result<Made, No> {
-        let met = self.all().flat_map(|way| &way.met);
-        let mut words: Vec<u32> = met.copied().collect();
+        let all = self
+            .all()
+            .flat_map(|way| way.met.iter().chain(&way.looked_at));
+        let mut words: Vec<u32> = all.copied().collect();
         let mut buffers = asm::Buffers::default();
         let asm = Asm::new(asked.plan.vector_scratch(), Vec::new(), &mut buffers);
         let mut code = Code::new(asm, asked.place(), values, &self.start);
@@ -739,6 +742,7 @@ fn besides(
         let way = Box::new(Way {
             ops,
             met: Vec::new(),
+            looked_at: Vec::new(),
             ..*all[index].way
         });
         besides(&way, index + 2, loops, all, go);
@@ -1089,6 +1093,37 @@ mod tests {
         words[block.rounds.start as usize + 100] = 0xd503_201f;
         asked.words = &words;
         assert_eq!(made_from(&asked, true).map(drop), Ok(()));
+    }
+
+    /// The way is as long as one may be, and nobody reads the last one's flags, as the second word behind it says. A page whose word there
+    /// is another one now has no use for this region. The first word behind is in the list anyway, as where the way out leads.
+    #[test]
+    fn a_region_is_made_from_the_words_behind_it_that_its_flags_rely_on() {
+        const LONGEST: u32 = 256;
+        // add x0, x0, x1
+        let mut words = vec![0x8b01_0000; LONGEST as usize + 4];
+        words[LONGEST as usize - 1] = 0x1e61_2000; // fcmp d0, d1
+        words[LONGEST as usize + 1] = 0xeb01_001f; // cmp x0, x1
+        let path: Vec<u16> = (0..words.len() as u16).collect();
+        let plan = Plan::for_macos(Features::default());
+        let asked = Improve {
+            words: &words,
+            pages: &[0],
+            entry: 0,
+            ctx: Ctx(0),
+            tagged: &[],
+            plan: &plan,
+            path: &path.repeat(3),
+            loops: false,
+            must_pay: false,
+            breathe: &|| (),
+        };
+        let mut unit = Unit::default();
+        assert_eq!(improve(&asked, &mut unit), Ok(()));
+        let to: Vec<i64> = unit.exits.iter().map(|exit| exit.target).collect();
+        assert_eq!(to, [i64::from(LONGEST) * 4], "it ends behind the fcmp");
+        let used: Vec<u32> = unit.used.into_iter().flatten().collect();
+        assert!(used.into_iter().eq(0..LONGEST + 2), "with the cmp");
     }
 
     #[test]

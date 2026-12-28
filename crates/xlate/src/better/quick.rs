@@ -140,10 +140,11 @@ impl Trace<'_> {
         let mut some = self.together(inst);
         let (sets_flags, live, made, scratch) = loop {
             let sets_flags = some.iter().any(|inst| inst.defs().nzcv != 0);
-            let live = if sets_flags {
-                self.live_behind(self.word + some.len() as u32)
+            let behind = self.word + some.len() as u32;
+            let (live, relied_on) = if sets_flags {
+                self.live_behind(behind)
             } else {
-                NZCV
+                (NZCV, 0)
             };
             let trial = self.trial.take();
             let scratch = self.place.plan.vector_scratch();
@@ -158,6 +159,8 @@ impl Trace<'_> {
             some.truncate(made.count);
             // What it was not done with may read the flags.
             if is_all || !sets_flags {
+                // The way may end before it comes to them.
+                self.looked_at.extend(behind..behind + relied_on);
                 break (sets_flags, live, made, scratch);
             }
         };
@@ -225,9 +228,10 @@ impl Trace<'_> {
         some
     }
 
-    /// The flags that are read from `word` on before they are written. Where that is not known up to the next branch: all.
-    fn live_behind(&self, word: u32) -> u8 {
-        let (mut live, mut unknown) = (0, NZCV);
+    /// The flags that are read from `word` on before they are written, and how many words say so. Where that is not known up to the next
+    /// branch: all.
+    fn live_behind(&self, word: u32) -> (u8, u32) {
+        let (mut live, mut unknown, mut count) = (0, NZCV, 0);
         // The next page is another one.
         let left = word.next_multiple_of(Place::WORDS) - word;
         let words = self.words.iter().skip(word as usize);
@@ -238,8 +242,9 @@ impl Trace<'_> {
             }
             live |= inst.uses().nzcv & unknown;
             unknown &= !inst.defs().nzcv;
+            count += 1;
         }
-        live | unknown
+        (live | unknown, count)
     }
 
     /// A load or store with its address as this module knows it, the registers that has, and what is written back. Others stay as

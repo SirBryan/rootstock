@@ -340,6 +340,8 @@ pub(super) struct Way {
     pub(super) end: (u32, i64),
     /// The words of its instructions.
     pub(super) met: Vec<u32>,
+    /// Others that its code relies on.
+    pub(super) looked_at: Vec<u32>,
 }
 
 impl Way {
@@ -369,6 +371,7 @@ pub(super) fn follow(
         ops: trace.ops,
         closes,
         met: trace.met,
+        looked_at: trace.looked_at,
     })
 }
 
@@ -410,6 +413,8 @@ pub(super) struct Trace<'a> {
     ops: Vec<Op>,
     /// The words of its instructions.
     met: Vec<u32>,
+    /// See [`Way::looked_at`].
+    pub(super) looked_at: Vec<u32>,
     /// How many words of the turn there were before the way, and which turns go this way.
     before: usize,
     turns: Vec<usize>,
@@ -444,6 +449,7 @@ impl<'a> Trace<'a> {
             flags: from.flags,
             ops: Vec::new(),
             met: Vec::new(),
+            looked_at: Vec::new(),
             before: from.met,
             turns: from.turns.clone(),
             known: from.known.clone(),
