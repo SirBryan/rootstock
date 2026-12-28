@@ -104,6 +104,33 @@ mod tests {
         assert!(found.last().is_some_and(|found| *found) && ask(&open(&disk)));
     }
 
+    #[test]
+    fn all_units_of_a_file_are_gone_over_and_none_whose_bytes_mean_something_else() {
+        let _alone = ALONE.lock();
+        let disk = InMemory::new(16 * MIB);
+        let kept = open(&disk);
+        let versions = [1_u32, 2, 3].map(|n| vec![n; WORDS as usize]);
+        for (page, words) in (0_u64..).zip(&versions) {
+            kept.add(
+                PageDigest(page),
+                Ctx(0),
+                0,
+                &Image::new(&unit(), words).unwrap(),
+            );
+        }
+        assert!(kept.save());
+        let count = |disk: &InMemory| {
+            let mut seen = [0; 3];
+            cache::store::units(disk, |unit| {
+                let of = versions.iter().position(|words| unit.is_of(words));
+                seen[of.unwrap()] += 1;
+            });
+            seen
+        };
+        assert_eq!(count(&disk), [1; 3]);
+        assert_eq!(count(&InMemory::new(16 * MIB)), [0; 3]);
+    }
+
     /// A file that is asked for room.
     struct Full {
         file: InMemory,

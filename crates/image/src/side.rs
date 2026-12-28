@@ -15,6 +15,7 @@ use unit::{MapId, Row};
 use crate::reader::{Reader, Short, number, short, varint};
 
 mod forms;
+mod frequent;
 
 use forms::{Form, MapIs, WordIs};
 
@@ -331,6 +332,24 @@ impl<'a> Side<'a> {
 
     pub fn count(self) -> usize {
         self.count as usize
+    }
+
+    /// What each row says beside numbers of its own, as `Form::of` reads it, and whether it is in the table of the frequent ones. `None`: more than
+    /// a form can say. For whoever counts which are frequent, and how many rows are.
+    pub fn forms(self) -> impl Iterator<Item = (Option<[u8; 4]>, bool)> + use<'a> {
+        let blocks = self.index.len() / Start::len(self.is_wide);
+        (0..=blocks).flat_map(move |block| {
+            let (mut bytes, mut now) = self.block(block);
+            core::iter::from_fn(move || {
+                let row = bytes;
+                unpack(&mut bytes, &mut now)?;
+                Some(match *row {
+                    [RARE, a, b, c, d, ..] => (Some([a, b, c, d]), false),
+                    [number, ..] => (forms::code(number), number != WIDE),
+                    [] => return None,
+                })
+            })
+        })
     }
 
     /// The row in which a vCPU may go on with this word, in the code from `host` on, where a unit is entered at an earlier one. As a

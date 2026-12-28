@@ -40,6 +40,20 @@ It works on two areas of memory for each exception level that its user maps, and
   had at the start, what is on its way there, and the units at hand of both. What the file is and who writes it, a host
   says. `src/store/ring.rs`: where batches lie in it. `src/store/table.rs`: the index of the pages in it.
 
+## Counting what rows say
+
+A row of a unit takes one byte if its form is in the table of the most frequent ones, `crates/image/src/side/frequent.rs`, and 5 if not. When the
+translator changes what it makes, other forms become frequent: while that happens daily, the table loses some ten points of a hundred a day,
+which cost 0.4 bytes a row. So it is counted anew before each package that users get, and not after each landing. A test of `xlate` fails if so few
+rows are in the table that it can't be age alone (`most_rows_have_a_form_that_takes_one_byte`). The file has to be one that a monitor with the
+table of this very commit has written:
+
+```sh
+cargo run --release -p cache --example forms FILE > new.rs && mv new.rs crates/image/src/side/frequent.rs
+```
+
+It says how many rows either table has, and prints lengths and flags of instructions' code, nothing of the programs that were translated.
+
 ## Tests and speed
 
 `src/model.rs` runs random calls from several threads against a plain model. `src/tests/growth.rs` does each thing in a cache

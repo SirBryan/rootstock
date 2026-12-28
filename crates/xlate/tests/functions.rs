@@ -419,3 +419,37 @@ fn compiled_functions_give_what_they_give_natively() {
     }
     assert_eq!(arm.call(CHAIN, &[40]), native::chain(40));
 }
+
+/// A row takes one byte, and a number behind it at times, if `image` has its form in the table of the frequent ones, and 4 bytes more if not.
+/// The rows were two thirds of all that is kept of units, and twice as large as they need be, for two days in which the translator had
+/// changed and the table hadn't.
+///
+/// Of macOS's rows 94.6 % are in a new table. These functions are few, and do more that is rare. A table gets old by itself as the translator changes,
+/// which is no fault of whoever changes it. So this fails only for one that is read wrong, or that was counted over something else.
+///
+/// A unit's code is another one if it counts.
+#[test]
+#[cfg(not(any(feature = "count", feature = "work")))]
+fn most_rows_have_a_form_that_takes_one_byte() {
+    use runtime::{Hints, Translate};
+    use unit::{Ctx, Unit};
+
+    let mut translator = Translator::new(Plan::for_macos(Features::default()));
+    let (mut frequent, mut all) = (0, 0);
+    for function in [FIB, GCD, COLLATZ, ISQRT, FILL, CRC, SORT, MIX, CHAIN] {
+        let mut unit = Unit::default();
+        let entry = (function / 4) as u32;
+        let peek = &mut |_: i64, _: &mut [u8]| false;
+        assert!(translator.translate(CODE, entry, Ctx(0), &Hints::NONE, peek, &mut unit));
+        let image = image::Image::new(&unit, CODE).unwrap();
+        let side = image.view().notes().side;
+        frequent += side.forms().filter(|(_, is_frequent)| *is_frequent).count();
+        all += side.count();
+    }
+    let share = frequent as f64 * 100.0 / all as f64;
+    println!("{frequent} of {all} rows: {share:.1} %");
+    assert!(
+        share > 58.0,
+        "{share:.1} % of these rows are in the table, for 84.1 % when it was made: crates/cache/README.md"
+    );
+}

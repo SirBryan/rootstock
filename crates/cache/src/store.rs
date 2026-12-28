@@ -780,6 +780,31 @@ impl Store {
     }
 }
 
+/// Goes over the units of a file whose bytes mean what they do here, by whatever translator, but for those of [regions](Region). For whoever
+/// counts what units are like.
+pub fn units(file: &dyn File, mut each: impl FnMut(&Image)) {
+    let (ring, _) = Ring::open(file);
+    let (mut at, end) = (ring.places().start, ring.places().end);
+    while at < end {
+        let Ok(index) = Index::read(file, ring.blocks(), at) else {
+            at += 1;
+            continue;
+        };
+        // The second part of an identity: `wanted`.
+        let is_known = index.identity[8..16] == image::MADE_OF.to_le_bytes();
+        let has_units = |kind| matches!(kind, Kind::Quick | Kind::Anew | Kind::Optimized);
+        for (record, _) in index.records(at).filter(|_| is_known) {
+            if record.kind().is_some_and(has_units)
+                && let range = record.range()
+                && let Ok(bytes) = file.one(ring.blocks().at(at) + range.start, range.len())
+            {
+                Image::all_of(&Arc::new(bytes), 0).for_each(|unit| each(&unit));
+            }
+        }
+        at += (index.len / ALIGN) as u64;
+    }
+}
+
 /// The identities of the batches that count: those with units, and with profiles.
 fn wanted(identity: &Identity) -> [[u8; IDENTITY]; 2] {
     let Identity {
