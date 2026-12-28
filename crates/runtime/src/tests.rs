@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use cache::store::{Act, File, Identity, InMemory, Profile, Room, Sink};
 use cache::{Area, Asked, Gates, Level, Mapping, MarkSet};
-use state::{Cpu, Features};
+use state::{Cpu, Features, Flags, to_arm};
 use unit::notes::Ways;
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
 
@@ -216,6 +216,8 @@ struct Translator {
     enters: bool,
     /// All rows but a unit's first have a map of their own, as where a unit keeps registers otherwise than the plan does.
     maps: bool,
+    /// All rows but a unit's first have NZCV in EFLAGS, as after an instruction that leaves C and V clear.
+    logic: bool,
     /// The context of each unit, and the ways that it was told of.
     ways: Vec<(Ctx, Option<[Words; 2]>)>,
 }
@@ -289,7 +291,11 @@ impl Translate for Translator {
                 host: code.len() as u32,
                 word: at,
                 len: 1,
-                flags: FlagsAt::Saved,
+                flags: if self.logic && at != entry {
+                    FlagsAt::Logic
+                } else {
+                    FlagsAt::Saved
+                },
                 map: MapId((self.maps && at != entry).into()),
                 commit,
                 enter: self.enters && commit != 0,
@@ -497,6 +503,8 @@ struct Machine<'a> {
     breath_to_leave_at: u32,
     /// Where the vCPU was at the last one.
     interrupted: Option<u64>,
+    /// And its NZCV.
+    flags: u32,
     /// At an interrupt the vCPU goes on at the same place with the registers of another program.
     switches: bool,
     written: Option<u64>,
@@ -880,6 +888,7 @@ impl Host for Machine<'_> {
         self.check(vcpu);
         self.interrupts += 1;
         self.interrupted = Some(vcpu.cpu.pc);
+        self.flags = to_arm(FlagsAt::Saved, vcpu.cpu.flags, 0);
         if self.switches {
             vcpu.cpu.x[1] += 400;
             vcpu.cpu.x[2] += 500;
@@ -1124,6 +1133,7 @@ fn ready<T>(
         breath_with_interrupt: u32::MAX,
         breath_to_leave_at: u32::MAX,
         interrupted: None,
+        flags: 0,
         switches: false,
         written: None,
         space: SpaceId(1),
@@ -1147,6 +1157,7 @@ fn ready<T>(
         middles: false,
         enters: false,
         maps: false,
+        logic: false,
         words: 0,
         ways: Vec::new(),
     };
@@ -1756,6 +1767,49 @@ fn a_vcpu_goes_on_in_the_middle_of_the_unit_that_it_was_interrupted_in() {
     }
 }
 
+/// Another one may have come to the same place with flags that no instruction in front of it makes.
+#[test]
+fn a_vcpu_that_goes_on_in_the_middle_of_a_unit_has_the_flags_it_came_with() {
+    let setup = Setup {
+        device: false,
+        ..DEVICE
+    };
+    let steps = start(setup, None, |machine, _, _, _| machine.steps);
+    let mut returns = 0;
+    for interrupt_at in 1..steps {
+        let setup = Setup {
+            interrupt_at,
+            ..setup
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            (translator.enters, translator.logic) = (true, true);
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            let mut states = machine.expected.iter().copied();
+            let its = |(pc, _): &Seen| Some(*pc) == machine.interrupted;
+            // Behind that FPCR is another one.
+            let Some((pc, x)) = states
+                .find(its)
+                .filter(|(pc, _)| *pc <= PAGE + 4 * u64::from(FPCR_AT))
+            else {
+                return;
+            };
+            let before = machine.cache.tally().returns;
+            for nzcv in (0..16).map(|flags| flags << 28) {
+                *vcpu = Vcpu::RESET;
+                (vcpu.cpu.pc, vcpu.cpu.flags) = (pc, Flags::from_arm(nzcv));
+                vcpu.cpu.x[..20].copy_from_slice(&x);
+                // As soon as it is there.
+                (machine.written, machine.interrupt_at) = (None, machine.steps);
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                let now = (machine.interrupted, machine.flags);
+                assert_eq!(now, (Some(pc), nzcv), "interrupted at {interrupt_at}");
+            }
+            returns += u32::from(machine.cache.tally().returns != before);
+        });
+    }
+    assert!(returns > 5, "{returns}");
+}
+
 /// The runtime is not to be asked each time.
 #[test]
 fn a_place_that_a_vcpu_often_comes_back_to_gets_a_unit_of_its_own() {
@@ -2101,6 +2155,53 @@ fn a_program_runs_as_its_instructions_say_where_each_page_has_to_be_found() {
             limit: 1,
             marking,
             ..DEVICE
+        });
+    }
+}
+
+/// Another page may have the same digest.
+#[test]
+fn a_region_is_placed_only_where_its_words_are() {
+    const PROGRAM: [u32; 2] = [word(ADD, 8, 0), word(SVC, 2, 0)];
+    let mut words = vec![0; PAGE_WORDS];
+    words[..2].copy_from_slice(&PROGRAM);
+    let row = Row {
+        host: 0,
+        word: 0,
+        len: 2,
+        flags: FlagsAt::Saved,
+        map: MapId::PLAN,
+        commit: 0,
+        enter: false,
+    };
+    let mut region = Unit {
+        used: core::iter::once(0..2).collect(),
+        entries: vec![EntryPoint { word: 0, host: 0 }],
+        side: vec![row],
+        ..Unit::default()
+    };
+    exit(&mut region, 0);
+    let digest = PageDigest::of(&words);
+    for is_it in [true, false] {
+        words[1] ^= u32::from(!is_it);
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+        let image = Image::new(&region, &words).unwrap();
+        kept.add_region(Ctx(0), &[(0, digest)], &image);
+        let setup = Setup {
+            program: &PROGRAM,
+            device: false,
+            marking: true,
+            ..DEVICE
+        };
+        ready(setup, Some(&kept), |machine, vcpu, runtime, translator| {
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            let key = Key {
+                frame: FRAME,
+                va_page: PAGE,
+                ctx: Ctx(0),
+            };
+            assert_eq!(machine.cache.has_region(&key, 0), is_it);
         });
     }
 }

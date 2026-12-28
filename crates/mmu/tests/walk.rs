@@ -444,6 +444,23 @@ mod tests {
     }
 
     #[test]
+    fn the_asid_is_in_the_register_that_tcr_names_and_has_as_many_bits_as_it_says() {
+        for (a1, wide, asid) in [(0, 0, 0x34), (0, 1, 0x1234), (1, 0, 0x78), (1, 1, 0x5678)] {
+            for on in [0, 1] {
+                let regime = Regime::new(&Registers {
+                    sctlr: on,
+                    tcr: 17 | 17 << 16 | 2 << 14 | 1 << 30 | a1 << 22 | wide << 36,
+                    ttbr0: 0x1234 << 48,
+                    ttbr1: 0x5678 << 48,
+                    pa_bits: 40,
+                    ..Registers::default()
+                });
+                assert_eq!(regime.unwrap().asid, asid);
+            }
+        }
+    }
+
+    #[test]
     fn a_tag_is_no_part_of_an_address() {
         let tcr = 17 | 17 << 16 | 2 << 14 | 1 << 30 | 1 << 37 | 1 << 51;
         let r = Regime::new(&Registers {
