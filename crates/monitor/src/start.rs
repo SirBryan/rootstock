@@ -406,7 +406,8 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
         crate::hearing::begin();
         let b = boot();
         log::log!(
-            "monitor: {} vCPUs, {} MiB of heap left, waits by {}",
+            "monitor: at {:#x}, {} vCPUs, {} MiB of heap left, waits by {}",
+            image(),
             b.cpus,
             heap::left() >> 8,
             waits::name().0

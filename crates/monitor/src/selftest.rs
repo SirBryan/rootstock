@@ -363,6 +363,12 @@ fn requests(number: u32) {
         meet();
     }
     same!(taken(apic::REQUEST) - before, 1000);
+    // The VMM sees each of them.
+    let numbers = log::shared().alive_at.load(Acquire);
+    let own = heap::reach(numbers + u64::from(number) * abi::ALIVE_STEP);
+    // SAFETY: the VMM is told where the numbers are, in the monitor's own memory, and this one is the vCPU's own.
+    let seen = unsafe { &*own.cast::<AtomicU64>() };
+    same!(seen.load(Relaxed), percpu::taken_all());
 }
 
 /// The first and the last vCPU interrupt sets of them with one call, and each member gets one, nobody else.

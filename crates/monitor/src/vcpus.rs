@@ -13,7 +13,10 @@
 //!
 //! Every page not named here is unmapped.
 use core::ops::Range;
-use core::sync::atomic::Ordering::{Relaxed, Release};
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{Relaxed, Release},
+};
 
 use abi::Registers;
 use cache::MarkSet;
@@ -58,6 +61,8 @@ struct Memory {
     marks: u64,
     /// Of each vCPU's [`abi::Registers`].
     shown: u64,
+    /// How many interrupts each has taken, for the VMM.
+    alive: u64,
 }
 
 static MEMORY: Once<Memory> = Once::new();
@@ -75,6 +80,7 @@ pub(crate) fn make(root: u64, l: &Layout, cpus: u32) -> Result<(), Error> {
         marks: block(cpus * MARKS_LEN)?,
         // And of the monitor's own one, that says which park it knows.
         shown: block((cpus + 1) * size_of::<Registers>() as u64)?,
+        alive: block((cpus + 1) * abi::ALIVE_STEP)?,
     };
     let (cpu, shown, private) = (
         size_of::<Cpu>() as u64,
@@ -195,9 +201,19 @@ pub(crate) unsafe fn reset(number: u32) {
     unsafe { vcpu(number, El::El1).write(Vcpu::RESET) };
 }
 
-/// Tells the VMM where [`show`] puts the registers.
+/// vCPU `number`, which is this one, has taken an interrupt: the VMM can see that it hasn't hung.
+pub(crate) fn is_alive(number: u32) {
+    let at = reach(MEMORY.get().alive + u64::from(number) * abi::ALIVE_STEP);
+    // SAFETY: `make` made it, for good, with a place for each vCPU and the monitor's own.
+    let taken = unsafe { &*at.cast::<AtomicU64>() };
+    // Nobody else writes it.
+    taken.store(taken.load(Relaxed).wrapping_add(1), Relaxed);
+}
+
+/// Tells the VMM where [`show`] puts the registers, and [`is_alive`] its numbers.
 pub(crate) fn tell() {
     let shared = log::shared();
+    shared.alive_at.store(MEMORY.get().alive, Release);
     shared
         .registers_size
         .store(size_of::<Registers>() as u64, Relaxed);

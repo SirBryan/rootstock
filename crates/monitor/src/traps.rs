@@ -6,7 +6,7 @@
 //! fault is the monitor's own.
 use crate::percpu::{self, GS_CRASH_TOP, GS_IST_MAIN, KERNEL_CODE, Pointer};
 use crate::way::{self, Back};
-use crate::{apic, hearing, log, waits, x86};
+use crate::{apic, hearing, log, vcpus, waits, x86};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
@@ -213,6 +213,7 @@ extern "C" fn trap(f: &mut Frame) -> Back {
         vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER | apic::LOOK) => {
             me.mark(vector);
             me.taken[usize::from(vector - 0xe0)].fetch_add(1, Relaxed);
+            vcpus::is_alive(me.number);
             #[cfg(feature = "counts")]
             crate::exits::taken(vector);
             if vector == apic::TIMER {
