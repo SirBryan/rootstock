@@ -1400,12 +1400,16 @@ mod tests {
                     .unwrap_or_else(|| panic!("no {before}: {log}"))
             };
             let gone = told("monitor: room", ": ");
+            let least = told("monitor: heap", ": ");
+            let work = told("monitor: heap", ", of ");
             let [read, left] =
                 ["pages: ", "lost: "].map(|what| told("of the translation file: ", what));
             println!(
-                "vCPUs: {cpus}, start {start}: {:?}, {gone} units went, pages were read {read} times, {left} units left out",
+                "vCPUs: {cpus}, start {start}: {:?}, {gone} units went, pages were read {read} times, {left} units left out, {least} bytes of the heap were left",
                 outcome.took
             );
+            // Whoever makes a unit then can't be refused, and asks for more than one thing.
+            assert!(least > work / 4, "{least} of {work} bytes were left: {log}");
             assert!(gone > line / 4, "{gone} units went: does it all fit? {log}");
             // The file has more of a page than may be at hand, and is not asked for the page again at each of its units.
             assert!(

@@ -1301,6 +1301,9 @@ impl Monitor {
             log::log!(
                 "monitor: room: {all} units went for want of it, {code} of them for the code of others"
             );
+            let [_, least, _] = heap::stands().map(|frames| frames * PAGE);
+            let work = store::work();
+            log::log!("monitor: heap: {least} bytes were left at the least, of {work} for work");
             percpu::stacks();
         }
         x86::call_vmm(call);

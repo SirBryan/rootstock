@@ -22,6 +22,8 @@ pub(crate) struct Frames {
     /// The first free block of each order; its first 16 bytes are the next and the one before.
     free: [u64; ORDERS],
     left: u64,
+    /// The fewest that were ever left.
+    least: u64,
 }
 
 impl Frames {
@@ -31,6 +33,7 @@ impl Frames {
         state: 0,
         free: [NONE; ORDERS],
         left: 0,
+        least: 0,
     };
 
     /// # Safety
@@ -62,6 +65,7 @@ impl Frames {
             at += 1 << order;
         }
         f.left = count;
+        f.least = count;
         f
     }
 
@@ -74,6 +78,11 @@ impl Frames {
     pub(crate) fn largest(&self) -> u64 {
         let order = self.free.iter().rposition(|&first| first != NONE);
         order.map_or(0, |order| 1 << order)
+    }
+
+    /// The fewest that were left at any time.
+    pub(crate) fn least(&self) -> u64 {
+        self.least
     }
 
     fn state(&self, index: u64, reach: Reach) -> u8 {
@@ -138,6 +147,7 @@ impl Frames {
             self.push(index + (1 << o), o, reach);
         }
         self.left -= 1 << order;
+        self.least = self.least.min(self.left);
         Some(self.base + index * FRAME)
     }
 
@@ -181,6 +191,7 @@ mod tests {
             // SAFETY: the frames lie inside `memory`.
             let mut f = unsafe { Frames::new(start, start + frames * FRAME, reach) };
             let all = f.left();
+            let mut least = all;
             let mut owner = vec![0u32; frames as usize];
             let mut held: Vec<(u64, usize)> = vec![];
             let mut seed = 1u64;
@@ -214,6 +225,8 @@ mod tests {
                     f.left(),
                     all - held.iter().map(|h| 1u64 << h.1).sum::<u64>()
                 );
+                least = least.min(f.left());
+                assert_eq!(f.least(), least);
             }
             for (at, order) in held {
                 f.give(at, order, reach);

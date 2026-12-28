@@ -58,10 +58,10 @@ pub(crate) fn left() -> u64 {
     FRAMES.lock().left()
 }
 
-/// Frames left, and how many the largest block of these has.
-pub(crate) fn stands() -> [u64; 2] {
+/// Frames left, how many were at the least, and how many the largest block has now.
+pub(crate) fn stands() -> [u64; 3] {
     let frames = FRAMES.lock();
-    [frames.left(), frames.largest()]
+    [frames.left(), frames.least(), frames.largest()]
 }
 
 /// The guest-physical addresses of `len` bytes of an allocation, from its first on, in as few parts as they lie in.

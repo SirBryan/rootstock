@@ -55,6 +55,12 @@ pub(crate) fn leaves(bytes: u64) -> bool {
     heap::left() * PAGE > WORK.load(Relaxed) + bytes
 }
 
+/// The bytes of the heap that are to stay free for units being made.
+#[cfg(feature = "selftest")]
+pub(crate) fn work() -> u64 {
+    WORK.load(Relaxed)
+}
+
 /// The file, if the VMM keeps one. Without it, units are at hand in memory alone.
 // This and `made` by themselves: each needs some 3 KiB of stack, and inlined into the caller they would be one frame.
 #[inline(never)]
