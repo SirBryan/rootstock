@@ -128,7 +128,7 @@ pub(crate) fn make() {
             absent: identity::Absent {
                 pan: start::boot().pan == 0,
                 uao: start::boot().pan == 0,
-                lse2: true,
+                lse2: start::boot().lse2 == 0,
                 cryptography: true,
             },
             before: None,
@@ -309,6 +309,13 @@ impl System {
             .filter(|&cpu| cpu != self.number)
             .for_each(wake);
     }
+}
+
+/// Whether stores of 16 bytes have to be made to be one step: the system is told that they are, and the CPU's own are not.
+pub(crate) fn stores_whole() -> bool {
+    const MMFR2: SysReg = SysReg::ID_AA64MMFR2_EL1;
+    let has = |value: u64| value >> 32 & 0xf != 0;
+    identity().read(MMFR2, 0).is_some_and(has) && !has(way::read!("s3_0_c0_c7_2"))
 }
 
 /// Whether the system can read the machine's counter for its own.

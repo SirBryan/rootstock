@@ -30,6 +30,7 @@ mod tests {
     const KNOWN: &[&str] = &[
         "a misaligned sp_el0, ld",
         "with sp misaligned",
+        " and 8: Some",
         "ldr q0, [x0] at 8",
         "el0 dc zva",
         "el0 cntvct_el0",

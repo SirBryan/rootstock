@@ -210,7 +210,7 @@ given up. Any other `XPAC` is done exactly, tags included.
 | Not offered | Why |
 |---|---|
 | PAN, UAO | Each switch would be a change of tables, about 200 cycles, twice for each copy between kernel and program. Whoever starts the monitor can ask for them, as the tests do |
-| LSE2 | ARMv8.0 does not promise that `LDP` or a `Q` load is done at once, and a Cortex-A72 doesn't: of 100000 pairs loaded while another vCPU stored them, about 1300 were torn. macOS counts on it, so macOS on such a host needs an answer first |
+| LSE2 | ARMv8.0 does not promise that a pair of X registers is stored at once at a multiple of 16, and a Cortex-A72 doesn't. Whoever starts the monitor can ask for it, as macOS counts on it: *16 bytes at once*, below |
 | AES, PMULL, SHA | Each instruction would be a trap, and the code that programs have for CPUs without them is far faster. Some look by trying one, so they are undefined too. `EOR3`, `BCAX`, `RAX1` and `XAR` are not announced and yet done, by stubs: compilers write them by themselves for Apple's CPUs |
 
 Everything else that Apple's CPUs have and `el1` offers is there, by one of the four fates.
@@ -223,6 +223,32 @@ TPIDRRO_EL0, FPCR's bits for half precision, the identity, cache and counter reg
 **The counter** is the host's, which programs then read without a trap. Whoever starts the monitor can ask for a slower one, for a system that expects Apple's 24 MHz; then each read traps.
 
 **With the guest's MMU off** all memory is a device's, which the monitor's tables don't say. The CPU checks alignment then, and `DC ZVA` traps, so that both fault as they should.
+
+**16 bytes at once.** With FEAT_LSE2 an STP of two X registers is one step where its address is a multiple of 16, and so is an LDP. A CPU without it may store and load two times 8 bytes. On a Cortex-A72 a pair stored by one thread and
+loaded by another was of two stores up to 24,000 times in a million loads at such an address. It is the store that comes in two halves: where it was one, by a loop of LDXP and STXP, no LDP ever loaded a half, in 60 million
+loads at each multiple of 16 in a line. Loads and stores of 2, 4 and 8 bytes inside 16, at any address, were whole as well, in 3 million each. ARM promises none of this for an ARMv8.0 CPU, so on another one the program `order` has to say it again.
+
+So where the guest is told that it has LSE2, by ID_AA64MMFR2_EL1, and the CPU's own register of that name says that it has none, each STP and STNP of two X registers has a stub, whatever the address, and loads stay as they are. Nothing
+else turns this on, and a CPU that has LSE2 does its plain stores. What the monitor does by hand is one step as well.
+
+It costs 11 % of time in the mean of the plain programs of section 1, there and in their kernel, 2026-12-28: gzip 1 %, sort, sha256 and OpenSSL's sha256 4, awk 6, lua 7, python 10, sqlite 11, tcc 14, sha512 27 and sha3 36, with the
+same outputs. `ROOTSTOCK_LINUX` with that image and `Boot::lse2` set in [`tests/guests.rs`](../crates/monitor-arm64/tests/guests.rs) measure it.
+
+- **At no multiple of 16** the stub does the store itself. ARM promises less there: each half alone.
+- **The right to write is asked for by a load**, which may fault first. The guest is told of a store all the same, at the same address, and nothing has been stored.
+- **Memory that is no ordinary one.** The guest's memory is the monitor's ordinary memory whatever type the guest gives it, so the pair goes through; what the guest calls a device's is done by hand. A real device's page isn't mapped for such a
+  guest, as an exclusive pair may fail there for ever: each access to it is done by hand, by plain stores.
+- **Between the guest's own LDXR and STXR** such a store ends what the first began. The STXR then stores nothing and says so, each time. ARM allows that: it promises no progress for a loop with another access between the two. Apple's
+  CPUs do get through one, so a program that has such a loop would never end here. A search found none in macOS 27: 11 places in the 1.1 billion words of its libraries look like one, all of them data, and none in the 36 million of its kernels.
+- **An interrupt or a fault in the middle** finds the store not begun, or done.
+
+*Q registers are not made one step*, neither one nor a pair of them, as ARM doesn't promise it, with LSE2 either. Its pseudocode for a write of memory (A64 instruction set, DDI 0602, release 2026-03, `aarch64/functions/memory/Mem`) says: "128-bit
+SIMD&FP stores are treated as a pair of 64-bit single-copy atomic accesses", before it looks at FEAT_LSE2, and "If a 32 byte STP (SIMD&FP) access is not aligned to 32 bytes but aligned to 8 bytes, it is treated as four 8 byte single-copy
+atomic accesses". The manual's own sentence, known to us only from a quotation, is about "LDP, LDNP, and STP instructions that load or store two 64-bit registers" (DDI 0487, B2.2.1). Apple's CPUs do more: no Q register was ever torn on one in
+our tests. So a program that counts on that, beyond what ARM promises, can go wrong on such a host. To do them all as one step made `awk` and `tcc` take 40 % longer, as copies of memory are made of them.
+
+*A known difference*: a store whose base register is SP or X29 is not made one step, so a pair on a stack that another thread reads meanwhile can be of two stores. Only the base register's number decides: the same address in any other register is stored in
+one step. x86-64 hosts do the same (rule 9 of [interfaces.md](interfaces.md)). Such stores are most of all pairs, and with them `awk` would take more than twice as long.
 
 **Known differences.** A branch to an address with a tag, where TBID says that code has none, goes on without the tag instead of faulting; an `ERET` there faults as it should. A guest that reads or runs an address of a region of stubs (section 2) may not get its translation fault. And `LDRSB` and `LDRSH` of a device's register
 give it without its sign, zeros above. The serial port's page is mapped (section 1 has what a trap costs), so such a load is between the CPU, the host's KVM and QEMU, and it is KVM's to extend it.
@@ -314,5 +340,3 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   - Mapping 64 KiB at once: nothing, as the pages around are new as well.
   - The kernel of the host tested has no huge pages, so its own mappings of the machine's memory are all of 4 KiB. Not measured on one that has them.
 - A kernel's loops that read constants from pages of its code take 1.25 to 1.5 times as long as elsewhere, as they are not done whole.
-- `LDP` and `Q` loads are torn on a Cortex-A72 (section 4). What macOS would do there is open in [the plan](plan.md), section 7.
-- macOS's shared library cache is more than 128 MiB of code without a gap: its stubs would need room inside.

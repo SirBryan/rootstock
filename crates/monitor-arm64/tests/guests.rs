@@ -26,20 +26,9 @@ mod tests {
     /// QEMU puts a device tree of its own at the start of the memory, which is nobody's.
     const QEMUS: u64 = 2 << 20;
 
-    /// How the lines begin in which the monitor differs on this CPU. It has no way to load or store a pair, or
-    /// what is not aligned, at once (FEAT_LSE2), and no exception that tells of one. And a device's register comes
+    /// How the lines begin in which the monitor differs on this CPU: a device's register comes
     /// from the host's KVM, and Linux 6.18.65 extends none by its sign there: docs/arm64-host.md, section 4.
-    const KNOWN: &[&str] = &[
-        "a pair stored and loaded at once",
-        "2 bytes at once",
-        "4 bytes at once",
-        "8 bytes at once",
-        "16 bytes at once",
-        "ldrsh w5: ",
-        "ldrsh x5: ",
-        "ldrsb w5: ",
-        "ldrsb x5: ",
-    ];
+    const KNOWN: &[&str] = &["ldrsh w5: ", "ldrsh x5: ", "ldrsb w5: ", "ldrsb x5: "];
 
     /// A branch to an address with a tag goes on without it, as [`KNOWN`]: TBID is newer than ARMv8.0.
     const TBID: (&str, [&str; 4]) = (
@@ -60,7 +49,7 @@ mod tests {
     }
 
     /// Runs the machine until it switches itself off, or for `limit`. `as_chip`: with all that the chip has
-    /// which gave the answers, PAN and the pace of its counter.
+    /// which gave the answers, PAN, 16 bytes at once and the pace of its counter.
     fn run(cpus: u32, as_chip: bool, system: Placed, limit: Duration) -> Outcome {
         let directory = std::env::temp_dir().join(format!("monitor-arm64-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -75,6 +64,7 @@ mod tests {
             gicr: bare::GICR,
             pan: as_chip.into(),
             counter_hz: if as_chip { 24_000_000 } else { 0 },
+            lse2: as_chip.into(),
         };
         let above = RAM.at + RAM.len;
         let mut command = Command::new("qemu-system-aarch64");

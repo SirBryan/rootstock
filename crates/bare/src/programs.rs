@@ -22,6 +22,7 @@ mod straddle;
 mod tables;
 mod timers;
 mod wakes;
+mod whole;
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
@@ -68,6 +69,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "interrupts" => interrupts::one(),
         "interrupts-smp" => interrupts::several(),
         "wakes" => wakes::run(),
+        "whole" => whole::run(),
         "handoff" => handoff::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),

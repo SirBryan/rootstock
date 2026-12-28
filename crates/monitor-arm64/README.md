@@ -18,6 +18,8 @@ The file it makes is flat and goes into memory as it is. [`src/lib.rs`](src/lib.
 [`tests/guests.rs`](tests/guests.rs) starts it so. The machine needs QEMU and `/dev/kvm`, and for the tests with Linux
 the kernels (`Image-*`) and `initramfs.cpio` in `~/rootstock-arm64/linux`, or where `ROOTSTOCK_LINUX` says.
 
+The bare programs are told what the chip has that answered, FEAT_LSE2 among it, and Linux is not: `Boot` in `src/lib.rs`.
+
 Built for any other target the crate is an empty program, so that the checks of the workspace run on every host.
 
 ## Where things are

@@ -28,6 +28,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `tables` | Jump tables, pointers of stubs and the word behind a call that change after the code that goes by them has run, at both levels |
 | `pointers` | Stubs between libraries whose pointers change, and the pages of these and of the code, at random and against a model; then another vCPU writes the pointers |
 | `devices` | Registers of a device, by the same loads and stores again and again: every register and flag beside them; an address that is a device's, then memory's, another space's or nobody's |
+| `whole` | Stores of 16 and 32 bytes, which a machine may do by other means to make them one step: what they write, how they fault, in memory of every type and with the MMU off, and between LDXR and STXR |
 | `straddle-16k`, `straddle-4k` | Loads and stores of every form over the ends of pages, which go and come back in another frame while a block runs, against a model |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it

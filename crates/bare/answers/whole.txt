@@ -1,0 +1,304 @@
+the MMU off, stp x2, x3, [x0] and 0: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+the MMU off, stp x2, x3, [x0] and 8: Some((0, None, (48, 58, 834cb3a315a4000))), 0 times something else
+the MMU off, stp x2, x3, [x0, #16]! and 0: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+the MMU off, stp x2, x3, [x0, #16]! and 8: Some((10, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+the MMU off, stp x2, x3, [x0], #-16 and 0: Some((fffffffffffffff0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+the MMU off, stp x2, x3, [x0], #-16 and 8: Some((fffffffffffffff0, None, (48, 58, 834cb3a315a4000))), 0 times something else
+the MMU off, stp x2, xzr, [x0, #-32] and 0: Some((0, None, (20, 30, 521a1e3becd2d738))), 0 times something else
+the MMU off, stp x2, xzr, [x0, #-32] and 8: Some((0, None, (28, 38, 3b927f8281c412b8))), 0 times something else
+the MMU off, stnp x2, x3, [x0, #32] and 0: Some((0, None, (60, 70, 41c1902d69a78800))), 0 times something else
+the MMU off, stnp x2, x3, [x0, #32] and 8: Some((0, None, (68, 78, fa735c0599e4a400))), 0 times something else
+the MMU off, str q0, [x0] and 0: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+the MMU off, str q0, [x0] and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, str q0, [x0, #16]! and 0: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+the MMU off, str q0, [x0, #16]! and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, str q0, [x0], #48 and 0: Some((30, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+the MMU off, str q0, [x0], #48 and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, stur q0, [x0, #-16] and 0: Some((0, None, (30, 40, 983e715695595300))), 0 times something else
+the MMU off, stur q0, [x0, #-16] and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, str q0, [x0, x1, lsl #4] and 0: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+the MMU off, str q0, [x0, x1, lsl #4] and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, str q0, [x0, w1, sxtw #4] and 0: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+the MMU off, str q0, [x0, w1, sxtw #4] and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, stp q0, q1, [x0] and 0: Some((0, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+the MMU off, stp q0, q1, [x0] and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, stp q0, q1, [x0, #-32]! and 0: Some((ffffffffffffffe0, None, (20, 40, 522eb94f99dbbc0))), 0 times something else
+the MMU off, stp q0, q1, [x0, #-32]! and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, stp q0, q1, [x0], #32 and 0: Some((20, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+the MMU off, stp q0, q1, [x0], #32 and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+the MMU off, stnp q0, q1, [x0, #32] and 0: Some((0, None, (60, 80, b21f48638760edc0))), 0 times something else
+the MMU off, stnp q0, q1, [x0, #32] and 8: Some((0, Some(96000061), (0, 0, 1151a6a024b7b680))), 0 times something else
+stp x2, x3, [x0] at el1
+  at a multiple of 16: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  8 bytes further: Some((0, None, (48, 58, 834cb3a315a4000))), 0 times something else
+  4 bytes further: Some((0, None, (44, 54, 9f87562fbd8b7140))), 0 times something else
+  in uncached memory: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  in a device's memory: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  read only: moved 0, Some([9600004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp x2, x3, [x0, #16]! at el1
+  at a multiple of 16: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  8 bytes further: Some((10, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+  4 bytes further: Some((10, None, (54, 64, f0d4eeaca5916440))), 0 times something else
+  in uncached memory: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  in a device's memory: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  read only: moved 0, Some([9600004f, 10, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 10, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp x2, x3, [x0], #-16 at el1
+  at a multiple of 16: Some((fffffffffffffff0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  8 bytes further: Some((fffffffffffffff0, None, (48, 58, 834cb3a315a4000))), 0 times something else
+  4 bytes further: Some((fffffffffffffff0, None, (44, 54, 9f87562fbd8b7140))), 0 times something else
+  in uncached memory: Some((fffffffffffffff0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  in a device's memory: Some((fffffffffffffff0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  read only: moved 0, Some([9600004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp x2, xzr, [x0, #-32] at el1
+  at a multiple of 16: Some((0, None, (20, 30, 521a1e3becd2d738))), 0 times something else
+  8 bytes further: Some((0, None, (28, 38, 3b927f8281c412b8))), 0 times something else
+  4 bytes further: Some((0, None, (24, 34, 91fa50cbcae3748))), 0 times something else
+  in uncached memory: Some((0, None, (20, 30, 521a1e3becd2d738))), 0 times something else
+  in a device's memory: Some((0, None, (20, 30, 521a1e3becd2d738))), 0 times something else
+  read only: moved 0, Some([9600004f, ffffffffffffffe0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, ffffffffffffffe0, 0]), 0 times something else
+  into a page that is read only: None, 0 times something else, 0 times other bytes, it never faults, that page is as it was: true
+stnp x2, x3, [x0, #32] at el1
+  at a multiple of 16: Some((0, None, (60, 70, 41c1902d69a78800))), 0 times something else
+  8 bytes further: Some((0, None, (68, 78, fa735c0599e4a400))), 0 times something else
+  4 bytes further: Some((0, None, (64, 74, 982978347d48e340))), 0 times something else
+  in uncached memory: Some((0, None, (60, 70, 41c1902d69a78800))), 0 times something else
+  in a device's memory: Some((0, None, (60, 70, 41c1902d69a78800))), 0 times something else
+  read only: moved 0, Some([9600004f, 20, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 20, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+str q0, [x0] at el1
+  at a multiple of 16: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  8 bytes further: Some((0, None, (48, 58, 834cb3a315a4000))), 0 times something else
+  4 bytes further: Some((0, None, (44, 54, 9f87562fbd8b7140))), 0 times something else
+  in uncached memory: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  in a device's memory: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  read only: moved 0, Some([9600004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+str q0, [x0, #16]! at el1
+  at a multiple of 16: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  8 bytes further: Some((10, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+  4 bytes further: Some((10, None, (54, 64, f0d4eeaca5916440))), 0 times something else
+  in uncached memory: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  in a device's memory: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  read only: moved 0, Some([9600004f, 10, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 10, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+str q0, [x0], #48 at el1
+  at a multiple of 16: Some((30, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  8 bytes further: Some((30, None, (48, 58, 834cb3a315a4000))), 0 times something else
+  4 bytes further: Some((30, None, (44, 54, 9f87562fbd8b7140))), 0 times something else
+  in uncached memory: Some((30, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  in a device's memory: Some((30, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  read only: moved 0, Some([9600004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stur q0, [x0, #-16] at el1
+  at a multiple of 16: Some((0, None, (30, 40, 983e715695595300))), 0 times something else
+  8 bytes further: Some((0, None, (38, 48, 8cf9fcf7fff10d00))), 0 times something else
+  4 bytes further: Some((0, None, (34, 44, dc2b58a672717040))), 0 times something else
+  in uncached memory: Some((0, None, (30, 40, 983e715695595300))), 0 times something else
+  in a device's memory: Some((0, None, (30, 40, 983e715695595300))), 0 times something else
+  read only: moved 0, Some([9600004f, fffffffffffffff0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, fffffffffffffff0, 0]), 0 times something else
+  into a page that is read only: None, 0 times something else, 0 times other bytes, it never faults, that page is as it was: true
+str q0, [x0, x1, lsl #4] at el1
+  at a multiple of 16: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  8 bytes further: Some((0, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+  4 bytes further: Some((0, None, (54, 64, f0d4eeaca5916440))), 0 times something else
+  in uncached memory: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  in a device's memory: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  read only: moved 0, Some([9600004f, 10, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 10, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+str q0, [x0, w1, sxtw #4] at el1
+  at a multiple of 16: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  8 bytes further: Some((0, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+  4 bytes further: Some((0, None, (54, 64, f0d4eeaca5916440))), 0 times something else
+  in uncached memory: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  in a device's memory: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  read only: moved 0, Some([9600004f, 10, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 10, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp q0, q1, [x0] at el1
+  at a multiple of 16: Some((0, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  8 bytes further: Some((0, None, (48, 68, dcad845bcb923ec0))), 0 times something else
+  4 bytes further: Some((0, None, (44, 64, fd1163e1efbb3640))), 0 times something else
+  in uncached memory: Some((0, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  in a device's memory: Some((0, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  read only: moved 0, Some([9600004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp q0, q1, [x0, #-32]! at el1
+  at a multiple of 16: Some((ffffffffffffffe0, None, (20, 40, 522eb94f99dbbc0))), 0 times something else
+  8 bytes further: Some((ffffffffffffffe0, None, (28, 48, 46cedd438d0efec0))), 0 times something else
+  4 bytes further: Some((ffffffffffffffe0, None, (24, 44, 191d5962e860de40))), 0 times something else
+  in uncached memory: Some((ffffffffffffffe0, None, (20, 40, 522eb94f99dbbc0))), 0 times something else
+  in a device's memory: Some((ffffffffffffffe0, None, (20, 40, 522eb94f99dbbc0))), 0 times something else
+  read only: moved 0, Some([9600004f, ffffffffffffffe0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, ffffffffffffffe0, 0]), 0 times something else
+  into a page that is read only: None, 0 times something else, 0 times other bytes, it never faults, that page is as it was: true
+stp q0, q1, [x0], #32 at el1
+  at a multiple of 16: Some((20, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  8 bytes further: Some((20, None, (48, 68, dcad845bcb923ec0))), 0 times something else
+  4 bytes further: Some((20, None, (44, 64, fd1163e1efbb3640))), 0 times something else
+  in uncached memory: Some((20, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  in a device's memory: Some((20, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  read only: moved 0, Some([9600004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stnp q0, q1, [x0, #32] at el1
+  at a multiple of 16: Some((0, None, (60, 80, b21f48638760edc0))), 0 times something else
+  8 bytes further: Some((0, None, (68, 88, 9b1cd3a6a1b0a2c0))), 0 times something else
+  4 bytes further: Some((0, None, (64, 84, 307708b62597aa40))), 0 times something else
+  in uncached memory: Some((0, None, (60, 80, b21f48638760edc0))), 0 times something else
+  in a device's memory: Some((0, None, (60, 80, b21f48638760edc0))), 0 times something else
+  read only: moved 0, Some([9600004f, 20, 0]), 0 times something else
+  nothing there: moved 0, Some([96000047, 20, 0]), 0 times something else
+  into a page that is read only: Some((9600004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+between ldxr and stxr at el1: 0 stores lost, 0 times stxr said other than it did
+# 240 of 240 stxr went through
+stp x2, x3, [x0] at el0
+  at a multiple of 16: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  8 bytes further: Some((0, None, (48, 58, 834cb3a315a4000))), 0 times something else
+  4 bytes further: Some((0, None, (44, 54, 9f87562fbd8b7140))), 0 times something else
+  in uncached memory: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  in a device's memory: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  read only: moved 0, Some([9200004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp x2, x3, [x0, #16]! at el0
+  at a multiple of 16: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  8 bytes further: Some((10, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+  4 bytes further: Some((10, None, (54, 64, f0d4eeaca5916440))), 0 times something else
+  in uncached memory: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  in a device's memory: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  read only: moved 0, Some([9200004f, 10, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 10, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp x2, x3, [x0], #-16 at el0
+  at a multiple of 16: Some((fffffffffffffff0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  8 bytes further: Some((fffffffffffffff0, None, (48, 58, 834cb3a315a4000))), 0 times something else
+  4 bytes further: Some((fffffffffffffff0, None, (44, 54, 9f87562fbd8b7140))), 0 times something else
+  in uncached memory: Some((fffffffffffffff0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  in a device's memory: Some((fffffffffffffff0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  read only: moved 0, Some([9200004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp x2, xzr, [x0, #-32] at el0
+  at a multiple of 16: Some((0, None, (20, 30, 521a1e3becd2d738))), 0 times something else
+  8 bytes further: Some((0, None, (28, 38, 3b927f8281c412b8))), 0 times something else
+  4 bytes further: Some((0, None, (24, 34, 91fa50cbcae3748))), 0 times something else
+  in uncached memory: Some((0, None, (20, 30, 521a1e3becd2d738))), 0 times something else
+  in a device's memory: Some((0, None, (20, 30, 521a1e3becd2d738))), 0 times something else
+  read only: moved 0, Some([9200004f, ffffffffffffffe0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, ffffffffffffffe0, 0]), 0 times something else
+  into a page that is read only: None, 0 times something else, 0 times other bytes, it never faults, that page is as it was: true
+stnp x2, x3, [x0, #32] at el0
+  at a multiple of 16: Some((0, None, (60, 70, 41c1902d69a78800))), 0 times something else
+  8 bytes further: Some((0, None, (68, 78, fa735c0599e4a400))), 0 times something else
+  4 bytes further: Some((0, None, (64, 74, 982978347d48e340))), 0 times something else
+  in uncached memory: Some((0, None, (60, 70, 41c1902d69a78800))), 0 times something else
+  in a device's memory: Some((0, None, (60, 70, 41c1902d69a78800))), 0 times something else
+  read only: moved 0, Some([9200004f, 20, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 20, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+str q0, [x0] at el0
+  at a multiple of 16: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  8 bytes further: Some((0, None, (48, 58, 834cb3a315a4000))), 0 times something else
+  4 bytes further: Some((0, None, (44, 54, 9f87562fbd8b7140))), 0 times something else
+  in uncached memory: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  in a device's memory: Some((0, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  read only: moved 0, Some([9200004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+str q0, [x0, #16]! at el0
+  at a multiple of 16: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  8 bytes further: Some((10, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+  4 bytes further: Some((10, None, (54, 64, f0d4eeaca5916440))), 0 times something else
+  in uncached memory: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  in a device's memory: Some((10, None, (50, 60, 122ba6938f800400))), 0 times something else
+  read only: moved 0, Some([9200004f, 10, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 10, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+str q0, [x0], #48 at el0
+  at a multiple of 16: Some((30, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  8 bytes further: Some((30, None, (48, 58, 834cb3a315a4000))), 0 times something else
+  4 bytes further: Some((30, None, (44, 54, 9f87562fbd8b7140))), 0 times something else
+  in uncached memory: Some((30, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  in a device's memory: Some((30, None, (40, 50, 3e93981e4d985c00))), 0 times something else
+  read only: moved 0, Some([9200004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stur q0, [x0, #-16] at el0
+  at a multiple of 16: Some((0, None, (30, 40, 983e715695595300))), 0 times something else
+  8 bytes further: Some((0, None, (38, 48, 8cf9fcf7fff10d00))), 0 times something else
+  4 bytes further: Some((0, None, (34, 44, dc2b58a672717040))), 0 times something else
+  in uncached memory: Some((0, None, (30, 40, 983e715695595300))), 0 times something else
+  in a device's memory: Some((0, None, (30, 40, 983e715695595300))), 0 times something else
+  read only: moved 0, Some([9200004f, fffffffffffffff0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, fffffffffffffff0, 0]), 0 times something else
+  into a page that is read only: None, 0 times something else, 0 times other bytes, it never faults, that page is as it was: true
+str q0, [x0, x1, lsl #4] at el0
+  at a multiple of 16: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  8 bytes further: Some((0, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+  4 bytes further: Some((0, None, (54, 64, f0d4eeaca5916440))), 0 times something else
+  in uncached memory: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  in a device's memory: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  read only: moved 0, Some([9200004f, 10, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 10, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+str q0, [x0, w1, sxtw #4] at el0
+  at a multiple of 16: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  8 bytes further: Some((0, None, (58, 68, 7f38b5cb4b601e00))), 0 times something else
+  4 bytes further: Some((0, None, (54, 64, f0d4eeaca5916440))), 0 times something else
+  in uncached memory: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  in a device's memory: Some((0, None, (50, 60, 122ba6938f800400))), 0 times something else
+  read only: moved 0, Some([9200004f, 10, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 10, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp q0, q1, [x0] at el0
+  at a multiple of 16: Some((0, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  8 bytes further: Some((0, None, (48, 68, dcad845bcb923ec0))), 0 times something else
+  4 bytes further: Some((0, None, (44, 64, fd1163e1efbb3640))), 0 times something else
+  in uncached memory: Some((0, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  in a device's memory: Some((0, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  read only: moved 0, Some([9200004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stp q0, q1, [x0, #-32]! at el0
+  at a multiple of 16: Some((ffffffffffffffe0, None, (20, 40, 522eb94f99dbbc0))), 0 times something else
+  8 bytes further: Some((ffffffffffffffe0, None, (28, 48, 46cedd438d0efec0))), 0 times something else
+  4 bytes further: Some((ffffffffffffffe0, None, (24, 44, 191d5962e860de40))), 0 times something else
+  in uncached memory: Some((ffffffffffffffe0, None, (20, 40, 522eb94f99dbbc0))), 0 times something else
+  in a device's memory: Some((ffffffffffffffe0, None, (20, 40, 522eb94f99dbbc0))), 0 times something else
+  read only: moved 0, Some([9200004f, ffffffffffffffe0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, ffffffffffffffe0, 0]), 0 times something else
+  into a page that is read only: None, 0 times something else, 0 times other bytes, it never faults, that page is as it was: true
+stp q0, q1, [x0], #32 at el0
+  at a multiple of 16: Some((20, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  8 bytes further: Some((20, None, (48, 68, dcad845bcb923ec0))), 0 times something else
+  4 bytes further: Some((20, None, (44, 64, fd1163e1efbb3640))), 0 times something else
+  in uncached memory: Some((20, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  in a device's memory: Some((20, None, (40, 60, 5e4d9dbb8cc723c0))), 0 times something else
+  read only: moved 0, Some([9200004f, 0, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 0, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+stnp q0, q1, [x0, #32] at el0
+  at a multiple of 16: Some((0, None, (60, 80, b21f48638760edc0))), 0 times something else
+  8 bytes further: Some((0, None, (68, 88, 9b1cd3a6a1b0a2c0))), 0 times something else
+  4 bytes further: Some((0, None, (64, 84, 307708b62597aa40))), 0 times something else
+  in uncached memory: Some((0, None, (60, 80, b21f48638760edc0))), 0 times something else
+  in a device's memory: Some((0, None, (60, 80, b21f48638760edc0))), 0 times something else
+  read only: moved 0, Some([9200004f, 20, 0]), 0 times something else
+  nothing there: moved 0, Some([92000047, 20, 0]), 0 times something else
+  into a page that is read only: Some((9200004f, 0, true, true)), 0 times something else, 0 times other bytes, it faults, that page is as it was: true
+between ldxr and stxr at el0: 0 stores lost, 0 times stxr said other than it did
+# 240 of 240 stxr went through

@@ -6,7 +6,7 @@
 //!
 //! `taken` names the registers that a stub must not borrow: the instruction's own, and those of the loop around it.
 
-use a64::{AtomicOp, Cond, Mask, Reg, Size, SysReg, V};
+use a64::{AtomicOp, Cond, Mask, Reg, Size, SysReg, V, Wb};
 
 use crate::asm;
 use crate::fate::Tags;
@@ -188,6 +188,45 @@ pub(crate) fn compare_and_swap_pair(taken: Mask, c: &Swap) -> Stub {
     if next(c.rs) != Reg::ZR {
         b.push(At::After, asm::mov(is_wide, next(c.rs), high));
     }
+    b.finish()
+}
+
+/// `word`, a store of the X registers `from`, where 16 aligned bytes have to be stored in one step.
+///
+/// The CPU's own store is two of 8 bytes, so it is done by an exclusive pair, which is one: `LDXP` only takes the right to
+/// write. Elsewhere than at a multiple of 16 the store itself does.
+pub(crate) fn whole_store(
+    taken: Mask,
+    word: u32,
+    from: [Reg; 2],
+    (rn, wb, off): (Reg, Wb, i32),
+) -> Stub {
+    let mut b = Builder::new(taken, 2, 0);
+    let (address, status) = (b.x(0), b.x(1));
+    let ahead = if wb == Wb::Post { 0 } else { off };
+    b.push(At::Before, asm::add_imm(address, rn, ahead));
+    b.push(At::Before, asm::and_bits(status, address, 0, 4));
+    // To the store itself, past the loop.
+    let further = 6 + i32::from(wb != Wb::No);
+    b.push(At::Before, asm::cbnz(false, status, further - 1));
+    let again = b.here();
+    b.push(
+        At::Before,
+        asm::load_exclusive_pair(Size::D, false, Reg::ZR, status, address),
+    );
+    b.push(
+        At::Before,
+        asm::store_exclusive_pair(Size::D, false, status, from[0], from[1], address),
+    );
+    b.push(
+        At::Tried(status),
+        asm::cbnz(false, status, again - b.here()),
+    );
+    if wb != Wb::No {
+        b.push(At::After, asm::add_imm(rn, rn, off));
+    }
+    b.push(At::After, asm::b(2));
+    b.push(At::Before, word);
     b.finish()
 }
 

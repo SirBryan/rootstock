@@ -43,6 +43,7 @@ const KIND: Kind = Kind {
     // `Patches::see_clrex` looks for them.
     sees_clrex: false,
     has_other_view: false,
+    whole_stores: false,
     kernel: None,
 };
 
@@ -271,6 +272,28 @@ impl<C: Code> Patches<C> {
             let word = self.word(pc);
             let stub = load_through(word, &kind, pc).and_then(|stub| stub.widened());
             if let Some(stub) = stub.map(Box::new)
+                && let Some((at, new)) = self.place(pc, &stub)?
+            {
+                let stub = Some((stub, at));
+                self.replace(pc, Patch { word, new, stub })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Has every STP of two X registers at `range`, but those to the stack, get a stub that does it in one step.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn store_whole(&mut self, range: Range<u64>) -> Result<(), Error> {
+        let kind = Kind {
+            whole_stores: true,
+            ..KIND
+        };
+        for pc in range.step_by(4) {
+            let word = self.word(pc);
+            if let (Fate::Same, Fate::Stub(stub)) = (vet(word, &KIND), vet(word, &kind))
+                && let Some(stub) = stub.widened().map(Box::new)
                 && let Some((at, new)) = self.place(pc, &stub)?
             {
                 let stub = Some((stub, at));

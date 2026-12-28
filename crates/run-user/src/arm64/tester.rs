@@ -43,6 +43,8 @@ pub struct Tester {
     stopped: bool,
     /// See [`Tester::load_through`].
     loads_through: bool,
+    /// See [`Tester::store_whole`].
+    stores_whole: bool,
 }
 
 /// The machine's memory that code is in, as this process has it.
@@ -114,6 +116,7 @@ impl Tester {
             stop_at: None,
             stopped: false,
             loads_through: false,
+            stores_whole: false,
         })
     }
 
@@ -131,6 +134,11 @@ impl Tester {
         self.loads_through = on;
     }
 
+    /// Has every STP of two X registers that can have one go through a stub that does it in one step.
+    pub fn store_whole(&mut self, on: bool) {
+        self.stores_whole = on;
+    }
+
     /// Whether any run was stopped so since [`Tester::stop_in_stubs`].
     #[must_use]
     pub fn has_stopped(&self) -> bool {
@@ -144,14 +152,19 @@ impl Tester {
         if self.loads_through {
             self.patches.load_through(code.clone())?;
         }
+        if self.stores_whole {
+            self.patches.store_whole(code.clone())?;
+        }
         let mut stop_at = self.stop_at;
         // The word of a stub that a trap stands for now, and its address.
         let mut trap: Option<(u64, u32)> = None;
         let mut hand = Hand::new();
         // Such a stub is there from the start.
-        if let (true, Some(index), Some((at, len))) =
-            (self.loads_through, stop_at, self.patches.newest())
-            && index < len
+        if let (true, Some(index), Some((at, len))) = (
+            self.loads_through || self.stores_whole,
+            stop_at,
+            self.patches.newest(),
+        ) && index < len
         {
             trap = Some(self.stop_at(at + 4 * index as u64)?);
             stop_at = None;
@@ -226,10 +239,9 @@ impl Tester {
                     }
                 }
                 Stop::Fault { va, syndrome } => {
-                    let atomic = decode(word)
-                        .access()
-                        .is_some_and(|access| access.load && access.store);
-                    let write = atomic || syndrome >> 6 & 1 != 0;
+                    // An atomic one is told as a store, and the stub of a store may begin with a load.
+                    let stores = decode(word).access().is_some_and(|access| access.store);
+                    let write = stores || syndrome >> 6 & 1 != 0;
                     return Ok(Outcome::Fault { va, write });
                 }
             }

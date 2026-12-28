@@ -175,6 +175,16 @@ impl ByHand<'_> {
         Ok(())
     }
 
+    /// Where the system's memory has the `len` bytes at `va`, if the CPU alone would not load or store them in one step and
+    /// Apple's do (FEAT_LSE2): they lie inside 16 aligned bytes, and are 16 or not at a multiple of their size.
+    fn whole(&mut self, va: u64, len: usize, access: Access) -> Result<Option<*mut u8>, u64> {
+        let is_whole = va % 16 + len as u64 <= 16 && !(len <= 8 && va.is_multiple_of(len as u64));
+        if !is_whole {
+            return Ok(None);
+        }
+        self.physical(va, len, access).map(ram)
+    }
+
     fn physical(&mut self, va: u64, len: usize, access: Access) -> Result<u64, u64> {
         let at = self.regime.untag(va, false);
         let pa = walk(self.regime, at, access, self.rights)
@@ -193,6 +203,12 @@ impl ByHand<'_> {
 
 impl Memory for ByHand<'_> {
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
+        if let Some(from) = self.whole(va, to.len(), Access::Read)? {
+            // SAFETY: the system's memory, mapped for good, and no reference of ours is to it. It holds the same after.
+            let value = unsafe { runtime::exchange(from, to.len(), 0, 0) };
+            to.copy_from_slice(&value.to_le_bytes()[..to.len()]);
+            return Ok(());
+        }
         self.pieces(va, to.len(), Access::Read, |pa, at, len| {
             let value = system::load(pa, len).unwrap_or_else(|| {
                 let from = ram(pa).or_else(|| device(pa));
@@ -205,6 +221,20 @@ impl Memory for ByHand<'_> {
     }
 
     fn write(&mut self, _: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
+        if let Some(to) = self.whole(va, from.len(), Access::Write)? {
+            let mut value = [0; 16];
+            value[..from.len()].copy_from_slice(from);
+            let value = u128::from_le_bytes(value);
+            let mut old = value;
+            loop {
+                // SAFETY: as in `read`.
+                let there = unsafe { runtime::exchange(to, from.len(), old, value) };
+                if there == old {
+                    return Ok(());
+                }
+                old = there;
+            }
+        }
         self.pieces(va, from.len(), Access::Write, |pa, at, len| {
             let mut value = [0; 8];
             value[..len].copy_from_slice(&from[at..][..len]);

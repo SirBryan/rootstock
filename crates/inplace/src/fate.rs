@@ -46,6 +46,9 @@ pub struct Guest {
     /// Whether both halves of the addresses have at most 47 bits, so that a load can have a stub that
     /// goes [through the other view](crate::OTHER).
     pub has_other_view: bool,
+    /// Whether the guest is told that STP of two X registers stores 16 aligned bytes in one step (FEAT_LSE2). A CPU without it
+    /// stores two times 8. It loads all 16 at once if they were stored so: that is known of a Cortex-A72 alone, by measurement.
+    pub whole_stores: bool,
     /// For code of EL1: what it has beyond a program.
     pub kernel: Option<Kernel>,
 }
@@ -114,6 +117,14 @@ fn goes(word: u32) -> Option<isize> {
     }
 }
 
+/// Whether the word is STP or STNP of two X registers. Those whose base is SP or the frame's X29 are not among them: see
+/// docs/arm64-host.md, section 4.
+#[inline]
+pub(crate) fn stores_16(word: u32) -> bool {
+    let base = word >> 5 & 31;
+    (word & 0xfe40_0000 == 0xa800_0000) & (base != 31) & (base != 29)
+}
+
 /// Whether this word can be run where it is: the CPU does it as the guest's would, or traps by itself, so that whoever
 /// runs it learns of it. The CPU's EL1 has to keep EL0 from CTR_EL0 and DAIF.
 ///
@@ -121,7 +132,9 @@ fn goes(word: u32) -> Option<isize> {
 #[inline]
 #[must_use]
 pub fn can_stay(word: u32, guest: &Guest) -> bool {
-    !may_pass(word) || !passes(word, guest) || matches!(vet(word, guest), Fate::Same)
+    !(may_pass(word) || guest.whole_stores && stores_16(word))
+        || !passes(word, guest)
+        || matches!(vet(word, guest), Fate::Same)
 }
 
 /// Whether the word is one of the few kinds that [`passes`] can be true of: system instructions, and the loads and
@@ -143,6 +156,7 @@ pub(crate) fn passes(word: u32, guest: &Guest) -> bool {
             reg: SysReg::DAIF, ..
         } => false,
         inst if is_clrex(&inst) => guest.sees_clrex,
+        _ if guest.whole_stores && stores_16(word) => true,
         // As EL0 the CPU does LDTR with the rights of what runs.
         inst => silent(word) || guest.kernel.is_some() && as_program(inst),
     }
@@ -174,11 +188,11 @@ pub fn vet_page(words: &[u32], guest: &Guest, mut each: impl FnMut(usize, Fate) 
     let mut count = 0;
     for (n, &word) in (0..).zip(words) {
         others[count] = n;
-        count += usize::from(!stays_by_table(word));
+        count += usize::from(!stays_by_table(word) | (guest.whole_stores & stores_16(word)));
     }
     for n in others[..count].iter().map(|&n: &u16| usize::from(n)) {
         let word = words[n];
-        let fate = if stays_plainly(word) {
+        let fate = if stays_plainly(word) && !(guest.whole_stores && stores_16(word)) {
             continue;
         } else if word == asm::UDF {
             // What pages are filled up with.
@@ -296,6 +310,20 @@ pub(crate) fn vet_among(word: u32, guest: &Guest, others: Mask) -> Fate {
     }
     if guest.sees_clrex && is_clrex(&inst) {
         return Fate::Trap;
+    }
+    if guest.whole_stores
+        && stores_16(word)
+        && let Inst::StorePair {
+            rt,
+            rt2,
+            rn,
+            wb,
+            off,
+            ..
+        } = inst
+    {
+        let taken = inst.uses() | others;
+        return Fate::Stub(bodies::whole_store(taken, word, [rt, rt2], (rn, wb, off)));
     }
     if stays(&inst, word) {
         return Fate::Same;

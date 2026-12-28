@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use a64::{Inst, Need, Reg, SysReg, decode};
+use a64::{Inst, Need, Reg, Size, SysReg, decode};
 use a64_tests::answers::{Group, recording};
 use a64_tests::compare::compare;
 use a64_tests::table::{Leaf, Table};
@@ -29,6 +29,7 @@ const PROGRAM: Guest = Guest {
     same_fpcr: true,
     sees_clrex: false,
     has_other_view: true,
+    whole_stores: false,
     kernel: None,
 };
 const KERNEL: Guest = Guest {
@@ -187,6 +188,10 @@ fn reaches(inst: &Inst, asked: &Inst) -> bool {
 fn every_replacement_is_made_of_what_the_cpu_has() {
     let table = Table::new();
     let mut stubs = BTreeSet::new();
+    let whole = Guest {
+        whole_stores: true,
+        ..PROGRAM
+    };
     let old = |word: u32| {
         let inst = decode(word);
         assert!(!matches!(inst, Inst::Undefined(_)), "{word:#010x}");
@@ -197,7 +202,9 @@ fn every_replacement_is_made_of_what_the_cpu_has() {
         inst
     };
     for leaf in &table.leaves {
-        for (word, guest) in words(leaf, 300).flat_map(|word| [(word, PROGRAM), (word, KERNEL)]) {
+        for (word, guest) in
+            words(leaf, 300).flat_map(|word| [(word, PROGRAM), (word, KERNEL), (word, whole)])
+        {
             match vet(word, &guest) {
                 Fate::Same | Fate::Trap => {}
                 Fate::Word(other) => {
@@ -250,6 +257,55 @@ fn an_ordered_atomic_is_a_loop_and_a_barrier() {
             "b #1048532",
         ]
     );
+}
+
+#[test]
+fn a_store_of_16_bytes_is_one_where_the_guest_is_told_so() {
+    let guest = Guest {
+        whole_stores: true,
+        ..PROGRAM
+    };
+    // stp x2, x3, [x1, #16]!
+    let word = 0xa981_0c22;
+    assert!(matches!(vet(word, &PROGRAM), Fate::Same));
+    assert!(can_stay(word, &PROGRAM) && !can_stay(word, &guest));
+    let one = stub_for(word, &guest);
+    assert_eq!(
+        text(&one)[3..12],
+        [
+            "add x16, x1, #16",
+            "and w17, w16, #0xf",
+            "cbnz w17, #24",
+            "ldxp xzr, x17, [x16]",
+            "stxp w17, x2, x3, [x16]",
+            "cbnz w17, #-8",
+            "add x1, x1, #16",
+            "b #8",
+            "stp x2, x3, [x1, #16]!",
+        ]
+    );
+    // Once it has stored, the base register follows; before that nothing has happened.
+    assert_eq!(one.leave(8, |_| 0), Some(Way::Finish));
+    assert!(matches!(one.leave(8, |_| 1), Some(Way::Back(_, 0))));
+    assert!(matches!(one.leave(11, |_| 1), Some(Way::Back(_, 0))));
+
+    let mut kinds = BTreeSet::new();
+    for leaf in &Table::new().leaves {
+        for word in words(leaf, 200) {
+            let is_frames = |rn: Reg| rn == Reg::SP || rn == Reg(29);
+            let (inst, sees) = (decode(word), vet(word, &guest));
+            let whole = matches!(inst, Inst::StorePair { size: Size::D, rn, .. } if !is_frames(rn));
+            if whole {
+                kinds.insert(leaf.name);
+                assert!(matches!(sees, Fate::Stub(_)), "{inst}");
+                assert!(!can_stay(word, &guest), "{inst}");
+            } else {
+                let as_ever = std::format!("{:?}", vet(word, &PROGRAM));
+                assert_eq!(std::format!("{sees:?}"), as_ever, "{inst}");
+            }
+        }
+    }
+    assert_eq!(kinds.len(), 4, "{kinds:?}");
 }
 
 #[test]

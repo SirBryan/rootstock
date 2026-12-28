@@ -81,6 +81,35 @@ fn a_load_through_the_other_view_ends_as_on_the_chip() {
     assert_eq!(wrong, 0, "see above");
 }
 
+/// A store of 16 bytes that is done in one step ends as the CPU's own, at any address, wherever it faults and wherever it is
+/// interrupted.
+#[test]
+#[ignore = "it needs /dev/kvm"]
+fn a_whole_store_ends_as_on_the_chip() {
+    let mut tester = Tester::new().unwrap();
+    tester.store_whole(true);
+    let table = Table::new();
+    let mut wrong = 0;
+    for stop in std::iter::once(None).chain((0..).map(Some)) {
+        tester.stop_in_stubs(stop);
+        for group in Group::ALL {
+            let is_store = |name: &str| name.starts_with("ST");
+            let scores = compare(&mut tester, recording(group), &table, is_store).unwrap();
+            for score in scores.iter().filter(|score| !accepted(score)) {
+                wrong += score.wrong;
+                let example = score.example.as_deref().unwrap_or_default();
+                println!("{stop:?}: {}: {} wrong\n{example}", score.name, score.wrong);
+            }
+        }
+        let stopped = tester.has_stopped();
+        assert!(stop != Some(8) || stopped, "no store has a stub so long");
+        if stop.is_some() && !stopped {
+            break;
+        }
+    }
+    assert_eq!(wrong, 0, "see above");
+}
+
 const NOP: u32 = 0xd503_201f;
 /// `ADR XZR, #0`, which has nothing to do either, but keeps the loop around it where it is.
 const BOUND: u32 = 0x1000_001f;

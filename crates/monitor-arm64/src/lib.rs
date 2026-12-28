@@ -35,6 +35,9 @@ pub struct Boot {
     /// What the system's counter counts in a second, no more than the machine's own. 0: the same, and then the
     /// system reads the machine's.
     pub counter_hz: u64,
+    /// Not 0: the system has FEAT_LSE2, so 16 aligned bytes are loaded and stored in one step. On a CPU without it each such
+    /// store, but to the stack, then takes some 25 cycles more, and it has to be one that loads them in one step, as a Cortex-A72.
+    pub lse2: u64,
 }
 
 impl Boot {
@@ -52,6 +55,7 @@ impl Boot {
             self.gicr,
             self.pan,
             self.counter_hz,
+            self.lse2,
         ];
         let mut bytes = [0; size_of::<Boot>()];
         for (to, word) in bytes.as_chunks_mut().0.iter_mut().zip(words) {

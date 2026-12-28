@@ -9,7 +9,7 @@ use inplace::{
     Fate, Guest, Kernel, OTHER, Place, Restore, Tags, Thread, Way, load_through, save, vet,
 };
 use mmu::{Access, Fault, Leaf, Refused, Regime};
-use runtime::Undone;
+use runtime::{Reach, Undone};
 use state::{Cpu, Flags, Vcpu};
 use unit::Ctx;
 
@@ -152,6 +152,7 @@ fn guest_of(tcr: u64) -> Guest {
         sees_clrex: false,
         // The regime says.
         has_other_view: false,
+        whole_stores: system::stores_whole(),
         kernel: None,
     }
 }
@@ -552,12 +553,15 @@ impl Runner {
         let rights = Rights::of_word(&self.regime, &self.vcpu, word);
         // To the CPU, maintenance of a cache is a write.
         let maintains = matches!(decode(word), Inst::Sys { op, .. } if op != ZVA);
-        let write = esr & WRITE != 0 && !maintains;
+        // The stub of a store may begin with a load.
+        let stores = decode(word)
+            .access()
+            .is_some_and(|access| access.store && !access.load);
+        let write = (esr & WRITE != 0 || stores) && !maintains;
         let access = if write { Access::Write } else { Access::Read };
         let at = self.regime.untag(far, false);
         let el0 = at_el0(&self.vcpu);
         let own = self.rights();
-        let sctlr = self.vcpu.private.regs[el1::Place::Sctlr as usize];
         let is_edge = self.guest.has_other_view && tables::is_edge(at);
         let mut has_hit_a_copy = false;
         let found = tables::of(self.system.number, |tables| {
@@ -578,7 +582,8 @@ impl Runner {
             if has_hit_a_copy {
                 return Ok((leaf, false));
             }
-            if memory::device(to).is_some() {
+            // The machine can't tell the system's exclusive pair at a device what it was: by hand they are plain stores.
+            if memory::device(to).is_some() && !self.guest.whole_stores {
                 tables.map_device(at, &leaf, el0);
                 return Ok((leaf, true));
             }
@@ -591,7 +596,7 @@ impl Runner {
         });
         let unaligned = esr & 0x3f == UNALIGNED;
         // What the CPU alone would not do: an ordered access that is not aligned. The rest is the guest's wish.
-        let strict = sctlr & 2 != 0 || !self.regime.on;
+        let strict = self.is_strict();
         match found {
             Err(_) if maintains => self.instruct(word),
             Err(_) if unaligned && strict => self.raise(Trap::Unaligned { va: far, write }),
@@ -766,7 +771,10 @@ impl Runner {
             _ if inst.access().is_some() && self.has_bad_stack(&inst) => {
                 self.raise(Trap::MisalignedSp);
             }
-            _ if inst.access().is_some() => self.access(word),
+            _ if inst.access().is_some() => match self.misplaced(word) {
+                Some(Reach { va, write, .. }) => self.raise(Trap::Unaligned { va, write }),
+                None => self.access(word),
+            },
             Inst::Barrier {
                 op: BarrierOp::Clrex,
                 ..
@@ -788,6 +796,33 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Whether every access has to be aligned: by the system's wish, or as all memory is a device's.
+    fn is_strict(&self) -> bool {
+        let sctlr = self.vcpu.private.regs[el1::Place::Sctlr as usize];
+        sctlr & 2 != 0 || !self.regime.on
+    }
+
+    /// What `word` reaches, a load or a store that the CPU has not tried, if it is not aligned and has to be.
+    fn misplaced(&self, word: u32) -> Option<Reach> {
+        let reach = by_hand::reach(&self.vcpu, &decode(word))?;
+        if reach.va.is_multiple_of(alignment(word)) {
+            return None;
+        }
+        let access = if reach.write {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        let is_devices = || {
+            let rights = Rights::of_word(&self.regime, &self.vcpu, word);
+            let at = self.regime.untag(reach.va, false);
+            tables::of(self.system.number, |_| {
+                walk(&self.regime, at, access, rights).is_ok_and(|leaf| leaf.allows.device)
+            })
+        };
+        (self.is_strict() || is_devices()).then_some(reach)
     }
 
     /// Whether the address of this access is the stack pointer's, which has to be a multiple of 16 and isn't.
