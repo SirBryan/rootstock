@@ -637,22 +637,21 @@ mod tests {
     }
 
     /// While a program has nothing to do, somebody asks which ways its branches take. The case runs its code again after a rest, and rests
-    /// once more. At its next start it is known already, and only what goes another way then adds to it. By what is new the units are made anew.
-    /// Somebody looks some 4 and 12 seconds after the first time that there was time for it, so once before the code runs again and once behind it.
-    /// How much it gets done meanwhile hangs on the host: one start will do where there is a CPU for the vCPU, and on a full host (125 of 923
-    /// pages in the first start) the next ones go on where it stopped. What counts is that they come to an end, that nothing is known of a page
-    /// for the first time twice, and that it is found with its units then. An early look knows few ways, which may change nothing: 77 of 125 pages
-    /// kept their units.
-    #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-    fn the_ways_that_branches_take_are_known_at_the_next_start() {
-        // The case has some more than 900 pages.
-        const PAGES: u64 = 1000;
-        let path = new_path("ways");
+    /// once more. By what is new the units are made anew. How much somebody gets done meanwhile hangs on the host: one start will do where there is
+    /// a CPU for the vCPU, and on a full host (125 of 923 pages in the first start) the next ones go on where it stopped. What counts is that
+    /// nothing is known of a page for the first time twice, and that it is found with its units then.
+    ///
+    /// Starts the case with rests of `rest` seconds until `ends` says so of how many starts there were, and of how many pages more was known in
+    /// the last one.
+    fn ways(name: &str, rest: u64, ends: impl Fn(u32, u64) -> bool) {
+        // The case has some 920 pages. An early look knows something of 126: where that is forgotten the next one has 995 for the first time.
+        const PAGES: u64 = 950;
+        let path = new_path(name);
         let number = CASES.iter().position(|of| of.name == "sides").unwrap();
         let (mut firsts, mut none, mut starts) = (0, 0, 0);
         let mut makes_regions = false;
         loop {
+            let begin = Instant::now();
             let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
             machine.ram = Span {
                 at: RAM,
@@ -660,7 +659,7 @@ mod tests {
             };
             machine.load.push((LOAD, file("ROOTSTOCK_BARE")));
             machine.arm_entry = LOAD;
-            machine.arm_x0 = (PROGRAMS.len() + number) as u64 | 8 << RESTS_AT;
+            machine.arm_x0 = (PROGRAMS.len() + number) as u64 | rest << RESTS_AT;
             machine.store = Some(path.clone());
             let outcome = machine.run().unwrap();
             assert_eq!(
@@ -687,13 +686,16 @@ mod tests {
                 none += without;
             }
             starts += 1;
-            // This start had next to nothing to add.
-            if starts > 1 && all_new < 64 {
+            println!(
+                "start {starts}: more of {all_new} pages, {:?}",
+                begin.elapsed()
+            );
+            if firsts >= 32 && ends(starts, all_new) {
                 break;
             }
             assert!(starts < 16, "{firsts} pages: {}", outcome.log);
         }
-        assert!((32..PAGES).contains(&firsts), "{firsts} pages");
+        assert!(firsts < PAGES, "{firsts} pages");
         // Units of each of them had stops, and are kept. Some are not, where a full disk takes no more.
         assert!(
             none <= firsts / 20,
@@ -702,6 +704,24 @@ mod tests {
         // Each start makes the quick units once more by whose places it entered and left its regions.
         assert!(makes_regions || written_twice(&path) == 0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Only what goes another way than in the starts before adds to what is known, so they come to an end. The rests are as short as they can
+    /// be: the pages get stops 2 seconds after the start or as the first rest begins, the code runs again behind it, and somebody looks 4 seconds
+    /// after the stops, in the second rest.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn the_ways_that_branches_take_are_known_at_the_next_start() {
+        // The last start had next to nothing to add.
+        ways("ways", 3, |starts, all_new| starts > 1 && all_new < 64);
+    }
+
+    /// Somebody looks some 4 and 12 seconds after the first time that there was time for it. With these rests that is once before the code runs again
+    /// and once behind it. An early look knows few ways, which may change nothing: 77 of 125 pages kept their units.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn the_ways_that_branches_take_are_new_once_to_who_looks_twice() {
+        ways("ways-twice", 8, |_, _| true);
     }
 
     /// What was hot in one start has its turn in the next before it is hot there, and what was made then is there with the units.
