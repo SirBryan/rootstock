@@ -1,0 +1,7 @@
+what the programs come to alone: 0x2965666239d4ac80
+programs that came to something else: 0
+programs that found a signature wrong: 0
+programs that an exception ended: 0
+saved registers whose signature was wrong: 0
+they were interrupted: true, and moved to another vCPU: true
+# 415 interrupts, 396 moves, 11 ms

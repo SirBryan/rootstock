@@ -9,6 +9,7 @@ mod floating;
 mod handoff;
 mod hot;
 mod interrupts;
+mod keys;
 mod order;
 mod paging;
 mod pointers;
@@ -70,6 +71,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "interrupts-smp" => interrupts::several(),
         "wakes" => wakes::run(),
         "whole" => whole::run(),
+        "keys" => keys::run(),
         "handoff" => handoff::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),
@@ -103,6 +105,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "wakes" => wakes::other(),
         "handoff" => handoff::other(number),
         "pointers" => pointers::other(),
+        "keys" => keys::other(),
         "again-smp" => again::other(),
         name => {
             say!("{name} has nothing to do for vCPU {number}");

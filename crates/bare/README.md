@@ -29,6 +29,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `pointers` | Stubs between libraries whose pointers change, and the pages of these and of the code, at random and against a model; then another vCPU writes the pointers |
 | `devices` | Registers of a device, by the same loads and stores again and again: every register and flag beside them; an address that is a device's, then memory's, another space's or nobody's |
 | `whole` | Stores of 16 and 32 bytes, which a machine may do by other means to make them one step: what they write, how they fault, in memory of every type and with the MMU off, and between LDXR and STXR |
+| `keys` | A kernel that signs its returns, its pointers and the registers it saves with keys of its own, and seven programs with other keys that sign theirs, on 4 vCPUs: a timer interrupts the programs, and any vCPU goes on with one. A key that isn't changed at an entry or exit ends a program on a CPU that checks |
 | `straddle-16k`, `straddle-4k` | Loads and stores of every form over the ends of pages, which go and come back in another frame while a block runs, against a model |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it
@@ -39,7 +40,7 @@ there with a program's number in `x0`. The program writes lines to the serial po
 `BARE_ONLY=NAME cargo xtask vm bare_programs_see` runs one of them. `cargo xtask vm --checks bare_programs_see` has the monitor
 compare what vCPUs may enter with ARM's tables meanwhile: see the monitor's [`checks.rs`](../monitor/src/checks.rs).
 
-Those of `order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle`, `wakes` and `handoff` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
+Those of `order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle`, `wakes`, `handoff` and `keys` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
 the tables. `BARE_CPUS=3` gives them 3, all but `order`, whose tests need 4, for a machine with 3 CPUs to spare: a race needs vCPUs that run at the same time.

@@ -90,6 +90,26 @@ functions signed; the same machines, day and CPU, the best of four. *Without us*
 So 1.4 % are the instructions that signing adds, and 0.6 % ours. The other 12 % any program pays that asks for new memory as often: this lua, with musl's allocator, takes about 60 000 new pages, and each costs
 two faults of the system's, two of ours to map what it did, and a `TLBI`, 15 µs together (section 8).
 
+### A host with FEAT_PAuth
+
+On a CPU that can sign, ARMv8.3 and later, nothing has to change for a right result: the same words are replaced and no signature is ever made. This is from the architecture's text, as there was no such machine to try it on.
+
+But most of the rewriting could go. macOS 27's shared library cache has 1.12 million pages of 4 KiB with code. 91 % of them have a word that is replaced for ARMv8.0, 27 % one that has nothing to do with signatures, and 17 % one that
+ARMv8.3 lacks. All others would run themselves, without a copy, its stubs and loads by the other view. What stays: the kernel's system instructions, as it runs at EL0; the stores of pairs in one step (section 4) below ARMv8.4; and Apple's own
+instructions and registers.
+
+To leave signatures to such a CPU, `inplace` has to ask it what it has, and four things are missing:
+- **The keys in the CPU's registers.** Today they are words in memory that nothing reads. ARM has one set for EL0 and EL1, and here the guest's kernel and its programs both run at EL0. Apple's CPUs have programs' keys apart from the
+  kernel's, and macOS in a virtual machine says by `HVC` what they differ by (`el1`'s `psci.rs`). So the monitor would load the keys on each way from a program to the kernel and back, all of which come by it already, and set
+  SCTLR_EL1's four bits as the guest has them: programs built without signatures run with these off.
+- **The place of a signature** in a pointer, which TCR_EL1's sizes and its rules for the top byte give. The monitor's own have to be the guest's.
+- **What is done by hand** has to sign and check by the CPU's instructions, with the same keys.
+- **A check that fails** has to end as the guest's identity registers say: in a wrong pointer, or with FEAT_FPAC in an exception.
+
+The signatures need not be Apple's, as the loader and the kernel make them all on the machine itself. A machine's saved state has them in its memory, though, so it could go on only on a CPU that makes the same ones.
+
+The bare program `keys` is the test for the first of these: where signatures are checked, a program's or the kernel's key that isn't changed ends it. It doesn't switch the keys off for a program, nor set them by `HVC`.
+
 ## 2. Stubs
 
 A stub needs registers, and all 31 are the guest's. So it begins by putting one into TPIDR_EL0, which costs no register to reach, and two more into the vCPU's save area, which `ADRP` finds: each vCPU
@@ -327,7 +347,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 | Pages that run themselves | A word that the CPU would do otherwise without a trap is found, for every encoding of Arm's table; the bare programs fail if it is not |
 | Stubs | The same recorded instructions, interrupted at each word of their stubs: each must still end as the chip did. Loops in a stub likewise, against the same loop with a stub for each such word |
 | Programs | Built for `apple-m1` with signed returns and pointers; without us they end with SIGILL |
-| The guest | Bare programs against what an Apple chip answered, on one vCPU and four, then Linux with pages of 16 KiB and of 4, which finds LSE and pointer authentication and uses them, with its own tests |
+| The guest | Bare programs against what an Apple chip answered, on one vCPU and four, one of them a kernel that signs with keys of its own, then Linux with pages of 16 KiB and of 4, which finds LSE and pointer authentication and uses them, with its own tests |
 | Speed | The same program built for ARMv8.0 natively, against the arm64e build through us |
 
 ## 8. Open

@@ -125,6 +125,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "devices" 1
     "tables" 1
     "whole" 1
+    "keys" RACERS
     "pointers" 2
     "hot" RACERS
 };
