@@ -478,7 +478,23 @@ impl Unit {
             Reloc::Stub { at, .. } | Reloc::Known { at, .. } => inside(at, 4),
             Reloc::Site { at } => at % 4 == 0 && inside(at, 4),
         };
-        require(self.relocs.iter().all(good), Malformed::Relocs)
+        require(self.relocs.iter().all(good), Malformed::Relocs)?;
+        let starts_again = |reloc: &Reloc| match *reloc {
+            Reloc::Stub { at, .. } => at
+                .checked_sub(1)
+                .is_some_and(|jump| self.starts_again_at(jump)),
+            _ => false,
+        };
+        require(!self.relocs.iter().any(starts_again), Malformed::Side)
+    }
+
+    /// Whether an instruction is started again that is interrupted at the jump at `host`, behind a call of that jump. The stub that it
+    /// leads to takes the word off the return stack, and what is started again leaves it there: one place off, each return from then
+    /// on compares the ARM address with a word that isn't one.
+    fn starts_again_at(&self, host: u32) -> bool {
+        const NEXT: [u8; 6] = [CALL, 0, 0, 0, 0, JMP];
+        self.code[..=host as usize].ends_with(&NEXT)
+            && locate(&self.side, host).is_some_and(|row| host - row.host < row.commit.into())
     }
 
     /// Whether the last byte of an exit's opcode is at `host`.
@@ -546,6 +562,33 @@ mod tests {
                 stays: false,
             }],
             ..Unit::default()
+        }
+    }
+
+    #[test]
+    fn an_instruction_with_a_word_on_the_return_stack_is_not_started_again() {
+        // `call` of what follows, and `jmp` to a stub, in a row that begins with it and has this `commit`.
+        let of = |commit| Unit {
+            code: vec![0x90, CALL, 0, 0, 0, 0, JMP, 0, 0, 0, 0],
+            used: vec![0..1, 2..3],
+            entries: vec![EntryPoint { word: 0, host: 0 }],
+            side: vec![Row {
+                commit,
+                ..row(1, 0)
+            }],
+            relocs: vec![Reloc::Stub {
+                at: 7,
+                id: Stub::DsbIsh,
+            }],
+            ..Unit::default()
+        };
+        for (commit, checked) in [
+            (0, Ok(())),
+            (5, Ok(())),
+            (6, Err(Malformed::Side)),
+            (u16::MAX, Err(Malformed::Side)),
+        ] {
+            assert_eq!(of(commit).check(), checked, "{commit}");
         }
     }
 

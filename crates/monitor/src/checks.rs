@@ -10,8 +10,9 @@
 //!   frame. An entry that is another needs a `TLBI` and its `dsb` before it, which take the mark away. An entry that is gone
 //!   may have its `TLBI` still to come, so that is looked at again after some time. One exception: what EL0 has found by a
 //!   global mapping counts for all programs, as in a TLB, also for one whose own tables don't have that part yet.
-//! - **The return stack**, which leads behind the gates. Each pair's unit is of a page that the vCPU has the mark of, or is about to
-//!   let go of, and ARM's tables lead to its frame. The code there goes on at the pair's ARM address.
+//! - **The return stack**, which leads behind the gates. It has whole pairs where an instruction begins. Each pair's unit is of
+//!   a page that the vCPU has the mark of, or is about to let go of, and ARM's tables lead to its frame. The code there goes on at
+//!   the pair's ARM address.
 //! - **Units**: the one to be entered, those of the return stack, and some of the pages with marks. Their code is what was
 //!   placed, each way out leads to the unit of its ARM address and past no gate that it has to ask, each gate asks for its
 //!   own page's mark, and the page still has the words that the unit was made from. If it hasn't, the `IC IVAU` may be still to
@@ -167,7 +168,7 @@ impl Checks {
             }
         }
         self.look_at_marks((cpu, shared), regime, around, el0);
-        self.look_at_returns((cpu, shared), regime, around, (el, rsp));
+        self.look_at_returns((cpu, shared), regime, around, (el, rip, rsp));
         self.look_at_unit((cpu, shared), rip);
         self.turn = self.turn.wrapping_add(1);
         if let Some(flaw) = shared.cache.look_over_table(ctx, self.turn) {
@@ -267,9 +268,25 @@ impl Checks {
         (cpu, shared): (usize, &Shared),
         regime: &Regime,
         around: &mut impl Around,
-        (el, rsp): (El, u64),
+        (el, rip, rsp): (El, u64, u64),
     ) {
         let cache = &shared.cache;
+        // Within an instruction there may be half a pair, or what a stub is about to take off. The way back from a call begins with
+        // half of one, in a row that is never started again.
+        // SAFETY: the vCPU is about to go there.
+        let here = unsafe { cache.origin(rip) };
+        let begins = |here: &cache::Origin| here.start == rip && here.row.commit != 0;
+        if let Some(here) = here.filter(begins)
+            && !rsp.is_multiple_of(16)
+        {
+            let pc = here.pc;
+            self.say(
+                cpu,
+                format_args!(
+                    "{el:?} begins {pc:#x} with half a pair on its return stack, at {rsp:#x}"
+                ),
+            );
+        }
         for above in 0..PAIRS {
             let Some([host, pc]) = vcpus::pair(cpu as u32, el, rsp, above) else {
                 return;

@@ -611,6 +611,29 @@ mod tests {
         }
     }
 
+    /// An interrupt between the two would have the instruction started again with a word more on the return stack, and each return from
+    /// then on would compare the ARM address with a word that isn't one. Most of these stubs are off the main way.
+    #[test]
+    fn nothing_is_started_again_between_a_stubs_call_and_its_jump() {
+        for word in [
+            0xd400_0001, // svc #0
+            0xd400_0002, // hvc #0
+            0xd503_3b9f, // dsb ish
+            0xd508_751f, // ic iallu
+            0xd518_2009, // msr ttbr0_el1, x9
+            0xd51b_4403, // msr fpcr, x3
+            0x1e63_c002, // fcvt with a rare format
+            0x4e22_d420, // fadd v0.4s, v1.4s, v2.4s
+            0x085f_fc20, // ldaxrb w0, [x1]
+            0xc87f_0440, // ldxp x0, x1, [x2]
+        ] {
+            for ctx in [Ctx::default(), Ctx::EL1] {
+                let unit = unit(ctx, &[word]);
+                assert_eq!(unit.check(), Ok(()), "{word:#x} in {ctx:?}");
+            }
+        }
+    }
+
     /// Or an interrupt that comes right behind it would have it done twice, as an acknowledged interrupt that is lost.
     #[test]
     fn what_a_host_does_at_once_is_done_where_it_returns() {

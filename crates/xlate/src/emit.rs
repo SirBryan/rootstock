@@ -997,11 +997,21 @@ impl<'a> Emitter<'a> {
 
     /// [`Away::Tables`].
     fn follow_tables(&mut self, back: u32, word: u32, commit: u16) {
-        let start = self.asm.position();
-        self.stub(Stub::Tables);
+        self.stub_aside(Stub::Tables, word, commit);
         let jump = self.asm.jump();
         self.asm.aim(jump, back);
-        self.push_row(start, word, FlagsAt::Saved, commit);
+    }
+
+    /// Calls the runtime off the main way, in a row that begins here.
+    fn stub_aside(&mut self, id: Stub, word: u32, commit: u16) {
+        self.stub_since(self.asm.position(), id, word, commit);
+    }
+
+    /// The same in a row that began at `start`. An interrupt in front of the stub finds a word more on the return stack, which only
+    /// the stub takes off: from there on the instruction isn't started again.
+    fn stub_since(&mut self, start: u32, id: Stub, word: u32, commit: u16) {
+        let behind = self.go_to_stub(id).map_or(NEVER, |at| (at - start) as u16);
+        self.push_row(start, word, FlagsAt::Saved, commit.min(behind));
     }
 
     /// Whether other units can be entered from here as things are.
@@ -1067,25 +1077,23 @@ impl<'a> Emitter<'a> {
                     self.look_up(RAX);
                 }
                 Away::Moved(branch, to, unknown) => {
-                    self.push_row(self.asm.position(), branch, FlagsAt::Saved, NEVER);
+                    let start = self.asm.position();
                     if to != RAX {
                         self.asm.mov(Width::B64, RAX, to);
                     }
                     let entry = u64::from(self.steps[self.entry].word) + 1;
                     self.asm.mov_imm(RDX, if unknown { entry } else { 0 });
-                    self.stub(Stub::Moved);
+                    self.stub_since(start, Stub::Moved, branch, NEVER);
                 }
                 Away::Through(stub, back) => {
-                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
-                    self.stub(stub);
+                    self.stub_aside(stub, word, commit);
                     self.go_back(cold.then, word, FlagsAt::Saved);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
                 }
                 Away::For(stub) => {
                     self.save(word, 1);
-                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
-                    self.stub(stub);
+                    self.stub_aside(stub, word, commit);
                 }
                 Away::Tables(back) => self.follow_tables(back, word, commit),
                 Away::Whole(back) => {
@@ -1109,8 +1117,7 @@ impl<'a> Emitter<'a> {
                         self.follow_tables(back, word, commit);
                         self.asm.land(current);
                     }
-                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
-                    self.stub(Stub::Mem(0));
+                    self.stub_aside(Stub::Mem(0), word, commit);
                     self.flags = Flags::SAVED;
                     self.rearrange(self.maps.plan(), word, 0);
                     self.open_users(false, word, 0);
@@ -1987,17 +1994,24 @@ impl<'a> Emitter<'a> {
 
     /// Calls the runtime.
     pub(crate) fn stub(&mut self, id: Stub) {
+        self.go_to_stub(id);
+    }
+
+    /// The same. Gives where the jump is that comes behind a call of itself, if the stub is not called: from there on a word is on the
+    /// return stack for the stub to take off.
+    fn go_to_stub(&mut self, id: Stub) -> Option<u32> {
         // It may change any register.
         self.zeros = Zeros::default();
-        let to = if id.is_called() {
-            self.asm.call()
+        let (to, behind) = if id.is_called() {
+            (self.asm.call(), None)
         } else {
             // The CPU expects the one that is called to return, and would guess the next return wrong, and each one after it.
             // But it knows a call of what is right behind for what it is: a way to have one's own address.
             let _behind = self.asm.call();
             // An interrupt here finds a word more on the stack.
             self.asm.changed_elsewhere();
-            self.asm.jump()
+            let behind = self.asm.position();
+            (self.asm.jump(), Some(behind))
         };
         if id.behind().is_some() {
             // What it did is not to be done twice.
@@ -2007,6 +2021,7 @@ impl<'a> Emitter<'a> {
             at: Asm::displacement(to),
             id,
         });
+        behind
     }
 
     /// `to` = the address of the request's first word, plus `add` bytes.

@@ -948,6 +948,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    instruction: first all memory accesses, then destination, write-back and flags. A fault means "not executed"; of a faulting store pair, one half may have been written, as ARM allows.
 2. **Interrupts** may arrive at any host byte. `Row.commit` is the first host byte after which the instruction must not be started again: behind its first store, atomic or register
    change. Before it: the state is the instruction's start. After it: single-step to the next row. A fused group counts as one instruction.
+   The jump to a stub that is not called is past it too: the call in front of it has left a word on the return stack that only the stub takes off. `Unit::check` refuses a unit that has it otherwise.
    A row whose `commit` is 0 has no such byte at all: its first one is already past the start, so an interrupt is never taken there, and the steps go on to the next row.
    A step goes through `Frame`, which has neither `k1` nor the upper halves of `ymm`: from `commit` on, nothing that is still needed is in one of them, unless it is zero.
    **The upper halves of the vector registers are zero after every way into a unit that loads the registers from `Frame`**, as every such load has a VEX or EVEX prefix, which clears them: the monitor's `go` and `run-user`'s `enter`.
