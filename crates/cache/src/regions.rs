@@ -314,7 +314,8 @@ impl Inner {
         }
         self.lead_to_region(slot, &first, entry.word);
         if let Some(before) = before {
-            for exit in self.linked_to(before) {
+            let mut links = self.linked_to(before);
+            while let Some(exit) = self.next_linked(&mut links) {
                 self.link_to_region(level, exit, slot);
             }
             self.cut_region(before);
@@ -340,7 +341,8 @@ impl Inner {
             .collect();
         for slot in quick {
             self.slots[slot].has_region = true;
-            for exit in self.linked_to(slot) {
+            let mut links = self.linked_to(slot);
+            while let Some(exit) = self.next_linked(&mut links) {
                 if self.exit(level, exit).is_some_and(|(.., to)| to == pc) {
                     // The way there was one before, so it is in reach, as all that is in one area.
                     self.link_to_region(level, exit, region);

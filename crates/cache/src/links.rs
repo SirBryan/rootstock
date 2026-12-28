@@ -5,8 +5,6 @@
 //!
 //! An exit is named by the place of its data in the area of its level.
 
-use alloc::vec::Vec;
-
 use regret::Bound;
 
 use crate::chunks::Chunks;
@@ -293,17 +291,18 @@ impl Inner {
         ]))
     }
 
-    /// The exits that are linked to a unit.
-    pub(crate) fn linked_to(&self, slot: u32) -> Vec<u32> {
-        let mut exits = Vec::new();
-        for mut linked in self.slots[slot].linked_here {
-            while linked != NONE {
-                let Link { exit, after, .. } = *self.links.get(linked);
-                exits.push(exit);
-                linked = after;
-            }
-        }
-        exits
+    /// The links to a unit, for [`Inner::next_linked`]. There can be tens of thousands, and nobody could refuse the memory for a list of
+    /// them.
+    pub(crate) fn linked_to(&self, slot: u32) -> [u32; 2] {
+        self.slots[slot].linked_here
+    }
+
+    /// The exit of the next one. Until the one after that is asked for, its link may be cut, or go elsewhere or straight, but no other one.
+    pub(crate) fn next_linked(&self, links: &mut [u32; 2]) -> Option<u32> {
+        let first = links.iter_mut().find(|link| **link != NONE)?;
+        let Link { exit, after, .. } = *self.links.get(*first);
+        *first = after;
+        Some(exit)
     }
 
     /// Has the exits of a unit ask again that are linked to other pages than its own.
@@ -355,7 +354,8 @@ impl Inner {
     /// unit goes.
     pub(crate) fn cut_links(&mut self, level: usize, slot: u32, but: Option<&Key>) {
         let why = but.map_or(Bound::LinkGone, |_| Bound::LinkAsleep);
-        for exit in self.linked_to(slot) {
+        let mut links = self.linked_to(slot);
+        while let Some(exit) = self.next_linked(&mut links) {
             let stays = but.is_some_and(|but| {
                 let from = self.placed.whose_exit(level, exit);
                 from.is_some_and(|(_, unit)| unit.key() == *but)

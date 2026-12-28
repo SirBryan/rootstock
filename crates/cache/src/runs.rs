@@ -2795,7 +2795,8 @@ impl Inner {
         );
         let still = page.map_or(&[][..], |page| &page.starts);
         for start in gone.iter().chain(still) {
-            for exit in self.linked_to(start.slot) {
+            let mut links = self.linked_to(start.slot);
+            while let Some(exit) = self.next_linked(&mut links) {
                 let is_straight = self.link_of(level, exit).is_some_and(Link::is_straight);
                 if !is_straight && !goes {
                     continue;

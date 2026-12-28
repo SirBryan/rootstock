@@ -21,6 +21,7 @@ use crate::runs::{Parting, split};
 mod growth;
 mod lines;
 mod regions;
+mod requests;
 mod room;
 
 /// Memory for an area, written and read at the same address.
@@ -3080,7 +3081,8 @@ fn the_links_between_a_page_and_others_are_cut_some_at_a_time_and_its_own_stay()
     }
     let linked = || {
         let inner = b.cache.inner.lock();
-        inner.linked_to(to.unit.slot).len()
+        let mut links = inner.linked_to(to.unit.slot);
+        core::iter::from_fn(|| inner.next_linked(&mut links)).count()
     };
     let thin = || b.cache.inner.lock().thin(&key(1, A), 2, false);
     assert_eq!(linked(), 4);

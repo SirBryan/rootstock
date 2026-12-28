@@ -3156,30 +3156,34 @@ impl Inner {
             }
         }
         let level = level(key.ctx);
-        let mut links = Vec::new();
         for slot in slots_of(&page.starts) {
-            if all {
-                links.append(&mut self.linked_to(slot));
+            let mut links = self.linked_to(slot);
+            while all && let Some(exit) = self.next_linked(&mut links) {
+                self.go_straight(level, exit, moments);
             }
-            links.extend(self.exits_of(slot));
+            for exit in self.exits_of(slot) {
+                self.go_straight(level, exit, moments);
+            }
         }
-        for exit in links {
-            let Some(slot) = self.link_of(level, exit).map(Link::to) else {
-                continue;
-            };
-            let Some((from_slot, from, pc)) = self.exit(level, exit) else {
-                continue;
-            };
-            let to = self.placed.of(slot);
-            if !self.may_go_straight((from_slot, from), (slot, to), moments) {
-                continue;
-            }
-            let host = self
-                .start_of(slot, pc)
-                .map(|start| self.host_of(level, start));
-            if let Some(host) = host {
-                self.turn_link(level, exit, host, true);
-            }
+    }
+
+    /// The same for the link of one exit, if it has one.
+    fn go_straight(&mut self, level: usize, exit: u32, moments: &Moments) {
+        let Some(slot) = self.link_of(level, exit).map(Link::to) else {
+            return;
+        };
+        let Some((from_slot, from, pc)) = self.exit(level, exit) else {
+            return;
+        };
+        let to = self.placed.of(slot);
+        if !self.may_go_straight((from_slot, from), (slot, to), moments) {
+            return;
+        }
+        let host = self
+            .start_of(slot, pc)
+            .map(|start| self.host_of(level, start));
+        if let Some(host) = host {
+            self.turn_link(level, exit, host, true);
         }
     }
 
@@ -3433,17 +3437,24 @@ impl Inner {
         while let Some((&frame, _)) = self.made_room.range(frames.clone()).next() {
             self.made_room.remove(frame);
         }
-        let met: Vec<u64> = self.tagged.range(frames.clone()).map(|(&f, _)| f).collect();
-        for frame in met {
+        // One after the other, as nobody could refuse the memory for a list of them: a range may have all frames there are.
+        let (first, last) = (
+            Bound::Included(*frames.start()),
+            Bound::Included(*frames.end()),
+        );
+        let mut from = first;
+        while let Some((&frame, _)) = self.tagged.range((from, last)).next() {
             if !self.has_page(frame) {
                 self.tagged.remove(frame);
             }
+            from = Bound::Excluded(frame);
         }
-        let split: Vec<u64> = self.splits.range(frames.clone()).map(|(&f, _)| f).collect();
-        for frame in split {
+        let mut from = first;
+        while let Some((&frame, _)) = self.splits.range((from, last)).next() {
             if !self.has_page(frame) {
                 self.splits.remove(frame);
             }
+            from = Bound::Excluded(frame);
         }
     }
 
