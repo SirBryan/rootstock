@@ -6,11 +6,14 @@ mod tests {
     use bare::{
         CASES, COMPARED, ENGINE, LOAD, PROGRAMS, Program, RAM, RAM_LEN, RESTS_AT, differences,
     };
+    use image::Image;
     use run_vm::{Control, End, Linux, Machine, Outcome, Saved, flat};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write;
     use std::iter::repeat;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::{Duration, Instant};
 
@@ -195,21 +198,102 @@ mod tests {
         bytes.split_off(first.map_or(bytes.len(), |first| first * 4096))
     }
 
-    /// The bytes that a translation file has of units that were made as somebody needed them, by its batches' indexes: `cache`'s
-    /// `store.rs` has their form. What idle vCPUs made of the same pages by what they had learned of them is not in it: the longer a
-    /// start takes, the more there is.
-    fn translated(path: &Path) -> usize {
-        const QUICK: u8 = 0;
-        let bytes = batches(path);
-        let number = |at: usize| {
-            let four = bytes.get(at..at + 4).map(|four| four.try_into().unwrap());
-            four.map_or(0, u32::from_le_bytes) as usize
+    /// The units in a translation file that were made as somebody needed them, by its batches: `cache`'s `store.rs` has their form. What
+    /// was made with more care, and what is known of pages, is not in it.
+    #[derive(Default)]
+    struct Translated {
+        /// So many bytes of the batches were read.
+        read: usize,
+        /// The words that a page's units are entered at, by the page's digest and its context.
+        words: BTreeMap<Vec<u8>, BTreeSet<u32>>,
+    }
+
+    impl Translated {
+        /// Reads what came since. Returns the bytes of units, and how many units came again: the file had one for each of their words. Where
+        /// an idle vCPU has made all of a page's units anew, those before are no longer there.
+        fn read(&mut self, path: &Path) -> (usize, usize) {
+            let mut bytes = batches(path);
+            // The last units may end in zeros.
+            bytes.resize(bytes.len() + 4096, 0);
+            self.take(&bytes).unwrap()
+        }
+
+        fn take(&mut self, bytes: &[u8]) -> Result<(usize, usize), String> {
+            const QUICK: u8 = 0;
+            const ANEW: u8 = 3;
+            let (mut len, mut again) = (0, 0);
+            while let Some(head) = bytes.get(self.read..self.read + 80) {
+                let batch = self.read;
+                if !head.starts_with(b"rootstk") {
+                    self.read += 4096;
+                    continue;
+                }
+                let number = |of: &[u8], at: usize| {
+                    let four = of[at..at + 4].try_into().unwrap();
+                    u32::from_le_bytes(four) as usize
+                };
+                let rows = batch + 80;
+                let mut end = rows + 40 * number(head, 64);
+                let rows = bytes.get(rows..end);
+                let rows = rows.ok_or_else(|| format!("the batch at {batch} has no end"))?;
+                for (n, row) in rows.chunks(40).enumerate() {
+                    let from = end;
+                    end += number(row, 20);
+                    let kind = row[28];
+                    if kind != QUICK && kind != ANEW {
+                        continue;
+                    }
+                    let odd = || format!("the batch at {batch}: its record {n} is no units");
+                    let record = Arc::new(bytes.get(from..end).ok_or_else(odd)?.to_vec());
+                    let there = self
+                        .words
+                        .entry([&row[..8], &row[16..20]].concat())
+                        .or_default();
+                    if kind == ANEW {
+                        there.clear();
+                    }
+                    let mut taken = 0;
+                    for unit in Image::all_of(&record, 0) {
+                        taken += unit.bytes().len();
+                        let words: Vec<u32> = unit.entries().collect();
+                        let had = words.iter().all(|word| there.contains(word));
+                        again += usize::from(kind == QUICK && had);
+                        there.extend(words);
+                    }
+                    if taken != record.len() || taken == 0 {
+                        return Err(odd());
+                    }
+                    len += if kind == QUICK { taken } else { 0 };
+                }
+                self.read = end.next_multiple_of(4096);
+            }
+            Ok((len, again))
+        }
+
+        /// How many units may come again: one for each hundred words. Some always do, as two vCPUs make one at the same time. On a full host a
+        /// machine that was suspended twelve times has had 89 with 63,000 words, and one whose monitor finds nothing in the file 1,800.
+        fn may_come_again(&self) -> usize {
+            self.words.values().map(BTreeSet::len).sum::<usize>() / 100
+        }
+    }
+
+    #[test]
+    fn a_translation_file_with_a_batch_that_is_short_or_odd_is_told_of() {
+        let take = |rows: u32, len: u32| {
+            let mut bytes = vec![0; 8192];
+            bytes[4096..4103].copy_from_slice(b"rootstk");
+            bytes[4096 + 64..][..4].copy_from_slice(&rows.to_le_bytes());
+            bytes[4096 + 80 + 20..][..4].copy_from_slice(&len.to_le_bytes());
+            Translated::default().take(&bytes)
         };
-        let starts = (0..bytes.len()).step_by(4096);
-        let starts = starts.filter(|&at| bytes[at..].starts_with(b"rootstk"));
-        let rows = starts.flat_map(|at| (0..number(at + 64)).map(move |row| at + 80 + 40 * row));
-        let quick = rows.filter(|row| bytes.get(row + 28) == Some(&QUICK));
-        quick.map(|row| number(row + 20)).sum()
+        assert_eq!(take(0, 0), Ok((0, 0)));
+        let short = Err("the batch at 4096 has no end".to_owned());
+        assert_eq!(take(1000, 0), short);
+        assert_eq!(take(u32::MAX, 0), short);
+        let odd = Err("the batch at 4096: its record 0 is no units".to_owned());
+        for len in [0, 100, 5000, u32::MAX] {
+            assert_eq!(take(1, len), odd, "{len}");
+        }
     }
 
     /// Has a translation file with other bytes in place of its first batches.
@@ -1340,19 +1424,24 @@ mod tests {
                 machine
             };
             let ran = machine().run().unwrap().ran;
-            let first = translated(&path);
+            let mut file = Translated::default();
+            let (first, _) = file.read(&path);
             assert!(
                 first > 1 << 20,
                 "{first} bytes of units: is it another form?"
             );
             let (outcome, hops) = hop(machine, ran, &mut state, |_| ());
-            // Each monitor that goes on takes its code from there. What it had translated again would be added.
-            let added = translated(&path) - first;
+            // Each monitor that goes on takes its code from there. A slow host has it run code that didn't run before, so what counts is
+            // what the file had already.
+            let (added, again) = file.read(&path);
             println!(
-                "{guest:?} ran {ran:?}; suspended {hops} times, {:?}, {added} bytes of translations added to {first}",
+                "{guest:?} ran {ran:?}; suspended {hops} times, {:?}, {added} bytes of translations added to {first}, {again} units again",
                 outcome.end
             );
-            assert!(added < first / 2, "{guest:?}: {added} added to {first}");
+            assert!(
+                again <= file.may_come_again(),
+                "{guest:?}: {again} units again"
+            );
             if outcome.end != End::Off || !outcome.console.contains("guest: all is well") {
                 println!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
                 failed.push(guest);
@@ -1372,30 +1461,35 @@ mod tests {
         };
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let path = new_path("common");
-        let run = |guest: (PathBuf, u32)| {
+        let mut file = Translated::default();
+        let run = |file: &mut Translated, guest: (PathBuf, u32)| {
             let mut machine = start(&monitor, &guest, &initramfs, "");
             machine.store = Some(path.clone());
             machine.store_len = 256 << 20;
             let outcome = machine.run().unwrap();
-            let bytes = translated(&path);
-            println!("{guest:?}: {:?}, {bytes} bytes of units then", outcome.took);
+            let (bytes, again) = file.read(&path);
+            println!(
+                "{guest:?}: {:?}, {bytes} bytes of units added, {again} units again",
+                outcome.took
+            );
             let well = outcome.console.contains("guest: all is well");
             let log = format!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
             assert!(outcome.end == End::Off && well, "{guest:?}\n{log}");
+            assert!(
+                again <= file.may_come_again(),
+                "{again} units again:\n{log}"
+            );
             bytes
         };
-        let first = run((kernels[0].clone(), 1));
+        let first = run(&mut file, (kernels[0].clone(), 1));
         assert!(
             first > 1 << 20,
             "{first} bytes of units: is it another form?"
         );
-        let mut filled = first;
         for kernel in &kernels[1..] {
-            filled = run((kernel.clone(), 1));
+            run(&mut file, (kernel.clone(), 1));
         }
-        // What it had translated again would be added.
-        let added = run((kernels[0].clone(), 4)) - filled;
-        assert!(added < first / 2, "{added} added, {first} at first");
+        run(&mut file, (kernels[0].clone(), 4));
         std::fs::remove_file(path).unwrap();
     }
 
