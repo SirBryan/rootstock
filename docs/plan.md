@@ -195,8 +195,10 @@ To read it while the VMM still starts, a starter makes the memory and hands it o
 - *The graphics device* saves and loads its state for x86-64 guests, on AMD and Intel and not on NVIDIA. Nothing in that is bound to the kind of guest, but for two things: it takes up its way for interrupts again after a load, and ours is another; and it puts pieces of its memory into the
   guest's addresses after the load and before the guest runs. For the monitor that is `Shared.plain`, as at any time.
 - *The small devices of `vmapple`*: the AES engine, the firmware's block device, the configuration, the clock and the one for panics have no saved state in QEMU yet, and QEMU doesn't say so.
-- *The clock.* The guest's counter stands still while its state is away, however long that is, and so its time of day is behind by the pause. After a resume QEMU's side takes the network's cable out for 0.2 s: macOS then asks its time server at once. Without a network the time stays behind.
+- *The clock.* The guest's counter stands still while its state is away, however long that is, and so its time of day is behind by the pause. macOS reads the machine's clock when it starts and when it wakes from its own sleep. The graphics device tells the guest of the resume, and the guest's driver for it is to have
+  macOS set its time from the machine's clock then, as at a wake; the clock has the host's time behind a load and behind a stop, and QEMU's tests look at that. That driver isn't there yet. Until then only the network helps: with its cable out and in again macOS asks its time server, if it was running long enough to see it.
   The other way, a counter that goes on later by the pause, was tried on 27 December 2026 and is not in the contract. macOS 26 bore jumps of up to 12 hours, without a report of a hang and with its time right, but Safari's open WebGL page lost its picture: on macOS 26 at a jump of 2 minutes, on 27.3 in a save that took 18 s.
+  The likely cause is in WebKit's public source: a page waits at most 15 s for the process that draws, by a clock that follows this counter, and gives up if a longer step falls into such a wait. That fits all eight steps tried, of which three stayed below 15 s; no start has proven it. Any other program's wait is hit in the same way.
   Linux went on as well, but after hours it reported CPUs that hung, and a program with a time limit of its own ended early.
 - *The network* answers about 8 s after that. Connections that were open are gone: with QEMU's user-mode network they end with the old QEMU.
 - *A state holds all of the guest's memory*, and so passwords and keys. **It lies on the user's disk, never leaves their computer, and has the same rights as the VM's disk image.**
@@ -234,12 +236,14 @@ macOS bears a jump, but Safari's pictures don't (2.5, *The clock*). A Mac's own 
 2. It takes every vCPU out of `KVM_RUN`, as for any stop of the machine. None has to be parked, as the monitor's memory stays. Then it notes the host's counter and every vCPU's offset, and lets go of the lock.
 3. At `PrepareForSleep(false)` it reads the host's counter again and sets every vCPU's `KVM_VCPU_TSC_OFFSET` to what it was in step 2 plus the first reading less the second, one difference for all, so that the vCPUs still agree. That is right whether the counter ran on or began anew. It writes each vCPU's
    deadline (IA32_TSC_DEADLINE) again, as KVM's own timer for it was set by another offset, and its documentation doesn't say that it goes with that. A timer that comes too early is no matter, as the monitor looks what is due. Then the vCPUs run, and it takes a new lock.
-4. The guest's time of day is behind by the sleep. The network's cable is taken out for 0.2 s, as after a resume, and macOS asks its time server.
+4. The guest's time of day is behind by the sleep, as after a resume, and what helps there helps here: 2.5, *The clock*.
 
 Where there is no logind, a VMM sees only afterwards that the host slept: CLOCK_BOOTTIME has gone on and CLOCK_MONOTONIC has not. vCPUs may have run by then and seen the jump, so nothing is moved back, and the log says that it happened.
 
 **What there is**: `run-vm` does steps 2 and 3 (`src/sleep.rs`), in a test that needs no sleep: no vCPU runs for 0.3 s, and the offsets are moved as if the host's counter had run on by three minutes, or gone back by as many. Two vCPUs that read the counter all the time see neither a jump nor a step back,
-between them too, and the timer comes when it is due. **What is left**: the same in QEMU, with steps 1 and 4, some 150 lines and no change to the contract or the monitor. The proof is one sleep of a real laptop, 3 minutes with a WebGL page open in Safari.
+between them too, and the timer comes when it is due. QEMU does steps 1 to 3, and 2 and 3 at every stop of the machine, so that a pause of any kind is no time for the counter; its tests stop the machine for seconds, and play logind's part to it. It is off unless `x-counter-stands=on` is given,
+until the guest's graphics driver sets the time: a guest that is hours late after a night is worse than a page that may lose its picture. **What is left**: macOS stopped for 30 s with a WebGL page open in Safari,
+and one sleep of a real laptop, 3 minutes with the same page.
 
 ## 3. How it is tested
 
