@@ -23,8 +23,38 @@ struct Step {
     env: &'static [(&'static str, &'static str)],
 }
 
+impl Step {
+    /// Whether it only compiles or reads. Whatever is added to the list is one, unless it runs what it has built.
+    fn is_lint(&self) -> bool {
+        self.name == AUDIT || !matches!(self.args.first(), Some(&("nextest" | "test")))
+    }
+}
+
 /// The step whose tests take as long as all others together.
 const TESTS: &str = "tests";
+/// The step that lints what is built for the machine it runs on.
+const HOST: &str = "clippy";
+/// The test that reads the sources for bounds that nobody counts.
+const AUDIT: &str = "bounds";
+
+/// Which steps to run.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Wanted {
+    All,
+    Part(Part),
+    /// Those that only compile or read.
+    Lints,
+}
+
+impl Wanted {
+    fn has(self, step: &Step) -> bool {
+        match self {
+            Wanted::All => true,
+            Wanted::Part(part) => part.has(step.name),
+            Wanted::Lints => step.is_lint(),
+        }
+    }
+}
 
 /// A part of the check, so that machines can share it: the first of N has all but the workspace's tests, and the others
 /// have these, by the hash of their names. All N together are the check.
@@ -76,7 +106,7 @@ const STEPS: &[Step] = &[
         env: &[],
     },
     Step {
-        name: "clippy",
+        name: HOST,
         args: &["clippy", "--all-targets", "--locked"],
         packages: Packages::Workspace,
         rest: DENY_WARNINGS,
@@ -288,6 +318,22 @@ const STEPS: &[Step] = &[
         target_dir: "target/check-tests",
         env: &[],
     },
+    // One of the tests above, but it only reads, so it belongs to the lints as well.
+    Step {
+        name: AUDIT,
+        args: &[
+            "test",
+            "--quiet",
+            "--lib",
+            "--locked",
+            "--package=regret",
+            "audit",
+        ],
+        packages: Packages::Named,
+        rest: &[],
+        target_dir: "target/check-doctests",
+        env: &[],
+    },
     // Cargo fails a doctest run that finds no library.
     Step {
         name: "doctests",
@@ -299,7 +345,13 @@ const STEPS: &[Step] = &[
     },
     Step {
         name: "docs",
-        args: &["doc", "--no-deps", "--document-private-items", "--locked"],
+        args: &[
+            "doc",
+            "--no-deps",
+            "--document-private-items",
+            "--locked",
+            "--target=x86_64-unknown-linux-gnu",
+        ],
         packages: Packages::Workspace,
         rest: &[],
         target_dir: "target/check-docs",
@@ -322,9 +374,13 @@ struct Outcome {
     took: Duration,
 }
 
-/// Runs every check, or those of one part, prints each one's result as it ends, and fails if any failed.
-pub(crate) fn run(root: &Path, part: Option<Part>) -> ExitCode {
+/// Runs the wanted checks, prints each one's result as it ends, and fails if any failed.
+pub(crate) fn run(root: &Path, wanted: Wanted) -> ExitCode {
     let start = Instant::now();
+    let part = match wanted {
+        Wanted::Part(part) => Some(part),
+        Wanted::All | Wanted::Lints => None,
+    };
     let libraries = match manifests::libraries(root) {
         Ok(libraries) => libraries,
         Err(error) => {
@@ -336,7 +392,8 @@ pub(crate) fn run(root: &Path, part: Option<Part>) -> ExitCode {
     thread::scope(|scope| {
         let (sender, outcomes) = mpsc::channel();
         for step in STEPS {
-            if part.is_some_and(|part| !part.has(step.name)) {
+            // Nothing here is for Windows, and what needs Unix doesn't compile for it. The steps that name their target do.
+            if !wanted.has(step) || (cfg!(windows) && step.name == HOST) {
                 continue;
             }
             let Some(mut packages) = package_args(step.packages, &libraries) else {
@@ -369,11 +426,15 @@ pub(crate) fn run(root: &Path, part: Option<Part>) -> ExitCode {
         }
     });
     let seconds = start.elapsed().as_secs_f64();
+    let what = match wanted {
+        Wanted::All | Wanted::Part(_) => "check",
+        Wanted::Lints => "lints",
+    };
     if failed.is_empty() {
-        println!("check passed in {seconds:.1} s");
+        println!("{what} passed in {seconds:.1} s");
         ExitCode::SUCCESS
     } else {
-        println!("check failed in {seconds:.1} s: {}", failed.join(", "));
+        println!("{what} failed in {seconds:.1} s: {}", failed.join(", "));
         ExitCode::FAILURE
     }
 }
@@ -505,6 +566,24 @@ mod tests {
                 .collect();
             assert_eq!(shares, all);
         }
+    }
+
+    #[test]
+    fn no_step_that_only_compiles_is_left_out_of_the_lints() {
+        let (lints, others): (Vec<&Step>, Vec<&Step>) =
+            STEPS.iter().partition(|step| Wanted::Lints.has(step));
+        let is = |step: &Step, kind: &str| step.args.first() == Some(&kind);
+        for kind in ["fmt", "clippy", "build", "doc"] {
+            assert!(lints.iter().any(|step| is(step, kind)), "{kind}");
+        }
+        for step in others {
+            assert!(is(step, "nextest") || is(step, "test"), "{}", step.name);
+        }
+        // And nothing that takes minutes to run.
+        let tests = lints
+            .iter()
+            .filter(|step| is(step, "nextest") || is(step, "test"));
+        assert_eq!(tests.map(|step| step.name).collect::<Vec<_>>(), [AUDIT]);
     }
 
     #[test]

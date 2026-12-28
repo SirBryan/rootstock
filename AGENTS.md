@@ -37,7 +37,8 @@ the host, for Linux on x86-64 and on arm64, for a Mac, and, for every `#![no_std
 tests; the docs; and the manifest checks. Machines can share it: `--part 1/3` to `3/3` are the whole check together. Every commit passes it. Never loosen a check to get past it:
 fix the code, or change the rule in a commit that says why.
 
-While working, `cargo nextest run -p <crate>` is quicker.
+While working, `cargo nextest run -p <crate>` is quicker, and `cargo xtask check --lints` is every step that only
+compiles or reads.
 
 A change that reaches the monitor also passes `cargo xtask vm`, on a Linux host with `/dev/kvm`: it
 builds the monitor and runs its tests in virtual machines. The check can't, as few hosts allow it.

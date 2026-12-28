@@ -27,7 +27,8 @@ commands:
            --counts for what the time went to
   check    format, lints, docs and every test, side by side: what a commit must pass
            --part K/N is a share of it, for N machines side by side: the first has all but the
-           workspace's tests, the others have these; --own takes a second, for what only reads the sources
+           workspace's tests, the others have these; --lints is every step that
+           only compiles or reads; --own takes a second, for what only reads the sources
   disk     what one read of a virtual machine's disk takes, beside an x86-64 machine: ROOTSTOCK_QEMU names a QEMU with the
            accelerator, ROOTSTOCK_QEMU_PC one for x86-64; [WAY...] says how QEMU reads, and `storm`
            looks for lost interrupts instead: crates/disk/README.md
@@ -53,10 +54,11 @@ fn main() -> ExitCode {
         ["arm64", args @ ..] => arm64::run(root, args),
         ["budget", args @ ..] => budget::run(args),
         ["case", args @ ..] => case::run(root, args),
-        ["check"] => check::run(root, None),
+        ["check"] => check::run(root, check::Wanted::All),
         ["check", "--own"] => check::own(root),
+        ["check", "--lints"] => check::run(root, check::Wanted::Lints),
         ["check", "--part", part] => match check::Part::parse(part) {
-            Some(part) => check::run(root, Some(part)),
+            Some(part) => check::run(root, check::Wanted::Part(part)),
             None => {
                 eprintln!("xtask: --part takes a part and how many there are, two at least: 1/3");
                 ExitCode::from(2)
