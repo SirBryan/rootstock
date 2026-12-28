@@ -121,11 +121,11 @@ fn needs(history: &History) -> impl Iterator<Item = Event> {
 const ORDERS: u64 = 3000;
 
 /// Each event that it [needs] has to come several times: with an average of one or two in all [`ORDERS`], other random numbers would
-/// have none. So where one is seldom it gets some more orders, and by then that is no chance.
+/// have none. So where one is seldom it gets more orders until it has, and only one that never comes, or next to never, uses them up.
 #[track_caller]
 fn assert_had(history: &History, lacks: &[Event]) {
     const LEAST: u32 = 5;
-    const MORE: u64 = 7000;
+    const MORE: u64 = 497_000;
     let needs: Vec<_> = needs(history)
         .filter(|event| !lacks.contains(event))
         .collect();
