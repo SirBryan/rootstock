@@ -952,6 +952,7 @@ impl<'a> Kept<'a> {
     pub fn open(file: &'a dyn Sink, identity: Identity, room: Room) -> Kept<'a> {
         let identities = wanted(&identity);
         let (ring, is_known) = Ring::open(file);
+        let mut had_another = false;
         if is_known {
             // It may be on no more than a disk. The filter is read here and now, and then each page that runs for the first time asks the
             // table. A large one is read where it is needed.
@@ -961,7 +962,9 @@ impl<'a> Kept<'a> {
             let pieces = pieces.filter(|piece| !piece.is_empty());
             file.hand(pieces.map(Act::ReadAhead).collect());
         } else if file.size() > 0 && room.waiting != 0 {
-            // Another form, or nothing.
+            // Another form, or nothing: looked at before it goes.
+            let mut first = [0; 8];
+            had_another = file.read(0, &mut first) && first != [0; 8];
             file.hand(Vec::from([Act::GiveBack(0..file.size())]));
         }
         let rows = room.index / WAITS / 4;
@@ -980,7 +983,11 @@ impl<'a> Kept<'a> {
             table: Rows::new(ring.shape(), room.table),
             blocks: ring.blocks(),
             identities,
-            found,
+            found: if had_another {
+                Found::AnotherForm
+            } else {
+                found
+            },
             at_hand: room.at_hand,
             held: BATCH.max(room.waiting / 2),
             since: ring.end(),
@@ -3435,6 +3442,18 @@ mod tests {
         assert!(kept.new.lock().at_hand.gone > PAGES);
         drop(kept);
         assert_eq!(units_of(&disk.restarted()), PAGES as usize);
+    }
+
+    #[test]
+    fn a_file_of_another_form_is_told_of_and_given_back() {
+        let disk = InMemory::new(4 * BATCH);
+        disk.hand(Vec::from([Act::Write {
+            to: 0,
+            bytes: vec![1; ALIGN],
+        }]));
+        let found = || Kept::open(&disk, IDENTITY, Room::of(1 << 26)).found();
+        assert_eq!(found(), Found::AnotherForm);
+        assert_eq!(found(), Found::Empty);
     }
 
     /// A question is answered with no and the next with yes, wherever they are asked.
