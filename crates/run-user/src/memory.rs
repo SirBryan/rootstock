@@ -89,6 +89,12 @@ impl Mapping {
         start..start + (self.len - 2 * PAGE) as u64
     }
 
+    /// Its first address.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn start(&self) -> u64 {
+        self.at.as_ptr() as u64
+    }
+
     /// Keeps these addresses, both ends of which are multiples of the host's page, from anybody else.
     /// Nothing can use them.
     pub(crate) fn reserved(range: Range<u64>) -> Result<Mapping, Error> {

@@ -286,6 +286,11 @@ pub(crate) const fn q_pair_at(load: bool, vt: V, vt2: V, rn: Reg, off: u32) -> u
         | vt.0 as u32
 }
 
+/// `ADR rd` of what is so many words from here.
+pub(crate) const fn adr(rd: Reg, words: u32) -> u32 {
+    0x1000_0000 | (words & 0x7_ffff) << 5 | r(rd)
+}
+
 /// `BR`, `BLR` or `RET`.
 pub(crate) const fn branch_register(op: a64::BranchOp, rn: Reg) -> u32 {
     let op = match op {

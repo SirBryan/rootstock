@@ -7,11 +7,11 @@ use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
-use a64::{Inst, SysReg, decode};
+use a64::{ExcOp, Inst, SysReg, decode};
 use a64_tests::State;
 use inplace::{
-    Fate, Guest as Kind, LOOP_WORDS, OTHER, Place, Restore, Stub, Tags, Thread, Way, is_check,
-    load_through, loop_around, save, silent, vet,
+    Fate, Guest as Kind, LOOP_WORDS, OTHER, Place, Restore, Stub, Tags, Thread, Way, call,
+    is_check, load_through, loop_around, save, silent, vet,
 };
 
 use super::by_other_means::clears;
@@ -65,7 +65,7 @@ pub(crate) trait Code {
 pub(crate) struct Own {
     /// Writing through it is not held up by a page's rights, so that the guest's code stays read-only.
     memory: File,
-    _area: Mapping,
+    area: Mapping,
 }
 
 impl Own {
@@ -103,8 +103,17 @@ impl Own {
             })?;
         Ok(Own {
             memory,
-            _area: mapping,
+            area: mapping,
         })
+    }
+}
+
+impl Own {
+    /// Has the stubs of calls go to `to`.
+    pub(crate) fn take_calls(&self, to: u64) {
+        let at = (self.area.start() + save::CALL as u64) as *mut u64;
+        // SAFETY: a word of the save area, which no reference points into.
+        unsafe { at.write_volatile(to) };
     }
 }
 
@@ -305,6 +314,27 @@ impl<C: Code> Patches<C> {
             }
         }
         Ok(())
+    }
+
+    /// Has the `SVC` at `pc` branch to a stub that goes to the address at [`save::CALL`], if there is room for one.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn call_by_stub(&mut self, pc: u64) -> Result<(), Error> {
+        let word = self.word(pc);
+        if let (Inst::Exc { op: ExcOp::Svc, .. }, Some(stub)) =
+            (decode(word), call().widened().map(Box::new))
+            && let Some((at, new)) = self.place(pc, &stub)?
+        {
+            let stub = Some((stub, at));
+            self.replace(pc, Patch { word, new, stub })?;
+        }
+        Ok(())
+    }
+
+    /// The address behind the word that `pc` is in the stub of, or `pc`.
+    pub(crate) fn behind(&self, pc: u64) -> u64 {
+        self.stub_at(pc).map_or(pc, |(_, _, of)| of + 4)
     }
 
     fn replace(&mut self, pc: u64, patch: Patch) -> Result<(), Error> {

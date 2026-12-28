@@ -73,8 +73,9 @@ cargo build --release -p run-user --target aarch64-unknown-linux-musl
 
 - `src/arm64/patches.rs`: the replaced words, as [`inplace`](../inplace) says, and their stubs.
 - `src/arm64/by_other_means.rs`: the words that are done in Rust, most of them by `xlate`.
-- `src/arm64/program.rs`, `src/arm64/cpu.rs`: one program, and the way into its code and out of it, by signals. The
-  program's system calls are caught by a seccomp filter, so a process runs one program and no other after it.
+- `src/arm64/program.rs`, `src/arm64/cpu.rs`: one program, and the way into its code and out of it, by signals and,
+  for its system calls, by stubs. The first call at each place is caught by a seccomp filter, so a process runs one
+  program and no other after it.
 - `src/arm64/tester.rs`, `src/arm64/vm.rs`: one instruction case, in a small virtual machine, as some kernels don't give
   a process the addresses that the cases have.
 

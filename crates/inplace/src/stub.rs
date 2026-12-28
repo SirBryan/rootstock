@@ -16,6 +16,8 @@ pub mod save {
     pub const GENERAL: usize = 0;
     /// The guest's TPIDR_EL0, with [`Thread::Memory`](crate::Thread::Memory).
     pub const THREAD: usize = 32;
+    /// Where [`call`](crate::call) goes.
+    pub const CALL: usize = 40;
     /// Vector registers that a stub has borrowed.
     pub const VECTOR: usize = 64;
 }

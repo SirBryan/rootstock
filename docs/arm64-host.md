@@ -292,7 +292,7 @@ knows nothing of, so from the first of them on each `CLREX` traps too. The stack
 
 The same crate serves a Linux process, which is where instructions and programs are tested first (crate `run-user`). Four things differ:
 - **A word is replaced when it first raises SIGILL**, not when its page is first run, since a process can't have pages that run and can't be read. So constants stay whole, but a program that reads
-  its own replaced instructions sees the replacement, until it takes the right to run them from the page: then its own words are back. The few words that would not raise it (section 4) are looked for in the program's executable segments before it starts.
+  its own replaced instructions sees the replacement, until it takes the right to run them from the page: then its own words are back. `SVC` is among these words from its first run on. The few words that would not raise it (section 4) are looked for in the program's executable segments before it starts.
 - The save area is one, as the program has one thread.
 - The guest's TPIDR_EL0 is in the save area, as a process can't set TPIDRRO_EL0.
 - Some kernels give a process no more than 39 bits of address. The program's memory lies below that. The recorded
@@ -319,21 +319,25 @@ Seconds of the CPU's time, best of three, `dist`:
 
 | | Plain, by itself | Plain, by us | Signed, by us | Signed to the first |
 |---|---|---|---|---|
-| lua | 4.13 | 4.14 | 4.12 | 100 % |
-| gzip | 2.77 | 2.84 | 2.80 | 99 % |
-| sqlite | 4.88 | 5.11 | 5.14 | 95 % |
-| awk | 7.13 | 7.91 | 7.83 | 91 % |
-| sha256, OpenSSL | 1.70 | 1.89 | 1.89 | 90 % |
-| tcc | 2.12 | 2.33 | 2.39 | 89 % |
-| sha3 | 1.54 | 1.82 | 1.82 | 85 % |
-| python | 2.93 | 3.34 | 3.52 | 83 % |
-| sha512, OpenSSL | 0.63 | 0.75 | 0.75 | 83 % |
-| sha256, busybox | 1.66 | 2.17 | 2.17 | 77 % |
-| sort | 2.36 | 2.98 | 3.06 | 77 % |
+| lua | 4.16 | 4.13 | 4.10 | 102 % |
+| gzip | 2.77 | 2.80 | 2.80 | 99 % |
+| awk | 7.15 | 7.30 | 7.20 | 99 % |
+| sqlite | 4.89 | 4.98 | 5.03 | 97 % |
+| sha3 | 1.56 | 1.62 | 1.62 | 96 % |
+| tcc | 2.13 | 2.19 | 2.24 | 95 % |
+| sha256, busybox | 1.66 | 1.77 | 1.77 | 94 % |
+| sha256, OpenSSL | 1.70 | 1.84 | 1.84 | 93 % |
+| sort | 2.36 | 2.48 | 2.55 | 93 % |
+| sha512, OpenSSL | 0.63 | 0.72 | 0.72 | 87 % |
+| python | 2.92 | 3.24 | 3.42 | 85 % |
 
-Signing costs 0 to 5 %. The rest is lost by plain programs too, and more of it than in a virtual machine (section 1), as a process has only signals: each system call is one. `sort` makes 33,000
-calls. 565 of them are `mremap` to grow a block, whose pages move to a free place by the host's own `mremap`: refused, as a kernel may, the C library copied the block, which took 94,665 page faults in
-place of 7,010 and 0.5 s. In a virtual machine `sort` is at 90 % (section 1).
+Signing costs 0 to 5 %.
+
+**A system call** raises SIGSYS where the program first makes it, and that way in and out, by two signals, took 10.8 µs for a `getpid` that `linux-user` answers without the kernel. So `SVC` is replaced as well: its stub borrows two
+registers and goes to `run-user` directly, which comes back to the stub (`inplace::call`, `src/arm64/cpu.rs`). That `getpid` takes 0.38 µs, for 0.47 of the kernel's own by a plain program. A `read` of one byte, which does go on to the kernel, takes
+1.59 µs for 0.60: 1.0 of ours, 0.05 of it for the filter that catches first calls. By signals it was 12.4. A signal in the middle of the stub finds the program before the call or behind it, and no call is lost or done twice.
+
+A block grows by `mremap`: its pages move to a free place by the host's own. Refused, as a kernel may, the C library copied it: `sort` took 94,665 page faults in place of 7,010 and 0.5 s more.
 
 ## 6. In a virtual machine
 

@@ -160,6 +160,7 @@ pub fn run(program: &Program<'_>, hwcap: [u64; 2], os: &mut impl Os) -> Result<E
         }
         LOWEST.max(start.saturating_sub(STUBS))..start
     };
+    let save = stubs.start;
     let mut memory = Patched {
         guest: Guest::new(arena.clone())?,
         patches: Patches::new(Own::new(stubs.clone())?, stubs),
@@ -173,6 +174,7 @@ pub fn run(program: &Program<'_>, hwcap: [u64; 2], os: &mut impl Os) -> Result<E
     let (mut process, start) =
         Process::load(&machine, program, &mut memory, os).map_err(RunError::Load)?;
     let mut cpu = Cpu::new()?;
+    memory.patches.code.take_calls(cpu.take_calls(save));
     let state = &mut cpu.guest().state;
     (state.pc, state.sp) = (start.pc, start.sp);
     catch_calls()?;
@@ -191,8 +193,11 @@ fn until_the_end(
         // SAFETY: a wild access of the program can hit this process's own memory, whose addresses it
         // has no way to know: this is a test host, and no sandbox.
         let stop = unsafe { cpu.run()? };
-        // SAFETY: as above.
-        unsafe { memory.patches.leave(cpu)? };
+        // The stub of a call goes on by itself.
+        if stop != Stop::Call {
+            // SAFETY: as above.
+            unsafe { memory.patches.leave(cpu)? };
+        }
         let state = &mut cpu.guest().state;
         let pc = state.pc;
         let signal = |number, va, undefined| {
@@ -223,12 +228,24 @@ fn until_the_end(
                 }
             }
             Stop::Call => {
+                let behind = memory.patches.behind(pc);
+                // The next time it is quicker. The call may take away its own page, so this comes first.
+                if behind == pc && memory.guest.runs(pc - 4) {
+                    memory.patches.call_by_stub(pc - 4)?;
+                }
                 let x = &mut state.x;
                 let arguments = [x[0], x[1], x[2], x[3], x[4], x[5]];
                 match process.call(memory, os, x[8], arguments) {
                     Outcome::Return(value) => x[0] = value,
                     Outcome::Ended(Ending::Status(status)) => return Ok(End::Status(status)),
-                    Outcome::Ended(Ending::Signal(number)) => return signal(number, None, None),
+                    Outcome::Ended(Ending::Signal(number)) => {
+                        return Ok(End::Signal {
+                            number,
+                            pc: behind,
+                            va: None,
+                            undefined: None,
+                        });
+                    }
                 }
             }
             Stop::Undefined => {
@@ -271,7 +288,8 @@ fn caches() -> u64 {
     1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4
 }
 
-/// Has the kernel answer every `SVC` from the guest's addresses with SIGSYS, from now on.
+/// Has the kernel answer every `SVC` from the guest's addresses with SIGSYS, from now on. That is how each is met the
+/// first time.
 fn catch_calls() -> Result<(), Error> {
     use libc::{
         BPF_ABS, BPF_JEQ, BPF_JGE, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_ALLOW,
@@ -315,4 +333,105 @@ fn catch_calls() -> Result<(), Error> {
         return Err(Error::last("a filter for system calls", 0));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use a64_tests::State;
+
+    use super::super::patches::Code as _;
+    use super::*;
+    use crate::guest::tests::nowhere;
+
+    const CODE: Rights = Rights {
+        read: true,
+        write: false,
+        execute: true,
+    };
+    const BRK: u32 = 0xd420_0000;
+
+    /// The CPU stops before each word of a call's stub, as an interruption may. The guest is then before the `SVC`, or behind
+    /// it with what the call gave.
+    #[test]
+    fn who_leaves_the_stub_of_a_call_is_before_it_or_behind_it() {
+        let at = nowhere();
+        let (stubs, page) = (at..at + 0x10000, at + 0x20000);
+        let mut memory = Patched {
+            guest: Guest::new(page..page + 0x4000).unwrap(),
+            patches: Patches::new(Own::new(stubs.clone()).unwrap(), stubs.clone()),
+        };
+        memory.map(page..page + 0x4000, Rights::READ_WRITE).unwrap();
+        let program = [0xd400_0001, BRK].map(u32::to_le_bytes).concat();
+        memory.guest.write(page, &program).unwrap();
+        memory.protect(page..page + 0x4000, CODE).unwrap();
+        let mut cpu = Cpu::new().unwrap();
+        memory.patches.code.take_calls(cpu.take_calls(stubs.start));
+        memory.patches.call_by_stub(page).unwrap();
+        let (stub, words) = memory.patches.newest().unwrap();
+        let before = State {
+            x: std::array::from_fn(|n| 0x1000 + n as u64),
+            sp: page + 0x3000,
+            pc: page,
+            nzcv: 0xa000_0000,
+            v: std::array::from_fn(|n| (n as u128) << 64 | 7),
+            fpcr: 0x0040_0000,
+            fpsr: 0x10,
+        };
+        // The call may change all that there is.
+        let behind = State {
+            x: before.x.map(|x| x + 0x100),
+            sp: page + 0x2000,
+            pc: page + 4,
+            nzcv: 0x5000_0000,
+            v: before.v.map(|v| v + 1),
+            fpcr: 0x0080_0000,
+            fpsr: 1,
+        };
+        let run = |memory: &mut Patched, cpu: &mut Cpu| {
+            // SAFETY: the words are a call and a trap.
+            let stop = unsafe { cpu.run() }.unwrap();
+            if stop != Stop::Call {
+                // SAFETY: as above.
+                unsafe { memory.patches.leave(cpu) }.unwrap();
+            }
+            stop
+        };
+        let mut left = [0; 2];
+        for index in 0..words {
+            cpu.guest().state = before;
+            cpu.guest().lent = 0;
+            let trap = stub + 4 * index as u64;
+            let word = memory.patches.code.word(trap);
+            memory.patches.code.write(trap, &[BRK]).unwrap();
+            let mut stop = run(&mut memory, &mut cpu);
+            if stop == Stop::Breakpoint {
+                assert_eq!(cpu.guest().state, before, "at word {index}");
+                left[0] += 1;
+                memory.patches.code.write(trap, &[word]).unwrap();
+                stop = run(&mut memory, &mut cpu);
+            }
+            assert_eq!(stop, Stop::Call);
+            assert_eq!(memory.patches.behind(cpu.guest().state.pc), page + 4);
+            assert_eq!(
+                State {
+                    pc: page,
+                    ..cpu.guest().state
+                },
+                before
+            );
+            cpu.guest().state = State {
+                pc: cpu.guest().state.pc,
+                ..behind
+            };
+            assert_eq!(run(&mut memory, &mut cpu), Stop::Breakpoint);
+            assert_eq!(cpu.guest().state, behind, "at word {index}");
+            if memory.patches.code.word(trap) == BRK {
+                left[1] += 1;
+                memory.patches.code.write(trap, &[word]).unwrap();
+                assert_eq!(run(&mut memory, &mut cpu), Stop::Breakpoint);
+                assert_eq!(cpu.guest().state, behind, "at word {index}");
+            }
+        }
+        assert_eq!(left, [6, words - 6], "words before the call and behind it");
+    }
 }
