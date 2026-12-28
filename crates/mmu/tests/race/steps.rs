@@ -400,16 +400,72 @@ fn last_tables(one: &One<'_>, from: u64, count: usize) -> Vec<u64> {
     all
 }
 
+/// Each in turn comes to more and more pages, more than there are frames for, while the others go round the same few: the kernel, and two
+/// programs that take turns. Whoever it is, the others mostly find their pages again.
+#[test]
+fn whoever_wants_all_frames_leaves_the_others_theirs() {
+    const ROUNDS: usize = 400;
+    const FRAMES: usize = 40;
+    const FEW: usize = 3;
+    const KERNEL_OF_BOTH: usize = 2;
+    for greedy in [KERNEL_OF_BOTH, 0, 1] {
+        let (machine, shape) = machine(false, FRAMES);
+        let mut one = One::new(&machine, shape);
+        let count = |user| if user == greedy { 60 } else { FEW };
+        let mut pages = Vec::new();
+        for space in [0, 1] {
+            one.enter(space);
+            pages.push(tables_of(&one, NEAR, OPEN | NOT_GLOBAL, count(space)));
+        }
+        pages.push(tables_of(&one, KERNEL, OPEN, count(KERNEL_OF_BOTH)));
+        let mut faults = [0; 3];
+        for round in 0..ROUNDS {
+            machine.world().steps = 0;
+            for space in [0, 1] {
+                one.enter(space);
+                for user in [KERNEL_OF_BOTH, space] {
+                    let its = &pages[user];
+                    let now = if user == greedy {
+                        &its[round % its.len()..][..1]
+                    } else {
+                        its
+                    };
+                    for &va in now {
+                        if one.reach(va).is_none() {
+                            one.touch(va);
+                            faults[user] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Each new page takes a table or two, so all frames are wanted again some twenty times, and each time a few of theirs go.
+        let accesses = ROUNDS * FEW;
+        for (user, faults) in faults.into_iter().enumerate() {
+            let few = if user == greedy { ROUNDS } else { accesses / 4 };
+            assert!(
+                faults <= few,
+                "{user} has {faults} faults, of {accesses}, as {greedy} wants all"
+            );
+        }
+    }
+}
+
 /// Pages of the high half, each with x86 tables of its own there but for the first level.
 fn tables_of_the_kernel(one: &One<'_>, count: usize) -> Vec<u64> {
+    tables_of(one, KERNEL, OPEN, count)
+}
+
+/// The same from `va` on, in the space in use. ARM's entry for each has these `rights`.
+fn tables_of(one: &One<'_>, va: u64, rights: u64, count: usize) -> Vec<u64> {
     let mut w = one.on.machine.world();
-    let at = w.guest.entry_of(0, KERNEL);
+    let at = w.guest.entry_of(one.space, va);
     let up = (at & !(PAGE - 1)) | 3;
-    let kernel = w.guest.table_above(0, KERNEL);
-    w.tables.insert(at, MEMORY | OPEN);
-    let all: Vec<u64> = (0..count as u64).map(|n| KERNEL + (n << 30)).collect();
+    let above = w.guest.table_above(one.space, va);
+    w.tables.insert(at, MEMORY | rights);
+    let all: Vec<u64> = (0..count as u64).map(|n| va + (n << 30)).collect();
     for va in &all {
-        w.tables.insert(kernel + (va >> 25 & 0x7ff) * 8, up);
+        w.tables.insert(above + (va >> 25 & 0x7ff) * 8, up);
     }
     all
 }
