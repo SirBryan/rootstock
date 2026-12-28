@@ -41,7 +41,7 @@ compare what vCPUs may enter with ARM's tables meanwhile: see the monitor's [`ch
 Those of `order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle`, `wakes` and `handoff` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
-the tables.
+the tables. `BARE_CPUS=3` gives them 3, all but `order`, whose tests need 4, for a machine with 3 CPUs to spare: a race needs vCPUs that run at the same time.
 
 ## Cases
 

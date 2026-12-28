@@ -21,7 +21,7 @@ use crate::programs::{EFFORT, RUNNING};
 use crate::psci::cpu_off;
 
 /// How many sets of vCPUs run the same test side by side.
-const SETS: usize = bare::RACERS / VCPUS;
+const SETS: usize = bare::ORDERED / VCPUS;
 const CPUS: usize = SETS * VCPUS;
 const VARIANTS: usize = 12;
 const ROUNDS: usize = 1500;

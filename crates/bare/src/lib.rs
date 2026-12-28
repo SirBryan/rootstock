@@ -58,15 +58,19 @@ pub const LOAD: u64 = RAM + 0x20_0000;
 pub const SERIAL_SPI: u32 = 1;
 
 /// How many vCPUs the programs have that look for races on several: 4, as in the recordings, or `BARE_CPUS=8` at the
-/// build.
+/// build. Or 3, for a machine with 3 CPUs to spare: a race needs vCPUs that run at the same time.
 pub const RACERS: usize = match option_env!("BARE_CPUS") {
     None => 4,
     Some(count) => match count.as_bytes() {
         [] | [b'4'] => 4,
+        [b'3'] => 3,
         [b'8'] => 8,
-        _ => panic!("BARE_CPUS is 4 or 8"),
+        _ => panic!("BARE_CPUS is 3, 4 or 8"),
     },
 };
+
+/// The same for `order`, which has tests of 4.
+pub const ORDERED: usize = if RACERS < 4 { 4 } else { RACERS };
 
 pub struct Program {
     pub name: &'static str,
@@ -99,14 +103,14 @@ pub const PROGRAMS: &[Program] = programs! {
     "interrupts-smp" 4
     "exclusives" 4
     "code" 4
-    "order" RACERS
-    "order-first" RACERS
-    "order-last" RACERS
-    "order-all" RACERS
-    "order-el0" RACERS
-    "order-el0-first" RACERS
-    "order-el0-last" RACERS
-    "order-el0-all" RACERS
+    "order" ORDERED
+    "order-first" ORDERED
+    "order-last" ORDERED
+    "order-all" ORDERED
+    "order-el0" ORDERED
+    "order-el0-first" ORDERED
+    "order-el0-last" ORDERED
+    "order-el0-all" ORDERED
     "remap" RACERS
     "recode" RACERS
     "regions" RACERS

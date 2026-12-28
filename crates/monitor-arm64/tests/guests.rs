@@ -177,8 +177,8 @@ mod tests {
                 entry: LOAD,
                 x0: number as u64,
             };
-            // `order` takes 2 seconds where each vCPU has a CPU, and over a minute with four of them on three.
-            let outcome = run(program.cpus, true, system, Duration::from_secs(240));
+            // `order` takes 2 seconds where each vCPU has a CPU, and up to 220 with four of them on three.
+            let outcome = run(program.cpus, true, system, Duration::from_secs(600));
             println!("{}: {:?}", program.name, outcome.took);
             // How long parts of it took.
             for line in outcome.console.lines().filter(|line| line.starts_with('#')) {
