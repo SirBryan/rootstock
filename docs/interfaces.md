@@ -275,7 +275,8 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   Such a unit is right for an address without a tag as well, so `tagged` is part of no key, and nobody has to know which of the two a unit is. An address of the high half stays as it is, and what is
   written back or noted as an exclusive's address has the tag.
 - **A unit ends where another of its page begins.** `ends` has all words at which units of the page are entered already, those in the translation file among them, and the unit goes only as far as the first of them on each
-  way: code that several ways lead to is translated for one of them. A word in the middle of a loop doesn't end a unit that comes from outside of it, or the loop would pay for the border each time round. A unit made earlier
+  way: code that several ways lead to is translated for one of them. So nothing is walked or translated in vain. That holds in a loop too: whoever began in the middle of
+  it has all of it, and is gone on in by whoever comes from outside. Where a page is made again (`runtime::renew`), the first unit that comes to a loop from outside has all of it, or each turn would pay for the border from then on. A unit made earlier
   stays as it is when a later one begins in the middle of it, so both have the words from there to the next entry. `ends` is part of no key: the way on is an exit like any other, so a unit is right whatever `ends` said.
 - **Code that never ran stands behind the code that did.** Where `ways` says that a conditional branch was seen to go only one way, what is reached by its other way alone is emitted after the rest, and the branch
   is turned round if its target then comes next. So the CPU fetches what runs without the lines in between. A branch that was never seen, or both ways, changes nothing. `ways` is part of no key, as the unit has the same
