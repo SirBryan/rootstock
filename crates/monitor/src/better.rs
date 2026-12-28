@@ -50,10 +50,10 @@ static HAS_MEMORY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn begin(rest: u64) {
     HAS_MEMORY.store(shares::has_better(rest), Relaxed);
 }
-/// Whether all that runs at all is to run in better code as soon as can be, for the tests.
-pub(crate) const IS_FORCED: bool = cfg!(feature = "checks");
+/// Whether all that runs at all is to run in better code as soon as can be, for the tests: `cargo xtask vm --better`.
+pub(crate) const IS_FORCED: bool = cfg!(feature = "better");
 /// Whether the log has what became of all samples and ways.
-pub(crate) const TELLS: bool = cfg!(any(feature = "counts", feature = "checks"));
+pub(crate) const TELLS: bool = cfg!(any(feature = "counts", feature = "better"));
 
 /// What was made and what runs in it, for the log.
 pub(crate) struct Told {

@@ -15,7 +15,8 @@ const ON_DIST: &str = "binary(machinery) + test(bare_programs_see)";
 /// Builds the monitor with its self-tests and the ARM programs of `bare`, and runs the ignored tests of run-vm on them.
 /// `tests` go to nextest as they are: a filter, or its options. But for a first `--counts`: then the monitor counts what
 /// leaves translated code, and the tests that start Linux show it. With `--checks` it compares what vCPUs may enter with
-/// ARM's tables instead, and the ARM programs fail where it finds something wrong.
+/// ARM's tables instead, and the ARM programs fail where it finds something wrong. With `--better` it does that too, and makes second
+/// versions of all code that runs, which no other monitor makes yet.
 ///
 /// Without `tests` there is a second monitor beside the first, of the profile that users get: more is inlined there, so
 /// its functions take other parts of the stacks. [`ON_DIST`] runs on that one too, and each function's part has a limit.
@@ -33,6 +34,7 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     let (features, tests) = match tests {
         ["--counts", rest @ ..] => ("--features=selftest,counts", rest),
         ["--checks", rest @ ..] => ("--features=selftest,checks", rest),
+        ["--better", rest @ ..] => ("--features=selftest,better", rest),
         _ => ("--features=selftest", tests),
     };
     let programs = target.join(GUEST_TARGET).join("release/bare");

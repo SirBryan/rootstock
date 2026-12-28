@@ -41,6 +41,7 @@ While working, `cargo nextest run -p <crate>` is quicker.
 
 A change that reaches the monitor also passes `cargo xtask vm`, on a Linux host with `/dev/kvm`: it
 builds the monitor and runs its tests in virtual machines. The check can't, as few hosts allow it.
+One to how second versions of code are made or placed passes `cargo xtask vm --better` too: crates/monitor/README.md.
 A change to what runs on arm64 hosts (`inplace`, `monitor-arm64`, the arm64 half of `run-user`) passes
 `cargo xtask arm64 HOST`, where `ssh HOST` reaches an arm64 Linux with `/dev/kvm` and QEMU.
 

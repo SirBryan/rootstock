@@ -496,7 +496,7 @@ mod tests {
             let outcome = machine.run().unwrap();
             assert_eq!(judge(&PROGRAMS[number], &outcome), None);
             let lines = || outcome.log.lines();
-            // Only the monitors of --checks and of --counts say so.
+            // Only a monitor that makes second versions says so.
             let told = lines().rfind(|line| line.contains("of earlier starts "));
             let Some((_, told)) = told.and_then(|line| line.split_once("of earlier starts "))
             else {
@@ -514,28 +514,27 @@ mod tests {
             println!("start {start}: {only:?}");
             let (times, _) = only.unwrap().split_once(" times only").unwrap();
             assert!(start == 0 || !times.ends_with("walks: 0"), "{times}");
-            // By the counts these loops are seldom worth a region. Those checks have all made that can be.
+            // By the counts these loops are seldom worth a region. The monitor of --better makes all that can be.
             assert!(
-                regions > 0 || start == 0 || !outcome.log.contains("checks: "),
+                regions > 0 || start == 0 || !outcome.log.contains(IN_ALL),
                 "{told}"
             );
         }
         std::fs::remove_file(path).unwrap();
     }
 
-    /// What the monitors of `--checks` say of better code in this process: how much they made, how often a vCPU was met in it, and
+    /// What only a monitor of `--better` says, at its end.
+    const IN_ALL: &str = "regions: in all ";
+
+    /// What the monitors of `--better` say of better code in this process: how much they made, how often a vCPU was met in it, and
     /// how many of these monitors there were.
     static REGIONS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
     fn regions(log: &str) {
-        if log.contains("checks: ") {
-            REGIONS[2].fetch_add(1, Relaxed);
-        }
         // regions: in all 5 made of 9 ways, left by 7 interrupts, 1 faults and 0 others
-        let line = log
-            .lines()
-            .find_map(|line| line.split_once("regions: in all "));
+        let line = log.lines().find_map(|line| line.split_once(IN_ALL));
         let Some((_, line)) = line else { return };
+        REGIONS[2].fetch_add(1, Relaxed);
         println!("regions: in all {line}");
         let numbers: Vec<u64> = line
             .split_whitespace()
@@ -548,13 +547,13 @@ mod tests {
         REGIONS[1].fetch_add(met.iter().sum(), Relaxed);
     }
 
-    /// Whether that is enough to say something of it. A monitor without the checks makes none so early.
+    /// Whether that is enough to say something of it. Any other monitor makes none.
     fn is_enough(least: u64) -> bool {
         let [made, met, monitors] = REGIONS.each_ref().map(|count| count.load(Relaxed));
         monitors == 0 || made >= least && met >= least
     }
 
-    /// A test with `--checks` that has run in no better code has said nothing of it.
+    /// A test with `--better` that has run in no better code has said nothing of it.
     fn ran_in_regions(least: u64) {
         let [made, met, _] = REGIONS.each_ref().map(|count| count.load(Relaxed));
         println!("regions: {made} made, and vCPUs were met in them {met} times");
