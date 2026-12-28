@@ -162,7 +162,7 @@ pub struct Outcome {
     pub log: String,
     /// What the ARM system wrote to its serial port.
     pub console: String,
-    /// Every vCPU's registers, where the end was neither off nor a reset. From QEMU, its own words:
+    /// Every vCPU's registers and what the serial port holds, where the end was neither off nor a reset. From QEMU, its own words:
     /// errors, and the registers of the vCPU that stopped the machine.
     pub cpus: String,
     pub took: Duration,
@@ -966,6 +966,11 @@ impl<'a> Machine<'a> {
             .serial
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
+        let (word, bit) = (SERIAL_SPI as usize / 64, SERIAL_SPI % 64);
+        let [high, rose] = [level, raised].map(|lines| lines[word] >> bit & 1);
+        let port = format!(
+            "the serial port: {serial}; the monitor is shown a line of {high}, and {rose} for a rise that it hasn't taken over\n"
+        );
         let saved = match state {
             None => None,
             Some(None) => return Err(Error::new("the monitor shows no state of the machine")),
@@ -987,7 +992,7 @@ impl<'a> Machine<'a> {
                 .unwrap_or_default(),
             cpus: match how {
                 End::Off | End::Reset | End::Suspended => String::new(),
-                _ => text.cpus.into_values().collect(),
+                _ => text.cpus.into_values().collect::<String>() + &port,
             },
             end: how,
             log,

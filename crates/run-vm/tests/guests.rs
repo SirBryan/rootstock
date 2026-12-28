@@ -1410,10 +1410,19 @@ mod tests {
             });
             let whole = listening.run().unwrap();
             assert_eq!(whole.end, End::Off, "{}\n{}", whole.log, whole.cpus);
-            // Long after that it waits for a line.
-            let mut first = machine();
-            first.suspend = shell.map(|after| 2 * after + Duration::from_millis(500));
-            let mut saved = first.run().unwrap().saved.expect("nobody ended the shell");
+            // Long after that it waits for a line. A host with much else to do may be later still, and what is typed before the
+            // shell is there is lost: Linux empties the port as it begins to use it.
+            let mut after = 2 * shell.expect("it came to a shell") + Duration::from_millis(500);
+            let mut saved = loop {
+                let mut first = machine();
+                first.suspend = Some(after);
+                let first = first.run().unwrap();
+                let saved = first.saved.expect("nobody ended the shell");
+                if first.console.contains("guest: shell") {
+                    break saved;
+                }
+                after *= 2;
+            };
             saved.send(b"echo $((6 * 7))\rexit\r");
             let mut second = machine();
             second.from = Some(saved);

@@ -108,6 +108,17 @@ impl Serial {
     }
 }
 
+/// What tells whether the guest has heard of what was typed.
+impl std::fmt::Display for Serial {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (unread, Serial { raw, mask, .. }) = (self.typed.len(), self);
+        write!(
+            f,
+            "{unread} bytes not read, interrupts {raw:#x}, of which {mask:#x} may raise its line"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
