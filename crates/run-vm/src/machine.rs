@@ -126,6 +126,8 @@ pub struct Machine<'a> {
     pub without_sha: bool,
     /// The CPU says that it has nothing of AVX-512, as many PCs' CPUs don't.
     pub without_avx512: bool,
+    /// The CPU says that it can't tell apart whose the entries of its TLB are: PCID and INVPCID, which some PCs' CPUs lack too.
+    pub without_pcid: bool,
     /// KVM doesn't tell the monitor which vCPUs are off their CPUs. Whoever waits for one has only what the monitor itself knows of it.
     pub without_steal_time: bool,
     /// The host has small pages for the ARM memory, as one whose free memory is in pieces.
@@ -797,6 +799,7 @@ impl<'a> Machine<'a> {
             count: Vec::new(),
             without_sha: false,
             without_avx512: false,
+            without_pcid: false,
             without_steal_time: false,
             small_pages: false,
             waits_inside: true,
@@ -966,6 +969,13 @@ impl<'a> Machine<'a> {
                         }
                         // The mask registers, and what it adds to the vector registers.
                         (0xd, 0) => entry.eax &= !(7 << 5),
+                        _ => (),
+                    }
+                }
+                if self.without_pcid {
+                    match (entry.function, entry.index) {
+                        (1, _) => entry.ecx &= !(1 << 17),
+                        (7, 0) => entry.ebx &= !(1 << 10),
                         _ => (),
                     }
                 }

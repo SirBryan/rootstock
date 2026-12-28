@@ -752,13 +752,14 @@ mod tests {
     }
 
     impl Homes {
-        /// Those to run the programs with. What users run has macOS's, so these come with the monitor that is theirs or most like it.
-        fn to_try() -> &'static [Homes] {
-            let checks = std::env::var("ROOTSTOCK_CHECKS").is_ok_and(|its| !its.is_empty());
-            match (has_other_machines(), checks) {
-                (false, _) => &[Homes::Linux],
-                (true, false) => &[Homes::MacOs],
-                (true, true) => &[Homes::MacOsWithoutAvx512, Homes::Linux],
+        /// Those to run the programs of a part with. What users run has macOS's, so these come with the monitor that is theirs or most like it.
+        /// Every second part has a CPU without AVX-512 there too, as most users have.
+        fn to_try(part: usize) -> &'static [Homes] {
+            match (has_other_machines(), has_checks(), part % 2) {
+                (false, ..) => &[Homes::Linux],
+                (true, false, 1) => &[Homes::MacOs],
+                (true, false, _) => &[Homes::MacOsWithoutAvx512],
+                (true, true, _) => &[Homes::MacOsWithoutAvx512, Homes::Linux],
             }
         }
 
@@ -768,6 +769,38 @@ mod tests {
                 machine.firmware = (1 << 20, vec![0; 1 << 16]);
             }
             machine.without_avx512 = self == Homes::MacOsWithoutAvx512;
+        }
+    }
+
+    /// Whether the monitor compares what vCPUs may enter with ARM's tables: `cargo xtask vm --checks`.
+    fn has_checks() -> bool {
+        std::env::var("ROOTSTOCK_CHECKS").is_ok_and(|its| !its.is_empty())
+    }
+
+    /// What else a part's programs have as users have it, by the part's number alone: a run that fails does so again with the same.
+    #[derive(Clone, Copy, Debug)]
+    struct Rest {
+        /// A CPU without PCID and without SHA, as the older ones of PCs are.
+        is_old: bool,
+        /// A translation file, and no vCPU of the monitor's own, so that the others do its work.
+        is_kept: bool,
+    }
+
+    impl Rest {
+        fn of(part: usize) -> Rest {
+            Rest {
+                is_old: has_other_machines() && part.is_multiple_of(4),
+                // The parts that have none here have one with the checks.
+                is_kept: (part / 2 + usize::from(has_checks())).is_multiple_of(2),
+            }
+        }
+
+        fn set(self, machine: &mut Machine<'_>, path: &Path) {
+            (machine.without_sha, machine.without_pcid) = (self.is_old, self.is_old);
+            if self.is_kept {
+                machine.own_cpu = false;
+                machine.store = Some(path.to_path_buf());
+            }
         }
     }
 
@@ -846,14 +879,17 @@ mod tests {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
         let effort = number("BARE_EFFORT", 1);
+        let (rest, path) = (Rest::of(which), new_path("part"));
+        println!("part {which}: {rest:?}");
         let harder = |machine: &mut Machine<'_>, registers: Homes| {
             machine.arm_x0 |= u64::from(effort) << 32;
             machine.limit *= effort;
             registers.set(machine);
+            rest.set(machine, &path);
         };
         let mut failed = Vec::new();
         let each = |(number, program)| {
-            (Homes::to_try().iter()).map(move |&registers| (number, program, registers))
+            (Homes::to_try(which).iter()).map(move |&registers| (number, program, registers))
         };
         for (number, program, registers) in part(which).flat_map(each) {
             let name = program.name;
@@ -866,7 +902,9 @@ mod tests {
                 (None, true) => println!("{name} is right now: take it off the list"),
                 (Some(why), true) => println!("{name}, not yet:\n{why}"),
                 (Some(why), false) => {
-                    println!("{name} FAILED with the registers of {registers:?}:\n{why}");
+                    println!(
+                        "{name} FAILED with the registers of {registers:?} and {rest:?}:\n{why}"
+                    );
                     failed.push(name);
                 }
             }
@@ -878,12 +916,14 @@ mod tests {
             if is_enough(least) || !failed.is_empty() {
                 break;
             }
-            let set = |machine: &mut Machine<'_>| harder(machine, Homes::to_try()[0]);
+            let set = |machine: &mut Machine<'_>| harder(machine, Homes::to_try(which)[0]);
             if let Some(why) = run(&monitor, &programs, number, program, set) {
                 println!("hot FAILED:\n{why}");
                 failed.push("hot");
             }
         }
+        // There is none where nothing ran, by `BARE_ONLY`.
+        let _ = std::fs::remove_file(path);
         assert!(failed.is_empty(), "{failed:?}");
         ran_in_regions(least);
     }
