@@ -179,6 +179,7 @@ mod on {
     use unit::{Ctx, Stub, Unit};
 
     use super::{Target, Them, What};
+    use crate::deaf::Deaf;
     pub(crate) use crate::exits::timed as exit;
     use crate::lock::Lock;
     use crate::{
@@ -193,6 +194,8 @@ mod on {
     const KINDS: [&str; 5] = ["nGnRnE", "nGnRE", "nGRE", "GRE", "normal memory"];
     /// So many of them the log gets.
     const TOLD: usize = 30;
+    /// No interrupt is to wait for so many microseconds for anything that this program does in one piece.
+    const DEAF: u64 = 200;
     const SECONDS: u64 = 10;
 
     /// What it is for, how often that came, and its cycles.
@@ -205,7 +208,10 @@ mod on {
     /// One vCPU's. Only it writes, and any may read.
     struct Table {
         slots: [Slot; SLOTS],
-        /// The same with the parts, for what had any.
+        /// What it had no ear for interrupts for, longer than [`DEAF`], and the longest of these in place of the sum.
+        deaf: [Slot; SLOTS],
+        ear: Cell<Deaf>,
+        /// The same as `slots` with the parts, for what had any.
         whole: [Slot; SLOTS],
         words: [Slot; WORDS],
         /// The same for what is done on registers alone, by what it [`met`] as well.
@@ -221,7 +227,7 @@ mod on {
         told: Cell<u64>,
     }
 
-    // SAFETY: `now`, `waited`, `sent`, `line` and `told` are its own vCPU's alone.
+    // SAFETY: `now`, `ear`, `waited`, `sent`, `line` and `told` are its own vCPU's alone.
     unsafe impl Sync for Table {}
 
     #[derive(Clone, Copy)]
@@ -239,6 +245,8 @@ mod on {
         )]
         const EMPTY: Table = Table {
             slots: [const { empty() }; SLOTS],
+            deaf: [const { empty() }; SLOTS],
+            ear: Cell::new(Deaf::NEW),
             whole: [const { empty() }; SLOTS],
             words: [const { empty() }; WORDS],
             numbers: [const { empty() }; WORDS],
@@ -411,12 +419,19 @@ mod on {
         }
     }
 
-    fn add(slots: &[Slot], number: u64, cycles: u64, times: u64) {
+    /// The place of `number`, or a free one.
+    fn slot(slots: &[Slot], number: u64) -> Option<&Slot> {
         let first = (number ^ number >> 7 ^ number >> 14) as usize;
         let mut at = (first..first + slots.len()).map(|at| &slots[at % slots.len()]);
-        let found = at.find(|slot| [0, number].contains(&slot.0.load(Relaxed)));
-        let Some(slot) = found else { return };
+        let slot = at.find(|slot| [0, number].contains(&slot.0.load(Relaxed)))?;
         slot.0.store(number, Relaxed);
+        Some(slot)
+    }
+
+    fn add(slots: &[Slot], number: u64, cycles: u64, times: u64) {
+        let Some(slot) = slot(slots, number) else {
+            return;
+        };
         slot.1.store(slot.1.load(Relaxed) + times, Relaxed);
         slot.2.store(slot.2.load(Relaxed) + cycles, Relaxed);
     }
@@ -444,6 +459,35 @@ mod on {
             self.changes(now, if is_same { before } else { is as u32 });
         }
 
+        /// From here on it has no ear for an interrupt.
+        fn grows_deaf(&self, now: u64) {
+            let mut ear = self.ear.get();
+            ear.begins(now, patience::stolen());
+            self.ear.set(ear);
+        }
+
+        /// Of what it has no ear for now, a part has taken so many cycles without its own parts.
+        fn had(&self, what: What, cycles: u64) {
+            let mut ear = self.ear.get();
+            ear.had(number(what), cycles);
+            self.ear.set(ear);
+        }
+
+        /// It listens again, after it was about `what`.
+        fn hears(&self, now: u64, what: What) {
+            let hz = start::boot().tsc_hz;
+            let mut ear = self.ear.get();
+            let was = ear.ends(now, patience::stolen(), number(what), hz);
+            self.ear.set(ear);
+            if let Some((length, what)) = was
+                && length > hz / 1_000_000 * DEAF
+                && let Some(slot) = slot(&self.deaf, what)
+            {
+                slot.1.store(slot.1.load(Relaxed) + 1, Relaxed);
+                slot.2.fetch_max(length, Relaxed);
+            }
+        }
+
         /// What is going on is this.
         fn about(&self, what: What) {
             self.now.set(Now {
@@ -468,6 +512,11 @@ mod on {
                     add(&self.whole, number(before.what), whole, 1);
                 }
             }
+            if matches!(next, What::Units(_)) {
+                self.hears(now, before.what);
+            } else if matches!(before.what, What::Units(_)) {
+                self.grows_deaf(now);
+            }
             self.sent.iter().for_each(|them| them.set(Them::Runs));
             self.changes(now, number(next) as u32);
             now
@@ -480,11 +529,15 @@ mod on {
             let is_rest = matches!(what, What::Asleep | What::Watches);
             let taken = || is_rest.then(|| (percpu::taken_all(), percpu::taken(apic::TIMER)));
             let (from, before) = (x86::rdtsc(), taken());
+            if is_rest {
+                self.hears(from, around.what);
+            }
             self.changes(from, number(what) as u32);
             let result = run();
             let to = x86::rdtsc();
             let cycles = to - from;
             if is_rest {
+                self.grows_deaf(to);
                 let (called, after) = (timeline::heard(), taken());
                 let timers = |taken: Option<(u64, u64)>| taken.map(|(_, timers)| timers);
                 let cause = if called != 0 {
@@ -501,6 +554,9 @@ mod on {
             let now = self.now.get();
             self.goes_back(to, state, around.what);
             self.add(what, cycles - now.parts);
+            if !is_rest {
+                self.had(what, cycles - now.parts);
+            }
             self.now.set(Now {
                 parts: around.parts + cycles,
                 ..now
@@ -518,6 +574,8 @@ mod on {
                 #[cfg(feature = "selftest")]
                 mine().told.update(|told| told + 1);
                 tell();
+                // That took milliseconds, which are nobody's but this build's.
+                mine().grows_deaf(x86::rdtsc());
             }
         }
     }
@@ -672,6 +730,7 @@ mod on {
         let cycles = to - if goes_on { last } else { from };
         mine.waited.set((to, what));
         add(&mine.slots, number(what), cycles, (!goes_on).into());
+        mine.had(what, cycles);
         let now = mine.now.get();
         mine.now.set(Now {
             parts: now.parts + cycles,
@@ -713,7 +772,7 @@ mod on {
         ASKED.store(true, Relaxed);
         // Another vCPU may be adding to its own meanwhile, and then keeps a count that was to go.
         for table in &TABLES {
-            let of_reasons = table.slots.iter().chain(&table.whole);
+            let of_reasons = table.slots.iter().chain(&table.whole).chain(&table.deaf);
             for slot in of_reasons.chain(&table.words) {
                 slot.1.store(0, Relaxed);
                 slot.2.store(0, Relaxed);
@@ -744,12 +803,24 @@ mod on {
 
     /// Over all vCPUs, what took the most time first.
     fn summed(slots: impl Iterator<Item = &'static Slot>) -> Vec<(u64, (u64, u64))> {
+        together(slots, |sum, one| sum + one)
+    }
+
+    /// The same where a slot has the longest time and not the sum.
+    fn longest(slots: impl Iterator<Item = &'static Slot>) -> Vec<(u64, (u64, u64))> {
+        together(slots, u64::max)
+    }
+
+    fn together(
+        slots: impl Iterator<Item = &'static Slot>,
+        with: fn(u64, u64) -> u64,
+    ) -> Vec<(u64, (u64, u64))> {
         let mut all = BTreeMap::new();
         for slot in slots {
             let [number, times, cycles] = [&slot.0, &slot.1, &slot.2].map(|n| n.load(Relaxed));
             if times != 0 {
                 let sum = all.entry(number).or_insert((0, 0));
-                *sum = (sum.0 + times, sum.1 + cycles);
+                *sum = (sum.0 + times, with(sum.1, cycles));
             }
         }
         let mut all: Vec<_> = all.into_iter().collect();
@@ -812,6 +883,15 @@ mod on {
                 "counts: with its parts {:6.2} % {times:>10} times {:>8} ns  {}",
                 cycles as f64 * 100.0 / total as f64,
                 cycles * 1000 / times / mhz.max(1),
+                name(number)
+            );
+        }
+        // The longest first.
+        let deaf = longest(TABLES.iter().flat_map(|table| &table.deaf));
+        for (number, (times, cycles)) in deaf.into_iter().take(TOLD) {
+            log::log!(
+                "counts: deaf for over {DEAF} us {times:>6} times, {:>6} us at most: {}",
+                cycles / mhz.max(1),
                 name(number)
             );
         }

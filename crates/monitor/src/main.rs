@@ -38,6 +38,8 @@ mod calls;
 mod codes;
 #[cfg(any(target_os = "none", all(test, target_arch = "x86_64")))]
 mod copies;
+#[cfg(any(all(target_os = "none", feature = "counts"), test))]
+mod deaf;
 #[cfg(any(target_os = "none", test))]
 mod frames;
 #[cfg(any(target_os = "none", test))]
