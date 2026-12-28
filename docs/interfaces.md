@@ -302,10 +302,12 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands: the same for the same ones, and otherwise different, as those who compare its results expect. The key is left out, as ring 3 has no address for it.
   XPACI and XPACD take away what a CPU does where TCR_EL1.TBI1 is 0, as macOS has it.
   Under QEMU, macOS 26 starts to its desktop and runs Safari with plain signatures; PACGA was Arm's own there.
-- **A direct branch out of a unit goes through a `jmp` of its own**, and only that is linked. Linking the `call` or `jcc` itself takes up to 4 % fewer instructions and no fewer cycles, as these CPUs
-  follow a jump they know at next to no cost.
-- **An exit is known by the place of its stub**, which the cache writes behind the unit's code: `call Link` and 12 bytes of data, which are the word it goes to, how far in front the `jmp`'s displacement is, and the
-  number of its link. Only an exit that is linked has a record elsewhere, of 16 bytes, for the list of those that lead to one unit.
+- **A direct branch out of a unit is linked itself**: the cache writes the displacement of the `call` that a BL is, of the `jcc` that a conditional branch is, or of the `jmp`. The way out is then no jump longer than on an ARM CPU,
+  and no line of code is fetched for it. That took 4 to 7 % of the cycles off tcc and python on a Zen 4, and 2 to 3 % off tcc on a Core Ultra 9.
+  A `jcc` is one only if nothing is left to do on the way: every register is where the plan has it, NZCV is saved, the pages of programs aren't open to EL1, and no load-exclusive waits for its store. Otherwise it leads to a
+  piece behind the unit's main way that does this and ends with a `jmp` of its own, and that is linked. In front of a BL all of it is done in any case. The displacement is aligned to 4 bytes, by prefixes that do nothing.
+- **An exit is known by the place of its stub**, which the cache writes behind the unit's code: `call Link` and 12 bytes of data, which are the word it goes to, how far in front of them the displacement is that is to be written, and the
+  number of its link, with two bits that say whether a vCPU has come there. Only an exit that is linked has a record elsewhere, of 16 bytes, for the list of those that lead to one unit.
 - **A unit changes no guest-visible state it did not get from the ARM code**, and calls nothing but stubs.
 
 ```rust
