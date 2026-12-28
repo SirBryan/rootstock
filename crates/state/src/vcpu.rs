@@ -16,9 +16,11 @@ pub const HOST_REGS: usize = 256;
 /// Where [`Private::regs`] is.
 const REGS: usize = Vcpu::SAME + offset_of!(Cpu, v) + 8 * 16;
 
-/// The bytes from the start of [`Cpu`] on that units use, but for those that count their work. The other parts have what units use of them
-/// behind that, modulo [`Vcpu::SAME`].
+/// All fields of [`Cpu`] are before this, but for `work`. The other parts have what units use of them behind it, modulo [`Vcpu::SAME`].
 const USED: usize = 920;
+
+/// Where [`Cpu::work`] is. It meets V27 and V28, which are in registers of a Zen 4, and the debug registers among [`Private::regs`].
+const WORK: usize = 1728;
 
 /// Bytes that keep what is behind them away from the fields of [`Cpu`]: see [`Vcpu::SAME`].
 #[derive(Clone, Copy, Debug)]
@@ -32,8 +34,28 @@ impl<const N: usize> Default for Apart<N> {
 }
 
 const _: () = {
+    // One that isn't named here doesn't compile, so that nobody adds a field without having seen this.
+    let Cpu {
+        flags: _,
+        x: _,
+        sp: _,
+        pc: _,
+        v: _,
+        qc: _,
+        scratch: _,
+        tpidr_el0: _,
+        fpcr: _,
+        fpsr: _,
+        excl_addr: _,
+        excl_val: _,
+        dit: _,
+        seconds: _,
+        away: _,
+        work: _,
+    } = &Cpu::RESET;
     let end = offset_of!(Cpu, seconds) + size_of::<u32>();
-    assert!(end <= USED);
+    assert!(end <= USED && offset_of!(Cpu, work) == WORK);
+    assert!(WORK == Vcpu::SAME + offset_of!(Cpu, v) + 27 * 16);
     let shown = [offset_of!(Shown, lookup), offset_of!(Shown, cntvct_mul)];
     assert!(shown[0] == USED && shown[1] < Vcpu::SAME);
     let private = [offset_of!(Private, ctx), offset_of!(Private, switched)];
@@ -81,6 +103,7 @@ pub struct Cpu {
     /// How many more jumps to addresses that EL0's first lookup table doesn't have go by the second one alone, until one leaves so that
     /// the first gets the address. It counts down through 0.
     pub seconds: u32,
+    pub away: Apart<{ (WORK - USED) / 8 }>,
     /// What units of EL0 and of EL1 have done, if they count it: they do in builds of `xlate` with the feature `work` alone.
     pub work: [Work; 2],
 }
@@ -232,6 +255,7 @@ impl Cpu {
         excl_val: [0; 2],
         dit: 0,
         seconds: 0,
+        away: Apart([0; _]),
         work: [Work {
             words: 0,
             stretches: 0,
