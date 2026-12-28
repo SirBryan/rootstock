@@ -204,6 +204,21 @@ pub trait Memory {
         old: u128,
         new: u128,
     ) -> Result<u128, Undone>;
+
+    /// For a store-exclusive whose pair had something [come between](state::Cpu::BETWEEN), so that the value in memory
+    /// doesn't say enough. True: since this was last asked, no other vCPU has stored anything, and none will until
+    /// [`Memory::let_others_in`], which comes next but for one [`Memory::exchange`]. False: some may have. Then that store fails, as ARM
+    /// lets it at any time, and from now on the others are kept from it for as long as a host will: mostly until the
+    /// program has tried once more.
+    ///
+    /// A host whose vCPUs the others need not be kept from says true at once, as this does. So does one that can't keep them
+    /// out, and then such a store succeeds if the value was changed and changed back.
+    fn is_kept_alone(&mut self) -> bool {
+        true
+    }
+
+    /// See [`Memory::is_kept_alone`].
+    fn let_others_in(&mut self) {}
 }
 
 /// What [`Host::part`] is about.

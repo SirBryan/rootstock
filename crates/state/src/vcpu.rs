@@ -103,7 +103,7 @@ pub struct Cpu {
     /// But for QC, which is in `qc`: [`Cpu::fpsr`] and [`Cpu::set_fpsr`] know both.
     pub fpsr: u32,
     /// The address of the last load-exclusive, and what it read. No instruction is that far up, so
-    /// `u64::MAX` is a monitor that is open.
+    /// `u64::MAX` is a monitor that is open. [`Cpu::BETWEEN`] says what else may be in it.
     pub excl_addr: u64,
     pub excl_val: [u64; 2],
     /// PSTATE.DIT at EL0, as `MRS` has it: units write it, and at EL1 another place has it.
@@ -276,6 +276,54 @@ impl Cpu {
         }; 2],
     };
 
+    /// What the byte of [`Cpu::excl_addr`] from bit 48 on becomes once something came between a load-exclusive and its
+    /// store-exclusive that others may have a part in: another access, or a way out of the unit. All bits there are the
+    /// same in an address that anything can be at, so it is no address then, and nothing is lost.
+    pub const BETWEEN: u8 = 0x5a;
+    /// The byte's place in [`Cpu::excl_addr`].
+    pub const BETWEEN_AT: usize = 6;
+    const BETWEEN_BITS: u64 = 0xff << (8 * Cpu::BETWEEN_AT);
+
+    /// Something came between the last load-exclusive and its store.
+    pub const fn come_between(&mut self) {
+        self.excl_addr =
+            self.excl_addr & !Cpu::BETWEEN_BITS | (Cpu::BETWEEN as u64) << (8 * Cpu::BETWEEN_AT);
+    }
+
+    /// Whether something [came between](Cpu::BETWEEN).
+    #[must_use]
+    pub const fn came_between(&self) -> bool {
+        self.excl_addr.to_le_bytes()[Cpu::BETWEEN_AT] == Cpu::BETWEEN
+    }
+
+    /// Whether the last load-exclusive was at `va`, whatever came between.
+    #[must_use]
+    pub const fn is_exclusive_at(&self, va: u64) -> bool {
+        self.excl_addr == va
+            || self.came_between() && (self.excl_addr ^ va) & !Cpu::BETWEEN_BITS == 0
+    }
+
+    /// Where the last load-exclusive was, if the monitor is not open.
+    #[must_use]
+    pub const fn exclusive_address(&self) -> Option<u64> {
+        let address = if self.came_between() {
+            // As every bit from 47 on is in an address that x86 has a page for, but for a tag.
+            let sign = if self.excl_addr >> 47 & 1 != 0 {
+                Cpu::BETWEEN_BITS
+            } else {
+                0
+            };
+            self.excl_addr & !Cpu::BETWEEN_BITS | sign
+        } else {
+            self.excl_addr
+        };
+        if address == Cpu::RESET.excl_addr {
+            None
+        } else {
+            Some(address)
+        }
+    }
+
     /// FPSR.QC: something saturated.
     pub const QC: u32 = 1 << 27;
     /// All that FPSR has.
@@ -346,6 +394,31 @@ mod tests {
         ] {
             assert_eq!(at % 16, 0);
         }
+    }
+
+    #[test]
+    fn what_came_between_a_pair_hides_its_address_and_loses_nothing() {
+        for va in [
+            0,
+            0x1000,
+            0x7fff_ffff_fff8,
+            0xffff_8000_0000_0000,
+            !7,
+            0xa500_1234_5678_9ab0,
+        ] {
+            let mut cpu = Cpu::RESET;
+            cpu.excl_addr = va;
+            for _ in 0..2 {
+                assert!(cpu.is_exclusive_at(va) && !cpu.is_exclusive_at(va ^ 8));
+                assert_eq!(cpu.exclusive_address(), Some(va));
+                cpu.come_between();
+                assert!(cpu.came_between() && cpu.excl_addr != va);
+            }
+        }
+        let mut open = Cpu::RESET;
+        open.come_between();
+        assert_eq!(open.exclusive_address(), None);
+        assert!(!open.is_exclusive_at(0));
     }
 
     #[test]

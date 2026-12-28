@@ -480,7 +480,21 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
   (DC ZVA with an address inside its block) becomes that one, and one whose tag the unit took out has it again. What is left to the host is ESR's WnR for an atomic: 0 if the page does not let it read either, else 1. Unaligned atomics arrive with
   `write` false, as ARM has it.
 - **Exclusives.** LDXR notes its address and what it read in `Cpu.excl_addr` and `excl_val`; STXR is a compare-and-exchange with that value, and then closes the monitor (`excl_addr` = `u64::MAX`), as
-  CLREX does. So no store of another vCPU needs to know of a monitor. If others change the value and change it back in between, STXR succeeds, where ARM's would fail. What a host does for it:
+  CLREX does. So no store of another vCPU needs to know of a monitor. If others change the value and change it back in between, that STXR succeeds, where ARM's would fail. Nobody can tell where the vCPU accessed nothing
+  else in between: it is as if LDXR came right before STXR, behind all that the others did. Where there was another access it is a wrong answer: whoever takes the first node off a list loads the node's `next` between the two, and that is out
+  of date once others have taken two nodes and put the first one back. So for such pairs, and only for them:
+  - **A unit notes that something came between.** Before the first access behind an LDXR it stores a byte into `excl_addr` that makes it no address (`Cpu::BETWEEN`), and so it does before a call or a return and on every other way out
+    with a pair open: no unit knows what another one does, so a pair in two units counts as one with something between. The runtime does the same where it lets a vCPU into a unit with the monitor closed, as after an interrupt that the guest
+    doesn't see. LDXR writes the address anew. A unit doesn't end inside a pair because another begins there. A page's end can't be helped.
+  - **Its STXR is done by hand**, by the way that it takes for another address as well, so the others have the code that they would have without this. It fails unless `Memory::is_kept_alone`: that no other vCPU has stored anything since this vCPU
+    was last told that it isn't, which was before this LDXR. Being asked is what has the host keep the others out. So the first try always fails, as ARM lets it, and the program's next one mostly stores.
+  - **The monitor keeps the others out** of ARM code and of what is stored by hand (its module `alone`), one vCPU at a time for all addresses. Whoever waits ends that after 30 us, as the program may never try again, and each time in a row that
+    this happens the next one is twice as long, up to 16 ms. So two such vCPUs don't stop each other, and a try that is cut off again and again gets through, but for one that takes longer than 16 ms or has an exception in it each time:
+    ERET opens the monitor on ARM's CPUs too, and ARM promises progress only to pairs without another access. A host without other vCPUs says true at once. So does one that can't keep others out, and there such an STXR still succeeds
+    if the value came back.
+  - **An arm64 host has none of this**: the guest's pairs run as they are, and the CPU's own monitor sees every store. But for a pair at an address that is no multiple of its size, which is done by hand: there the value alone decides.
+
+  What a host does for it:
   - **ERET sets `excl_addr` to `u64::MAX`**, as ARM's clears the monitor. Without it a thread that comes back between its LDXR and its STXR could succeed by the value that another thread read.
     Taking an exception or an interrupt changes nothing, and neither does an interrupt that the guest does not see.
   - **WFE returns soon by itself.** ARM wakes it when another CPU writes to the address of the last LDXR, and kernels wait for a lock that way. Here nothing tells:
