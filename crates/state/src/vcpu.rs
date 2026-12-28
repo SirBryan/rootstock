@@ -1,5 +1,7 @@
 //! One virtual CPU in memory.
 
+use core::mem::offset_of;
+
 use unit::Ctx;
 
 use crate::Flags;
@@ -10,6 +12,33 @@ pub const BIAS: usize = 128;
 
 /// How many registers of its own a host keeps for each virtual CPU, in [`Private::regs`].
 pub const HOST_REGS: usize = 256;
+
+/// Where [`Private::regs`] is.
+const REGS: usize = Vcpu::SAME + offset_of!(Cpu, v) + 8 * 16;
+
+/// The bytes from the start of [`Cpu`] on that units use, but for those that count their work. The other parts have what units use of them
+/// behind that, modulo [`Vcpu::SAME`].
+const USED: usize = 920;
+
+/// Bytes that keep what is behind them away from the fields of [`Cpu`]: see [`Vcpu::SAME`].
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Apart<const N: usize>([u64; N]);
+
+impl<const N: usize> Default for Apart<N> {
+    fn default() -> Self {
+        Apart([0; N])
+    }
+}
+
+const _: () = {
+    let end = offset_of!(Cpu, seconds) + size_of::<u32>();
+    assert!(end <= USED);
+    let shown = [offset_of!(Shown, lookup), offset_of!(Shown, cntvct_mul)];
+    assert!(shown[0] == USED && shown[1] < Vcpu::SAME);
+    let private = [offset_of!(Private, ctx), offset_of!(Private, switched)];
+    assert!(private[0] == USED && private[1] < Vcpu::SAME);
+};
 
 /// Three parts at fixed distances, so that the state register reaches all of them in ring 0. The
 /// virtual CPUs lie one after the other in guest-physical memory.
@@ -74,6 +103,7 @@ impl Work {
 #[derive(Clone, Debug, Default)]
 #[repr(C, align(4096))]
 pub struct Shown {
+    pub apart: Apart<{ USED / 8 }>,
     /// The address of EL0's current lookup table, for ring 3; those for ring 0 are in [`Private`].
     pub lookup: u64,
     pub lookup_mask: u64,
@@ -90,6 +120,7 @@ pub struct Shown {
 #[derive(Clone, Debug)]
 #[repr(C, align(4096))]
 pub struct Private {
+    pub apart: Apart<{ USED / 8 }>,
     pub ctx: Ctx,
     /// Work for the next entry into the runtime.
     pub pending: u32,
@@ -113,7 +144,8 @@ pub struct Private {
     pub switched: u64,
     /// For EL0 and EL1: whether code of that level can be entered without the runtime.
     pub ready: [Ready; 2],
-    /// The host's own, numbered as it likes.
+    pub behind: Apart<{ (REGS - USED - 112) / 8 }>,
+    /// The host's own, numbered as it likes. Those of a host with 48 meet nothing but the places of V8 to V31, see [`Vcpu::SAME`].
     pub regs: [u64; HOST_REGS],
 }
 
@@ -141,10 +173,20 @@ impl Ready {
 }
 
 impl Vcpu {
+    /// A distance at which two places of a `Vcpu` must not both be in use by units, nor at a multiple of it.
+    ///
+    /// A Zen 4 gives a load what was last stored there without any wait, and knows the place by the base register and the lower ten bits of
+    /// the displacement. So a load at such a distance from a place that was stored just before is given that one's value, until the CPU sees
+    /// the mistake and begins again behind it: 20 to 100 cycles, where it hasn't learned that for this very load. And a store there makes it
+    /// forget the other. 600 instructions at random over the places of 16 registers took 24 to 110 times as long with such a load behind each
+    /// of their stores, and 2.6 to 3.4 times with such a store, against 0.7 and 1.3 times at any other distance.
+    pub const SAME: usize = 1024;
+
     /// All registers zero, no lookup table, and nothing reserved for an exclusive store.
     pub const RESET: Vcpu = Vcpu {
         cpu: Cpu::RESET,
         shown: Shown {
+            apart: Apart([0; _]),
             lookup: 0,
             lookup_mask: 0,
             second: 0,
@@ -154,6 +196,8 @@ impl Vcpu {
             cntvct_mul: 0,
         },
         private: Private {
+            apart: Apart([0; _]),
+            behind: Apart([0; _]),
             ctx: Ctx(0),
             pending: 0,
             pan: 0,
@@ -243,8 +287,6 @@ impl Cpu {
 
 #[cfg(test)]
 mod tests {
-    use core::mem::{offset_of, size_of};
-
     use super::*;
 
     #[test]

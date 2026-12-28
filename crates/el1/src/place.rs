@@ -1,6 +1,8 @@
 //! Where `Private.regs` holds what, and the bits of PSTATE and of the control registers.
 
-use state::{HOST_REGS, Vcpu};
+use core::mem::offset_of;
+
+use state::{Cpu, HOST_REGS, Private, Vcpu};
 use unit::Ctx;
 
 /// A word of [`state::Private::regs`].
@@ -63,7 +65,13 @@ pub enum Place {
     Dbgwcr1,
 }
 
-const _: () = assert!((Place::Dbgwcr1 as usize) < HOST_REGS);
+const _: () = {
+    let count = Place::Dbgwcr1 as usize + 1;
+    assert!(count <= HOST_REGS);
+    // Units use many of them, and must find them away from all places in `Cpu` that kernels use as often.
+    let regs = offset_of!(Private, regs) % Vcpu::SAME;
+    assert!(regs >= offset_of!(Cpu, v) + 8 * 16 && regs + 8 * count <= offset_of!(Cpu, qc));
+};
 
 impl Place {
     /// What the vCPU has there.

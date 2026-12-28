@@ -28,8 +28,8 @@ use crate::{late, quiet};
 struct Shared {
     gic: Gic<'static>,
     identity: Identity,
-    /// `Shown::cntvct_mul` and `cntvct_offset`: the counter starts at 0 with the machine, or goes on from where it was saved.
-    counter: (u64, u64),
+    /// `cntvct_mul` and `cntvct_offset`: the counter starts at 0 with the machine, or goes on from where it was saved.
+    counter: state::Shown,
 }
 
 static SHARED: Once<Shared> = Once::new();
@@ -68,32 +68,30 @@ pub(crate) fn make(counter: u64, before: Option<&'static Shown>) {
     let gic = Gic::new(&CPUS[..boot.cpus as usize], &SPIS[..spis()])
         .unwrap_or_else(|bad| log::crash(format_args!("{bad}")));
     let rate = timer::scale(boot.counter_hz, boot.tsc_hz);
-    let shown = state::Shown {
+    let mut shown = state::Shown {
         cntvct_mul: rate,
         ..state::Shown::default()
     };
+    shown.cntvct_offset = counter.wrapping_sub(timer::count(&shown, x86::rdtsc()));
     SHARED.set(Shared {
         gic,
         identity: Identity {
             before,
             ..own_identity()
         },
-        counter: (
-            rate,
-            counter.wrapping_sub(timer::count(&shown, x86::rdtsc())),
-        ),
+        counter: shown,
     });
 }
 
 /// The virtual counter when the time-stamp counter is `tsc`.
 pub(crate) fn counter(tsc: u64) -> u64 {
-    let (cntvct_mul, cntvct_offset) = SHARED.get().counter;
-    let shown = state::Shown {
-        cntvct_mul,
-        cntvct_offset,
-        ..state::Shown::default()
-    };
-    timer::count(&shown, tsc)
+    timer::count(&SHARED.get().counter, tsc)
+}
+
+fn show_counter(vcpu: &mut Vcpu) {
+    let counter = &SHARED.get().counter;
+    vcpu.shown.cntvct_mul = counter.cntvct_mul;
+    vcpu.shown.cntvct_offset = counter.cntvct_offset;
 }
 
 /// The interrupt controller, for whoever looks at all of it.
@@ -113,7 +111,7 @@ pub(crate) fn power() -> &'static [Power] {
 
 /// What is around the vCPU with this number, whose registers these are, for whoever has them in its place. It has the counter from now on.
 pub(crate) fn machine_of(number: usize, vcpu: &mut Vcpu) -> el1::Machine<'static> {
-    (vcpu.shown.cntvct_mul, vcpu.shown.cntvct_offset) = SHARED.get().counter;
+    show_counter(vcpu);
     System::new(number).machine(vcpu)
 }
 
@@ -166,7 +164,7 @@ impl System {
 
     /// The vCPU starts at `pc`, with this in X0.
     pub(crate) fn start(&mut self, vcpu: &mut Vcpu, pc: u64, x0: u64) {
-        (vcpu.shown.cntvct_mul, vcpu.shown.cntvct_offset) = SHARED.get().counter;
+        show_counter(vcpu);
         let machine = self.machine(vcpu);
         let kicks = el1::reset(vcpu, &machine, pc, x0);
         self.kick(vcpu, kicks);
