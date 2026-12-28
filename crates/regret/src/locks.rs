@@ -51,11 +51,21 @@ impl Holder {
             #[cfg(any(test, feature = "counts"))]
             here: Location::caller(),
             #[cfg(any(test, feature = "counts"))]
-            holder: self.at.load(Relaxed),
+            holder: near(self.at.load(Relaxed), Location::caller()),
             #[cfg(any(test, feature = "counts"))]
             since: crate::now(),
         }
     }
+}
+
+/// A place in the program, or null if it is said to be so far from another one that they can't be in one program: it was noted
+/// before the program moved to where it is now. The monitor's first vCPU takes the heap's lock before that, and that is who the lock names
+/// until the next one has it.
+#[cfg(any(test, feature = "counts"))]
+fn near(at: *mut Location<'static>, other: &'static Location<'static>) -> *mut Location<'static> {
+    const FAR: usize = 1 << 31;
+    let is_near = at.addr().abs_diff(core::ptr::from_ref(other).addr()) < FAR;
+    if is_near { at } else { null_mut() }
 }
 
 impl Wait {
@@ -119,6 +129,7 @@ pub struct Waited {
     /// Where the lock was asked for. `None`: these are the waits that found no row.
     pub here: Option<&'static Location<'static>>,
     /// Where he took it who had it as the wait began. Others may have had it after him.
+    /// `None`: nobody had, or that was before the program moved.
     pub holder: Option<&'static Location<'static>>,
     pub times: u64,
     pub cycles: u64,
@@ -129,7 +140,7 @@ pub struct Waited {
 #[cfg(any(test, feature = "counts"))]
 pub fn told() -> impl Iterator<Item = Waited> {
     let of = |at: &AtomicPtr<Location<'static>>| {
-        // SAFETY: it is null or was made from a reference that lives for ever.
+        // SAFETY: it is null or was made from a reference that lives for ever, and is where it was then, as `near` says.
         unsafe { at.load(Relaxed).as_ref() }
     };
     let rows = ROWS.iter().filter(|row| row.times.load(Relaxed) > 0);
@@ -176,12 +187,26 @@ mod tests {
             }
             lock.waits().ends();
         }
-        let of_file = told_here();
-        assert_eq!(of_file, 5);
+        let lines = holder..line!();
+        let own = |its: &Waited| {
+            let here = its.here.filter(|here| here.file() == file!());
+            here.is_some_and(|here| lines.contains(&here.line()))
+        };
+        let times: u64 = super::told().filter(own).map(|its| its.times).sum();
+        assert_eq!(times, 5);
     }
 
-    fn told_here() -> u64 {
-        let own = |its: &Waited| its.here.is_some_and(|here| here.file() == file!());
-        told().filter(own).map(|its| its.times).sum()
+    /// Nothing is mapped there any more, so whoever reads the place's name faults.
+    #[test]
+    fn a_holder_from_before_the_program_moved_is_nobody() {
+        let lock = Holder::new();
+        let before = core::ptr::without_provenance_mut(0x4c_72f8);
+        lock.at.store(before, Relaxed);
+        lock.waits().ends();
+        let line = line!() - 1;
+        let is_its = |its: &Waited| its.here.is_some_and(|here| here.line() == line);
+        let its = told().find(is_its).unwrap();
+        assert!(its.holder.is_none(), "{its:?}");
+        assert_eq!(its.times, 1);
     }
 }
