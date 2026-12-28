@@ -3,8 +3,9 @@
 //! The plan has places for some general registers, and for vector ones, which hold wherever units meet, and
 //! leaves [`OWN`] to each unit. A part of a unit may also use the homes of the plan for registers that
 //! it needs more. A part is the whole region, or a loop in it: all from the target of a branch backwards to
-//! that branch, if the one leads to the other. If a loop is more than that, or not a loop at all, that costs
-//! time and nothing else.
+//! that branch, if the one leads to the other. Many compilers put a loop's condition behind the rest and enter it
+//! there. Then it is all between the first and the last instruction of a way round. If a loop is more than that, or
+//! not a loop at all, that costs time and nothing else.
 //!
 //! A register that the plan has elsewhere or nowhere is loaded where it is read first, and not before: at the
 //! **borders**, which are calls, returns and whatever else leaves the unit, everything is as the plan has it.
@@ -435,6 +436,8 @@ impl Maps {
 struct Part {
     start: usize,
     end: usize,
+    /// The number of the block that a loop is entered at.
+    head: usize,
     /// The one around it, which comes before it.
     parent: usize,
     /// How often each register is read or written, in the order of [`Set`].
@@ -454,10 +457,11 @@ struct Part {
 }
 
 impl Part {
-    fn new(start: usize, end: usize, parent: usize) -> Part {
+    fn new(start: usize, end: usize, head: usize, parent: usize) -> Part {
         Part {
             start,
             end,
+            head,
             parent,
             uses: [0; 64],
             moves: [0; 64],
@@ -558,7 +562,8 @@ struct Block {
     from_main: Set,
     from_some: Set,
     from_changed: Set,
-    /// If a loop begins here, where it ends and what is written in it.
+    /// If a loop is entered here, where it begins and ends and what is written in it.
+    loop_start: usize,
     loop_end: usize,
     loop_writes: Set,
     /// Those that all ways here bring, and of these the ones that may have changed.
@@ -637,8 +642,9 @@ pub(crate) struct Buffers {
     back: Vec<(u16, u16)>,
     /// The way to where the search is, each with how many of its ways on have been taken.
     way: Vec<(u16, u16)>,
+    /// Of each loop, the first and the last block, and the one where it is entered.
+    loops: Vec<(u16, u16, u16)>,
     parts: Vec<Part>,
-    loops: Vec<(usize, usize)>,
     gains: Vec<u64>,
     /// The plan's homes, once they were asked for. All units that these are for have one plan.
     plan: Option<Homes>,
@@ -772,7 +778,9 @@ fn flow(blocks: &mut Blocks, order: &[u16], parts: &mut [Part], back: &[(u16, u1
         }
         let inside = blocks.all[at..].iter().take_while(|b| b.start < part.end);
         let writes = inside.fold(0, |all, block| all | block.defs);
-        (blocks.all[at].loop_end, blocks.all[at].loop_writes) = (part.end, writes);
+        let head = &mut blocks.all[part.head];
+        (head.loop_start, head.loop_end) = (part.start, part.end);
+        head.loop_writes = writes;
         part.writes = writes;
     }
     forwards(blocks, order);
@@ -815,7 +823,7 @@ fn forwards(blocks: &mut Blocks, order: &[u16]) {
                 to.from_main = has;
             }
             // What a loop doesn't write is stored on the way in, not at each border in it.
-            let is_way_in = to.loop_end != 0 && !(to.start..to.loop_end).contains(&start);
+            let is_way_in = to.loop_end != 0 && !(to.loop_start..to.loop_end).contains(&start);
             to.from_changed |= if is_way_in {
                 changed & to.loop_writes
             } else {
@@ -956,10 +964,12 @@ fn order(first: usize, buffers: &mut Buffers) {
         order,
         back,
         way,
+        loops,
         ..
     } = buffers;
     order.clear();
     back.clear();
+    loops.clear();
     way.clear();
     way.push((first as u16, 0));
     blocks.all[first].seen = Seen::Open;
@@ -985,7 +995,18 @@ fn order(first: usize, buffers: &mut Buffers) {
                 *seen = Seen::Open;
                 way.push((to, 0));
             }
-            Seen::Open => back.push((at, to)),
+            Seen::Open => {
+                back.push((at, to));
+                // One that is entered in its middle comes back there from what lies before.
+                let (mut first, mut last) = (at.min(to), at.max(to));
+                if at < to {
+                    let round = way.iter().rev().map(|&(block, _)| block);
+                    for block in round.take_while(|&block| block != to) {
+                        (first, last) = (first.min(block), last.max(block));
+                    }
+                }
+                loops.push((first, last, to));
+            }
             Seen::Done => {}
         }
     }
@@ -996,22 +1017,17 @@ fn order(first: usize, buffers: &mut Buffers) {
 fn parts(len: usize, buffers: &mut Buffers) {
     let Buffers {
         blocks,
-        back,
         parts,
         loops,
         ..
     } = buffers;
     parts.clear();
-    parts.push(Part::new(0, len, 0));
-    let backwards = back.iter().filter(|(from, to)| to <= from);
-    loops.clear();
-    loops.extend(backwards.map(|&(from, to)| {
-        let [from, to] = [from, to].map(|block| &blocks.all[usize::from(block)]);
-        (to.start, from.end)
-    }));
-    loops.sort_unstable_by_key(|&(start, end)| (start, Reverse(end)));
+    parts.push(Part::new(0, len, usize::MAX, 0));
+    loops.sort_unstable_by_key(|&(first, last, _)| (first, Reverse(last)));
     let mut inner = 0;
-    for &mut (start, end) in loops {
+    for &mut (first, last, head) in loops {
+        let [first, last, head] = [first, last, head].map(usize::from);
+        let (start, end) = (blocks.all[first].start, blocks.all[last].end);
         while parts[inner].end <= start {
             inner = parts[inner].parent;
         }
@@ -1025,7 +1041,7 @@ fn parts(len: usize, buffers: &mut Buffers) {
             parts[around].end = end;
             around = parts[around].parent;
         }
-        parts.push(Part::new(start, end, inner));
+        parts.push(Part::new(start, end, head, inner));
         inner = parts.len() - 1;
     }
 }
@@ -1068,7 +1084,7 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
             to: two,
             ..
         } = blocks.all[at];
-        if part != 0 && parts[part].start == start {
+        if part != 0 && parts[part].head == at {
             blocks.all[at].often *= TURNS;
         }
         let often = blocks.all[at].often.clamp(1, MOST);
@@ -1464,6 +1480,38 @@ mod tests {
         assert_eq!(often([true, true]), [ONCE / 2; 2]);
         assert_eq!(often([true, false]), [ONCE, 1]);
         assert_eq!(often([false, true]), [1, ONCE]);
+    }
+
+    /// A loop with its condition behind the rest, where it is entered.
+    const ENTERED_AT_ITS_END: [u32; 7] = [b(4), ADD, ADD, ADD, ADD, cbnz(-4), RET];
+
+    #[test]
+    fn a_loop_that_is_entered_at_its_end_is_a_part_like_others() {
+        assert_eq!(found(&ENTERED_AT_ITS_END), [(0, 7, 0), (1, 6, 0)]);
+        // Where it is entered comes once more than the rest.
+        let runs = [(0, 1), (1, 1), (4, TURNS), (6, 1)];
+        let runs = runs.map(|(at, runs)| (at, runs * ONCE));
+        assert_eq!(often(&ENTERED_AT_ITS_END), runs);
+        let plan = Plan::new(Features::default()).map;
+        let maps = choose(
+            &reach(&ENTERED_AT_ITS_END),
+            0,
+            &plan,
+            &mut Buffers::default(),
+        );
+        for start in [1, 4] {
+            let there = maps.fixed(start).unwrap();
+            for used in [4, 5, 6] {
+                assert!(maps.host(&there, used).is_some(), "x{used} at {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_entered_in_its_middle_that_holds_another_is_around_it() {
+        // Into the middle, and there a loop of one block; then back to the first ADD.
+        let code = [b(2), ADD, ADD, cbnz(-1), ADD, cbnz(-4), RET];
+        assert_eq!(found(&code), [(0, 7, 0), (1, 6, 0), (2, 4, 1)]);
     }
 
     #[test]
