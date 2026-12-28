@@ -100,6 +100,9 @@ pub const PROGRAMS: &[Program] = programs! {
     "exclusives" 4
     "code" 4
     "order" RACERS
+    "order-elsewhere" RACERS
+    "order-el0" RACERS
+    "order-tagged" RACERS
     "remap" RACERS
     "recode" RACERS
     "regions" RACERS

@@ -741,9 +741,45 @@ mod tests {
         assert!(is_enough(least), "it takes {least} of each");
     }
 
-    #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-    fn bare_programs_see_what_they_see_on_a_real_chip() {
+    /// The programs that take longest, in parts. A test runs one part, and the last one all other programs, or a whole run waits for
+    /// a single test at its end.
+    const LONGEST: [&[&str]; 11] = [
+        &["order"],
+        &["order-elsewhere"],
+        &["order-el0"],
+        &["order-tagged"],
+        &["recode"],
+        &["wakes"],
+        &["straddle-16k", "remap"],
+        &["straddle-4k", "pointers"],
+        &["regions", "endings"],
+        &["exclusives", "handoff"],
+        &["again", "hot", "interrupts-smp"],
+    ];
+
+    /// The programs of a part, from 1 on, with their places in the list; of `BARE_ONLY` alone, if that is set.
+    fn part(part: usize) -> impl Iterator<Item = (usize, &'static Program)> {
+        let only = std::env::var("BARE_ONLY").ok();
+        PROGRAMS.iter().enumerate().filter(move |(_, program)| {
+            let its = LONGEST
+                .iter()
+                .position(|names| names.contains(&program.name))
+                .unwrap_or(LONGEST.len());
+            its + 1 == part && only.as_ref().is_none_or(|only| only == program.name)
+        })
+    }
+
+    macro_rules! in_parts {
+        ($needs:literal $these:ident: $($name:ident $part:literal)*) => {$(
+            #[test]
+            #[ignore = $needs]
+            fn $name() {
+                $these($part);
+            }
+        )*};
+    }
+
+    fn as_on_a_real_chip(which: usize) {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
         let effort = number("BARE_EFFORT", 1);
@@ -752,12 +788,8 @@ mod tests {
             machine.limit *= effort;
         };
         let mut failed = Vec::new();
-        let only = std::env::var("BARE_ONLY").ok();
-        for (number, program) in PROGRAMS.iter().enumerate() {
+        for (number, program) in part(which) {
             let name = program.name;
-            if only.as_ref().is_some_and(|only| only != name) {
-                continue;
-            }
             match (
                 run(&monitor, &programs, number, program, harder),
                 NOT_YET.contains(&name),
@@ -772,20 +804,34 @@ mod tests {
             }
         }
         // `hot` is there for better code. It runs by the clock, and on a host with much else to do little of that is made in a run.
-        let hot = PROGRAMS.iter().position(|program| program.name == "hot");
-        let hot = hot.filter(|_| only.is_none_or(|only| only == "hot"));
+        let hot = part(which).find(|(_, program)| program.name == "hot");
         let least = if hot.is_some() { 20 } else { 0 };
-        for number in hot.into_iter().cycle().take(5) {
+        for (number, program) in hot.into_iter().cycle().take(5) {
             if is_enough(least) || !failed.is_empty() {
                 break;
             }
-            if let Some(why) = run(&monitor, &programs, number, &PROGRAMS[number], harder) {
+            if let Some(why) = run(&monitor, &programs, number, program, harder) {
                 println!("hot FAILED:\n{why}");
                 failed.push("hot");
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
         ran_in_regions(least);
+    }
+
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" as_on_a_real_chip:
+        bare_programs_see_what_they_see_on_a_real_chip_1_of_12 1
+        bare_programs_see_what_they_see_on_a_real_chip_2_of_12 2
+        bare_programs_see_what_they_see_on_a_real_chip_3_of_12 3
+        bare_programs_see_what_they_see_on_a_real_chip_4_of_12 4
+        bare_programs_see_what_they_see_on_a_real_chip_5_of_12 5
+        bare_programs_see_what_they_see_on_a_real_chip_6_of_12 6
+        bare_programs_see_what_they_see_on_a_real_chip_7_of_12 7
+        bare_programs_see_what_they_see_on_a_real_chip_8_of_12 8
+        bare_programs_see_what_they_see_on_a_real_chip_9_of_12 9
+        bare_programs_see_what_they_see_on_a_real_chip_10_of_12 10
+        bare_programs_see_what_they_see_on_a_real_chip_11_of_12 11
+        bare_programs_see_what_they_see_on_a_real_chip_12_of_12 12
     }
 
     #[test]
@@ -912,41 +958,6 @@ mod tests {
         u64::from(number("HOPS_SEED", 1)) << 32 | 0x9e37_79b9
     }
 
-    /// The programs that take longest, in parts. A test runs one part, and the last one all other programs, or a whole run waits for
-    /// a single test at its end.
-    const LONGEST: [&[&str]; 8] = [
-        &["order"],
-        &["recode"],
-        &["wakes"],
-        &["straddle-16k", "remap"],
-        &["straddle-4k", "pointers"],
-        &["regions", "endings"],
-        &["exclusives", "handoff"],
-        &["again", "hot", "interrupts-smp"],
-    ];
-
-    /// The programs of a part, from 1 on, with their places in the list; of `BARE_ONLY` alone, if that is set.
-    fn part(part: usize) -> impl Iterator<Item = (usize, &'static Program)> {
-        let only = std::env::var("BARE_ONLY").ok();
-        PROGRAMS.iter().enumerate().filter(move |(_, program)| {
-            let its = LONGEST
-                .iter()
-                .position(|names| names.contains(&program.name))
-                .unwrap_or(LONGEST.len());
-            its + 1 == part && only.as_ref().is_none_or(|only| only == program.name)
-        })
-    }
-
-    macro_rules! in_parts {
-        ($these:ident: $($name:ident $part:literal)*) => {$(
-            #[test]
-            #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-            fn $name() {
-                $these($part);
-            }
-        )*};
-    }
-
     fn suspended(which: usize) {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
@@ -977,16 +988,19 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    in_parts! { suspended:
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_9 1
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_9 2
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_9 3
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_4_of_9 4
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_5_of_9 5
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_6_of_9 6
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_7_of_9 7
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_8_of_9 8
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_9_of_9 9
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" suspended:
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_12 1
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_12 2
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_12 3
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_4_of_12 4
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_5_of_12 5
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_6_of_12 6
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_7_of_12 7
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_8_of_12 8
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_9_of_12 9
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_10_of_12 10
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_11_of_12 11
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_12_of_12 12
     }
 
     /// A `dsb` waits for every vCPU that may still be in dropped code. One that stopped as if it were would never answer, and the one at the
@@ -1754,15 +1768,18 @@ mod tests {
         ran_in_regions(3);
     }
 
-    #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
-    fn linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end() {
+    /// Every second guest from `half` on.
+    fn linux_suspended(half: usize) {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let mut state = seed();
         let mut failed = Vec::new();
-        let path = new_path("suspended");
-        for guest in each(&kernels, &cpus("1,4")) {
+        let path = new_path(&format!("suspended-{half}"));
+        for guest in each(&kernels, &cpus("1,4"))
+            .into_iter()
+            .skip(half)
+            .step_by(2)
+        {
             let machine = || {
                 let mut machine = start(&monitor, &guest, &initramfs, "");
                 machine.store = Some(path.clone());
@@ -1799,6 +1816,11 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm" linux_suspended:
+        linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_1_of_2 0
+        linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_2_of_2 1
     }
 
     /// Kernels of one source that were built in other ways have many functions in common, and other words around them. So have
@@ -1891,13 +1913,16 @@ mod tests {
     }
 
     /// The monitor has much less memory here than it is given elsewhere, and keeps translations too.
-    #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
-    fn linux_runs_with_little_memory_for_the_monitor() {
+    /// Every second guest from `half` on.
+    fn little_memory(half: usize) {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
-        let path = new_path("little");
-        for guest in each(&kernels, &cpus("1,4")) {
+        let path = new_path(&format!("little-{half}"));
+        for guest in each(&kernels, &cpus("1,4"))
+            .into_iter()
+            .skip(half)
+            .step_by(2)
+        {
             for start_number in [1, 2] {
                 let mut machine = start(&monitor, &guest, &initramfs, "");
                 machine.heap = 24 << 20;
@@ -1910,6 +1935,11 @@ mod tests {
             }
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm" little_memory:
+        linux_runs_with_little_memory_for_the_monitor_1_of_2 0
+        linux_runs_with_little_memory_for_the_monitor_2_of_2 1
     }
 
     /// How often Linux has taken the serial port's interrupt, from that line of `/proc/interrupts`: the interrupt's

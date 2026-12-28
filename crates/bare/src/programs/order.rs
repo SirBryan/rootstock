@@ -4,6 +4,9 @@
 //! vCPUs at other addresses of the same memory. To the architecture they are all alike, but a machine may
 //! do accesses to a page of the low half that EL0 may not touch, or by an address with a tag, in another way.
 //!
+//! **Four programs.** `order` and `order-el0` have the usual addresses, at EL1 and at EL0, and `order-elsewhere` and `order-tagged` the
+//! others. As one it took longer than any test beside it.
+//!
 //! A test has up to 4 vCPUs. On 8, two sets of them run it at the same time, each in memory of its own.
 use core::arch::{asm, global_asm};
 use core::array;
@@ -15,7 +18,7 @@ use litmus::{Reach, Registers, Round, SHAPES, Shape, Shared, VCPUS, WORDS};
 
 use crate::cpu::{enter, user};
 use crate::mmu::{Granule, MEMORY, READ_ONLY, Tables, USER, climb, fresh, reach, use_low};
-use crate::programs::EFFORT;
+use crate::programs::{EFFORT, RUNNING};
 use crate::psci::cpu_off;
 
 /// How many sets of vCPUs run the same test side by side.
@@ -48,6 +51,18 @@ const fn mode(name: &'static str, user: bool, elsewhere: u64) -> Mode {
         user,
         elsewhere,
         rounds,
+    }
+}
+
+impl Mode {
+    /// The program that has it.
+    fn program(&self) -> &'static str {
+        match (self.user, self.elsewhere != 0) {
+            (false, false) => "order",
+            (false, true) => "order-elsewhere",
+            (true, false) => "order-el0",
+            (true, true) => "order-tagged",
+        }
     }
 }
 
@@ -142,7 +157,9 @@ extern "C" fn main() {
     for cpu in 1..CPUS as u64 {
         crate::psci::start(cpu);
     }
-    for (n, mode) in MODES.iter().enumerate() {
+    let its = bare::PROGRAMS[RUNNING.load(SeqCst)].name;
+    let modes = MODES.iter().enumerate();
+    for (n, mode) in modes.filter(|(_, mode)| mode.program() == its) {
         for shape in SHAPES {
             let (mut ways, mut wrong, mut seen) = (0, 0, 0);
             for choice in shape.some(VARIANTS * EFFORT.load(SeqCst) as usize, n) {
