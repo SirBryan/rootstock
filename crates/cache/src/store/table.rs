@@ -345,19 +345,25 @@ impl Filter {
     /// Reads it. `wide`: so many blocks of the table are in use.
     pub(super) fn open(file: &dyn File, shape: Shape, wide: u64) -> Filter {
         let [used, _] = shape.used(wide);
-        let mut bytes = vec![0; ALIGN];
-        let block = |at: usize| {
-            let had = file.read(at, &mut bytes);
-            let (its_sum, rest) = bytes.split_at(8);
-            let is_sound = had && its_sum == sum(at as u64, rest).to_le_bytes();
-            let words = bytes.as_chunks::<8>().0;
-            // If it is damaged there may be something.
-            let word = |at: usize| words.get(at).filter(|_| is_sound);
-            let words =
-                (0..WORDS).map(|at| word(at).map_or(u64::MAX, |word| u64::from_le_bytes(*word)));
-            words.collect()
-        };
-        Filter(used.step_by(ALIGN).map(block).collect())
+        /// So many blocks are read at once: a full file has thousands.
+        const AT_ONCE: usize = 64 * ALIGN;
+        let mut bytes = vec![0; AT_ONCE];
+        let mut blocks = Vec::with_capacity(used.len().div_ceil(ALIGN));
+        for from in used.clone().step_by(AT_ONCE) {
+            let bytes = &mut bytes[..AT_ONCE.min(used.end - from)];
+            let had = file.read(from, bytes);
+            for (at, bytes) in (from..).step_by(ALIGN).zip(bytes.chunks(ALIGN)) {
+                let (its_sum, rest) = bytes.split_at(8);
+                let is_sound = had && its_sum == sum(at as u64, rest).to_le_bytes();
+                let words = bytes.as_chunks::<8>().0;
+                // If it is damaged there may be something.
+                let word = |at: usize| words.get(at).filter(|_| is_sound);
+                let words = (0..WORDS)
+                    .map(|at| word(at).map_or(u64::MAX, |word| u64::from_le_bytes(*word)));
+                blocks.push(words.collect());
+            }
+        }
+        Filter(blocks)
     }
 
     /// Whether the table may have rows of a page.

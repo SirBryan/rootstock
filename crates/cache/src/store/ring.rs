@@ -5,8 +5,8 @@
 //! ring's length. A batch says at which place it is, so one that was there a round before is not taken for one that is there now.
 //!
 //! The first two blocks of the file have a head each, written in turns. The one with the higher number says between which places
-//! there may be batches. It says a little more than there are, so not every batch needs another head. Between them and the ring is
-//! the [`table`](super::table).
+//! there may be batches. It says a little more than there are, so not every batch needs another head: only a run that ends says it exactly.
+//! Between them and the ring is the [`table`](super::table).
 
 use alloc::vec;
 use core::ops::Range;
@@ -21,12 +21,21 @@ const MAGIC: [u8; 8] = *b"rootrng\x04";
 const HEADS: u64 = 2;
 /// Magic, nine numbers, the identity of the units that were written last, and a sum of these.
 const HEAD: usize = 8 + 8 * 9 + IDENTITY + 8;
+/// Behind that, where the newest [`Listing`](super::Listing) is, plus one, and a sum of both. A monitor that knows nothing of it doesn't look there.
+const LISTED: usize = 8 + 8;
+pub(super) type Head = [u8; HEAD + LISTED];
 /// So many blocks behind the last batch the head says that there may be more: 2 MiB. A start looks at each for one.
 const AHEAD: u64 = 512;
 /// A file with fewer blocks is not used.
 const FEWEST: u64 = 16;
 /// The highest place, as records have 32 bits for it. By then 16 TiB were written, and the file begins anew.
 const LAST: u64 = 1 << 32;
+
+/// The bytes of a head without what stands behind it.
+#[cfg(test)]
+pub(super) const fn head_len() -> usize {
+    HEAD
+}
 
 pub(super) struct Ring {
     blocks: Blocks,
@@ -39,6 +48,8 @@ pub(super) struct Ring {
     number: u64,
     /// The table has the rows of all batches before this.
     merged: u64,
+    /// The newest list of the batches before it.
+    listed: Option<u64>,
     has: Has,
     /// The number of this start: one more than that of any that has written a head. This one has written none yet.
     start: u32,
@@ -88,7 +99,7 @@ impl Blocks {
 pub(super) struct Placed {
     pub(super) place: u64,
     /// The head to write before it, and where, if it needs one.
-    pub(super) head: Option<(usize, [u8; HEAD])>,
+    pub(super) head: Option<(usize, Head)>,
 }
 
 impl Ring {
@@ -125,6 +136,7 @@ impl Ring {
             told: 0,
             number: 0,
             merged: 0,
+            listed: None,
             has: Has::default(),
             start: 1,
             is_new: true,
@@ -135,11 +147,12 @@ impl Ring {
     }
 
     fn read(file: &dyn File, at: usize) -> Result<Ring, Short> {
-        let mut head = vec![0; HEAD];
-        if file.size() < at + HEAD || !file.read(at, &mut head) {
+        let mut all = vec![0; HEAD + LISTED];
+        if file.size() < at + all.len() || !file.read(at, &mut all) {
             return Err(Short);
         }
-        let mut read = Reader(&head);
+        let (head, behind) = all.split_at(HEAD);
+        let mut read = Reader(head);
         if read.array()? != MAGIC
             || sum(at as u64, &head[..HEAD - 8]).to_le_bytes() != head[HEAD - 8..]
         {
@@ -166,6 +179,10 @@ impl Ring {
         if !is_wide || blocks >> 48 != 0 {
             return Err(Short);
         }
+        let mut behind = Reader(behind);
+        let listed = u64::from_le_bytes(behind.array()?);
+        let is_sound = behind.array()? == Ring::sum_behind(head, listed);
+        let listed = listed.checked_sub(1).filter(|_| is_sound);
         Ok(Ring {
             blocks: Blocks(shape.end(), blocks),
             first,
@@ -173,12 +190,18 @@ impl Ring {
             told,
             number,
             merged,
+            listed: listed.filter(|place| (first..told).contains(place)),
             has: Has { wide, rows },
             start: u32::try_from(start).map_err(|_| Short)?,
             is_new: true,
             by: read.array()?,
             shape,
         })
+    }
+
+    /// What stands behind a head that says where a list is.
+    fn sum_behind(head: &[u8], listed: u64) -> [u8; 8] {
+        sum(sum(listed, &head[HEAD - 8..HEAD]), b"list").to_le_bytes()
     }
 
     pub(super) const fn start(&self) -> u32 {
@@ -206,9 +229,25 @@ impl Ring {
     }
 
     /// The table has this now, and with it the rows of all batches before a place. The head that says so.
-    pub(super) fn merged(&mut self, to: u64, has: Has) -> (usize, [u8; HEAD]) {
+    pub(super) fn merged(&mut self, to: u64, has: Has) -> (usize, Head) {
         (self.merged, self.has) = (self.merged.max(to), has);
-        self.head()
+        self.head(AHEAD)
+    }
+
+    /// The newest list of batches is there. The head that says so.
+    pub(super) fn listed_at(&mut self, place: u64) -> (usize, Head) {
+        self.listed = Some(place);
+        self.head(AHEAD)
+    }
+
+    /// The newest list, if there is one.
+    pub(super) const fn listed(&self) -> Option<u64> {
+        self.listed
+    }
+
+    /// The head that says exactly how far the batches go, for a run that ends. `None` if the last one does, or there was none.
+    pub(super) fn ends(&mut self) -> Option<(usize, Head)> {
+        (!self.is_new && self.told != self.end).then(|| self.head(0))
     }
 
     pub(super) const fn blocks(&self) -> Blocks {
@@ -267,17 +306,17 @@ impl Ring {
             return None;
         }
         self.end = end;
-        let head = (self.is_new || end > self.told).then(|| self.head());
+        let head = (self.is_new || end > self.told).then(|| self.head(AHEAD));
         Some(Placed { place, head })
     }
 
-    /// The next head, for what is there now and a little more.
-    fn head(&mut self) -> (usize, [u8; HEAD]) {
+    /// The next head, for what is there now and so many blocks more.
+    fn head(&mut self, ahead: u64) -> (usize, Head) {
         self.number += 1;
         self.is_new = false;
-        self.told = (self.end + AHEAD).min(self.first + self.blocks.1);
+        self.told = (self.end + ahead).min(self.first + self.blocks.1);
         let at = (self.number % HEADS) as usize * ALIGN;
-        let mut head = [0; HEAD];
+        let mut head = [0; HEAD + LISTED];
         let numbers = [
             self.number,
             self.first,
@@ -295,7 +334,11 @@ impl Ring {
             *to = byte;
         }
         let written = sum(at as u64, &head[..HEAD - 8]);
-        head[HEAD - 8..].copy_from_slice(&written.to_le_bytes());
+        head[HEAD - 8..HEAD].copy_from_slice(&written.to_le_bytes());
+        let listed = self.listed.map_or(0, |place| place + 1);
+        let its_sum = Ring::sum_behind(&head[..HEAD], listed);
+        head[HEAD..HEAD + 8].copy_from_slice(&listed.to_le_bytes());
+        head[HEAD + 8..].copy_from_slice(&its_sum);
         (at, head)
     }
 }
@@ -318,7 +361,7 @@ mod tests {
 
     fn write(file: &mut [u8], placed: &Placed) {
         if let Some((at, head)) = &placed.head {
-            file[*at..][..HEAD].copy_from_slice(head);
+            file[*at..][..head.len()].copy_from_slice(head);
         }
     }
 

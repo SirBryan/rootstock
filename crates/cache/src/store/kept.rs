@@ -19,8 +19,8 @@ use super::last::{self, Wanted};
 use super::ring::{Blocks, Placed, Ring};
 use super::table::{Filter, Has, Merge, Rows, Shape, Step, Write};
 use super::{
-    ALIGN, Batch, File, Found, Given, IDENTITY, Identity, Index, Kind, Late, MOST_RECORDS, Miss,
-    Opened, PageDigest, Profile, Record, Region, Store, Written, bit, regions, wanted,
+    ALIGN, Batch, File, Found, Given, IDENTITY, Identity, Index, Kind, Late, Listing, MOST_RECORDS,
+    Miss, Opened, PageDigest, Profile, Record, Region, Store, Written, bit, regions, wanted,
 };
 use crate::lock::Lock;
 use crate::{Image, REGION_PAGES};
@@ -299,6 +299,8 @@ struct New {
     rows: usize,
     /// From this place on batches have records that aren't noted, as there were too many. A start looks at them again.
     unnoted: Option<u64>,
+    /// The records of the file's newest batches that no list there has yet.
+    unlisted: Listing,
     /// The rows that are on their way to the table, and how many.
     merging: Arc<Half<Vec<Record>>>,
     leaves: usize,
@@ -894,6 +896,8 @@ impl New {
         self.settle_outdated(leaving.place.unwrap_or(0) + 1);
         if file.took() {
             self.note(&leaving.records, most);
+            let records = leaving.records.iter();
+            records.for_each(|record| self.unlisted.add(record));
         }
         leaving.records = Vec::new();
         Some(leaving)
@@ -1101,6 +1105,7 @@ impl<'a> Kept<'a> {
             filter,
             newest,
             unnoted,
+            unlisted,
             found,
         } = Store::open(file, &identities, most_rows);
         let kept = Kept {
@@ -1130,6 +1135,7 @@ impl<'a> Kept<'a> {
                 newest: BTreeMap::new(),
                 rows: 0,
                 unnoted,
+                unlisted,
                 merging: Arc::default(),
                 leaves: 0,
                 merge: None,
@@ -2004,7 +2010,60 @@ impl<'a> Kept<'a> {
         }
         let new = self.new.lock();
         let is_empty = new.batch.is_empty() && new.known.is_empty();
-        is_empty && !new.busy && new.refused.is_empty()
+        let is_over = is_empty && !new.busy && new.refused.is_empty();
+        drop(new);
+        is_over && self.end()
+    }
+
+    /// Has the file say where all is that this run gave it, so that the next start needn't look for it. Whether there is no more to do.
+    fn end(&self) -> bool {
+        while self.list(1) {}
+        let mut new = self.new.lock();
+        if new.leaving.is_some() || new.merges || !self.file.ready() {
+            return self.file.size() == 0;
+        }
+        if let Some(head) = new.ring.ends() {
+            self.file.hand(Vec::from([put_head(head)]));
+        }
+        true
+    }
+
+    /// Has a [`Listing`] written of the newest batches that none has, if there are at least so many records in them. Whether it did.
+    fn list(&self, least: usize) -> bool {
+        let mut new = self.new.lock();
+        let settled = new.settle(self.file, self.most_rows);
+        let count = new.unlisted.records.len();
+        let is_away = new.leaving.is_some() || new.merges;
+        let has_room = new.ring.free() >= Listing::blocks(count) && self.file.room();
+        if count < least.max(1) || new.busy || is_away || !has_room || !self.file.ready() {
+            return false;
+        }
+        let end = new.ring.end();
+        let list = new.unlisted.split(end);
+        let placed = new.ring.place(Listing::blocks(list.records.len()));
+        new.busy = true;
+        drop(new);
+        drop(settled);
+        let written = placed.and_then(|placed| Some((list.written(placed.place)?, placed)));
+        let mut new = self.new.lock();
+        let mut acts = Vec::with_capacity(3);
+        if let Some((bytes, placed)) = written {
+            new.unlisted.before = Some(placed.place);
+            acts.extend(placed.head.map(put_head));
+            let to = self.blocks.at(placed.place);
+            acts.push(Act::Write { to, bytes });
+            acts.push(put_head(new.ring.listed_at(placed.place)));
+        } else {
+            // The next start reads these by itself, and so all behind them.
+            new.unlisted.give_up();
+        }
+        drop(new);
+        let is_written = !acts.is_empty();
+        if is_written {
+            self.file.hand(acts);
+        }
+        self.new.lock().busy = false;
+        is_written
     }
 
     /// For a vCPU that has nothing to do: hands over a little of the pages that got nothing for `age`, so that a machine that
@@ -2058,6 +2117,7 @@ impl<'a> Kept<'a> {
             return did;
         }
         due.is_some_and(|which| self.hand_over(which, 0, old[which], PIECE, Who::Rests))
+            || self.list(Listing::RECORDS)
             || self.merge()
             || self.offer()
     }
@@ -2166,7 +2226,8 @@ impl<'a> Kept<'a> {
             }
             Step::Done { to, has } => {
                 is_done = true;
-                let ring = &mut self.new.lock().ring;
+                let New { ring, unlisted, .. } = &mut *self.new.lock();
+                unlisted.merged(to);
                 // The first one of all makes it one.
                 self.wide.store(has.wide, Ordering::Release);
                 Vec::from([put_head(ring.merged(to, has))])
@@ -2199,6 +2260,9 @@ impl<'a> Kept<'a> {
     /// Hands a batch of some `most` bytes over if there are `least` and the one before is done with: of the pages that got nothing
     /// after `age`. Whether it did.
     fn hand_over(&self, which: usize, least: usize, age: u64, most: usize, who: Who) -> bool {
+        if self.list(2 * Listing::RECORDS) {
+            return true;
+        }
         let mut new = self.new.lock();
         let settled = new.settle(self.file, self.most_rows);
         // If no vCPU ever rests, one with work does it: by turns with the batches, and before them if there is no room for their rows.
@@ -2528,7 +2592,7 @@ mod tests {
     use std::thread::ThreadId;
 
     use super::super::tests::{IDENTITY, WORDS, full, records, units};
-    use super::super::{InMemory, MAGIC, Part};
+    use super::super::{InMemory, LISTS, MAGIC, Part};
     use super::*;
     use unit::{EntryPoint, FlagsAt, MapId, Row, Unit};
 
@@ -2537,7 +2601,7 @@ mod tests {
     /// A file in memory.
     struct Disk {
         file: InMemory,
-        /// The batches that this run wrote.
+        /// The batches with units that this run wrote.
         added: Mutex<Vec<Vec<u8>>>,
         busy: AtomicBool,
         no_room: AtomicBool,
@@ -2629,6 +2693,7 @@ mod tests {
                 }
                 if let Act::Write { bytes, .. } = act
                     && bytes.starts_with(&MAGIC)
+                    && !bytes[MAGIC.len()..].starts_with(&LISTS)
                 {
                     self.added.lock().unwrap().push(bytes.clone());
                 }
@@ -4559,6 +4624,92 @@ mod tests {
         let kept = Kept::open(&disk, IDENTITY, few_rows(20));
         let has = |number: &u64| kept.unit(page(*number), Ctx(0), 3, &WORDS).is_some();
         assert_eq!((0..PAGES).filter(has).count(), PAGES as usize);
+    }
+
+    /// What a start finds of the newest batches, in their order, how far they go, and how often it read the file for that.
+    fn newest(disk: &Disk) -> (Vec<[u8; size_of::<Record>()]>, u64, usize) {
+        let before = disk.reads.load(Ordering::Relaxed);
+        let its = Store::open(disk, &wanted(&IDENTITY), usize::MAX);
+        let reads = disk.reads.load(Ordering::Relaxed) - before;
+        assert!(its.unnoted.is_none());
+        let records = its.newest.iter().map(Record::bytes).collect();
+        (records, its.ring.end(), reads)
+    }
+
+    #[test]
+    fn a_start_reads_a_few_lists_in_place_of_each_index_and_finds_the_same() {
+        let mut disk = Disk::new(24 << 20);
+        let unit = Image::new(&full(0), &WORDS).unwrap();
+        let page = |number: u64| PageDigest(number.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let (mut number, mut most, mut damaged) = (0, 0, 0);
+        for run in 0..20_u64 {
+            // Rows go to the table in some runs, and in others all wait.
+            let rows = [500, 2_500, 100_000][run as usize % 3];
+            let kept = Kept::open(&disk, IDENTITY, few_rows(rows));
+            for _ in 0..[300, 2_000, 10, 4_000][run as usize % 4] {
+                kept.add(page(number), Ctx(0), 3, &unit);
+                number += 1;
+                if number % 7 == 0 {
+                    kept.rest(number, 40);
+                }
+            }
+            // Some end without a word.
+            let is_told = run % 5 != 4;
+            while is_told && !kept.save() {}
+            drop(kept);
+            disk = disk.restarted();
+            let (its, end, reads) = newest(&disk);
+            let heads = || {
+                let slots = [0, ALIGN].into_iter();
+                slots.map(|at| {
+                    let mut head = [0; ALIGN];
+                    assert!(disk.file.read(at, &mut head));
+                    (at, head)
+                })
+            };
+            // The same without any list: a head says nothing behind its end.
+            let plain = Disk::new(0);
+            let plain = Disk {
+                file: disk.file.copy(),
+                ..plain
+            };
+            let without = heads().map(|(to, head)| {
+                let len = super::super::ring::head_len();
+                let mut bytes = vec![0; ALIGN];
+                bytes[..len].copy_from_slice(&head[..len]);
+                Act::Write { to, bytes }
+            });
+            plain.file.hand(without.collect());
+            let (all, its_end, indexes) = newest(&plain);
+            assert!(its == all, "run {run}: {} and {}", its.len(), all.len());
+            assert_eq!(end, its_end, "run {run}");
+            if is_told {
+                // The heads, the first bytes, the filter, and then the lists.
+                let lists = its.len() / Listing::RECORDS + 2;
+                assert!(reads <= 20 + lists, "run {run}: {reads} for {}", its.len());
+                most = most.max(indexes);
+            }
+            // One that is damaged is as good as none, and so are those before it.
+            let opened = Store::open(&disk, &wanted(&IDENTITY), usize::MAX);
+            if let Some(at) = opened.ring.listed()
+                && opened.ring.unmerged().contains(&at)
+                && let Some(list) = Listing::read(&disk, opened.ring.blocks(), at)
+            {
+                damaged += 1;
+                let place = opened.ring.blocks().at(list.before.unwrap_or(at));
+                let mut bytes = vec![0; ALIGN];
+                assert!(disk.file.read(place, &mut bytes));
+                bytes[Listing::FIRST + 3] ^= 1;
+                let copy = Disk {
+                    file: disk.file.copy(),
+                    ..Disk::new(0)
+                };
+                copy.file.hand(vec![Act::Write { to: place, bytes }]);
+                let (found, ..) = newest(&copy);
+                assert!(found == all, "run {run}: a list is damaged");
+            }
+        }
+        assert!(most > 100 && damaged > 5, "{most}, {damaged}");
     }
 
     /// Those of the pages that came last are there.

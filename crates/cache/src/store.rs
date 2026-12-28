@@ -9,8 +9,9 @@
 //! | Index | For each record: the [`PageDigest`] of its ARM page, a sum of itself, its context, its length, the number of the start that wrote it, its `Kind`, and by six bits each the words that its units are entered at |
 //! | Records | One after the other: units made from a page in a context, each as [`Image`] has it, or what is known of the page |
 //!
-//! A start reads the indexes of the newest alone, as the `table` has the rows of the others, and a record is read and checked when
-//! its page first runs. What a batch has of a page's quick units is one unit, if it is made from the same words and not too large.
+//! Of the newest batches alone a start reads where the records are, from the listings of them, as the `table` has the rows of the others.
+//! A record is read and checked when its page first runs. What a batch has of a page's quick units is one unit, if it is made from the
+//! same words and not too large.
 //! A batch of another identity, one that is torn or damaged, and a damaged record are passed over:
 //! their pages are translated again. A file of zeros is a store with nothing in it.
 //!
@@ -659,6 +660,152 @@ const fn salted(page: PageDigest, place: u64) -> PageDigest {
     PageDigest((page.0 ^ place).reverse_bits())
 }
 
+/// The identity of the batches that are a [`Listing`].
+const LISTS: [u8; IDENTITY] = [0xfe; IDENTITY];
+
+/// Where the records of many batches are, in one piece: a batch without records of its own, but with those of the batches before it in its
+/// bytes. So a start doesn't have to read the index of each: that of macOS had 1,500 to read, before the machine's first instruction.
+///
+/// Behind the header it has where the list before this one is, plus one, from which place on and up to which it lists, how many records,
+/// a sum of all, and the [records](Record::bytes).
+struct Listing {
+    records: Vec<Record>,
+    from: u64,
+    to: u64,
+    before: Option<u64>,
+}
+
+impl Listing {
+    /// One is written for so many records, or a batch's more.
+    const RECORDS: usize = 1_024;
+    /// No more than this, or it is damaged.
+    const MOST: usize = MOST_ROWS;
+    /// As `from`: none is written.
+    const NEVER: u64 = u64::MAX;
+    const FIRST: usize = HEADER + 5 * 8;
+    const ROW: usize = size_of::<Record>();
+
+    /// Notes one more. Without memory for that nothing is listed any more: the next start reads the indexes.
+    fn add(&mut self, record: &Record) {
+        if self.from == Listing::NEVER || self.records.try_reserve(1).is_err() {
+            self.give_up();
+        } else {
+            self.records.push(*record);
+        }
+    }
+
+    /// There will be none any more in this run.
+    fn give_up(&mut self) {
+        (self.records, self.from) = (Vec::new(), Listing::NEVER);
+    }
+
+    /// Those of whole batches at the front, up to this place, for a list of their own.
+    fn split(&mut self, end: u64) -> Listing {
+        let most = self.records.len().min(Listing::RECORDS);
+        let next = self.records.get(most).map(|next| next.batch);
+        // Of the batch that goes on behind them none, or all if it is the first.
+        let is_before = |its: &Record| next.is_none_or(|next| its.batch < next);
+        let mut count = self.records.partition_point(is_before);
+        if let Some(next) = next.filter(|_| count == 0) {
+            count = self.records.partition_point(|its| its.batch <= next);
+        }
+        let to = self.records.get(count).map_or(end, |its| its.batch.into());
+        let rest = self.records.split_off(count);
+        Listing {
+            records: replace(&mut self.records, rest),
+            from: replace(&mut self.from, to),
+            to,
+            before: self.before,
+        }
+    }
+
+    /// The table has the rows of all batches before this place.
+    fn merged(&mut self, to: u64) {
+        if self.from < to {
+            self.records.retain(|its| u64::from(its.batch) >= to);
+            self.from = to;
+        }
+    }
+
+    /// The blocks that one of so many records takes.
+    const fn blocks(records: usize) -> u64 {
+        (Listing::FIRST + records * Listing::ROW).div_ceil(ALIGN) as u64
+    }
+
+    /// The bytes of one for this place. `None`: there is no memory for them.
+    fn written(&self, place: u64) -> Option<Vec<u8>> {
+        let len = Listing::blocks(self.records.len()) as usize * ALIGN;
+        let mut bytes = fetch::zeros(len)?;
+        let (first, rows) = bytes.split_at_mut(Listing::FIRST);
+        for (to, record) in rows.as_chunks_mut().0.iter_mut().zip(&self.records) {
+            *to = record.bytes();
+        }
+        let (fixed, its) = first.split_at_mut(HEADER);
+        let numbers = [place, len as u64, 0].map(u64::to_le_bytes);
+        let parts = [&MAGIC[..], &LISTS].into_iter();
+        let parts = parts.chain(numbers.iter().map(|number| &number[..]));
+        fixed[..FIXED].copy_from_slice(&parts.flatten().copied().collect::<Vec<u8>>());
+        let header = Index::sum(&fixed[..FIXED], &[]);
+        fixed[FIXED..].copy_from_slice(&header);
+        let before = self.before.map_or(0, |place| place + 1);
+        let numbers = [before, self.from, self.to, self.records.len() as u64];
+        for (to, number) in its.as_chunks_mut().0.iter_mut().zip(numbers) {
+            *to = number.to_le_bytes();
+        }
+        let rows = &rows[..self.records.len() * Listing::ROW];
+        let all = sum(sum(place, &its[..32]), rows);
+        its[32..].copy_from_slice(&all.to_le_bytes());
+        Some(bytes)
+    }
+
+    /// The one at this place, if it is as it was written.
+    fn read(file: &dyn File, ring: Blocks, place: u64) -> Option<Listing> {
+        let at = ring.at(place);
+        let left = ring.behind(place) as usize * ALIGN;
+        // Mostly that is all of it.
+        let mut bytes = fetch::zeros(left.min(Listing::blocks(Listing::RECORDS) as usize * ALIGN))?;
+        if bytes.is_empty() || !file.read(at, &mut bytes) {
+            return None;
+        }
+        let mut its = Reader(&bytes);
+        let is_one = its.array().ok()? == MAGIC && its.array().ok()? == LISTS;
+        let mut number = || its.array().ok().map(u64::from_le_bytes);
+        let (its_place, len, rows, sound) = (number()?, number()?, number()?, number()?);
+        let header = Index::sum(&bytes[..FIXED], &[]);
+        if !is_one || its_place != place || rows != 0 || sound.to_le_bytes() != header {
+            return None;
+        }
+        let [before, from, to, count, written] = [(); 5].map(|()| number());
+        let (from, to, count) = (from?, to?, usize::try_from(count?).ok()?);
+        let blocks = Listing::blocks(count.min(Listing::MOST));
+        if count > Listing::MOST || len != blocks * ALIGN as u64 || len > left as u64 {
+            return None;
+        }
+        let had = bytes.len();
+        if had < len as usize {
+            bytes.try_reserve_exact(len as usize - had).ok()?;
+            bytes.resize(len as usize, 0);
+            if !file.read(at + had, &mut bytes[had..]) {
+                return None;
+            }
+        }
+        let rows = &bytes[Listing::FIRST..][..count * Listing::ROW];
+        let all = sum(sum(place, &bytes[HEADER..][..32]), rows);
+        if written? != all || from > to || to > place {
+            return None;
+        }
+        let mut records = Vec::new();
+        records.try_reserve_exact(count).ok()?;
+        records.extend(rows.as_chunks().0.iter().map(|row| Record::of(*row)));
+        Some(Listing {
+            records,
+            from,
+            to,
+            before: before?.checked_sub(1),
+        })
+    }
+}
+
 /// What a start finds.
 struct Opened {
     store: Store,
@@ -668,6 +815,8 @@ struct Opened {
     newest: Vec<Record>,
     /// From this place on they are left out.
     unnoted: Option<u64>,
+    /// Those of them that no list has.
+    unlisted: Listing,
     /// Whether there was a file, and what in it.
     found: Found,
 }
@@ -693,20 +842,53 @@ impl Store {
         let (mut newest, mut unnoted) = (Vec::new(), None);
         let places = ring.unmerged();
         ring.reaches(places.start);
-        let mut at = places.start;
+        let mut add = |record: Record| {
+            if newest.len() < most && newest.try_reserve(1).is_ok() {
+                newest.push(record);
+            } else {
+                unnoted.get_or_insert(record.batch.into());
+            }
+        };
+        // The newest list first, which says where the one before it is. They count if they go back to what the table has.
+        let (mut lists, mut from) = (Vec::new(), None);
+        let mut next = ring.listed();
+        while from.is_none_or(|from| from > places.start)
+            && let Some(at) = next.filter(|at| places.contains(at))
+            && lists.last().is_none_or(|(before, _)| at < *before)
+            && let Some(list) = Listing::read(file, ring.blocks(), at)
+            && from.is_none_or(|from| from == list.to)
+            && list.to <= at
+        {
+            (from, next) = (Some(list.from), list.before);
+            lists.push((at, list));
+        }
+        if from.is_none_or(|from| from > places.start) {
+            lists.clear();
+        }
+        let last = lists.first().map(|(at, list)| (*at, list.to));
+        for (_, list) in lists.into_iter().rev() {
+            let its = list.records.into_iter();
+            its.filter(|record| places.contains(&record.batch.into()))
+                .for_each(&mut add);
+        }
+        let mut unlisted = Listing {
+            records: Vec::new(),
+            from: last.map_or(places.start, |(_, to)| to.max(places.start)),
+            to: 0,
+            before: last.map(|(at, _)| at),
+        };
+        let mut at = unlisted.from;
         while at < places.end {
             let Ok(index) = Index::read(file, ring.blocks(), at) else {
-                at += 1;
+                at = Store::next(file, ring.blocks(), at + 1..places.end);
                 continue;
             };
             // Whoever made it: the table is for all.
             let its = place(&index.identity);
             for (record, _) in index.records(at) {
-                if newest.len() < most && newest.try_reserve(1).is_ok() {
-                    newest.push(record.salted(its));
-                } else {
-                    unnoted.get_or_insert(at);
-                }
+                let record = record.salted(its);
+                add(record);
+                unlisted.add(&record);
             }
             at += (index.len / ALIGN) as u64;
             ring.reaches(at);
@@ -717,8 +899,27 @@ impl Store {
             filter,
             newest,
             unnoted,
+            unlisted,
             found,
         }
+    }
+
+    /// The first of these places that a batch may be at. Behind the last one there is mostly nothing.
+    fn next(file: &dyn File, ring: Blocks, places: Range<u64>) -> u64 {
+        const LOOKS: u64 = 64;
+        let mut at = places.start;
+        while at < places.end {
+            let blocks = LOOKS.min(places.end - at).min(ring.behind(at));
+            let mut bytes = vec![0; blocks as usize * ALIGN];
+            if !file.read(ring.at(at), &mut bytes) {
+                return at;
+            }
+            if let Some(n) = bytes.chunks(ALIGN).position(|its| its.starts_with(&MAGIC)) {
+                return at + n as u64;
+            }
+            at += blocks;
+        }
+        at
     }
 
     /// The pages that a page's units are found by, and what is known of it.
@@ -864,13 +1065,15 @@ impl Index {
         ring: Blocks,
         its_place: u64,
     ) -> Result<Index, Short> {
-        let mut head = vec![0; HEADER];
+        // Mostly the rows are in it as well.
+        let mut first = vec![0; ALIGN];
         let at = ring.at(its_place);
         let left = ring.behind(its_place) as usize * ALIGN;
-        if left < HEADER || !read(at, &mut head) {
+        if left < ALIGN || !read(at, &mut first) {
             return Err(Short);
         }
-        let mut its = Reader(&head);
+        let (head, first) = first.split_at(HEADER);
+        let mut its = Reader(head);
         if its.array()? != MAGIC {
             return Err(Short);
         }
@@ -888,7 +1091,12 @@ impl Index {
         let mut rows = Vec::new();
         rows.try_reserve_exact(count).map_err(|_| Short)?;
         rows.resize(count, [0; INDEX_ROW]);
-        if !read(at + HEADER, rows.as_flattened_mut()) {
+        let (to, others) = {
+            let bytes = rows.as_flattened_mut();
+            bytes.split_at_mut(bytes.len().min(first.len()))
+        };
+        to.copy_from_slice(&first[..to.len()]);
+        if !others.is_empty() && !read(at + ALIGN, others) {
             return Err(Short);
         }
         let sizes = HEADER + rows.as_flattened().len()..=left;
@@ -980,7 +1188,7 @@ mod tests {
         }
     }
 
-    /// A file that turns into zeros after some reads.
+    /// A file that turns into zeros after so many bytes were read, but for those in blocks that have nothing else.
     struct Failing<'a>(&'a [u8], AtomicUsize);
 
     impl File for Failing<'_> {
@@ -988,11 +1196,15 @@ mod tests {
             self.0.len()
         }
         fn read(&self, at: usize, to: &mut [u8]) -> bool {
-            for (at, to) in (at..).zip(to) {
-                let left = self
-                    .1
-                    .try_update(Relaxed, Relaxed, |left| left.checked_sub(1));
-                *to = if left.is_ok() { self.0[at] } else { 0 };
+            for (from, to) in (at..).step_by(ALIGN).zip(to.chunks_mut(ALIGN)) {
+                let its = &self.0[from..][..to.len()];
+                to.fill(0);
+                if *its != *to {
+                    let left = self.1.load(Relaxed);
+                    self.1.store(left.saturating_sub(its.len()), Relaxed);
+                    let count = left.min(its.len());
+                    to[..count].copy_from_slice(&its[..count]);
+                }
             }
             true
         }
