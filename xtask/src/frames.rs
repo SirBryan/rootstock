@@ -6,14 +6,21 @@ use std::process::{Command, ExitCode};
 
 use crate::vm::{TARGET, succeeded};
 
-/// A function that takes more is named below, or the check fails.
+/// The most for a function that isn't named below.
 const MOST: u64 = 8 << 10;
-/// Parts of their names as the linker has them, the most that each may take, and why.
-const LARGE: &[(&str, u64, &str)] = &[(
-    "8selftest",
-    24 << 10,
-    "The tests' own, which only `vm` has in the monitor: their bench holds a host.",
-)];
+/// Parts of their names as the linker has them, the most that each may take, and why it's not [`MOST`].
+const NAMED: &[(&str, u64, &str)] = &[
+    (
+        "8selftest",
+        24 << 10,
+        "The tests' own, which only `vm` has in the monitor: their bench holds a host.",
+    ),
+    (
+        "7monitor4host3run",
+        3 << 10,
+        "All that a vCPU does for ARM code stands on it, the translator too: `percpu::check_room`.",
+    ),
+];
 /// So many are told of.
 const TOLD: usize = 5;
 
@@ -75,7 +82,7 @@ pub(crate) fn are_small(file: &Path) -> bool {
 }
 
 fn allowed(name: &str) -> u64 {
-    let named = LARGE.iter().find(|(part, ..)| name.contains(part));
+    let named = NAMED.iter().find(|(part, ..)| name.contains(part));
     named.map_or(MOST, |(_, most, _)| *most)
 }
 

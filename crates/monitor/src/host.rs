@@ -48,15 +48,16 @@ struct Machine {
     plan: Plan,
     /// Its map.
     homes: cache::Homes,
-    /// The translation file, where the VMM keeps one.
-    kept: Kept<'static>,
+    /// The translation file, where the VMM keeps one. By a reference: it's some 3 KiB, and [`make`] would have it on its stack, more than once.
+    /// And not in a static of its own: with an address that the compiler knows it makes [`run`]'s frame larger by 1,776 bytes, under all else.
+    kept: &'static Kept<'static>,
 }
 
 static MACHINE: Once<Machine> = Once::new();
 
 /// The units at hand, and those of earlier starts.
 pub(crate) fn kept() -> &'static Kept<'static> {
-    &MACHINE.get().kept
+    MACHINE.get().kept
 }
 
 #[cfg(any(feature = "counts", feature = "selftest"))]
@@ -95,7 +96,7 @@ pub(crate) fn is_made() -> bool {
 }
 
 /// Makes the shared part, and lets the vCPUs go on. The first one calls it once, on the monitor's own tables.
-// By itself, or its frame of 7 KiB would be a part of `start::main`'s, which all that this vCPU ever does runs on.
+// By itself, or its frame would be a part of `start::main`'s, which all that this vCPU ever does runs on.
 #[inline(never)]
 pub(crate) fn make() {
     // SAFETY: the machine's one cache.
@@ -188,7 +189,7 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     }
     let mut runtime = Runtime::new(&machine.codes.cache, code::get(), &machine.plan, number);
     if !host.is_alone() {
-        runtime = runtime.keeping(&machine.kept);
+        runtime = runtime.keeping(machine.kept);
     }
     #[cfg(feature = "counts")]
     let translator = &mut counts::Timed(translator);
@@ -1075,7 +1076,7 @@ impl Monitor {
             Err(due)
         };
         let found = patience::rest(look, || {
-            cache().make_room_ahead() || store::rest(&MACHINE.get().kept)
+            cache().make_room_ahead() || store::rest(MACHINE.get().kept)
         });
         // To sleep it may have put the timer off.
         self.system.tell_units(vcpu);
@@ -1288,7 +1289,7 @@ impl Monitor {
     /// The machine is about to stop; until it does, this vCPU must do nothing more.
     fn end(&mut self, call: abi::Call) -> ! {
         cache().away(self.here.number);
-        store::finish(&MACHINE.get().kept);
+        store::finish(MACHINE.get().kept);
         noted::tell();
         better::tell_all();
         hearing::tell_all();

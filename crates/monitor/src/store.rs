@@ -1,5 +1,6 @@
 //! The translation file (docs/interfaces.md, section 7): how what is wanted of it comes into our memory, and the lists of what the VMM is to
 //! write. If there is none, it is an empty one that stays so.
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
@@ -55,7 +56,14 @@ pub(crate) fn leaves(bytes: u64) -> bool {
 }
 
 /// The file, if the VMM keeps one. Without it, units are at hand in memory alone.
-pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
+// This and `made` by themselves: each needs some 3 KiB of stack, and inlined into the caller they would be one frame.
+#[inline(never)]
+pub(crate) fn open(plan: &Plan, shares: Shares) -> &'static Kept<'static> {
+    Box::leak(Box::new(made(plan, shares)))
+}
+
+#[inline(never)]
+fn made(plan: &Plan, shares: Shares) -> Kept<'static> {
     WORK.store(shares.work, Relaxed);
     let mut room = Room::of(shares.kept as usize);
     if start::boot().store_len != 0 {
