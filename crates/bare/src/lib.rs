@@ -128,6 +128,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "whole" 1
     "keys" RACERS
     "pieces" 1
+    "wide" RACERS
     "pointers" 2
     "hot" RACERS
     "allocator" RACERS

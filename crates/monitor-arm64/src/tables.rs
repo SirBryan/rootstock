@@ -26,6 +26,7 @@ use mmu::{Leaf, Op, Regime};
 use crate::lock::Lock;
 use crate::memory::{PAGE, Rights};
 use crate::start::{self, CPUS, HERE, SLOT};
+use crate::way::Forgotten;
 use crate::{log, regions, way};
 
 /// An address space, for one of the guest's levels.
@@ -81,6 +82,18 @@ const FRAME: Layout = match Layout::from_size_align(PAGE as usize, PAGE as usize
 const SETS: usize = 32;
 /// The guest's mappings larger than [`LEAST`] that something here is a part of. With more, all goes.
 const LARGE: usize = 1024;
+/// So many of a vCPU's frames the kernel's half always leaves to programs, or half of all if that is less. As on x86-64: `mmu`'s
+/// `Shadow` says why.
+const LOW_FRAMES: usize = 1024;
+/// The most frames that one mapping or a new set takes: a table of each level below the root, or two roots.
+const AT_ONCE: usize = 3;
+
+/// The frames that each vCPU may have for tables: a quarter of the monitor's memory is for those of all. A macOS kernel's half
+/// alone comes to 5,500, 21 MiB.
+fn most() -> usize {
+    let boot = start::boot();
+    (boot.own / 4 / boot.cpus.max(1) / PAGE) as usize
+}
 
 /// A table: 512 entries, at an address of the monitor's.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,19 +125,25 @@ impl Frame {
         Frame((entry & ADDRESS) + HERE)
     }
 
-    /// Gives back the frame, and with `level` those below it. The monitor's own slot is not among them.
-    fn free(self, level: u32) {
-        if level > 1 {
-            for index in 0..512 {
-                let entry = self.entry(index).load(Relaxed);
-                let own = level == 4 && index as usize == SLOT && entry == start::slot();
-                if entry & (VALID | TABLE) == VALID | TABLE && !own {
-                    Frame::under(entry).free(level - 1);
+    /// Gives back the frame, and with `level` those below it, and says how many, once no walk can come to them any more. The
+    /// monitor's own slot is not among them.
+    fn free(self, level: u32, _: &Forgotten) -> usize {
+        fn all(frame: Frame, level: u32) -> usize {
+            let mut count = 1;
+            if level > 1 {
+                for index in 0..512 {
+                    let entry = frame.entry(index).load(Relaxed);
+                    let own = level == 4 && index as usize == SLOT && entry == start::slot();
+                    if entry & (VALID | TABLE) == VALID | TABLE && !own {
+                        count += all(Frame::under(entry), level - 1);
+                    }
                 }
             }
+            // SAFETY: it came from `new`, and no table leads to it any more.
+            unsafe { dealloc(frame.0 as *mut u8, FRAME) };
+            count
         }
-        // SAFETY: it came from `new`, and no table leads to it any more.
-        unsafe { dealloc(self.0 as *mut u8, FRAME) };
+        all(self, level)
     }
 }
 
@@ -225,6 +244,9 @@ pub(crate) struct Tables {
     large: Vec<(u64, u32)>,
     /// Whether anything is mapped in the other view.
     others: bool,
+    /// How many frames there are, and how many of them are the kernel's half, their roots left out.
+    frames: usize,
+    kernels: usize,
     number: usize,
 }
 
@@ -258,6 +280,8 @@ impl Tables {
             low_global: false,
             large: Vec::new(),
             others: false,
+            frames: 0,
+            kernels: 0,
             number,
         }
     }
@@ -287,6 +311,8 @@ impl Tables {
             // The CPU must not use what goes now.
             self.leave();
             self.discard(place);
+            self.make_room();
+            self.frames += if key.el0 { 2 } else { 1 };
             self.sets[place] = Some(Set {
                 key,
                 low: Frame::new(),
@@ -321,22 +347,43 @@ impl Tables {
 
     fn discard(&mut self, place: usize) {
         if let Some(set) = self.sets[place].take() {
-            way::forget_space(self.asid(place));
-            set.low.free(4);
+            let forgotten = way::forget_space(self.asid(place));
+            self.frames -= set.low.free(4, &forgotten);
             if set.key.el0 {
-                set.high.free(4);
+                self.frames -= set.high.free(4, &forgotten);
             }
         }
     }
 
     fn drop_kernel(&mut self) {
         self.private = None;
-        for index in (0..512).filter(|&index| index != SLOT as u64) {
-            let entry = self.kernel.entry(index);
-            let before = entry.swap(0, Relaxed);
-            if before & VALID != 0 {
-                way::forget_all();
-                Frame::under(before).free(3);
+        let gone = empty(self.kernel);
+        self.frames -= gone;
+        self.kernels -= gone;
+    }
+
+    /// Sees to it that one more mapping has the frames that it may need. What goes is the dearest last: the set that was in use the
+    /// longest time ago, and the tables of the one in use if there is no other. The kernel's half stays, as every program needs it,
+    /// but for one that leaves the others too little. Once all else is gone it leaves [`LOW_FRAMES`], so this comes to an end.
+    fn make_room(&mut self) {
+        let most = most();
+        while self.frames + AT_ONCE > most {
+            if self.kernels > most - LOW_FRAMES.min(most / 2) {
+                self.drop_kernel();
+                continue;
+            }
+            let used = |n: &usize| self.sets[*n].as_ref().map(|set| set.used);
+            let asleep = (0..SETS).filter(|n| *n != self.now || !self.entered);
+            let oldest = asleep.filter_map(|n| Some((used(&n)?, n))).min();
+            if let Some((_, place)) = oldest {
+                self.discard(place);
+            } else if let Some(set) = &self.sets[self.now] {
+                self.frames -= empty(set.low);
+                if set.key.el0 {
+                    self.frames -= empty(set.high);
+                }
+            } else {
+                return;
             }
         }
     }
@@ -399,9 +446,11 @@ impl Tables {
         }
     }
 
-    /// The table of `level` for `va`, made with those above it. A block in the way becomes pages.
+    /// The table of `level` for `va`, made with those above it, for which there is [room](Self::make_room). A block in the way
+    /// becomes pages.
     fn table(&mut self, va: u64, level: u32) -> Frame {
         let mut table = self.root(va);
+        let of_kernel = table == self.kernel;
         for at in (level + 1..=4).rev() {
             let place = table.entry(va >> shift(at));
             let entry = place.load(Relaxed);
@@ -410,6 +459,8 @@ impl Tables {
                 continue;
             }
             let new = Frame::new();
+            self.frames += 1;
+            self.kernels += usize::from(of_kernel);
             if entry & VALID != 0 {
                 for n in 0..512 {
                     let page = (entry + n * PAGE) | TABLE;
@@ -424,8 +475,9 @@ impl Tables {
         table
     }
 
-    /// Notes a mapping of the guest's that is about to have a part here.
+    /// Notes a mapping of the guest's that is about to have a part here, and makes room for it.
     fn note(&mut self, leaf: &Leaf) {
+        self.make_room();
         self.low_global |= leaf.allows.global && !is_high(leaf.va);
         if is_high(leaf.va)
             && !leaf.allows.global
@@ -560,6 +612,7 @@ impl Tables {
 
     /// Maps a page of the monitor's own at `va`, where the system has nothing: to be run, or to be loaded and stored.
     pub(crate) fn map_own(&mut self, va: u64, page: u64, run: bool) {
+        self.make_room();
         let rights = if run { READ_ONLY } else { USER | NEVER_RUNS };
         let new = page | VALID | TABLE | MEMORY | rights;
         let place = self.table(va, 1).entry(va >> 12);
@@ -659,6 +712,20 @@ impl Tables {
     pub(crate) fn drop_page(&mut self, va: u64) {
         self.drop_range(None, va, va + (PAGE - 1));
     }
+}
+
+/// Takes everything out of a root but the monitor's slot, and says how many frames were freed.
+fn empty(root: Frame) -> usize {
+    let mut gone = 0;
+    for index in 0..512 {
+        let entry = root.entry(index);
+        let before = entry.load(Relaxed);
+        if before & VALID != 0 && !(index as usize == SLOT && before == start::slot()) {
+            entry.store(0, Relaxed);
+            gone += Frame::under(before).free(3, &way::forget_all());
+        }
+    }
+    gone
 }
 
 /// Takes out the mappings of `first..=last` that have the bits `only`, and tells the address of each. The tables stay.

@@ -27,6 +27,7 @@ mod threads;
 mod timers;
 mod wakes;
 mod whole;
+mod wide;
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
@@ -76,6 +77,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "whole" => whole::run(),
         "keys" => keys::run(),
         "pieces" => pieces::run(),
+        "wide" => wide::run(),
         "handoff" => handoff::run(),
         "threads" => threads::run(),
         "floating" => floating::run(),
@@ -114,6 +116,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "threads" => threads::other(number),
         "pointers" => pointers::other(),
         "keys" => keys::other(),
+        "wide" => wide::other(),
         "again-smp" => again::other(),
         name => {
             say!("{name} has nothing to do for vCPU {number}");

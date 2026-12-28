@@ -37,10 +37,10 @@ pub(crate) const OWN_PAGES: u64 = 3;
 pub(crate) const SAVE: u64 = 0;
 pub(crate) const REGISTERS: u64 = PAGE;
 pub(crate) const FINISH: u64 = 2 * PAGE;
-/// The stubs of all regions together take no more pages than this, a quarter of the monitor's memory. Then everything starts
+/// The stubs of all regions together take no more pages than this, an eighth of the monitor's memory. Then everything starts
 /// anew. The mean page of code in macOS's libraries has 260 bytes of them.
 fn most_pages() -> usize {
-    (boot().own / 4 / PAGE) as usize
+    (boot().own / 8 / PAGE) as usize
 }
 
 /// Whose addresses these are: the low half by its first table, or EL1's high half, which is one for all.

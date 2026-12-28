@@ -283,13 +283,18 @@ pub(crate) fn forget(va: u64) {
     };
 }
 
+/// The CPU has been told to forget what it knew, so tables that nothing leads to any more can become something else. Without it
+/// they can't be freed: a walk that began before might read them still, and no test on a Cortex-A72 has seen one do so.
+pub(crate) struct Forgotten(());
+
 /// Forgets all but the global mappings of one address space's number.
-pub(crate) fn forget_space(asid: u16) {
+pub(crate) fn forget_space(asid: u16) -> Forgotten {
     // SAFETY: as above.
     unsafe {
         asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) u64::from(asid) << 48,
             options(nostack, preserves_flags));
     };
+    Forgotten(())
 }
 
 /// Forgets everything, on all vCPUs.
@@ -307,7 +312,7 @@ pub(crate) fn forget_everywhere() {
 }
 
 /// Forgets everything of this vCPU's.
-pub(crate) fn forget_all() {
+pub(crate) fn forget_all() -> Forgotten {
     // SAFETY: as above.
     unsafe {
         asm!(
@@ -318,6 +323,7 @@ pub(crate) fn forget_all() {
             options(nostack, preserves_flags)
         );
     };
+    Forgotten(())
 }
 
 /// Has what was written to the `len` bytes at `at` seen by the CPU's fetches after the next [`fetch_again`], of any

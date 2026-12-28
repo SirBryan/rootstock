@@ -153,7 +153,7 @@ for EL1 alone, the registers of EL1; and room to finish a stub in. Address space
 than 125 MiB from a hole. The mean page of 4 KiB there has 260 bytes of stubs. An hour of macOS runs some 90,000 pages, so if they lay evenly a piece would need 0.7 MiB. The bare program `pieces` has code laid out so, with up to 8,000
 pages that run in one piece, and loses nothing by it: a call takes 1.2 µs, as with 256 MiB between the pieces. It took 4.0 µs while a region was a block of 2 MiB at a multiple of 2 MiB (Cortex-A72, monitor of `dist`, 2026-12-28).
 
-All copies and stubs are thrown away when the copies take half of the monitor's memory, or the stubs a quarter. So for that hour of macOS it needs some 800 MiB. A page whose stubs are in a region that is full by now keeps them.
+All copies and stubs are thrown away when the copies take half of the monitor's memory, or the stubs an eighth. So for that hour of macOS it needs some 800 MiB. A page whose stubs are in a region that is full by now keeps them.
 
 **When the guest maps something there later**, no `TLBI` tells, as nothing was mapped before. So the entries of its page tables that say so are watched: their pages are mapped read-only, and before a write to one
 of these entries is done the region is given up for that address space. Its mappings go, and every vCPU has to leave guest code once, so that none is in a stub any more. The code there gets another region when
@@ -339,7 +339,9 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 - **Memory.** The system has the machine's memory from its start, at the same physical addresses, and the monitor the rest above it. The monitor is in one slot of 512 GiB of the high half, where a guest whose
   addresses have 47 bits has nothing; that slot is in every table, for EL1 alone.
 - **The tables that guest code runs on** are made at the accesses that fault, from the guest's own as `mmu` reads them, and can be thrown away at any time. They are simpler than x86's `Shadow`, which this may use
-  later.
+  later. All vCPUs' together have a quarter of the monitor's memory, each the same. When a vCPU has no more, the tables of the address space that it left the longest time ago go, then those of the one in use. The kernel's half goes only
+  when it leaves the others less than 4 MiB, or half of all if that is less. So whoever needs room finds it. A macOS kernel's half is some 21 MiB on each vCPU: with 8 of them the monitor needs 800 MiB for the tables to hold it and some
+  programs.
 - **What still traps** at half a microsecond or more: exceptions and `ERET`, `TLBI`, `IC`, the interrupt controller's registers, writes of FPCR and of what changes page tables.
 
 ## 7. How it is checked
