@@ -5409,6 +5409,13 @@ fn the_table_asked_for_longest_ago_makes_room_and_waits_for_the_vcpus_in_it() {
     assert_eq!(table(0), Some(first), "it was asked for again before");
     assert_eq!(table(16).unwrap().at, second.at);
     assert!(table(1).is_none());
+    // Nor does a unit of that context get into the table that is there now.
+    let its = Key {
+        ctx: Ctx(1 << 8),
+        ..key(2, B)
+    };
+    let found = b.place(its, &piece(0, 0)).unwrap();
+    assert!(!b.cache.enter(second, found), "it is another's");
     // The kernel's have room of their own.
     assert!(b.cache.table(EL1).is_some());
 }

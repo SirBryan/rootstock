@@ -1451,6 +1451,70 @@ fn a_jump_right_behind_a_change_of_program_finds_an_empty_return_stack() {
     }
 }
 
+/// The host has set another context, as a program that turns its floating point on. The table and the return stack are for units of the
+/// one before.
+#[test]
+fn a_jump_takes_nothing_from_another_context_of_its_level() {
+    let setup = Setup {
+        limit: 1,
+        device: false,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        let (one, other) = (Ctx(1 << 8), Ctx(2 << 8));
+        let pc = PAGE + 9 * 4;
+        go_once((machine, vcpu), (runtime, translator), (one, SpaceId(1)));
+        vcpu.private.ctx = other;
+        assert_eq!(runtime.jump(vcpu, machine, pc), None, "its table");
+        vcpu.private.ctx = one;
+        vcpu.private.ready[0] = Ready {
+            ctx: other,
+            returns: 8,
+        };
+        assert!(runtime.jump(vcpu, machine, pc).is_some());
+        assert_eq!(vcpu.private.ready[0].returns, SENTINEL, "its return stack");
+    });
+}
+
+/// Another vCPU found no room for one of its own, and has it now.
+#[test]
+fn a_vcpu_leaves_a_lookup_table_that_was_given_to_another_context() {
+    let setup = Setup {
+        limit: 1,
+        device: false,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        let of = (Ctx(0), SpaceId(1));
+        go_once((machine, vcpu), (runtime, translator), of);
+        let before = machine.cache.table(Ctx(0)).unwrap();
+        let _: Moment = machine.cache.drop_table(Ctx(1 << 8));
+        machine.cache.quiet(0);
+        let mut others = (1..).map_while(|n| machine.cache.table(Ctx(n << 8)));
+        assert!(others.any(|table| table.at == before.at));
+        // The machine sees to it that it is this context's.
+        go_once((machine, vcpu), (runtime, translator), of);
+        assert_ne!(vcpu.shown.lookup, before.at);
+    });
+}
+
+/// EL1 can run what EL0 does at the same address, by other code.
+#[test]
+fn where_a_vcpu_was_stopped_is_known_for_its_context_alone() {
+    let setup = Setup {
+        device: false,
+        interrupt_at: 1,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        translator.enters = true;
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        let pc = machine.interrupted.unwrap();
+        let mut is_known = |ctx| came(&mut runtime.places, pc, ctx).is_some();
+        assert_eq!([Ctx(0), Ctx::EL1].map(&mut is_known), [true, false]);
+    });
+}
+
 #[test]
 fn a_change_of_program_that_is_noticed_at_el1_leaves_el0_not_ready() {
     let setup = Setup {
@@ -1564,15 +1628,16 @@ fn a_load_done_by_hand_is_like_any_other_wherever_its_unit_ends() {
     }
 }
 
+const LOADS: [u32; 4] = [
+    word(LOAD, 0, 2),
+    word(LOAD, 0, 1),
+    word(ADD, 1, 1),
+    word(SVC, 2, 0),
+];
+
 /// The unit's next row is not always the next instruction's.
 #[test]
 fn what_follows_a_load_done_by_hand_is_done_whatever_its_unit_has_there() {
-    const LOADS: [u32; 4] = [
-        word(LOAD, 0, 2),
-        word(LOAD, 0, 1),
-        word(ADD, 1, 1),
-        word(SVC, 2, 0),
-    ];
     let program = &LOADS;
     for behind in [Follows::Next, Follows::Second, Follows::Other] {
         for device in [true, false] {
@@ -2114,6 +2179,12 @@ fn a_fault_is_told_as_the_arm_instruction_has_it() {
         as_arm_has_it(fault(0x1000, false), None),
         fault(0x1000, false)
     );
+    // Without the tag, which the unit has taken out. One of the high half has none that a unit would take.
+    let tag = 0xa5 << 56;
+    let tagged = as_arm_has_it(fault(0x1000, false), reach(tag | 0xffc, 8, true, false));
+    assert_eq!(tagged, fault(tag | 0x1000, false));
+    let high = as_arm_has_it(fault(!0xfff, false), reach(!0xfff, 8, true, false));
+    assert_eq!(high, fault(!0xfff, false));
 }
 
 /// An atomic reads first, and that is what fails.
