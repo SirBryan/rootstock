@@ -195,9 +195,10 @@ const MOST: usize = 1 << 14;
 static ARE_ALL: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn forget() {
+    // Said first: a vCPU that waits for one of the lists finds it empty, and has to know by then that this says nothing.
+    ARE_ALL.store(false, Ordering::Relaxed);
     MADE.lock().clear();
     OWN.lock().clear();
-    ARE_ALL.store(false, Ordering::Relaxed);
 }
 
 /// The next page behind `last`, of whatever words, for which a unit was made that was asked for at this word.
@@ -215,6 +216,7 @@ pub(crate) fn note(words: &[u32], ctx: Ctx, entry: u32, hints: &Hints<'_>, unit:
         let mut own = OWN.lock();
         if own.len() == MOST_OWN {
             own.clear();
+            // Before anybody else gets the lock, as in `forget`.
             ARE_ALL.store(false, Ordering::Relaxed);
         }
         own.insert(sum(&image));
@@ -474,6 +476,17 @@ mod tests {
 
     use super::*;
 
+    /// The lists for one test alone, as if nothing had gone from them yet: with `cargo test` all tests share them.
+    fn lists() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        forget();
+        ARE_ALL.store(true, Ordering::Relaxed);
+        alone
+    }
+
     #[test]
     fn a_part_that_goes_on_where_another_begins_now_is_the_same_only_if_it_is_so_to_its_end() {
         let page = [
@@ -527,6 +540,7 @@ mod tests {
 
     #[test]
     fn a_unit_of_this_start_is_known_to_the_byte_and_any_other_is_wrong() {
+        let _alone = lists();
         let page = [
             0xaa1e_03ed, // mov x13, x30
             0x9400_0002, // bl 3
@@ -551,5 +565,39 @@ mod tests {
         let mut wrong = unit.clone();
         wrong.side[0].word += 1;
         assert_eq!(own(&made(&wrong)), Came::Other(0));
+    }
+
+    #[test]
+    fn a_unit_is_not_wrong_for_whoever_looks_while_all_are_forgotten() {
+        const ROUNDS: usize = 300;
+        let _alone = lists();
+        let page = [0xd503_201f, 0xd65f_03c0]; // nop, ret
+        let mut unit = Unit::default();
+        let mut translator = Translator::new(Plan::new(Features::default()));
+        assert!(translator.translate(&page, 0, Ctx(0), &Hints::NONE, &mut NoPeek, &mut unit));
+        let image = Image::new(&unit, &page).unwrap();
+        let round = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    note(&page, Ctx(0), 0, &Hints::NONE, &unit);
+                    // So many that emptying the list takes a while.
+                    OWN.lock()
+                        .extend((0..4096_u128).map(|other| other.to_le_bytes()));
+                    ARE_ALL.store(true, Ordering::Relaxed);
+                    round.wait();
+                    forget();
+                    round.wait();
+                }
+            });
+            let mut wrong = 0;
+            for _ in 0..ROUNDS {
+                round.wait();
+                let came = core::iter::repeat_with(|| own(&image)).find(|came| *came != Came::Same);
+                wrong += usize::from(came != Some(Came::Forgotten));
+                round.wait();
+            }
+            assert_eq!(wrong, 0, "of {ROUNDS} looks");
+        });
     }
 }
