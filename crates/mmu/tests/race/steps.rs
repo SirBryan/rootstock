@@ -2143,6 +2143,150 @@ fn pages_where_a_split_block_was_replace_all_of_it() {
     });
 }
 
+/// Each time that a block was written after a `TLBI` it got a new table, and the one before stayed where nobody found it. So it is with a
+/// table that a block comes in place of. At some time these were all that there is, and then other pages had to go for them.
+#[test]
+fn a_block_takes_no_more_tables_for_coming_and_going_often() {
+    const ROUNDS: usize = 150;
+    let page_beside = 9 * PAGE;
+    // The kernel writes to a table through the window, whose entry of ARM's is `link`.
+    let store = |one: &mut One<'_>, window| {
+        one.write(Some(window), KERNEL, MEMORY | OPEN);
+    };
+    type Round<'a> = &'a dyn Fn(&mut One<'_>, u64, u64, usize);
+    let ways: [(&str, Round<'_>); 5] = [
+        ("a TLBI for all vCPUs", &|one, window, _, _| {
+            store(one, window);
+            one.invalidate(None, window + page_beside, PAGE);
+        }),
+        (
+            "a TLBI while another set is in use",
+            &|one, window, _, _| {
+                store(one, window);
+                one.enter(1);
+                one.invalidate(None, window + page_beside, PAGE);
+                one.enter(0);
+            },
+        ),
+        ("a TLBI for this vCPU alone", &|one, window, link, round| {
+            store(one, window);
+            let old = one.on.machine.world().tables[&link];
+            one.write_at(None, link, old ^ 0x40);
+            if round.is_multiple_of(2) {
+                one.enter(1);
+            }
+            let range = Op::Range {
+                asid: None,
+                va: window,
+                len: PAGE,
+            };
+            one.invalidate_here(range);
+            one.enter(0);
+        }),
+        ("a block with other rights", &|one, window, link, _| {
+            store(one, window);
+            one.settle();
+            let old = one.on.machine.world().tables[&link];
+            one.write_at(None, link, old ^ 0x40);
+            store(one, window);
+        }),
+        ("a block where pages were", &|one, window, link, _| {
+            let block = one.on.machine.world().tables[&link];
+            one.write_at(None, link, SPARE_TABLE | 3);
+            one.touch(window + page_beside);
+            one.write_at(None, link, block);
+            one.touch(window + (3 << 21));
+        }),
+    ];
+    for (name, round) in ways {
+        for window in [WINDOWS[0], WINDOWS[2]] {
+            let (machine, shape) = machine(true, 60);
+            let mut one = One::new(&machine, shape);
+            // What has to go if there is no room.
+            one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
+            one.touch(NEAR);
+            one.set(KERNEL, MEMORY | OPEN);
+            one.touch(KERNEL);
+            one.settle();
+            let link = {
+                let mut w = machine.world();
+                w.tables
+                    .insert(SPARE_TABLE + page_beside / PAGE * 8, MEMORY | OPEN);
+                let above = if window == WINDOWS[0] { KERNEL } else { NEAR };
+                w.guest.table_above(0, above) + (window >> 25 & 0x7ff) * 8
+            };
+            for n in 0..ROUNDS {
+                machine.world().steps = 0;
+                round(&mut one, window, link, n);
+            }
+            // This takes a table of each level. A block does without its own if there is none.
+            one.set(FAR, MEMORY | OPEN | NOT_GLOBAL);
+            one.touch(FAR);
+            assert_eq!(one.reach(NEAR), Some(MEMORY), "{name}, {window:#x}");
+            assert_eq!(machine.world().given_up, 0, "{name}, {window:#x}");
+        }
+    }
+}
+
+/// A CPU may fault at a page that is there by now, and what is there then stays.
+#[test]
+fn a_split_block_keeps_its_table_when_a_page_of_it_faults_once_more() {
+    for access in [Access::Read, Access::Write] {
+        with_a_split_block(|one, machine, _| {
+            let regime = machine.world().guest.spaces[0].regime;
+            for va in [WINDOWS[0], WINDOWS[0] + (1 << 20)] {
+                let filled = one.shadow.fill(&one.on, &regime, va, access, false, false);
+                assert_eq!(filled, Ok(Filled::Mapped));
+                // The next table is another one.
+                one.set(FAR, MEMORY | OPEN | NOT_GLOBAL);
+                one.touch(FAR);
+                one.set(PRIVATE + 3 * PAGE, MEMORY | OPEN);
+                one.touch(PRIVATE + 3 * PAGE);
+                assert_eq!(one.reach(va), Some(TABLES_AT + va - WINDOWS[0]));
+            }
+        });
+    }
+}
+
+/// A pass goes from one frame to the next, and a block goes meanwhile whose table it stands at. All tables behind that have to have their
+/// turn, or a page counts as kept that one of them writes to.
+#[test]
+fn a_pass_finds_all_tables_though_the_one_that_it_stands_at_goes() {
+    for looks in 0..40 {
+        let (machine, mut shape) = machine(true, 60);
+        shape.slice = 1;
+        let mut one = One::new(&machine, shape);
+        let look_often = |one: &mut One<'_>| {
+            for _ in 0..300 {
+                machine.world().steps = 0;
+                one.look();
+            }
+        };
+        let page = PRIVATE + 3 * PAGE;
+        one.set(KERNEL, MEMORY | OPEN);
+        one.set(page, MEMORY | OPEN);
+        // The oldest table of the last level writes to what is to be kept in the end, the next one is a block's.
+        one.write(Some(WINDOWS[1]), page, MEMORY | OPEN);
+        one.touch(KERNEL);
+        look_often(&mut one);
+        one.write(Some(WINDOWS[0]), KERNEL, MEMORY | OPEN);
+        one.touch(page);
+        for _ in 0..looks {
+            one.look();
+        }
+        one.invalidate(None, WINDOWS[0], PAGE);
+        // No longer than until it is kept: the next pass would withhold what this one has missed.
+        let its_entry = machine.world().guest.entry_of(0, page);
+        while machine.world().keepers(its_entry) == 0 {
+            machine.world().steps = 0;
+            one.look();
+        }
+        one.write(Some(WINDOWS[1]), page, (MEMORY + PAGE) | OPEN);
+        one.look();
+        assert_ne!(one.reach(page), Some(MEMORY), "after {looks}");
+    }
+}
+
 #[test]
 fn an_access_by_hand_to_two_pages_stops_keeping_both_however_many_were_written() {
     // How many were written before it since the last `TLBI`.

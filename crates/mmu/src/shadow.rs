@@ -187,7 +187,7 @@ const LINK: usize = 0;
 /// 4 KiB for a few. All others are 0, in free frames too.
 const FILLED: usize = 1;
 /// Of a table of the last level: [`LastTable::packed`] of ARM's that all its entries were compared with, or 0; and
-/// what was known then of the page that has it, as [`watch`] says.
+/// what was known then of the page that has it, as [`watch`] says. Of a [spare](Set::spare) one the first is the next spare one.
 const SEEN: usize = 2;
 const STATE: usize = 3;
 const ABOUT: usize = 4;
@@ -444,6 +444,10 @@ struct Set {
     root: usize,
     /// The set's frames but the root, linked.
     frames: u64,
+    /// The spare ones among these, linked: no entry leads to them any more, and the CPU, once it uses the set, has forgotten all that
+    /// it knew of them. The set's next tables are made of them. They stay among its frames until then, as a
+    /// [pass](watch) may stand at one of them.
+    spare: u64,
     /// How many of [`Shadow::for_all`] the set has followed, while it is not in use.
     followed: u64,
     /// When it was last put to use.
@@ -484,6 +488,8 @@ pub struct Shadow {
     high_frames: u64,
     /// How many those are.
     high_count: usize,
+    /// The spare ones among them, as a set has them.
+    high_spare: u64,
     high_time: u64,
     /// The high half holds mappings that are not global: those of this address space, the one in use.
     high_private: Option<u16>,
@@ -571,6 +577,7 @@ impl Shadow {
             key: None,
             root: 0,
             frames: NONE,
+            spare: NONE,
             followed: 0,
             used: 0,
             stale: false,
@@ -592,6 +599,7 @@ impl Shadow {
             high_root: 0,
             high_frames: NONE,
             high_count: 0,
+            high_spare: NONE,
             high_time: 1,
             high_private: None,
             reserved,
@@ -656,6 +664,15 @@ impl Shadow {
 
     /// The same, for the tables in use: their high half, or the low one.
     fn take_for<H: Hardware>(&mut self, h: &H, high: bool) -> Result<usize, NoFrame> {
+        let whose = (!high).then_some(self.now);
+        let spare = *self.spare(whose);
+        if spare != NONE {
+            let frame = spare as usize;
+            *self.spare(whose) = h.load(self.about(frame, SEEN));
+            self.clear(h, frame, !0);
+            h.store(self.about(frame, SEEN), 0);
+            return Ok(frame);
+        }
         let new = self.take(h)?;
         let list = if high {
             self.high_count += 1;
@@ -750,6 +767,7 @@ impl Shadow {
         self.clear(h, root, !UPPER);
         self.watch.dropped(Some(set));
         let list = core::mem::replace(&mut self.sets[set].frames, NONE);
+        self.sets[set].spare = NONE;
         self.release_all(h, list);
         self.sets[set].kernels = false;
         self.sets[set].doubtful = None;
@@ -769,6 +787,7 @@ impl Shadow {
         self.watch.dropped(None);
         let list = core::mem::replace(&mut self.high_frames, NONE);
         self.high_count = 0;
+        self.high_spare = NONE;
         self.release_all(h, list);
         h.forget_all();
     }
@@ -967,7 +986,7 @@ impl Shadow {
         }
         if let Some((va, last)) = self.sets[set].doubtful.take() {
             let what = (false, What::All);
-            keep &= !self.compare(h, regime, self.sets[set].root, (va, last), what);
+            keep &= !self.compare(h, regime, Some(set), (va, last), what);
         }
         if self.sets[set].high != self.high_time {
             self.renew_high(h, set);
@@ -1081,7 +1100,7 @@ impl Shadow {
             let now = self.sets[self.now];
             if now.key.is_some_and(about) {
                 let what = (true, What::All);
-                self.compare(h, regime, now.root, (va, last), what);
+                self.compare(h, regime, Some(self.now), (va, last), what);
             }
         }
         // All sets share it. Its pages of one space are those of the set in use.
@@ -1091,23 +1110,24 @@ impl Shadow {
             if op == Op::All {
                 self.compare_high(h, regime);
             } else {
-                self.compare(h, regime, self.high_root, part, (true, What::All));
+                self.compare(h, regime, None, part, (true, What::All));
             }
         }
     }
 
     /// Drops the mappings between two addresses that ARM's tables no longer have like that. What was doubtful
-    /// before now is not any more: a later change comes with a `TLBI` of its own. `loaded`: the CPU is using
-    /// these tables. Whether anything went.
+    /// before now is not any more: a later change comes with a `TLBI` of its own. `whose` and `loaded`: as for
+    /// [`Shadow::drop_range`]. Whether anything went.
     fn compare<H: Hardware>(
-        &self,
+        &mut self,
         h: &H,
         regime: &Regime,
-        root: usize,
+        whose: Option<usize>,
         part: (u64, u64),
         (loaded, what): (bool, What),
     ) -> bool {
         let (view, mut walker, mut gone) = (self.view(h), Walker::new(h, regime), false);
+        let (root, mut spare) = (self.root(whose), *self.spare(whose));
         // ARM's table of the last level that was looked at last: it is for more than one of ours.
         let mut last: Option<LastTable> = None;
         // By what the last level's tables and 2 MiB pages are for.
@@ -1120,7 +1140,7 @@ impl Shadow {
                 let first = at & !((1 << part_of(entry)) - 1);
                 if (first == at || first < part.0) && differs(h, &view, &mut walker)(entry, at) {
                     let table = ((word - view.pool) / WORDS, 2);
-                    gone |= view.drop_where(h, table, here, loaded, |_, _| true);
+                    gone |= view.drop_where(h, table, here, (loaded, &mut spare), |_, _| true);
                 }
                 return;
             }
@@ -1146,9 +1166,10 @@ impl Shadow {
             }
             if !same {
                 let differs = differs(h, &view, &mut walker);
-                gone |= view.drop_where(h, (table, 1), here, loaded, differs);
+                gone |= view.drop_where(h, (table, 1), here, (loaded, &mut spare), differs);
             }
         });
+        *self.spare(whose) = spare;
         gone
     }
 
@@ -1436,7 +1457,7 @@ impl Shadow {
             }
             Op::Range { asid, va, len } if is_high(va) => {
                 let here = asid.is_none_or(|asid| self.high_private == Some(asid));
-                self.drop_range(h, self.high_root, va, len, here, true);
+                self.drop_range(h, None, va, len, here, true);
             }
             Op::Range { .. } => (),
         }
@@ -1446,7 +1467,6 @@ impl Shadow {
     fn apply_low<H: Hardware>(&mut self, h: &H, set: usize, op: &Op, loaded: bool) -> bool {
         let Set {
             key: Some(key),
-            root,
             frames,
             ..
         } = self.sets[set]
@@ -1468,17 +1488,19 @@ impl Shadow {
             Op::Range { asid, va, len } if !is_high(va) => {
                 let here = asid.is_none_or(|asid| asid == key.asid);
                 (here || self.has_globals(va, len))
-                    && self.drop_range(h, root, va, len, here, loaded)
+                    && self.drop_range(h, Some(set), va, len, here, loaded)
             }
             Op::Range { .. } => false,
         }
     }
 
-    /// Drops the mappings that touch a range: all, or with `here` false those ARM calls global.
+    /// Drops the mappings that touch a range: all, or with `here` false those ARM calls global. `whose`: a set's in the low half, or
+    /// `None` for those of the high one. `loaded`: the CPU is using them. If not, and anything went, whoever asks sees to it that the CPU
+    /// forgets all of the set before it uses it again. Whether anything went.
     fn drop_range<H: Hardware>(
         &mut self,
         h: &H,
-        root: usize,
+        whose: Option<usize>,
         va: u64,
         len: u64,
         here: bool,
@@ -1488,7 +1510,8 @@ impl Shadow {
             return false;
         };
         let goes = |entry, _| here || entry & ARM_GLOBAL != 0;
-        self.view(h).drop_where(h, (root, TOP), part, loaded, goes)
+        let (view, root) = (self.view(h), (self.root(whose), TOP));
+        view.drop_where(h, root, part, (loaded, self.spare(whose)), goes)
     }
 
     /// Maps what ARM's tables have at `va`, an address without a tag, for an access that faulted;
@@ -1546,7 +1569,7 @@ impl Shadow {
                 } else {
                     1 << part.bits
                 };
-                self.drop_range(h, self.root_of(va), part.va & !(len - 1), len, true, true);
+                self.drop_range(h, self.whose(va), part.va & !(len - 1), len, true, true);
                 continue;
             }
             // Nobody waits for a walk, so a table may have been given up and used for something else
@@ -1652,11 +1675,24 @@ impl Shadow {
         known.leaf(h, regime, va, (write, user, pan))
     }
 
+    /// Whose tables have an address, of those in use: a set's, or `None` for the high half's.
+    fn whose(&self, va: u64) -> Option<usize> {
+        (!is_high(va)).then_some(self.now)
+    }
+
+    fn root(&self, whose: Option<usize>) -> usize {
+        whose.map_or(self.high_root, |set| self.sets[set].root)
+    }
+
     fn root_of(&self, va: u64) -> usize {
-        if is_high(va) {
-            self.high_root
-        } else {
-            self.sets[self.now].root
+        self.root(self.whose(va))
+    }
+
+    /// The first of their [spare](Set::spare) frames.
+    fn spare(&mut self, whose: Option<usize>) -> &mut u64 {
+        match whose {
+            Some(set) => &mut self.sets[set].spare,
+            None => &mut self.high_spare,
         }
     }
 
@@ -1705,7 +1741,7 @@ impl Shadow {
         // may name any address of the larger one, so what is left must not lose touch with this.
         let old = h.load(self.word(table, first));
         if old & PRESENT != 0 && part_of(old) > leaf.bits {
-            self.drop_range(h, self.root_of(leaf.va), leaf.va, 1, true, true);
+            self.drop_range(h, self.whose(leaf.va), leaf.va, 1, true, true);
         }
         if own == PAGE_BITS {
             let seen = self.about(table, SEEN);
@@ -1741,7 +1777,8 @@ impl Shadow {
             }
             return Ok(());
         }
-        let (mut replaced, mut table_replaced) = (0, false);
+        // `lost`: the tables that these entries take the place of, linked as the spare ones.
+        let (mut replaced, mut lost) = (0, NONE);
         for n in 0..all.len() {
             let old = h.load(self.word(table, first + n));
             let at = leaf.va + of_part(n);
@@ -1751,37 +1788,45 @@ impl Shadow {
                 let touched = (va ^ at) >> own == 0;
                 if touched && access == Access::Write {
                     new = self.open(h, (old, new), va);
-                    if new == old {
-                        // It is split, and the page is as it is to be.
-                        h.forget(va);
-                        continue;
-                    }
                 } else if self.view(h).allowed(h, old) == new {
                     // It may be one that writes, and is listed.
-                    if !touched {
-                        continue;
-                    }
                     new = old;
                 } else {
                     new = watch::withheld(new);
+                }
+                if new == old {
+                    // It stays, with its table if it is split, and the page is as it is to be.
+                    if touched {
+                        h.forget(va);
+                    }
+                    continue;
                 }
             }
             self.put(h, table, first + n, new);
             // An entry with other rights, or a table of smaller pages, may be in the TLB.
             if old & PRESENT != 0 {
-                table_replaced |= own == LARGE_BITS && old & LARGE == 0;
+                if own == LARGE_BITS && old & LARGE == 0 {
+                    self.view(h).link(h, &mut lost, old);
+                }
                 replaced += 1;
                 if replaced <= MANY {
                     h.forget(at);
                 }
             }
         }
-        if replaced > MANY || table_replaced {
+        if replaced > MANY || lost != NONE {
             if high {
                 h.forget_all()
             } else {
                 h.forget_space()
             }
+        }
+        // Not before: another block that was split above would have got one that the CPU still finds for these addresses.
+        while lost != NONE {
+            let next = self.about(lost as usize, SEEN);
+            let after = h.load(next);
+            h.store(next, core::mem::replace(self.spare(self.whose(va)), lost));
+            lost = after;
         }
         Ok(())
     }
@@ -1802,8 +1847,7 @@ impl Shadow {
                 // Smaller pages where a large one was: the ARM system has changed its tables and
                 // not told yet. The large one goes, with all it was a part of.
                 let page = va & !((1 << LARGE_BITS) - 1);
-                let root = self.root_of(va);
-                self.drop_range(h, root, page, 1 << LARGE_BITS, true, true);
+                self.drop_range(h, self.whose(va), page, 1 << LARGE_BITS, true, true);
             }
             let new = self.take_for(h, high)?;
             if high && at == 2 {
@@ -1846,6 +1890,13 @@ impl View {
     /// The frame of the table that an entry leads to.
     fn next(&self, entry: u64) -> usize {
         ((entry & ADDRESS).wrapping_sub(self.first) >> PAGE_BITS) as usize
+    }
+
+    /// Puts the table that an entry led to before others that nothing leads to.
+    fn link<H: Hardware>(&self, h: &H, others: &mut u64, entry: u64) {
+        let table = self.next(entry);
+        h.store(self.about + ABOUT * table + SEEN, *others);
+        *others = table as u64;
     }
 
     /// Whether the entries of a table of the last level that touch a range, of its own addresses, are what ARM's
@@ -1903,22 +1954,25 @@ impl View {
     }
 
     /// Drops the mappings between two addresses of which `goes` says so by an entry and its address, from `table`, one
-    /// of some level, and those below. `loaded`: the CPU is using these tables. Whether anything went.
+    /// of some level, and those below. `loaded`: the CPU is using these tables. If a block had a table, that is `spare` then. Whether
+    /// anything went.
     fn drop_where<H: Hardware>(
         &self,
         h: &H,
         table: (usize, u32),
         part: (u64, u64),
-        loaded: bool,
+        (loaded, spare): (bool, &mut u64),
         mut goes: impl FnMut(u64, u64) -> bool,
     ) -> bool {
         let mut count = 0;
-        let mut drop = |h: &H, (word, at): (usize, u64), split: bool| {
+        let mut drop = |h: &H, (word, at): (usize, u64), table: Option<u64>| {
             h.store(word, 0);
             count += 1;
-            if split {
+            if let Some(entry) = table {
                 // The TLB has its pages one by one.
                 count += MANY;
+                // Nobody makes a table before the CPU has forgotten this one, below or as the set is put to use.
+                self.link(h, spare, entry);
             }
             if loaded && count <= MANY {
                 h.forget(at);
@@ -1939,7 +1993,8 @@ impl View {
                 let entry = h.load(word);
                 if entry & PRESENT != 0 {
                     let at = at.wrapping_sub(index << own).wrapping_add(other << own);
-                    drop(h, (word, at), entry & SPLIT != 0);
+                    let is_table = own == LARGE_BITS && entry & LARGE == 0;
+                    drop(h, (word, at), is_table.then_some(entry));
                 }
             }
         });

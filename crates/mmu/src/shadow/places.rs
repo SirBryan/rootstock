@@ -143,7 +143,7 @@ impl Shadow {
     pub(super) fn compare_high<H: Hardware>(&mut self, h: &H, regime: &Regime) {
         let half = self.places.half.filter(|_| !self.places.is_full);
         let Some(half) = half else {
-            self.compare(h, regime, self.high_root, HIGH, (true, What::All));
+            self.compare(h, regime, None, HIGH, (true, What::All));
             return;
         };
         let watch = &self.watch;
@@ -162,7 +162,7 @@ impl Shadow {
             // Before anything of the piece is read.
             let state = self.watch.state(h, place.page);
             let part = (place.va, place.va + last);
-            self.compare(h, regime, self.high_root, part, (true, What::All));
+            self.compare(h, regime, None, part, (true, What::All));
             // All that is still there says what the piece did after that.
             self.places.last[n].state = state;
         }
@@ -200,7 +200,7 @@ impl Shadow {
                 go_by(at);
             }
         });
-        same &= !self.compare(h, regime, self.high_root, HIGH, (true, What::Blocks));
+        same &= !self.compare(h, regime, None, HIGH, (true, What::Blocks));
         for upper in &mut upper {
             let old = before.iter().find(|old| old.page == upper.page);
             let old = old.map_or(0, |old| old.state);
