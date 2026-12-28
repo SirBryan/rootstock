@@ -2178,6 +2178,13 @@ mod tests {
             let log = format!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
             assert!(is_well(&outcome) && well, "{guest:?}\n{log}");
             assert!(has_left_all(&log), "{guest:?}\n{log}");
+            // Its end goes on without what is late, and so this would pass. That a disk is slow is nobody's fault here.
+            let was_late = log.contains("the translation file is late with something");
+            let was_slow = log.contains("one read of the translation file took");
+            assert!(
+                !was_late || was_slow,
+                "{guest:?}: late, and the disk wasn't slow\n{log}"
+            );
             assert!(
                 again <= file.may_come_again(),
                 "{again} units again:\n{log}"
