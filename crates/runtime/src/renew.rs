@@ -65,17 +65,14 @@ pub fn renew(
     if before.list.is_empty() {
         return Renewed::None;
     }
-    let old = || before.list.iter().filter(|unit| unit.is_of(page.words));
+    let mut old: Vec<&Image> = before.list.iter().collect();
+    old.retain(|unit| unit.is_of(page.words));
     let [on, jumped] = page.ways;
-    let is_known = |&word: &u32| on.has(word) != jumped.has(word);
-    let known = (0..page.words.len() as u32).filter(is_known);
-    if !known
-        .into_iter()
-        .any(|word| old().any(|unit| unit.uses(word)))
-    {
+    let is_known = |word: u32| on.has(word) != jumped.has(word);
+    if !old.iter().any(|unit| own(unit).any(is_known)) {
         return Renewed::Same;
     }
-    let mut entries: Vec<u32> = old().flat_map(Image::entries).collect();
+    let mut entries: Vec<u32> = old.iter().flat_map(|unit| unit.entries()).collect();
     entries.sort_unstable();
     entries.dedup();
     // Those of the new ones.
@@ -115,10 +112,11 @@ pub fn renew(
             let loops: Vec<_> = turns(page.words, &image)
                 .filter(|turn| !turn.contains(&entry))
                 .collect();
+            let source = image.view().notes().source;
             let begins = |&&word: &&u32| {
                 let is_in_loop = || loops.iter().any(|turn| turn.contains(&word));
-                let is_over = image.uses(word) && image.entry(word).is_none();
-                word != entry && !ends.has(word) && is_over && !is_in_loop()
+                let is_over = || source.uses(word) && image.entry(word).is_none();
+                word != entry && !ends.has(word) && is_over() && !is_in_loop()
             };
             let others: Vec<u32> = entries.iter().filter(begins).copied().collect();
             if others.is_empty() {
@@ -141,12 +139,18 @@ pub fn renew(
     }
 }
 
+/// The words that a unit was made from. For whoever goes over many of them: each [`Image::uses`] unpacks what is kept beside the code.
+fn own(image: &Image) -> impl Iterator<Item = u32> + '_ {
+    let ranges = image.view().notes().source.ranges();
+    ranges.flat_map(|(start, end)| start..end)
+}
+
 /// For each branch backwards in a unit, the words from behind the one that it leads to, as far as itself.
 fn turns(words: &[u32], image: &Image) -> impl Iterator<Item = RangeInclusive<u32>> {
-    let own = (0..).zip(words).filter(|&(word, _)| image.uses(word));
-    own.filter_map(|(word, &branch)| {
-        let to = word.checked_add_signed(jumps_by(branch)?)?;
-        (to < word && image.uses(to)).then_some(to + 1..=word)
+    let source = image.view().notes().source;
+    own(image).filter_map(move |word| {
+        let to = word.checked_add_signed(jumps_by(*words.get(word as usize)?)?)?;
+        (to < word && source.uses(to)).then_some(to + 1..=word)
     })
 }
 
