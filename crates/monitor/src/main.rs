@@ -108,6 +108,8 @@ mod late;
 mod layout;
 #[cfg(target_os = "none")]
 mod log;
+#[cfg(any(target_os = "none", test))]
+mod minute;
 #[cfg(target_os = "none")]
 mod noted;
 #[cfg(test)]

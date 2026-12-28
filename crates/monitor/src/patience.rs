@@ -21,7 +21,7 @@ use crate::rest::{self, Cpu, Word};
 use crate::start::{boot, physical};
 use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
-use crate::{apart, apic, hearing, hot, idle, own};
+use crate::{apart, apic, hearing, hot, idle, minute, own};
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
 const TURNS: u32 = 16;
@@ -44,7 +44,6 @@ pub(crate) fn stolen() -> u64 {
 }
 
 /// The same for any vCPU.
-#[cfg(feature = "checks")]
 pub(crate) fn stolen_from(cpu: u32) -> u64 {
     ALL[cpu as usize].kvm.stolen.load(Relaxed)
 }
@@ -356,8 +355,9 @@ pub(crate) fn rest<T>(
         apart::pass();
         look()
     };
-    let found = rest::rest(&Own, &own().word, look, || {
+    let spare = || {
         hearing::say();
+        minute::look();
         let spare = || counts::part(What::Spare, &mut spare);
         if hearing::during(hearing::What::Spare, spare) {
             x86::interrupts_for_a_moment();
@@ -367,7 +367,8 @@ pub(crate) fn rest<T>(
         let mut worked = false;
         without_work(|| worked = idle::go_on());
         worked
-    });
+    };
+    let found = minute::resting(|| rest::rest(&Own, &own().word, look, spare));
     hot::go_on();
     found
 }

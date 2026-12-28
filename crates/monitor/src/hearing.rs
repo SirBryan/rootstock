@@ -142,6 +142,11 @@ pub(crate) fn begin() {
     BEGAN.store(x86::rdtsc(), Relaxed);
 }
 
+/// How many milliseconds ago that was.
+pub(crate) fn since_start() -> u64 {
+    milliseconds(x86::rdtsc() - BEGAN.load(Relaxed))
+}
+
 fn milliseconds(cycles: u64) -> u64 {
     cycles / (start::boot().tsc_hz / 1000).max(1)
 }
@@ -344,7 +349,7 @@ fn tell(what: What, took: u64, stolen: u64) {
         me().number,
         milliseconds(took),
         Address(what, own().at.load(Relaxed)),
-        milliseconds(x86::rdtsc() - BEGAN.load(Relaxed)),
+        since_start(),
         stolen / 1_000_000,
     );
 }

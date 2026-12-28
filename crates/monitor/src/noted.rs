@@ -25,7 +25,7 @@ use runtime::renew::{Page, Renewed, is_worth, renew};
 use unit::Words;
 use unit::notes::Notes;
 
-use crate::{guest, host, idle, log, start, store, x86};
+use crate::{guest, hearing, host, idle, log, start, store, x86};
 
 /// So many seconds after the start the first pages get stops, and so long they have them at least.
 const FIRST: u64 = 2;
@@ -157,8 +157,9 @@ pub(crate) fn tell() {
     let [looked, new, first, anew, none, full, late] = all.map(|of| of.swap(0, Relaxed));
     if new + full + late != 0 {
         log::log!(
-            "monitor: more is known of how {new} of {looked} pages run, {first} for the first time, units of {anew} made anew, {none} have none to make anew, no room for {full}, {late} came too late, in {} ms; vCPUs have come to {} stops",
+            "monitor: more is known of how {new} of {looked} pages run, {first} for the first time, units of {anew} made anew, {none} have none to make anew, no room for {full}, {late} came too late, in {} ms, until {} ms after the start; vCPUs have come to {} stops",
             (x86::rdtsc() - SINCE.from.load(Relaxed)) * 1000 / start::boot().tsc_hz,
+            hearing::since_start(),
             host::cache().stops_passed()
         );
     }
