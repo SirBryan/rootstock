@@ -255,6 +255,14 @@ impl Emitter<'_> {
         self.vector_write_low(vd, Size::H, to);
     }
 
+    /// Tells of an underflow for singles that become halves next, as ARM looks for one before it rounds, and x86 after. What is
+    /// below the least normal half and rounded up to it is one for x86 too if it is cut off. Overwrites `scratch`.
+    fn tell_underflow(&mut self, wide: bool, scratch: Xmm, from: Xmm) {
+        let narrow = VCVTPS2PH.wide_if(wide);
+        self.asm
+            .vector_into(narrow, scratch, from, Some(TO_ZERO & !QUIET));
+    }
+
     /// The register = `value`, which is in a scratch register or already there.
     fn write_float(&mut self, vd: V, size: Size, value: Xmm, clean: bool) {
         if clean {
@@ -520,6 +528,7 @@ impl Emitter<'_> {
             self.asm.vector_flags(VUCOMISD, t, t);
             self.rare_if(Cc::P);
             self.narrow_to_odd(t);
+            self.tell_underflow(false, u, t);
             return self.write_half(vd, t);
         }
         let clean = self.is_clean(va, size);

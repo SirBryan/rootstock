@@ -46,15 +46,12 @@ fn run(tester: &mut Tester<Translator>, words: &[u32], from: &State) -> (Outcome
     (outcome, state)
 }
 
-/// UFC may be missing where a sum is rounded up to the least normal half: docs/plan.md.
-const UFC: u32 = 1 << 3;
-
 /// One after the other, by each way that a CPU's features give, and by those where the runtime does the hard ones.
 #[test]
 fn sums_of_halves_are_exact_and_rounded_once() -> Result<(), Box<dyn Error>> {
     for plan in plans() {
         let mut tester = tester(plan)?;
-        let (mut wrong, mut nearly) = (0, 0);
+        let mut wrong = 0;
         for number in 0..count(60_000)? {
             let case = Case::new(number);
             let (outcome, state) = run(&mut tester, &[case.word], &case.state);
@@ -62,20 +59,11 @@ fn sums_of_halves_are_exact_and_rounded_once() -> Result<(), Box<dyn Error>> {
             if (outcome, state) == (Outcome::Done, right) {
                 continue;
             }
-            let without = State {
-                fpsr: state.fpsr | UFC,
-                ..state
-            };
-            if (outcome, without) == (Outcome::Done, right) {
-                nearly += 1;
-                continue;
-            }
             wrong += 1;
             if wrong <= 10 {
                 println!("{number}, {outcome:?}: {}", case.tell(&state));
             }
         }
-        println!("{wrong} wrong, {nearly} without UFC");
         assert_eq!(wrong, 0, "see above");
     }
     Ok(())
@@ -98,10 +86,6 @@ fn sums_of_halves_in_one_unit_are_those_of_each_alone() -> Result<(), Box<dyn Er
             }
             let words: Vec<u32> = cases.iter().map(|case| case.word).collect();
             let (outcome, state) = run(&mut tester, &words, &first);
-            let state = State {
-                fpsr: state.fpsr | right.fpsr & UFC,
-                ..state
-            };
             let listing = || -> String {
                 let lines = words
                     .iter()

@@ -60,7 +60,7 @@ pub(crate) const SRLDQ: ByImmediate = ByImmediate(VPSRLDQ_3, 3);
 const SLLDQ: ByImmediate = ByImmediate(VPSLLDQ_7, 7);
 
 impl ByImmediate {
-    const fn wide_if(self, wide: bool) -> ByImmediate {
+    pub(crate) const fn wide_if(self, wide: bool) -> ByImmediate {
         ByImmediate(self.0.wide_if(wide), self.1)
     }
 }

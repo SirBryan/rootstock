@@ -971,19 +971,7 @@ fn every_form_has_code_for_every_register_and_mode() {
                     .iter()
                     .fold(*word, |word, field| word | field.with(register));
                 for ctx in [Ctx(0), Ctx::FP_FLUSH, Ctx::FP_ONE_NAN, Ctx::FP_HALF] {
-                    let mut unit = Unit::default();
-                    let request = Request {
-                        words: &[word],
-                        entry: 0,
-                        ctx,
-                        tagged: &[],
-                        ends: &unit::Words::NONE,
-                        splits: &unit::Words::NONE,
-                        ways: None,
-                        plan: &plan,
-                        limit: 1,
-                    };
-                    crate::translate(&request, &mut NoPeek, &mut unit);
+                    let unit = alone(word, ctx, &plan);
                     let undefined = |reloc: &unit::Reloc| {
                         matches!(
                             reloc,
@@ -998,6 +986,47 @@ fn every_form_has_code_for_every_register_and_mode() {
             }
         }
     }
+}
+
+/// FMLA and FMLS of halves.
+fn halves_multiplied_and_added() -> Vec<u32> {
+    let forms = vector_forms();
+    let of = |(name, words): (&String, &Vec<u32>)| {
+        let starts = ["fmla H", "fmls H"];
+        let named = starts.iter().any(|start| name.starts_with(start));
+        named.then(|| words.clone())
+    };
+    forms.iter().filter_map(of).flatten().collect()
+}
+
+/// They did where a sum lies halfway between two halves, or below the least normal one, and by mistake where it is of a zero of
+/// each sign: a loop over zeros with negative weights left its unit half a microsecond for each.
+#[test]
+fn sums_of_products_of_halves_never_ask_the_runtime() {
+    for word in halves_multiplied_and_added() {
+        for features in [Features::default(), Features::AVX512] {
+            let unit = alone(word, Ctx(0), &Plan::new(features));
+            assert!(unit.relocs.is_empty(), "{}", decode(word));
+        }
+    }
+}
+
+/// The code of one instruction.
+fn alone(word: u32, ctx: Ctx, plan: &Plan) -> Unit {
+    let mut unit = Unit::default();
+    let request = Request {
+        words: &[word],
+        entry: 0,
+        ctx,
+        tagged: &[],
+        ends: &unit::Words::NONE,
+        splits: &unit::Words::NONE,
+        ways: None,
+        plan,
+        limit: 1,
+    };
+    crate::translate(&request, &mut NoPeek, &mut unit);
+    unit
 }
 
 /// A number that is not special costs a call of the runtime nowhere in FPCR's default state.
@@ -1018,19 +1047,11 @@ fn moves_and_signs_never_ask_the_runtime() {
                 }
         );
         if plain {
-            let mut unit = Unit::default();
-            let request = Request {
-                words: &[word],
-                entry: 0,
-                ctx: Ctx::FP_FLUSH.with(Ctx::FP_ONE_NAN).with(Ctx::FP_HALF),
-                tagged: &[],
-                ends: &unit::Words::NONE,
-                splits: &unit::Words::NONE,
-                ways: None,
-                plan: &plan,
-                limit: 1,
-            };
-            crate::translate(&request, &mut NoPeek, &mut unit);
+            let unit = alone(
+                word,
+                Ctx::FP_FLUSH.with(Ctx::FP_ONE_NAN).with(Ctx::FP_HALF),
+                &plan,
+            );
             assert!(unit.relocs.is_empty(), "{inst}");
         }
     }
