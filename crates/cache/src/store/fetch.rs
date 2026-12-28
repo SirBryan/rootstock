@@ -3,7 +3,8 @@
 //!
 //! What the host has in its memory it copies at once to where it is wanted, on the CPU of whoever asks: some microseconds ([`Host::fetch`]). What
 //! it hasn't it says so, and brings it there. Whoever wants it asks again for up to [`PATIENCE`], and then goes on without it
-//! ([`Miss::Late`]), as if the file had nothing of the page. The next one finds it, or is told so with no wait at all.
+//! ([`Miss::Late`]), as if the file had nothing of the page. The next one finds it, or is told so with no wait at all. Where the disk is so
+//! busy that it hardly ever answers in that time, nearly all go on at once.
 //!
 //! Nothing stays here: the host's memory has the file's bytes once already. And nothing is read from bytes that are being written.
 
@@ -17,6 +18,10 @@ use crate::lock::Lock;
 const PATIENCE: u64 = 300;
 /// So many of them are between two questions: each makes the vCPU leave the guest.
 const PAUSE: u64 = 60;
+/// After so many waits in a row that brought nothing only each 32nd of those that would wait does, until one has brought something. In a login with a file
+/// on a busy disk 12,500 of 13,100 waits were in vain, 3.7 s of the vCPUs' time.
+const VAIN: u32 = 8;
+const TRIES: u32 = 32;
 /// Of so many places that were late it is known, so that nobody waits for them twice.
 const LATE: usize = 64;
 
@@ -98,10 +103,22 @@ struct Notes {
     writes: Vec<Range<usize>>,
     /// Where those parts begin that were late last.
     late: Vec<usize>,
+    /// So many in a row waited in vain, or would have.
+    vain: u32,
     counts: Counts,
 }
 
 impl Notes {
+    /// For so many microseconds of `patience` it is worth to wait for these.
+    fn patience(&self, parts: &[Part], patience: u64) -> u64 {
+        let is_vain = self.vain >= VAIN && !self.vain.is_multiple_of(TRIES);
+        if is_vain || self.knows(parts) {
+            0
+        } else {
+            patience
+        }
+    }
+
     /// Whether the last list writes to one of these.
     fn writes_to(&self, parts: &[Part]) -> bool {
         self.writes.iter().any(|its| {
@@ -137,6 +154,7 @@ impl<H: Host> Fetched<H> {
             lists: 0,
             writes: Vec::new(),
             late: Vec::new(),
+            vain: 0,
             counts: Counts {
                 looks: 0,
                 parts: 0,
@@ -171,16 +189,18 @@ impl<H: Host> Fetched<H> {
             }
         }
         let since = self.host.now();
-        let is_known = patience != u64::MAX && self.has.lock().knows(parts);
-        let until = if is_known {
-            since
-        } else {
-            since.saturating_add(patience)
-        };
-        let mut waits = None;
+        let mut until = since.saturating_add(patience);
+        let (mut waits, mut is_known) = (None, false);
         while !self.once(parts) {
             let now = self.host.now();
-            waits.get_or_insert(now);
+            if waits.is_none() {
+                waits = Some(now);
+                if patience != u64::MAX {
+                    let has = self.has.lock();
+                    is_known = has.knows(parts);
+                    until = since + has.patience(parts, patience);
+                }
+            }
             if now >= until {
                 break;
             }
@@ -188,6 +208,10 @@ impl<H: Host> Fetched<H> {
         }
         let now = self.host.now();
         let has = &mut *self.has.lock();
+        let is_late = parts.iter().any(Part::is_late);
+        if waits.is_some() && !is_known {
+            has.vain = if is_late { has.vain.wrapping_add(1) } else { 0 };
+        }
         has.done(parts);
         let counts = &mut has.counts;
         counts.looks += 1;
@@ -199,7 +223,7 @@ impl<H: Host> Fetched<H> {
         counts.took += now.saturating_sub(since);
         counts.waits += u64::from(waits.is_some());
         counts.waited += waits.map_or(0, |waits| now.saturating_sub(waits));
-        counts.late += u64::from(parts.iter().any(Part::is_late));
+        counts.late += u64::from(is_late);
     }
 
     /// Asks once. Whether none of them is late.
@@ -413,10 +437,10 @@ mod tests {
         assert_eq!((counts.looks, counts.late, counts.waits), (3, 2, 2));
         assert_eq!(counts.waited, PATIENCE);
         assert_eq!(has(&file, SIZE - 10, 11), Err(Miss::Gone));
-        // Whoever comes for another part waits, however many were late before.
-        for n in 0..2 * LATE as u64 {
+        // Whoever comes for another part waits, though others were late before.
+        for n in 0..VAIN - 1 {
             assert_eq!(has(&file, 6000 + n as usize, 1), Err(Miss::Late));
-            assert_eq!(file.host.now(), PATIENCE * (n + 2));
+            assert_eq!(file.host.now(), PATIENCE * u64::from(n + 2));
         }
     }
 
@@ -457,6 +481,32 @@ mod tests {
         file.host.fails.store(true, Relaxed);
         assert!(!file.read(6000, &mut [0; 10]));
         assert_eq!(has(&file, 6000, 10), Err(Miss::Gone));
+    }
+
+    /// Waiting for a disk that is too busy costs what the translating costs as well.
+    #[test]
+    fn hardly_anybody_waits_where_the_disk_never_answers_in_time() {
+        let file = slow();
+        for n in 0..1000 {
+            assert_eq!(has(&file, 3 * n, 1), Err(Miss::Late));
+        }
+        let waited = u64::from(VAIN + 1000 / TRIES);
+        assert_eq!(file.host.now(), PATIENCE * waited);
+        // One that has brought something, and all do again.
+        let mut before = file.host.now();
+        for n in 1000.. {
+            *file.host.meanwhile.lock().unwrap() = Some(std::boxed::Box::new(Slow::answer));
+            if has(&file, 3 * n, 1).is_ok() {
+                break;
+            }
+            assert!(n < 1000 + 2 * TRIES as usize);
+        }
+        for n in 1000..1000 + VAIN as usize {
+            before = file.host.now();
+            assert_eq!(has(&file, 7 * n, 1), Err(Miss::Late));
+            assert_eq!(file.host.now(), before + PATIENCE);
+        }
+        assert!(before > 0);
     }
 
     #[test]
