@@ -27,11 +27,10 @@ pub(crate) fn go_to_quiet_cores(count: usize) -> Others {
         (whole && threads.first() == Some(&cpu)).then_some(threads)
     });
     let cores: Vec<(u64, Vec<usize>)> = cores.map(|c| (speed_of(c[0]), c)).collect();
-    // Some CPUs have slower cores beside the fast ones.
-    let fastest = cores.iter().map(|(speed, _)| *speed).max();
+    let fastest = cores.iter().map(|(speed, _)| *speed).max().unwrap_or(0);
     let mut quiet: Vec<_> = cores
         .into_iter()
-        .filter(|(speed, _)| Some(*speed) == fastest)
+        .filter(|(speed, _)| is_fast(*speed, fastest))
         .map(|(_, threads)| threads)
         .collect();
     quiet.sort_by_key(|threads| threads.iter().map(|&cpu| spent(cpu)).sum::<u64>());
@@ -144,6 +143,12 @@ fn listed(list: &str) -> Option<Vec<usize>> {
         all.extend(from.parse::<usize>().ok()?..=to.parse().ok()?);
     }
     Some(all)
+}
+
+/// Whether a core of this highest clock is one of the fast ones. Some CPUs have slower cores beside those, by 15 % or more, and let two of
+/// the fast ones go a few per cent above the others: with only those two, four vCPUs share two cores.
+fn is_fast(speed: u64, fastest: u64) -> bool {
+    speed * 10 >= fastest * 9
 }
 
 fn speed_of(cpu: usize) -> u64 {
@@ -264,10 +269,19 @@ impl Middle {
 
 #[cfg(test)]
 mod tests {
-    use super::{Memory, Middle, listed, on_cpu};
+    use super::{Memory, Middle, is_fast, listed, on_cpu};
     use std::hint::spin_loop;
     use std::thread::sleep;
     use std::time::Duration;
+
+    #[test]
+    fn fast_cores_are_all_that_go_nearly_as_fast_as_the_fastest() {
+        let fast =
+            |clocks: &[u64]| -> Vec<bool> { clocks.iter().map(|&c| is_fast(c, 5400)).collect() };
+        // The two best cores, the other large ones and a small one of a 13th-generation Core.
+        assert_eq!(fast(&[5400, 5200, 4100]), [true, true, false]);
+        assert!(is_fast(0, 0), "a machine that doesn't say");
+    }
 
     #[test]
     fn the_middle_is_between_the_two_in_the_middle() {
