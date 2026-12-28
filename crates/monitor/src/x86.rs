@@ -231,6 +231,22 @@ pub(crate) fn kvm_features() -> u32 {
     }
 }
 
+/// Whether a call to KVM is Intel's instruction, and not AMD's.
+pub(crate) fn calls_as_intel() -> bool {
+    cpuid(0, 0).ebx == u32::from_le_bytes(*b"Genu")
+}
+
+/// Asks the host to run vCPU `cpu` in place of this one, if that has something to do but no CPU: a call that KVM's documentation has, and only
+/// where [`kvm_features`] says so. `as_intel` is [`calls_as_intel`]'s, which itself is a way out of the machine.
+pub(crate) fn yield_to(cpu: u32, as_intel: bool) {
+    const YIELD: u64 = 11;
+    // SAFETY: the call changes RAX alone and reads no memory. RBX is the compiler's, so it is put back.
+    unsafe {
+        asm!("xchg rbx, rdx", "test ecx, ecx", "jz 2f", "vmcall", "jmp 3f", "2:", "vmmcall", "3:", "xchg rbx, rdx",
+            inout("rdx") u64::from(cpu) => _, in("ecx") u32::from(as_intel), inout("rax") YIELD => _, options(nostack));
+    }
+}
+
 pub(crate) fn rdtsc() -> u64 {
     // SAFETY: every x86-64 CPU has it, and it reads no memory.
     unsafe { core::arch::x86_64::_rdtsc() }

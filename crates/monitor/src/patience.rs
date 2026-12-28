@@ -100,6 +100,7 @@ pub(crate) fn is_asleep(cpu: usize) -> bool {
 /// Has KVM mark this vCPU whenever it could run but has no CPU, and let it sleep at once when it halts: [`rest()`] has waited by then.
 pub(crate) fn init() {
     const STEAL_TIME: u32 = 1 << 5;
+    const YIELD: u32 = 1 << 13;
     const MSR_STEAL_TIME: u32 = 0x4b56_4d03;
     const ON: u64 = 1;
     if x86::kvm_features() & STEAL_TIME == 0 {
@@ -109,6 +110,10 @@ pub(crate) fn init() {
     // SAFETY: the feature is there. The memory is a static of the image, laid out as KVM wants it, and nothing else ever
     // is there, as the monitor stays for as long as the vCPU does.
     unsafe { wrmsr(MSR_STEAL_TIME, at | ON) };
+    if x86::kvm_features() & YIELD != 0 {
+        let how = if x86::calls_as_intel() { INTEL } else { AMD };
+        YIELDS.store(how, Relaxed);
+    }
     const POLL_CONTROL: u32 = 1 << 12;
     const MSR_POLL_CONTROL: u32 = 0x4b56_4d05;
     // Only another vCPU writes to the word: one alone has nothing from it, and KVM's own watching is as good.
@@ -324,6 +329,40 @@ pub(crate) fn lacks_a_cpu() -> bool {
         LACKING.store(now + boot().tsc_hz / 200, Relaxed);
     }
     lacks
+}
+
+/// How to ask KVM to run a vCPU in place of the one that asks, or 0 if it doesn't do that.
+static YIELDS: AtomicU8 = AtomicU8::new(0);
+const INTEL: u8 = 1;
+const AMD: u8 = 2;
+/// Until when it counts that a vCPU which was [woken](woken) had no CPU at first.
+static LATE: AtomicU64 = AtomicU64::new(0);
+
+/// A sleep of this vCPU that another one ends, who has what this one waits for and wants it to go on at once.
+pub(crate) fn woken(sleep: impl FnOnce()) {
+    // In ns. More than any way out of a sleep takes, and far less than a turn on a host whose CPUs are all taken.
+    const LONG: u64 = 30_000;
+    let before = stolen();
+    sleep();
+    if stolen() - before > LONG {
+        // 10 milliseconds: whoever is woken meanwhile isn't late, so one now and then has to find out anew.
+        LATE.store(rdtsc() + boot().tsc_hz / 100, Relaxed);
+    }
+}
+
+/// Has the host run `cpu`, which this vCPU has just [woken], if such have had to wait for a CPU lately.
+///
+/// A lock that goes from one to the next stands still until the next has a CPU, and on a host whose CPUs are all taken that is half a
+/// millisecond, for a lock held for 2 us. Then more come than go, and the queue never ends: a menu of 0.15 s took 6. The host has
+/// a CPU for him at once if it is told that he is the one to run. It gives nobody a larger share for that, and this one's turn is over instead.
+pub(crate) fn run_next(cpu: usize) {
+    // Tests have it always, as their host may never be full.
+    let is_late =
+        cfg!(any(feature = "checks", feature = "selftest")) || rdtsc() < LATE.load(Relaxed);
+    let how = YIELDS.load(Relaxed);
+    if is_late && how != 0 {
+        counts::part(What::RunNext, || x86::yield_to(cpu as u32, how == INTEL));
+    }
 }
 
 /// Whether the host has too few CPUs for its vCPUs: they waited for one for more than an eighth of the time lately. For work that nobody

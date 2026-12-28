@@ -247,6 +247,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/path.rs JOINED",
             "monitor/path.rs LONGEST",
             "monitor/path.rs TIMES",
+            "monitor/patience.rs LONG",
             "monitor/patience.rs TURNS",
             "monitor/percpu.rs CALLERS",
             "monitor/system.rs MOST",

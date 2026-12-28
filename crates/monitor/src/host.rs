@@ -1190,8 +1190,10 @@ impl Monitor {
             .compare_exchange(NOTHING, SLEEPS, SeqCst, SeqCst)
             .is_ok()
         {
-            self.sleep(vcpu, After::Next, |system, vcpu| {
-                (kick.load(SeqCst) == KICKED || system.wakes(vcpu)).then_some(())
+            patience::woken(|| {
+                self.sleep(vcpu, After::Next, |system, vcpu| {
+                    (kick.load(SeqCst) == KICKED || system.wakes(vcpu)).then_some(())
+                });
             });
         }
         kick.store(NOTHING, SeqCst);
@@ -1464,6 +1466,7 @@ impl Monitor {
             Call::Kick(cpu) => {
                 if KICKS[cpu].swap(KICKED, SeqCst) == SLEEPS {
                     system::wake(cpu);
+                    patience::run_next(cpu);
                 }
             }
             Call::NotOffered(function) => system::once(
