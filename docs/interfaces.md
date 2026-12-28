@@ -957,6 +957,13 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
   - **The VMM treats it as one of the ARM machine's vCPUs in all that has to do with their running**: it gets the interrupt for `park` and for `plain`, and is parked only once it has made the call; it is out of the guest when the VM's memory slots change; a reset takes it out and starts it anew. Its `Registers` have nothing but `parked`. Nothing of it is in a saved state: what it had half done is lost, as at a reset.
   - The VMM makes one only if the process may use at least one hardware thread more than the ARM machine has vCPUs. Its thread has the same priority as theirs, as they may wait for a lock that it holds. It sleeps by `hlt`, without a timer, when there is nothing to do.
   - **The monitor works without one**, and with one that never comes: the guest's vCPUs then lend it time, and rest a little less.
+- **A vCPU that hangs can be seen from outside**: at `Shared.alive_at` each vCPU has a number, the monitor's own one too, and adds 1 to it whenever it takes an interrupt. The places where the monitor lets
+  interrupts in for a moment on purpose count by that. Not each time they come on, as that would be on the way into translated code. The number may stand still while interrupts are on; it moves whenever one is taken.
+  - The VMM looks each second. Where a number has stood still for some seconds in which that vCPU's thread used its CPU nearly all the time, it takes the vCPU out of the guest for a moment, a few times one after the other, and writes `rip`, `rsp` and the
+    flags to its log. With interrupts on in the first look nothing is wrong. All vCPUs that stand still go into one report: once one hangs, the others soon wait for its answer to a `dsb` with their interrupts off too, and it is the odd one among them.
+    One that doesn't come out of the guest hangs in the host, and the VMM says that.
+  - `rip` says nothing without the monitor's file and where it lies. So the monitor's first line in the log has its base address, and the VMM says which file it loaded.
+  - A monitor without these numbers leaves 0 there, and a VMM that knows of none doesn't look: the version is the same.
 - The guest's memory is one span, `Boot.ram`, and from version 3 on a second one for firmware that has memory of its own, `Boot.firmware`. Only there does the monitor fetch code and read page
   tables, and with the MMU off all else counts as devices.
 - Before the VMM makes a vCPU it asks KVM not to end `mwait` in the guest, if KVM offers that (`KVM_CAP_X86_DISABLE_EXITS`, bit 0 alone). A vCPU without work first watches a word for some microseconds, on AMD's CPUs by

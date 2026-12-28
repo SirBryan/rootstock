@@ -17,6 +17,7 @@
 #define MONITOR_VECTOR 0xe0
 #define MONITOR_PORT 0x5e00
 #define MONITOR_MAX_CPUS 64
+#define MONITOR_ALIVE_STEP 64
 #define MONITOR_STATE_LEN 0x40000
 
 typedef struct MonitorImageHeader {
@@ -92,7 +93,8 @@ typedef struct MonitorShared {
     uint8_t log[MONITOR_LOG_LEN];
     uint64_t given;
     uint64_t reads_at;
-    uint64_t reserved[2];
+    uint64_t alive_at;
+    uint64_t reserved;
     uint64_t state_at;
     uint64_t state_len;
 } MonitorShared;
@@ -177,6 +179,7 @@ static_assert(offsetof(MonitorShared, plain) == 304, "plain");
 static_assert(offsetof(MonitorShared, log) == 448, "log");
 static_assert(offsetof(MonitorShared, given) == 16336, "given");
 static_assert(offsetof(MonitorShared, reads_at) == 16344, "reads_at");
+static_assert(offsetof(MonitorShared, alive_at) == 16352, "alive_at");
 static_assert(offsetof(MonitorShared, state_at) == 16368, "state_at");
 static_assert(sizeof(MonitorItem) == 32, "MonitorItem");
 static_assert(offsetof(MonitorItem, done) == 4, "done");

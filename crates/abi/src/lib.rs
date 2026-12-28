@@ -36,6 +36,8 @@ pub const LOW_END: u64 = 0xfec0_0000;
 
 /// vCPUs at most, with the monitor's own one.
 pub const MAX_CPUS: u32 = 64;
+/// How far apart the vCPUs' numbers at [`Shared::alive_at`] are, so that no two of them write to one line of a cache.
+pub const ALIVE_STEP: u64 = 64;
 /// The state of a machine has no more bytes than this, whatever machine it is.
 pub const STATE_LEN: u64 = 256 << 10;
 
@@ -216,7 +218,14 @@ pub struct Shared {
     /// Where the places for reads are, whole and inside `Boot::heap`: [`ITEMS`] items, each for a [`Do::Read`]. Written before the first
     /// is asked for, and never again until a reset.
     pub reads_at: AtomicU64,
-    pub reserved: [AtomicU64; 2],
+    /// Where a number for each vCPU is, whole and inside `Boot::heap`: a `u64` in the order of the vCPUs, the monitor's own one last,
+    /// [`ALIVE_STEP`] bytes from one to the next. Written once, before the first `Ready`. 0: the monitor has none.
+    ///
+    /// A vCPU adds 1 to its number whenever it takes an interrupt, and nobody else writes it. So it may stand still while the vCPU sleeps, or runs
+    /// with its interrupts on and gets none. One that stands still while the vCPU uses its CPU with interrupts off belongs to a vCPU that hangs, or to
+    /// one that waits for another that does.
+    pub alive_at: AtomicU64,
+    pub reserved: AtomicU64,
     /// Where the machine's state is, once all vCPUs are parked with one number and until `park` is 0 again: all of it that is not in memory or in
     /// devices, for a machine that is suspended. The form is the monitor's own, and [`Boot::state`] takes it. Written before the first `Ready`,
     /// as is its length of at most [`STATE_LEN`].
@@ -412,6 +421,7 @@ const _: () = {
             && offset_of!(Shared, log) == 448
     );
     assert!(offset_of!(Shared, given) == 16336 && offset_of!(Shared, reads_at) == 16344);
+    assert!(offset_of!(Shared, alive_at) == 16352);
     assert!(offset_of!(Shared, state_at) == 16368 && offset_of!(Shared, state_len) == 16376);
     assert!(
         size_of::<Registers>() == 936
