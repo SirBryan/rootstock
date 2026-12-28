@@ -385,6 +385,22 @@ fn deaf() {
     x86::interrupts_for_a_moment();
     hearing::say();
     hearing::say();
+    // One that slept on though its timer was over, and one that was woken before that.
+    let mut rest = hearing::Rest::default();
+    rest.begins(x86::rdtsc() + ms);
+    // With a CPU for that long, or it would be the host's fault.
+    let (from, stolen) = (x86::rdtsc(), patience::stolen());
+    while (x86::rdtsc() - from) / ms < 100 + (patience::stolen() - stolen) / 1_000_000 {
+        core::hint::spin_loop();
+    }
+    rest.ends(|| true);
+    rest.ends(|| true);
+    rest.begins(x86::rdtsc() + 400 * ms);
+    wait(80);
+    rest.ends(|| true);
+    rest.begins(0);
+    wait(80);
+    rest.ends(|| true);
     hearing::tell_all();
     me().marks.set(0);
 }

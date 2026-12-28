@@ -305,10 +305,15 @@ impl System {
         tsc(vcpu, timer::next(vcpu))
     }
 
+    /// Whether an interrupt waits for this vCPU to look, which is for the log alone.
+    pub(crate) fn waits(&self) -> bool {
+        SHARED.get().gic.waits(self.number)
+    }
+
     /// Has [`late`] check what must hold when the vCPU has found nothing to do.
     #[cfg(feature = "counts")]
     pub(crate) fn check(&self, vcpu: &Vcpu) {
-        late::check(SHARED.get().gic.waits(self.number));
+        late::check(self.waits());
         quiet::check(vcpu, self.deadline(vcpu));
     }
 

@@ -6,15 +6,19 @@
 //! while it has no other. And each interrupt of the [timer](timer) says how late it came: that has whatever nobody thought of, such as a page of
 //! ours or of the guest's that the host had to fetch from a disk, but only while the vCPU waits for its timer.
 //!
+//! A vCPU without work that sleeps on past its timer [says](Rest) by itself what woke it at last, as an interrupt was lost there. Of one that
+//! another vCPU failed to call nobody knows here: that is the ARM system's affair.
+//!
 //! All of these leave the virtual machine or are far longer than the two looks at the clock.
 use core::fmt::{Display, Formatter};
+use core::mem::replace;
 use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{Relaxed, Release},
 };
 
 use crate::percpu::me;
-use crate::{log, patience, start, x86};
+use crate::{apic, log, patience, start, x86};
 
 /// What a vCPU was in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +61,8 @@ const LONG: u64 = 20;
 /// Those of so many are told as they come, the first [`TOLD`].
 const TELL: u64 = 100;
 const TOLD: u32 = 50;
+/// A vCPU without work that comes to look so many milliseconds behind its timer has slept through it.
+const RESTED: u64 = 50;
 
 struct Sum {
     most: AtomicU64,
@@ -88,6 +94,8 @@ struct Own {
     late: AtomicU64,
     late_in: AtomicU8,
     taken: AtomicU64,
+    /// For how long it has been halted for want of work, ever.
+    slept: AtomicU64,
 }
 
 static OWN: [Own; abi::MAX_CPUS as usize] = [const {
@@ -99,6 +107,7 @@ static OWN: [Own; abi::MAX_CPUS as usize] = [const {
         late: AtomicU64::new(0),
         late_in: AtomicU8::new(0),
         taken: AtomicU64::new(0),
+        slept: AtomicU64::new(0),
     }
 }; abi::MAX_CPUS as usize];
 
@@ -145,6 +154,88 @@ pub(crate) fn stopped(run: impl FnOnce()) {
 /// This vCPU's timer is set now.
 pub(crate) fn set() {
     own().set.store(x86::rdtsc(), Relaxed);
+}
+
+/// Does `halt`, a sleep for want of work.
+pub(crate) fn sleeps(halt: impl FnOnce()) {
+    let from = x86::rdtsc();
+    halt();
+    let slept = &own().slept;
+    slept.store(slept.load(Relaxed) + x86::rdtsc() - from, Relaxed);
+}
+
+/// What a vCPU without work goes by between two looks for some.
+#[derive(Default)]
+pub(crate) struct Rest {
+    /// When its timer was to have it look again at the latest, or 0.
+    due: u64,
+    /// When it found nothing, and what it had slept and gone without a CPU by then.
+    since: u64,
+    slept: u64,
+    stolen: u64,
+}
+
+impl Rest {
+    /// It has found nothing, and goes by its timer, which is to come at `due`, or at no time if that is 0.
+    pub(crate) fn begins(&mut self, due: u64) {
+        *self = Rest {
+            due,
+            since: x86::rdtsc(),
+            slept: own().slept.load(Relaxed),
+            stolen: patience::stolen(),
+        };
+    }
+
+    /// It is about to look again, whatever has made it do so. Says so if that is far behind its timer, and not for want of a CPU: a full host
+    /// does no more than that, and [`timer`] tells of it. `waits`: whether the ARM interrupt controller has something for it.
+    pub(crate) fn ends(&mut self, waits: impl FnOnce() -> bool) {
+        let due = replace(&mut self.due, 0);
+        if due == 0 {
+            return;
+        }
+        let now = x86::rdtsc();
+        let late = milliseconds(now.saturating_sub(due.max(self.since)));
+        let stolen = (patience::stolen() - self.stolen) / 1_000_000;
+        if late < RESTED + stolen {
+            return;
+        }
+        let Some(end) = line() else {
+            return;
+        };
+        // It has said more than its handler could.
+        own().unsaid.store(false, Relaxed);
+        let (marks, set) = (me().marks.get(), me().timer.get());
+        let woke = |vector: u8| marks >> (vector - 0xe0) & 1 != 0;
+        // SAFETY: the register can always be read.
+        let real = unsafe { x86::rdmsr(x86::MSR_TSC_DEADLINE) };
+        log::log!(
+            "monitor: vCPU {} rested for {late} ms past its timer, until {} ms after the start: asleep for {} ms since it found nothing {} ms ago; the host had no CPU for it for {stolen} ms; since then came the timer {}, a call {}, a request {}; the timer is set {}, in the CPU {}; an ARM interrupt waits: {}{end}",
+            me().number,
+            milliseconds(now - BEGAN.load(Relaxed)),
+            milliseconds(own().slept.load(Relaxed) - self.slept),
+            milliseconds(now - self.since),
+            woke(apic::TIMER),
+            woke(apic::LOOK),
+            woke(apic::REQUEST),
+            When(set, due),
+            When(real, due),
+            waits(),
+        );
+    }
+}
+
+/// What a timer is set to, and what it was to be set to.
+struct When(u64, u64);
+
+impl Display for When {
+    fn fmt(&self, to: &mut Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            When(0, _) => to.write_str("no more"),
+            When(at, due) if at == due => to.write_str("to that time still"),
+            When(at, due) if at < due => write!(to, "{} ms before that", milliseconds(due - at)),
+            When(at, due) => write!(to, "{} ms behind that", milliseconds(at - due)),
+        }
+    }
 }
 
 /// The timer's interrupt has come, which was to come at `at`. For its handler, with interrupts off.
@@ -197,15 +288,18 @@ fn note(what: What, took: u64) -> bool {
     took >= TELL
 }
 
-fn tell(what: What, took: u64, stolen: u64) {
-    let line = LINES.fetch_add(1, Release);
-    if line >= TOLD {
-        return;
+/// Whether there may be one more line, and what stands at its end.
+fn line() -> Option<&'static str> {
+    match LINES.fetch_add(1, Release) + 1 {
+        TOLD => Some("; no more of these are told"),
+        line if line < TOLD => Some(""),
+        _ => None,
     }
-    let end = if line + 1 == TOLD {
-        "; no more of these are told"
-    } else {
-        ""
+}
+
+fn tell(what: What, took: u64, stolen: u64) {
+    let Some(end) = line() else {
+        return;
     };
     log::log!(
         "monitor: vCPU {} heard nothing for {} ms {what}, until {} ms after the start; the host had no CPU for it for {} ms{end}",

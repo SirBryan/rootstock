@@ -1033,7 +1033,9 @@ impl Monitor {
     ) -> T {
         // Whoever wants a dropped unit's memory need not wait for a sleeper.
         cache().away(self.here.number);
+        let mut rest = hearing::Rest::default();
         let look = || {
+            rest.ends(|| self.system.waits());
             self.system.attend(vcpu);
             if let Some(found) = found(&self.system, vcpu) {
                 return Ok(found);
@@ -1052,7 +1054,9 @@ impl Monitor {
             if is_on {
                 self.system.check(vcpu);
             }
-            Err(self.system.deadline(vcpu))
+            let due = self.system.deadline(vcpu);
+            rest.begins(due);
+            Err(due)
         };
         let found = patience::rest(look, || {
             cache().make_room_ahead() || store::rest(&MACHINE.get().kept)

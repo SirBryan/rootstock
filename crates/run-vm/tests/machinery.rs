@@ -54,6 +54,12 @@ mod tests {
                     |line: &String| line.contains(" times over 20 ms ") && line.contains(what);
                 assert!(lines.iter().any(all), "{what}: {lines:?}");
             }
+            let slept_on = |line: &&String| line.starts_with("monitor: vCPU 0 rested for ");
+            let told: Vec<_> = lines.iter().filter(slept_on).collect();
+            assert!(
+                matches!(told[..], [one] if one.contains("the timer is set no more") && one.ends_with("an ARM interrupt waits: true")),
+                "{lines:?}"
+            );
             println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
         }
     }

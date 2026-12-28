@@ -410,7 +410,7 @@ impl Cpu for Own {
     }
 
     fn sleep(&self) {
-        let sleep = || counts::part(What::Asleep, || self.halt());
+        let sleep = || counts::part(What::Asleep, || hearing::sleeps(|| self.halt()));
         #[cfg(feature = "counts")]
         crate::late::halted(self.timer(), sleep);
         #[cfg(not(feature = "counts"))]
