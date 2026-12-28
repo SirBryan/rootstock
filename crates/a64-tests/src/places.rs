@@ -234,10 +234,17 @@ impl Check<'_> {
             .side
             .partition_point(|other| other.host <= row.host);
         let end = self.unit.side.get(next).map_or(u32::MAX, |row| row.host);
-        // That one leaves its value in `rax`.
-        let does = |id: &Option<Stub>| !matches!(id, None | Some(Stub::SysRead));
-        let by_runtime = self.calls.range(row.host..end).any(|(_, id)| does(id));
-        let by_code = row.commit != 0 && row.commit != NEVER || self.ends_search(row);
+        let calls = || self.calls.range(row.host..end);
+        // What the first two of these read is in `rax` then, and only what comes behind them takes it from there: in the row that has the
+        // call, or in another one that is gone back to. Behind the third the instruction begins again.
+        let in_vcpu = |id: Stub| !matches!(id, Stub::SysRead | Stub::Quick | Stub::Tables);
+        let by_runtime = calls().any(|(_, id)| id.is_some_and(in_vcpu));
+        // Such a row has a commit only as nothing may be started again between the call and the runtime.
+        let is_for_another = calls()
+            .next_back()
+            .is_some_and(|(at, id)| *id == Some(Stub::SysRead) && at + 4 == end);
+        let by_code =
+            row.commit != 0 && row.commit != NEVER && !is_for_another || self.ends_search(row);
         (by_code || by_runtime, by_runtime)
     }
 

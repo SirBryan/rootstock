@@ -2,12 +2,17 @@
 #![cfg(target_arch = "x86_64")]
 
 use std::collections::BTreeSet;
+use std::mem::offset_of;
 use std::sync::{Mutex, PoisonError};
 
+use a64_tests::places::{What, Wrong, wrong};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use by_hand::Translator;
 use run_user::Tester;
-use state::{Features, Plan};
+use runtime::NoPeek;
+use state::{Cpu, Features, Plan};
+use unit::{Ctx, Reloc, Stub, Unit};
+use xlate::{Request, translate};
 
 /// A process has room for one tester.
 static ALONE: Mutex<()> = Mutex::new(());
@@ -271,5 +276,52 @@ fn a_generic_signature_tells_its_operands_apart() {
     for bit in (0..64).map(|at| 1 << at) {
         assert!(seen.insert(sign(bit, 0)));
         assert!(seen.insert(sign(0, bit)));
+    }
+}
+
+/// These four are read by the unit where that is simple, and else by the runtime, whose value the unit then stores.
+#[test]
+fn a_register_that_the_runtime_reads_at_times_is_new_once_the_unit_has_stored_it() {
+    const X5: u32 = 5;
+    for read in [
+        0xd538_4100, // mrs x0, sp_el0
+        0xd538_4260, // mrs x0, pan
+        0xd538_4280, // mrs x0, uao
+        0xd53b_e320, // mrs x0, cntv_ctl_el0
+    ] {
+        let words = [
+            0xb400_0040, // cbz x0, to 2
+            read | X5,
+            0x3600_0045, // tbz x5, #0, to 4
+            0x9100_00a5, // add x5, x5, #0
+            0xd65f_03c0, // ret
+        ];
+        let plan = Plan::for_macos(Features::default());
+        let request = Request {
+            words: &words,
+            entry: 0,
+            ctx: Ctx::EL1,
+            tagged: &[],
+            ends: &unit::Words::NONE,
+            splits: &unit::Words::NONE,
+            ways: None,
+            plan: &plan,
+            limit: 512,
+        };
+        let mut unit = Unit::default();
+        translate(&request, &mut NoPeek, &mut unit);
+        let by_runtime =
+            |reloc: &Reloc| matches!(reloc, Reloc::Stub { id, .. } if *id == Stub::SysRead);
+        assert!(unit.relocs.iter().any(by_runtime), "{read:#x}");
+        assert_eq!(wrong(&unit, &words, &plan.map), [], "{read:#x}");
+        // Without the store nobody has the new value: mov [rbp + the place of X5], rax.
+        let place = offset_of!(Cpu, x) as i32 + 8 * X5 as i32 - state::BIAS as i32;
+        let store = [0x48, 0x89, 0x45, place as u8];
+        let at = unit.code.windows(4).position(|code| code == store);
+        let at = at.unwrap_or_else(|| panic!("{read:#x}: X5 is in the vCPU"));
+        unit.code[at..at + 4].fill(0x90);
+        let found = wrong(&unit, &words, &plan.map);
+        let of_x5 = |wrong: &Wrong| wrong.what == What::OldInVcpu(X5 as usize);
+        assert!(found.iter().any(of_x5), "{read:#x}: {found:?}");
     }
 }
