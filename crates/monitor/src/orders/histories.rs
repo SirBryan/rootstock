@@ -235,6 +235,35 @@ fn both_ways(history: &History) -> impl Iterator<Item = History> {
     [history.clone()].into_iter().chain(others)
 }
 
+std::thread_local! {
+    /// Which part of a test this thread runs, of how many, and how many histories the test has come to.
+    static SHARE: Cell<(u32, u32, u32)> = const { Cell::new((0, 1, 0)) };
+}
+
+/// Tests whose histories take minutes together, as several: each part has some of the histories. One of a minute on a machine of its own ran into its
+/// limit of ten on a full one, and nothing that runs the tests on several machines is quicker than its longest.
+macro_rules! in_parts {
+    ($test:ident of $of:literal: $($name:ident $part:literal)*) => {$(
+        #[test]
+        fn $name() {
+            SHARE.set(($part - 1, $of, 0));
+            $test();
+            let (.., come) = SHARE.replace((0, 1, 0));
+            assert!(come >= $of, "{come} histories for {} parts", $of);
+        }
+    )*};
+}
+
+/// Whether the history that a test comes to now is for the part that runs. By the sum of its number's digits, as every second or third one
+/// would be the same case of a loop each time.
+fn is_for_this_part() -> bool {
+    let (part, of, number) = SHARE.get();
+    SHARE.set((part, of, number + 1));
+    let digits =
+        core::iter::successors(Some(number), |&rest| (rest > 0).then_some(rest / of.max(2)));
+    of == 1 || digits.map(|rest| rest % of).sum::<u32>() % of == part
+}
+
 /// All orders with one switch or none, with [one page as many](super::turns::few) and without, and random ones: some thousands, or for as
 /// many seconds as the environment says.
 #[track_caller]
@@ -245,6 +274,9 @@ fn hold(history: &History) {
 /// The same for a history that has none of these [events](needs) in any order, or [too seldom](assert_had) to count on it.
 #[track_caller]
 fn hold_without(lacks: &[Event], history: &History) {
+    if !is_for_this_part() {
+        return;
+    }
     for history in both_ways(history) {
         hold_this(lacks, &history);
     }
@@ -292,6 +324,9 @@ fn hold_some(history: &History) {
 
 #[track_caller]
 fn hold_some_without(lacks: &[Event], history: &History) {
+    if !is_for_this_part() {
+        return;
+    }
     for history in both_ways(history) {
         HAD.take();
         try_some(&history);
@@ -331,6 +366,9 @@ fn try_orders(history: &History, first: u64, count: u64) {
 /// places. What [`Start`] tells is what the others have to wait for.
 #[track_caller]
 fn hold_stops(history: &History, order: &[(usize, usize, usize)], last: &[usize]) {
+    if !is_for_this_part() {
+        return;
+    }
     for history in both_ways(history) {
         HAD.take();
         hold_stops_of_this(&history, order, last);
@@ -1259,7 +1297,6 @@ fn programs_with_one_asid_take_turns() {
 /// The same with both programs on a vCPU each all the time, which swap them and say so to themselves alone: before the switch, behind it, or
 /// on the way through tables without a page. A third vCPU makes gates shut meanwhile and asks at them, in either program or in one of its
 /// own with the same frames.
-#[test]
 fn programs_with_one_asid_swap_their_vcpus_while_a_third_asks_at_shut_gates() {
     const OTHER: Program = (1, root(1));
     const NONE: Program = (0, root(2));
@@ -1307,10 +1344,15 @@ fn programs_with_one_asid_swap_their_vcpus_while_a_third_asks_at_shut_gates() {
     }
 }
 
+in_parts! { programs_with_one_asid_swap_their_vcpus_while_a_third_asks_at_shut_gates of 3:
+    programs_with_one_asid_swap_their_vcpus_while_a_third_asks_at_shut_gates_1_of_3 1
+    programs_with_one_asid_swap_their_vcpus_while_a_third_asks_at_shut_gates_2_of_3 2
+    programs_with_one_asid_swap_their_vcpus_while_a_third_asks_at_shut_gates_3_of_3 3
+}
+
 /// One of them ends, and the next gets its ASID and the frame of its first table at once, while the other is still running. The pages of the
 /// old one go with a `TLBI` for their addresses and the tables with none, and only then comes the one for the ASID. The other changes a page of
 /// its own meanwhile, with a `TLBI` that names the ASID of both.
-#[test]
 fn a_program_ends_and_another_begins_under_an_asid_that_a_third_goes_on_with() {
     const OTHER: Program = (1, root(1));
     let goes = |to| {
@@ -1382,9 +1424,13 @@ fn a_program_ends_and_another_begins_under_an_asid_that_a_third_goes_on_with() {
     }
 }
 
+in_parts! { a_program_ends_and_another_begins_under_an_asid_that_a_third_goes_on_with of 2:
+    a_program_ends_and_another_begins_under_an_asid_that_a_third_goes_on_with_1_of_2 1
+    a_program_ends_and_another_begins_under_an_asid_that_a_third_goes_on_with_2_of_2 2
+}
+
 /// A vCPU goes elsewhere and comes back with no `TLBI`, as the program was the last with this ASID there. Others ran another one under the
 /// ASID meanwhile. What they changed in either and named is not to be found any more, and the rest of the program is as it was.
-#[test]
 fn who_comes_back_to_an_asid_hears_of_what_was_named_for_any_program_under_it() {
     const OTHER: Program = (1, root(1));
     let runs = [Run(0), Run(PAGE)];
@@ -1421,6 +1467,11 @@ fn who_comes_back_to_an_asid_hears_of_what_was_named_for_any_program_under_it() 
             }
         }
     }
+}
+
+in_parts! { who_comes_back_to_an_asid_hears_of_what_was_named_for_any_program_under_it of 2:
+    who_comes_back_to_an_asid_hears_of_what_was_named_for_any_program_under_it_1_of_2 1
+    who_comes_back_to_an_asid_hears_of_what_was_named_for_any_program_under_it_2_of_2 2
 }
 
 /// Small pages become a block, and a block small pages. In between there is nothing, and each small page has its `TLBI`,
@@ -3148,7 +3199,6 @@ fn who_was_made_to_leave_is_waited_for_whoever_comes_in_between() {
 /// A vCPU does a `TLBI` for a range, for itself alone, as a kernel does between programs with other libraries at the same addresses. At the
 /// next page that it comes to it gets all it had there back that its tables still lead to, and goes on there by links. Meanwhile
 /// something else comes to one of those pages, or it goes, and another vCPU says so in any way.
-#[test]
 fn what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is() {
     let range = Drop::Pages {
         va: 0,
@@ -3224,6 +3274,12 @@ fn what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is() {
             }
         }
     }
+}
+
+in_parts! { what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is of 3:
+    what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is_1_of_3 1
+    what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is_2_of_3 2
+    what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is_3_of_3 3
 }
 
 /// The same, and by the next page that it comes to the vCPU is another program, which has the same frames there or not. What it finds
@@ -3801,7 +3857,6 @@ fn an_entry_that_nothing_leads_to_any_more_says_nothing_of_a_page() {
 /// A `TLBI` finds that an entry says what it said, and only then that changes. Who had other tables all the while can't have read it in
 /// between, so the page is another one as he comes back, though no `TLBI` was after the change. He has run something there, or nothing,
 /// or the tables of nobody are in the place of his own, as the kernel has it while a program is at EL1.
-#[test]
 fn an_entry_that_changes_while_a_vcpu_has_other_tables_is_read_again() {
     let runs = [Run(0), Run(PAGE)];
     let away = [(A, &runs[..]), (A, &[]), (C, &[]), ((B.0, C.1), &[])];
@@ -3848,6 +3903,11 @@ fn an_entry_that_changes_while_a_vcpu_has_other_tables_is_read_again() {
             }
         }
     }
+}
+
+in_parts! { an_entry_that_changes_while_a_vcpu_has_other_tables_is_read_again of 2:
+    an_entry_that_changes_while_a_vcpu_has_other_tables_is_read_again_1_of_2 1
+    an_entry_that_changes_while_a_vcpu_has_other_tables_is_read_again_2_of_2 2
 }
 
 /// The same for a table that the vCPU knows by one program, while it is in another that gets the table only then.
@@ -4740,7 +4800,6 @@ fn two_that_come_to_a_frame_at_new_addresses_take_nothing_from_each_other() {
 /// Some have a page by an entry of its own, and others the same one by a [`block`]. The `TLBI` for the block names another page
 /// of it: who had it by that finds what is there now, and the others may keep it. Any of them is the first to come, and with
 /// or without the page beside it.
-#[test]
 fn a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it() {
     let runs = [Run(0), Run(PAGE), Run(FAR), Run(0)];
     for global in [false, GLOBAL] {
@@ -4790,6 +4849,11 @@ fn a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it() {
             }
         }
     }
+}
+
+in_parts! { a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it of 2:
+    a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it_1_of_2 1
+    a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it_2_of_2 2
 }
 
 /// Some have the pages by a [`block`], and then by a table that says the same. A `TLBI` that comes later names addresses without code
@@ -5280,7 +5344,6 @@ fn a_page_of_one_asid_beside_global_ones_stays_with_its_program() {
 
 /// A global page changes, and so does the one beside it that is one ASID's. Each `TLBI` that is for one of them has it
 /// found again by whoever has it, in whichever program it is, and there are those for one vCPU alone.
-#[test]
 fn a_global_page_goes_in_every_program_with_each_tlbi_that_is_for_it() {
     let runs = [Run(0), Run(PAGE), Run(FAR), Run(0)];
     let turn = |to| [&[Do::Program(to)][..], &runs].concat();
@@ -5326,6 +5389,11 @@ fn a_global_page_goes_in_every_program_with_each_tlbi_that_is_for_it() {
     }
 }
 
+in_parts! { a_global_page_goes_in_every_program_with_each_tlbi_that_is_for_it of 2:
+    a_global_page_goes_in_every_program_with_each_tlbi_that_is_for_it_1_of_2 1
+    a_global_page_goes_in_every_program_with_each_tlbi_that_is_for_it_2_of_2 2
+}
+
 /// EL0 and EL1 run code at one address, of one program after the other.
 #[test]
 fn an_entry_of_one_level_is_not_the_other_levels() {
@@ -5365,7 +5433,6 @@ const AWAY: Do = Tlbi(
 
 /// An interrupt stopped the vCPU in the middle of a unit, where it has come back to before. Meanwhile the code is another, or the
 /// page is, or the whole part, and others have the memory of what was dropped, or the same unit made again.
-#[test]
 fn who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went() {
     let changes = [
         [
@@ -5448,6 +5515,11 @@ fn who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went() {
             }
         }
     }
+}
+
+in_parts! { who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went of 2:
+    who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went_1_of_2 1
+    who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went_2_of_2 2
 }
 
 /// The kernel puts another page in its place, and tells this vCPU alone of all addresses around it. The way back to the middle of a
@@ -6855,7 +6927,6 @@ fn who_is_in_a_page_that_moves_to_another_run_is_waited_for() {
 /// common there. Mostly no entry has changed, and what the tables said is known. Now a vCPU is about to get its marks back by that,
 /// while another entry comes and the next program ends, the entry comes back as it was, the table above leads elsewhere, or
 /// the code goes, so that the next run has the old one's number.
-#[test]
 fn what_the_end_of_a_program_took_comes_back_only_where_it_still_is() {
     let ends = Drop::Pages {
         va: 0,
@@ -6912,6 +6983,11 @@ fn what_the_end_of_a_program_took_comes_back_only_where_it_still_is() {
             hold_stops(&history, &[(0, 5, 150), (1, 5, 200)], &[2, 0, 1]);
         }
     }
+}
+
+in_parts! { what_the_end_of_a_program_took_comes_back_only_where_it_still_is of 2:
+    what_the_end_of_a_program_took_comes_back_only_where_it_still_is_1_of_2 1
+    what_the_end_of_a_program_took_comes_back_only_where_it_still_is_2_of_2 2
 }
 
 /// The same where the pages were found by blocks. The addresses that the kernel names are all of one block's and one page's of the
@@ -7773,7 +7849,6 @@ fn a_return_goes_to_no_code_that_made_room() {
 
 /// A `TLBI` or another change is for a page that this vCPU has nothing of, so it keeps its return stacks. The next one is for the
 /// caller's page, by its address, its ASID, with many others or by its code, or after the page got a run of its own.
-#[test]
 fn a_return_stack_that_is_kept_at_one_change_goes_at_the_next() {
     let at_once = |change: &[Do]| (change.to_vec(), None);
     let write = [Write(last(0), page(frame(10), false)), Dsb];
@@ -7836,6 +7911,11 @@ fn a_return_stack_that_is_kept_at_one_change_goes_at_the_next() {
             });
         }
     }
+}
+
+in_parts! { a_return_stack_that_is_kept_at_one_change_goes_at_the_next of 2:
+    a_return_stack_that_is_kept_at_one_change_goes_at_the_next_1_of_2 1
+    a_return_stack_that_is_kept_at_one_change_goes_at_the_next_2_of_2 2
 }
 
 /// EL1 has a function of the low half open as it goes to another program, whose code its caller's page then is. Or it comes back to the
