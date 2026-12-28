@@ -138,6 +138,7 @@ mod off {
         run()
     }
     pub(crate) fn listens(_: What) {}
+    pub(crate) fn listens_and_goes_on() {}
     pub(crate) fn exit<T>(_: Exit, run: impl FnOnce() -> T) -> T {
         run()
     }
@@ -649,6 +650,11 @@ mod on {
         let (mine, now) = (mine(), x86::rdtsc());
         mine.hears(now, what);
         mine.grows_deaf(now);
+    }
+
+    /// The same in the middle of what is going on, whatever that is.
+    pub(crate) fn listens_and_goes_on() {
+        listens(mine().now.get().what);
     }
 
     /// Sends an interrupt to those of the vCPUs that are `wanted`.

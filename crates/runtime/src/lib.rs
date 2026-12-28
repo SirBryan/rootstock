@@ -15,6 +15,7 @@ mod tests;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::{Kept, PageDigest};
@@ -183,7 +184,7 @@ enum Start {
     Entry(Found),
     /// What [`came`] says of it.
     Row,
-    /// It takes a while. Interrupts come first.
+    /// It takes a while, or the vCPU is [called](Host::is_called) in the middle of what does. Interrupts come first.
     Later,
 }
 
@@ -479,9 +480,17 @@ impl<'a> Runtime<'a> {
                 ctx: ctx(vcpu),
             };
             let (cache, number) = (self.cache, self.number);
+            let is_called = Cell::new(false);
+            let not_found = || is_called.get().then_some(Start::Later);
             let find = |host: &mut _| {
-                let found = cache.find_by(number, &key, word, since, &mut Tables(host))?;
-                Some(Start::Entry(found))
+                let found = cache.find_by(
+                    number,
+                    &key,
+                    word,
+                    since,
+                    &mut Tables::new(host, &is_called),
+                );
+                found.map(Start::Entry).or_else(not_found)
             };
             let times = came(&mut self.places, vcpu.cpu.pc, key.ctx).map_or(0, |came| came.times);
             let in_middle = returns && times < Came::OFTEN;
@@ -490,9 +499,16 @@ impl<'a> Runtime<'a> {
                 if !in_middle {
                     return find(host);
                 }
-                let near = match cache.find_back(number, &key, word, since, &mut Tables(host))? {
-                    WayBack::Entry(found) => return Some(Start::Entry(found)),
-                    WayBack::Near(near) => near,
+                let near = match cache.find_back(
+                    number,
+                    &key,
+                    word,
+                    since,
+                    &mut Tables::new(host, &is_called),
+                ) {
+                    Some(WayBack::Entry(found)) => return Some(Start::Entry(found)),
+                    Some(WayBack::Near(near)) => near,
+                    None => return not_found(),
                 };
                 // SAFETY: this vCPU asks nobody and waits for nobody in between, so it is not quiet.
                 let (place, row) = unsafe { cache.row_near(&near, word) }?;
@@ -510,7 +526,7 @@ impl<'a> Runtime<'a> {
             };
             if let Some(found) = find_first(host) {
                 if !key.ctx.has(Ctx::EL1) {
-                    cache.give_back_taken(number, &mut Tables(host));
+                    cache.give_back_taken(number, &mut Tables::new(host, &is_called));
                 }
                 return Ok(Ok(found));
             }
@@ -1241,15 +1257,30 @@ impl<'a> Runtime<'a> {
 }
 
 /// The vCPU's tables, for the cache.
-struct Tables<'a, H>(&'a mut H);
+struct Tables<'a, H> {
+    host: &'a mut H,
+    is_called: &'a Cell<bool>,
+}
+
+impl<'a, H> Tables<'a, H> {
+    /// `is_called` says at the end whether something was given up as the vCPU is called.
+    fn new(host: &'a mut H, is_called: &'a Cell<bool>) -> Tables<'a, H> {
+        Tables { host, is_called }
+    }
+}
 
 impl<H: Host> Walks for Tables<'_, H> {
     fn look(&mut self, pages: &mut [Asked]) {
-        self.0.look(pages);
+        self.host.look(pages);
     }
 
     fn compare(&mut self, looks: &mut [Look]) {
-        self.0.compare(looks);
+        self.host.compare(looks);
+    }
+
+    fn is_called(&mut self) -> bool {
+        self.is_called.set(self.host.is_called());
+        self.is_called.get()
     }
 }
 

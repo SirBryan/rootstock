@@ -1285,6 +1285,8 @@ impl Cache {
     ) -> Option<T> {
         /// So many turns of its own a vCPU takes at most. Then it does it all with the lock, or two might go on for ever.
         const TURNS: usize = 16;
+        /// So often a vCPU does something for pages that leave a run before it asks whether it is [called](Walks::is_called): some 0.1 ms.
+        const STEPS_AT_ONCE: usize = 16;
         let mut walks = self.counted(cpu, walks);
         let mut tried = Vec::new();
         let mut turns = 0;
@@ -1339,7 +1341,18 @@ impl Cache {
                 Turn::Never => return None,
                 Turn::Part(parting) => {
                     let mut left = Some(parting);
+                    let mut steps = 0;
                     while let Some(mut parting) = left {
+                        steps += 1;
+                        if steps % STEPS_AT_ONCE == 0 {
+                            drop(inner);
+                            let is_called = walks.is_called();
+                            inner = self.inner.lock();
+                            if is_called {
+                                self.part_later(&mut inner, parting);
+                                return None;
+                            }
+                        }
                         // As above. What goes to a gate now, or asks again, has to in any case as the page leaves.
                         let next = parting.next(runs);
                         let stays = !parting.sleeps();

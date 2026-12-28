@@ -526,6 +526,10 @@ struct Machine<'a> {
     breaths: u32,
     breath_with_interrupt: u32,
     breath_to_leave_at: u32,
+    /// So often it was asked in the middle of something whether one has arrived, which it says of each.
+    asked: u32,
+    /// The vCPU's tables have every second one of the pages behind the program's too.
+    others: bool,
     /// Where the vCPU was at the last one.
     interrupted: Option<u64>,
     /// And its NZCV.
@@ -813,7 +817,8 @@ impl Host for Machine<'_> {
     fn look(&mut self, pages: &mut [Asked]) {
         for page in pages {
             let is_there = (page.key.frame, page.key.va_page) == (FRAME, PAGE);
-            page.found = is_there.then_some(Mapping::PAGE);
+            let is_other = page.key.va_page > PAGE && page.key.frame / cache::PAGE % 2 == 0;
+            page.found = (is_there || self.others && is_other).then_some(Mapping::PAGE);
         }
     }
 
@@ -933,6 +938,11 @@ impl Host for Machine<'_> {
             return Some(Next::Leave);
         }
         (self.breaths == self.breath_with_interrupt).then(|| self.interrupted(vcpu))
+    }
+
+    fn is_called(&mut self) -> bool {
+        self.asked += 1;
+        true
     }
 
     /// There is none.
@@ -1090,6 +1100,73 @@ fn an_interrupt_is_seen_to_while_a_large_lookup_table_is_made() {
     });
 }
 
+/// Other pages came to the program's, and the vCPU has only half of them: the others leave before it goes on.
+#[test]
+fn an_interrupt_is_seen_to_while_pages_part() {
+    const OTHERS: u64 = 128;
+    let setup = Setup {
+        device: false,
+        marking: true,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        let of = (Ctx(0), SpaceId(1));
+        run_last((machine, vcpu), (runtime, translator), of, 0);
+        let (cache, at) = (machine.cache, &machine.stubs);
+        cache.quiet(1);
+        cache.go_to(1, SpaceId(1));
+        let find = |key: &Key| {
+            let look = |pages: &mut [Asked]| {
+                for page in pages {
+                    page.found = Some(Mapping::PAGE);
+                }
+            };
+            cache.find(1, key, 0, cache.now(), look)
+        };
+        let of_program = Key {
+            frame: FRAME,
+            va_page: PAGE,
+            ctx: Ctx(0),
+        };
+        // Whether it has a unit there or not, it has the page's run.
+        let _: Option<Found> = find(&of_program);
+        let unit = Unit {
+            code: vec![NOP],
+            entries: vec![EntryPoint { word: 0, host: 0 }],
+            used: core::iter::once(0..1).collect(),
+            ..Unit::default()
+        };
+        let unit = Image::new(&unit, &[0]).unwrap();
+        for n in 1..=OTHERS {
+            let key = Key {
+                frame: FRAME + n * cache::PAGE,
+                va_page: PAGE + n * cache::PAGE,
+                ctx: Ctx(0),
+            };
+            cache.place(key, cache.now(), None, &unit, at).unwrap();
+            assert!(find(&key).is_some());
+        }
+        assert_eq!(cache.tally().split, [0; 2], "all are one run");
+        machine.others = true;
+        // What is to be done then comes before the rest of the pages.
+        machine.breath_to_leave_at = 1;
+        *vcpu = Vcpu::RESET;
+        vcpu.cpu.pc = PAGE + 9 * 4;
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        assert_eq!((machine.asked, vcpu.cpu.pc), (1, PAGE + 9 * 4));
+        assert!((1..=16).contains(&cache.tally().split[1]));
+        (machine.asked, machine.breaths) = (0, 0);
+        machine.breath_to_leave_at = u32::MAX;
+        machine.breath_with_interrupt = 2;
+        run_last((machine, vcpu), (runtime, translator), of, 0);
+        assert_eq!(cache.tally().split[1], OTHERS / 2);
+        // The first time it was over by the time that the vCPU saw to it.
+        assert_eq!((machine.interrupts, machine.breaths), (1, machine.asked));
+        assert_eq!(machine.interrupted, Some(PAGE + 9 * 4));
+        assert_eq!(machine.asked, 3, "each stops it at once");
+    });
+}
+
 /// Has `run` do something with all that it takes to run the program.
 fn ready<T>(
     setup: Setup,
@@ -1162,6 +1239,8 @@ fn ready<T>(
         breaths: 0,
         breath_with_interrupt: u32::MAX,
         breath_to_leave_at: u32::MAX,
+        asked: 0,
+        others: false,
         interrupted: None,
         flags: 0,
         switches: false,

@@ -1782,8 +1782,15 @@ impl Host for Monitor {
 
     fn breathe(&mut self, vcpu: &mut Vcpu) -> Option<Next> {
         x86::interrupts_for_a_moment();
+        counts::listens_and_goes_on();
         let is_noted = percpu::me().way.take_noted();
         is_noted.then(|| self.interrupted(vcpu))
+    }
+
+    fn is_called(&mut self) -> bool {
+        x86::interrupts_for_a_moment();
+        counts::listens_and_goes_on();
+        percpu::me().way.is_noted()
     }
 
     fn call_others(&mut self) {

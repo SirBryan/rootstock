@@ -278,6 +278,10 @@ impl Walks for Counted<'_> {
         }
         self.walks.compare(looks);
     }
+
+    fn is_called(&mut self) -> bool {
+        self.walks.is_called()
+    }
 }
 
 #[cfg(test)]

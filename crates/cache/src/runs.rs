@@ -561,6 +561,11 @@ pub trait Walks {
     fn look(&mut self, pages: &mut [Asked]);
     /// Whether they say the same now of each, and the vCPU's registers of them.
     fn compare(&mut self, looks: &mut [Look]);
+    /// Whether something waits for this vCPU that comes before what it looks for. It is asked, with no lock held, where thousands of pages
+    /// leave a run, at some microseconds each. If so nothing is found, and the vCPU is to ask again behind that.
+    fn is_called(&mut self) -> bool {
+        false
+    }
 }
 
 /// A look whether tables still say what they said.
@@ -2304,6 +2309,11 @@ impl Cache {
         }
         self.have_parted(inner, parting.gone);
         None
+    }
+
+    /// The vCPU has something else to do first. What has left stays where it is, and who asks next has the others leave.
+    pub(crate) fn part_later(&self, inner: &mut Inner, parting: Parting) {
+        self.have_parted(inner, parting.gone);
     }
 
     /// Pages have left their run together. Links from one to the other were made to go to gates, as nobody knew yet that the other would follow.

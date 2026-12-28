@@ -2436,6 +2436,98 @@ fn pages_that_come_back_one_by_one_leave_the_others_where_they_are() {
     assert_eq!(has, 2);
 }
 
+/// Tables of a vCPU that something waits for, each time that it is asked.
+struct Called<'a> {
+    own: &'a mut Own,
+    asked: usize,
+}
+
+impl Walks for Called<'_> {
+    fn look(&mut self, pages: &mut [Asked]) {
+        self.own.look(pages);
+    }
+
+    fn compare(&mut self, looks: &mut [Look]) {
+        self.own.compare(looks);
+    }
+
+    fn is_called(&mut self) -> bool {
+        self.asked += 1;
+        true
+    }
+}
+
+/// Something waits for the vCPU at every single look.
+#[test]
+fn a_vcpu_that_is_called_has_the_pages_of_a_run_part_some_at_a_time() {
+    const LEAVE: u64 = 6000;
+    let (b, _) = marking_in(bench_of(1 << 21));
+    // Only the kernel's runs have more than 1,024 pages.
+    let kernel = |n| Key {
+        ctx: Ctx::EL1,
+        ..key(n + 1, A + n * PAGE)
+    };
+    let keys: Vec<Key> = (0..2 * LEAVE).map(kernel).collect();
+    let [mut all, mut half] = [2 * LEAVE, LEAVE].map(|has| Own {
+        table: has,
+        pages: keys[..has as usize]
+            .iter()
+            .map(|key| (key.va_page, (key.frame, key.frame)))
+            .collect(),
+        ..Own::default()
+    });
+    let find = |cpu, key, walks: &mut dyn Walks| {
+        let found = b.cache.find_by(cpu, key, 0, b.cache.now(), walks);
+        found.is_some()
+    };
+    let image = image(&piece(0, 0));
+    for key in &keys {
+        let placed = b.cache.place(*key, b.cache.now(), None, &image, &b.at);
+        assert!(placed.is_ok() && find(1, key, &mut all));
+    }
+    let number = |n: usize| b.cache.inner.lock().number(&keys[n]);
+    let old = number(0);
+    assert!((0..keys.len()).all(|n| number(n) == old), "all are one run");
+    let mut called = Called {
+        own: &mut half,
+        asked: 0,
+    };
+    let (mut parted, mut times) = (0, 0);
+    // It asks for another of its pages each time.
+    while !find(0, &keys[times * 7], &mut called) {
+        times += 1;
+        assert_eq!(called.asked, times, "it stops at once");
+        let before = core::mem::replace(&mut parted, b.cache.tally().split[1]);
+        assert!(
+            (1..=16).contains(&(parted - before)),
+            "{before} to {parted}"
+        );
+        // Those that are still to leave are where it may not go, and whoever has found them all stays in all of them.
+        let runs: Vec<_> = (LEAVE..2 * LEAVE).map(|n| number(n as usize)).collect();
+        assert_eq!(
+            runs.iter().filter(|&&run| run != old).count() as u64,
+            parted
+        );
+        for run in runs.into_iter().chain([old]).collect::<BTreeSet<_>>() {
+            assert_eq!([0, 1].map(|cpu| b.cache.may(cpu)(run)), [false, true]);
+        }
+        assert!(!find(0, &keys[LEAVE as usize + times], &mut *called.own));
+        // What waited has the vCPU leave the cache.
+        b.cache.quiet(0);
+    }
+    assert_eq!(b.cache.look_over_all(&b.at), None);
+    assert_eq!(b.cache.tally().split[1], LEAVE);
+    let stay = |n: u64| number(n as usize) == old;
+    assert!((0..LEAVE).all(stay) && !(LEAVE..2 * LEAVE).any(stay));
+    for n in (0..2 * LEAVE).step_by(97) {
+        let found = [
+            find(0, &keys[n as usize], &mut half),
+            find(1, &keys[n as usize], &mut all),
+        ];
+        assert_eq!(found, [n < LEAVE, true], "page {n}");
+    }
+}
+
 #[test]
 fn a_page_beside_that_another_vcpu_does_not_find_gets_a_run_of_its_own() {
     let (b, _) = marking();
@@ -3219,6 +3311,30 @@ fn a_page_that_leaves_its_run_has_its_links_go_by_its_gate() {
     }
     b.place(key(20, FAR), &piece(0, 0)).unwrap();
     assert_eq!(is_straight(), [false, true, true]);
+}
+
+#[test]
+fn pages_that_left_before_the_vcpu_was_called_need_no_gate_between_them_either() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let (keys, [_, to], others) = parting(&b);
+    // From the one that has left to the one that is next.
+    let from = b.place(keys[7], &piece(8, -PAGE.cast_signed())).unwrap();
+    let there = b.find(&keys[6], 0).unwrap();
+    let exit = b.asked(from);
+    assert!(b.cache.link(exit, there));
+    {
+        let mut inner = b.cache.inner.lock();
+        let others = b.cache.part_on(&mut inner, others).unwrap();
+        b.cache.part_later(&mut inner, others);
+        let left = keys.iter().map(|key| inner.number(key) == Some(to));
+        assert!(left.eq([false, false, false, false, false, false, true, true]));
+    }
+    assert_ne!(jump(from.host + 3), there.host);
+    for cpu in 0..3 {
+        b.cache.quiet(cpu);
+    }
+    b.place(key(20, FAR), &piece(0, 0)).unwrap();
+    assert_eq!(jump(from.host + 3), there.host);
 }
 
 /// Whoever goes to a page by a lookup table finds the way that was there before the page came to another run, whichever entry it is.

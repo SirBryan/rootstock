@@ -342,6 +342,12 @@ pub trait Host: Memory {
         None
     }
 
+    /// Whether [`Host::breathe`] would have something to return. It is asked in the middle of something long, which is given up for that
+    /// and begun again.
+    fn is_called(&mut self) -> bool {
+        false
+    }
+
     /// Has every other vCPU leave translated code, or not enter it before its next [`Host::interrupted`],
     /// and does not wait for that. The [`crate::Runtime`] of each then calls [`cache::Cache::quiet`] by
     /// itself. The vCPU is out of translated code here, too.
