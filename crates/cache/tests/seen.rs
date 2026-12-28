@@ -89,8 +89,9 @@ fn who_comes_to_new_code_by_its_last_store_runs_all_of_it() {
     let seconds = std::env::var("SEEN").ok().and_then(|n| n.parse().ok());
     let end = Instant::now() + Duration::from_secs(seconds.unwrap_or(1));
     let memory = &Memory::new();
-    memory.put(0, 1);
-    memory.lead_to(0);
+    // Where the first round takes it to be, or nobody waits for who is still in there when its place is written again.
+    memory.put(1, 1);
+    memory.lead_to(1);
     // How many ways were cut, what each runner has been quiet since, and whether it ended.
     let (cuts, over) = (&AtomicU64::new(0), &AtomicBool::new(false));
     let quiet = &[const { AtomicU64::new(0) }; RUNNERS];
