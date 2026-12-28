@@ -821,7 +821,7 @@ mod tests {
         &["straddle-4k", "pointers"],
         &["regions"],
         &["endings"],
-        &["exclusives", "handoff"],
+        &["exclusives", "handoff", "allocator"],
         &["again", "hot", "interrupts-smp"],
     ];
 

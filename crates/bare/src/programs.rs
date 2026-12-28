@@ -1,5 +1,6 @@
 //! The programs, one to a file.
 mod again;
+mod allocator;
 mod code;
 mod devices;
 mod endings;
@@ -77,6 +78,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "handoff" => handoff::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),
+        "allocator" => allocator::run(),
         "signed" => signed::run(),
         "tables" => tables::run(),
         "pointers" => pointers::run(),
@@ -101,6 +103,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "recode" => recode::other(number),
         "regions" => regions::other(number),
         "hot" => hot::other(number),
+        "allocator" => allocator::other(number),
         "endings" => endings::other(number),
         "straddle-16k" | "straddle-4k" => straddle::other(number),
         "interrupts-smp" => interrupts::other(number),

@@ -129,6 +129,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "pieces" 1
     "pointers" 2
     "hot" RACERS
+    "allocator" RACERS
 };
 
 /// A program that measures, for `cargo xtask case`. Nobody compares what it writes.

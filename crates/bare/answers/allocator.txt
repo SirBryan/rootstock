@@ -1,0 +1,6 @@
+processes that last, on busy vCPUs: 0 blocks had two owners or none, 0 were written to by others, 0 had a wrong link, 0 were lost or there twice
+0 stores came behind a dsb, 0 times old code ran
+# 151 processes, 268497795 blocks, 622498 faults, 1654 ms
+processes that end at once, on vCPUs that sleep: 0 blocks had two owners or none, 0 were written to by others, 0 had a wrong link, 0 were lost or there twice
+0 stores came behind a dsb, 0 times old code ran
+# 152 processes, 32616801 blocks, 58800 faults, 390 ms
