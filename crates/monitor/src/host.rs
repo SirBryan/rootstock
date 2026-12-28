@@ -1668,6 +1668,18 @@ impl Host for Monitor {
         })
     }
 
+    fn is_shared(&mut self, vcpu: &Vcpu, va: u64) -> bool {
+        let el0 = El::of(vcpu.private.ctx) == El::El0;
+        let regime = &self.regime;
+        let at = regime.untag(va, true);
+        let is_shared = self.shadow.look(&self.here, |here| {
+            let leaf = walk(*here, regime, vcpu, at, Access::Fetch, el0);
+            leaf.is_ok_and(|leaf| leaf.allows.global)
+        });
+        store::far(is_shared);
+        is_shared
+    }
+
     fn target(&self, _: &Vcpu, pc: u64) -> u64 {
         self.regime.untag(pc, true)
     }

@@ -308,6 +308,13 @@ pub trait Host: Memory {
         false
     }
 
+    /// Whether all programs have the code at `va`, as they have macOS's libraries: what one of these calls in another is as far from it in
+    /// each start. A program's own code is somewhere else in each, and so is that of a host which doesn't know.
+    fn is_shared(&mut self, vcpu: &Vcpu, va: u64) -> bool {
+        let _ = (vcpu, va);
+        false
+    }
+
     /// What the PC is after a jump to `pc`: without a tag, where addresses of code can have one.
     fn target(&self, vcpu: &Vcpu, pc: u64) -> u64 {
         let _ = vcpu;

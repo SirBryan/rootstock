@@ -595,6 +595,47 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A program is at another distance from its libraries in each start, and its stubs lead there. A unit that knew the distance would be wrong in
+    /// the next start, and all units of its page would go with it: a second start of macOS made 100,000 units instead of 20,000. Two libraries
+    /// are as far from each other as before, so their stubs do go straight on.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_second_start_makes_next_to_no_unit_though_its_libraries_moved() {
+        let path = new_path("moved");
+        let number = CASES.iter().position(|of| of.name == "imports").unwrap();
+        // Units made, and the stubs in libraries and in programs that lead far away.
+        let start = || {
+            let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+            machine.ram = Span {
+                at: RAM,
+                len: RAM_LEN,
+            };
+            machine.load.push((LOAD, file("ROOTSTOCK_BARE")));
+            machine.arm_entry = LOAD;
+            machine.arm_x0 = (PROGRAMS.len() + number) as u64;
+            machine.store = Some(path.clone());
+            let Outcome {
+                end, console, log, ..
+            } = machine.run().unwrap();
+            assert_eq!(end, End::Off, "{console}\n{log}");
+            let behind = |what: &str| {
+                let (_, told) = log.rsplit_once(what).unwrap();
+                let number = told.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+                number.parse::<u64>().unwrap()
+            };
+            let far = "stubs that lead over 2 GiB away: ";
+            let own = " in libraries, which go straight there, ";
+            ["made: ", far, own].map(behind)
+        };
+        let [first, second] = [start(), start()];
+        println!("units made, far stubs of libraries and of programs: {first:?}, {second:?}");
+        // 1024 stubs of a program, and 1024 and 8192 of libraries.
+        assert!(first[1] >= 9 << 10 && first[2] >= 1 << 10, "{first:?}");
+        assert!(first[0] > 20 << 10, "{first:?}");
+        assert!(second[0] < 200, "{second:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// While a program has nothing to do, somebody asks which ways its branches take. The case runs its code again after a rest, and rests
     /// once more. At its next start it is known already, and only what goes another way then adds to it. By what is new the units are made anew.
     /// Somebody looks some 4 and 12 seconds after the first time that there was time for it, so once before the code runs again and once behind it.

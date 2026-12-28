@@ -133,6 +133,15 @@ fn tell_of_the_start() {
     }
 }
 
+/// The stubs that led over 2 GiB away as a unit was made: of a program's own, and of the libraries that all programs have.
+static FAR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Notes one, for the log. If a kernel didn't map its libraries for all programs, their units would know no such way, and nothing else would
+/// say so.
+pub(crate) fn far(is_shared: bool) {
+    FAR[usize::from(is_shared)].fetch_add(1, Relaxed);
+}
+
 /// Gives the VMM what is not in the file yet, and waits until it is there. For the machine's end.
 pub(crate) fn finish(kept: &Kept<'_>) {
     /// Another vCPU may be making a batch, and where the host has fewer CPUs than work it may have to wait for one with that. Until it has
@@ -168,6 +177,10 @@ pub(crate) fn finish(kept: &Kept<'_>) {
     }
     let (counts, tally) = (FILE.counts(), kept.tally());
     log::log!("monitor: of the translation file: {counts:?}, {tally:?}");
+    let [own, shared] = FAR.each_ref().map(|count| count.load(Relaxed));
+    log::log!(
+        "monitor: stubs that lead over 2 GiB away: {shared} in libraries, which go straight there, {own} in programs, which ask"
+    );
 }
 
 /// What came of what was looked for in the file.

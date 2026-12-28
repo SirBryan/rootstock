@@ -26,7 +26,7 @@ use cache::{
 use regret::Bound;
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
 use unit::notes::Notes;
-use unit::{Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
+use unit::{AWAY, Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
 
 use exits::{Behind, Exit, Exits, RowStart};
 use registers::Moves;
@@ -1326,9 +1326,16 @@ impl<H: Host> Peek for Peeks<'_, H> {
 
     fn pointer(&mut self, at: i64) -> Option<i64> {
         let mut pointer = [0; 8];
-        let read = self.read(at, &mut pointer);
-        let pointer = u64::from_le_bytes(pointer);
-        read.then(|| pointer.wrapping_sub(self.va_page).cast_signed())
+        if !self.read(at, &mut pointer) {
+            return None;
+        }
+        let by = u64::from_le_bytes(pointer).wrapping_sub(self.va_page);
+        let by = by.cast_signed();
+        // macOS has its libraries some 2.3 GiB behind a program, and each at a place of its own in every start. The file would have
+        // units that are wrong then, and all others of their page go with one of these.
+        let is_near = i32::try_from(by.wrapping_sub(at)).is_ok();
+        let lasts = is_near || self.host.is_shared(self.vcpu, self.va_page);
+        Some(if lasts { by } else { AWAY })
     }
 }
 

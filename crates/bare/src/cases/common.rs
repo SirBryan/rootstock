@@ -21,7 +21,7 @@ pub(crate) fn together(cpus: u64) {
     (1..cpus).for_each(crate::psci::start);
 }
 
-/// A program: tables of the low half and an ASID. All its pages are not global.
+/// A program: tables of the low half and an ASID. All its pages but those of [libraries](Program::library) are not global.
 #[derive(Clone, Copy)]
 pub(crate) struct Program {
     tables: Tables,
@@ -41,6 +41,11 @@ impl Program {
     pub(crate) fn code(&self, va: u64, frame: u64) {
         let bits = MEMORY | USER | NOT_GLOBAL | READ_ONLY;
         self.tables.map(va, 3, frame, bits);
+    }
+
+    /// The same for a library that all programs have there.
+    pub(crate) fn library(&self, va: u64, frame: u64) {
+        self.tables.map(va, 3, frame, MEMORY | USER | READ_ONLY);
     }
 
     /// Has it read and write a frame.

@@ -1,6 +1,7 @@
 //! Calls from one library of macOS to others. A call goes by name to a stub of the library's own, which loads where the function
 //! is from a table that the loader wrote and jumps there. The stubs that messages are sent by load the message's name before.
-//! For comparison, the same functions called by name.
+//! For comparison, the same functions called by name. And a program calls functions of a library, from which it is as far as the
+//! loader put it at this start: with a translation file, a later start finds units that were made for another distance.
 //!
 //! Each function has one stub and one caller, and does next to nothing, so what is measured is the way to it.
 use crate::cases::common::{END, PAGE, Program, RET, RUN, TEXT, branch, run_el0, write};
@@ -28,7 +29,12 @@ const TABLE: u64 = TEXT + 2 * RUN;
 const NAMES: u64 = TABLE + 8 * FUNCTIONS;
 /// The table of those far away.
 const FAR_TABLE: u64 = NAMES + 8 * FUNCTIONS;
-const TABLES_END: u64 = FAR_TABLE + 8 * FUNCTIONS;
+/// The table of a program whose libraries are somewhere else in each start.
+const OWN_TABLE: u64 = FAR_TABLE + 8 * FUNCTIONS;
+const TABLES_END: u64 = OWN_TABLE + 8 * FUNCTIONS;
+/// Where those begin at the earliest, and how many pages further at most.
+const MOVED: u64 = FAR + RUN;
+const SLIDE: u64 = 1 << 12;
 
 /// What a function does: `x0` counts it, and it uses the message's name.
 const FUNCTION: [u32; 3] = [
@@ -42,8 +48,10 @@ const FUNCTION: [u32; 3] = [
 enum By {
     Name,
     Import,
-    /// The same where the functions are more than 2 GiB away.
+    /// The same where the functions are more than 2 GiB away, by libraries that all programs have.
     FarImport,
+    /// The same by a program, from another distance in each start.
+    Program,
     Message,
 }
 
@@ -60,10 +68,10 @@ const fn page_of(register: u32, at: u64, to: u64) -> u32 {
 /// The stub of a function, which lies at `at`.
 fn stub(by: By, at: u64, function: u64) -> [u32; 8] {
     let within = |to: u64| (to % 4096) as u32;
-    let table = if by == By::FarImport {
-        FAR_TABLE
-    } else {
-        TABLE
+    let table = match by {
+        By::FarImport => FAR_TABLE,
+        By::Program => OWN_TABLE,
+        By::Name | By::Import | By::Message => TABLE,
     };
     let (name, place) = (NAMES + 8 * function, table + 8 * function);
     let named = [
@@ -89,19 +97,22 @@ fn stub(by: By, at: u64, function: u64) -> [u32; 8] {
     words
 }
 
+/// How a program has a page of code: as its own, or as a library that all have.
+type Map = fn(&Program, u64, u64);
+
 /// Has the program run [`PAGES`] from `va` on, with `words` at each multiple of [`APART`], by its number.
-fn code(program: &Program, va: u64, words: impl Fn(u64) -> [u32; 8]) {
+fn code(program: &Program, map: Map, va: u64, words: impl Fn(u64) -> [u32; 8]) {
     let frames = fresh(PAGES);
     for n in 0..FUNCTIONS {
         write(frames + n * APART, &words(n));
     }
-    run_pages(program, va, frames, PAGES);
+    run_pages(program, map, va, frames, PAGES);
 }
 
 /// Has the program run so many pages from `va` on.
-fn run_pages(program: &Program, va: u64, frames: u64, pages: u64) {
+fn run_pages(program: &Program, map: Map, va: u64, frames: u64, pages: u64) {
     for page in (0..pages * PAGE).step_by(PAGE as usize) {
-        program.code(va + page, frames + page);
+        map(program, va + page, frames + page);
     }
 }
 
@@ -109,8 +120,14 @@ extern "C" fn main() {
     let program = Program::new(1);
     let tables = (TABLES_END - TABLE).div_ceil(PAGE);
     let table = fresh(tables);
-    for (functions, pointers) in [(ELSEWHERE, 0), (FAR, FAR_TABLE - TABLE)] {
-        code(&program, functions, |_| {
+    // The counter runs on while a machine is set up, so no two starts are alike.
+    let moved = MOVED + now() % SLIDE * PAGE;
+    for (functions, pointers) in [
+        (ELSEWHERE, 0),
+        (FAR, FAR_TABLE - TABLE),
+        (moved, OWN_TABLE - TABLE),
+    ] {
+        code(&program, Program::library, functions, |_| {
             let mut words = [0; 8];
             words[..FUNCTION.len()].copy_from_slice(&FUNCTION);
             words
@@ -148,11 +165,22 @@ extern "C" fn main() {
             By::FarImport,
             FUNCTIONS,
         ),
+        (
+            6,
+            "1024 functions of moved libraries, by stubs of a program",
+            By::Program,
+            FEW,
+        ),
     ] {
+        let map = if by == By::FarImport {
+            Program::library
+        } else {
+            Program::code
+        };
         // Each part has callers and stubs of its own, as the last one's may be remembered.
         let callers = TEXT + part * PART;
         let stubs = callers + PART / 2;
-        code(&program, stubs, |n| stub(by, stubs + n * APART, n));
+        code(&program, map, stubs, |n| stub(by, stubs + n * APART, n));
         calls(&program, callers, by, stubs, functions);
         maintain!("ic ialluis");
         measure(name, callers, functions);
@@ -190,7 +218,7 @@ fn calls(program: &Program, at: u64, by: By, stubs: u64, functions: u64) {
             END,
         ],
     );
-    run_pages(program, at, frames, pages);
+    run_pages(program, Program::code, at, frames, pages);
 }
 
 fn measure(name: &'static str, callers: u64, functions: u64) {

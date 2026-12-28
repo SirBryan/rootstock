@@ -12,7 +12,7 @@ pub mod notes;
 use alloc::vec::Vec;
 use core::ops::{Range, RangeInclusive};
 
-pub use hints::{Hints, NoPeek, Peek};
+pub use hints::{AWAY, Hints, NoPeek, Peek};
 
 /// What a translation depends on beyond the bytes it was made from. A new dependency is a new bit
 /// here, never an assumption. PAN is none: the CPU checks it.

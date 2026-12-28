@@ -532,6 +532,8 @@ struct Machine<'a> {
     asked: u32,
     /// The vCPU's tables have every second one of the pages behind the program's too.
     others: bool,
+    /// The page is one that all programs have.
+    shared: bool,
     /// Where the vCPU was at the last one.
     interrupted: Option<u64>,
     /// And its NZCV.
@@ -845,6 +847,10 @@ impl Host for Machine<'_> {
     fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {
         to.copy_from_slice(&memory(va).to_le_bytes());
         true
+    }
+
+    fn is_shared(&mut self, _: &Vcpu, _: u64) -> bool {
+        self.shared
     }
 
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {
@@ -1253,6 +1259,7 @@ fn ready<T>(
         breath_to_leave_at: u32::MAX,
         asked: 0,
         others: false,
+        shared: false,
         interrupted: None,
         flags: 0,
         switches: false,
@@ -2505,6 +2512,33 @@ fn a_stub_that_can_not_be_made_again_at_once_costs_the_program_nothing() {
         went(false, interrupt_at);
         went(true, interrupt_at);
     }
+}
+
+/// The next start has the program and its libraries further apart or nearer, and the file's unit would be wrong there.
+#[test]
+fn how_far_a_pointer_leads_over_2_gib_is_known_only_for_code_that_all_programs_have() {
+    let setup = Setup {
+        device: false,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, _, _| {
+        // Each pointer is three times its address.
+        for (va_page, shared, known) in [
+            (1 << 29, false, true),
+            (1 << 29, true, true),
+            (1 << 31, false, false),
+            (1 << 31, true, true),
+        ] {
+            machine.shared = shared;
+            let mut peeks = Peeks {
+                host: machine,
+                vcpu,
+                va_page,
+            };
+            let by = if known { 2 * va_page as i64 } else { AWAY };
+            assert_eq!(peeks.pointer(0), Some(by), "{va_page:#x}, {shared}");
+        }
+    });
 }
 
 /// Or it would be made again each time, and never do it.

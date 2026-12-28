@@ -501,6 +501,7 @@ mod tests {
                 (Some(5 << 29), &[]),
                 (Some(-5 << 29), &branch),
                 (Some(1 << 33), &[]),
+                (Some(unit::AWAY), &[]),
                 (None, &[]),
                 (None, &branch),
             ] {

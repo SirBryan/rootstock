@@ -9,12 +9,15 @@ pub trait Peek {
     fn read(&mut self, at: i64, to: &mut [u8]) -> bool;
 
     /// Where the pointer there leads, from the first word on too. `None`: it can't be read, or whoever peeks is not to
-    /// know.
+    /// know. [`AWAY`]: to what will lie elsewhere in the next start.
     fn pointer(&mut self, at: i64) -> Option<i64> {
         let _ = at;
         None
     }
 }
+
+/// Where no branch goes: a unit that knew the way would be wrong in the next start, and is made without.
+pub const AWAY: i64 = i64::MAX;
 
 impl<F: FnMut(i64, &mut [u8]) -> bool> Peek for F {
     fn read(&mut self, at: i64, to: &mut [u8]) -> bool {
