@@ -463,7 +463,7 @@ impl World {
     }
 
     /// A word of the monitor's as `cpu` reads it.
-    fn load(&self, cpu: usize, word: usize) -> u64 {
+    pub(crate) fn load(&self, cpu: usize, word: usize) -> u64 {
         let own = self.cpus[cpu].buffer.iter().rev();
         own.filter_map(|p| match p {
             Pending::Word(at, value) if *at == word => Some(*value),

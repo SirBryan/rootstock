@@ -172,6 +172,19 @@ impl<'a> One<'a> {
     }
 }
 
+/// Whatever the test was about, no frame may be lost behind it.
+impl Drop for One<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let w = self.on.machine.world();
+        let books = self.shadow.check_frames(|word| w.load(0, word));
+        drop(w);
+        assert_eq!(books, Ok(()));
+    }
+}
+
 #[test]
 fn a_page_of_a_set_that_was_evicted_is_gone_when_the_set_is_made_again() {
     for tags in [false, true] {

@@ -60,6 +60,7 @@ use crate::regime::Regime;
 use crate::walk::{Beside, Known, LastTable, Noted, Path, TOGETHER, Tables, Walker};
 use crate::{Access, Fault, Leaf};
 
+mod books;
 mod origins;
 mod places;
 mod watch;

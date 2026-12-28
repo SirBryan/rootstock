@@ -675,6 +675,15 @@ mod tests {
             }
         }
 
+        /// Whether each of its frames can be found again. No moment passes.
+        fn look_at_books(&self) {
+            let mut w = self.on.machine.world();
+            let books = self.shadow.check_frames(|word| w.load(self.on.cpu, word));
+            if let Err(wrong) = books {
+                w.fail(&wrong);
+            }
+        }
+
         fn act(&mut self) {
             self.boundary();
             self.look_at_kept();
@@ -764,6 +773,7 @@ mod tests {
             let mut v = Vcpu::new(on, shape);
             for _ in 0..40 {
                 v.act();
+                v.look_at_books();
             }
             // A program that only runs on: nothing but a request makes it look into the log.
             on.step().through += 1;
