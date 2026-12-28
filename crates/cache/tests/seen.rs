@@ -20,6 +20,8 @@ const ADDS: usize = 40;
 const RUNNERS: usize = 3;
 /// A runner is quiet once in so many runs.
 const RUNS: u32 = 64;
+/// Fewer pieces of code than this say nothing.
+const ENOUGH: u32 = 1000;
 
 struct Memory(*mut u8);
 // SAFETY: it is only used by atomics, by whoever has a place to write to, and by CPUs that fetch.
@@ -118,7 +120,8 @@ fn who_comes_to_new_code_by_its_last_store_runs_all_of_it() {
         // When the way to each place was cut.
         let mut cut = [0; PLACES];
         let mut number = 1;
-        while Instant::now() < end && !over.load(Relaxed) {
+        // On a full machine a second is not enough for the pieces that the test wants to have seen.
+        while (Instant::now() < end || number <= ENOUGH) && !over.load(Relaxed) {
             for _ in 0..100 {
                 let (from, to) = (number as usize % PLACES, (number as usize + 1) % PLACES);
                 while quiet.iter().any(|quiet| quiet.load(SeqCst) < cut[to]) {
@@ -134,5 +137,5 @@ fn who_comes_to_new_code_by_its_last_store_runs_all_of_it() {
         number
     });
     println!("{numbers} pieces of code");
-    assert!(numbers > 1000, "too few to say anything: {numbers}");
+    assert!(numbers > ENOUGH, "too few to say anything: {numbers}");
 }
