@@ -260,6 +260,10 @@ else turns this on, and a CPU that has LSE2 does its plain stores. What the moni
 It costs 11 % of time in the mean of the plain programs of section 1, there and in their kernel, 2026-12-28: gzip 1 %, sort, sha256 and OpenSSL's sha256 4, awk 6, lua 7, python 10, sqlite 11, tcc 14, sha512 27 and sha3 36, with the
 same outputs. `ROOTSTOCK_LINUX` with that image and `Boot::lse2` set in [`tests/guests.rs`](../crates/monitor-arm64/tests/guests.rs) measure it.
 
+A plain store where only one vCPU has the page would cost a third of that: natively sqlite then loses 2 % in place of 8, python 3 in place of 9. It isn't done. Each vCPU has all memory mapped by the kernel's pieces of 2 MiB, so no
+page is one vCPU's alone without another fault, of 5 µs, for each new page. Counted natively for 4 KiB pages, that is 3 % of sqlite's time, 5 of lua's, 6 of the C compiler's and 7 of python's: more than the cheaper stores give all but sqlite.
+And who a page was given to besides, a device's rings in it for one, the monitor can't know.
+
 - **At no multiple of 16** the stub does the store itself. ARM promises less there: each half alone.
 - **The right to write is asked for by a load**, which may fault first. The guest is told of a store all the same, at the same address, and nothing has been stored.
 - **Memory that is no ordinary one.** The guest's memory is the monitor's ordinary memory whatever type the guest gives it, so the pair goes through; what the guest calls a device's is done by hand. A real device's page isn't mapped for such a
