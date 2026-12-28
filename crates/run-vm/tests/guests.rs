@@ -12,6 +12,7 @@ mod tests {
     use std::fmt::Write;
     use std::iter::repeat;
     use std::ops::RangeInclusive;
+    use std::os::fd::FromRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -442,6 +443,19 @@ mod tests {
         std::env::temp_dir().join(name)
     }
 
+    /// A file that is on no disk, for as long as the first of these is there, and a path to it. No vCPU waits for a disk, so a start on a full host may
+    /// find none of its units in a file that is on one, and makes them all.
+    fn in_memory() -> (std::fs::File, PathBuf) {
+        // SAFETY: the name ends with a zero, and it makes a new file.
+        let fd = unsafe { libc::memfd_create(c"translations".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the kernel just gave us this descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let own = std::process::id();
+        // QEMU is another process.
+        (file, format!("/proc/{own}/fd/{fd}").into())
+    }
+
     /// Translations are kept in a file, and any part of one is as good as a whole one.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
@@ -601,10 +615,10 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn a_second_start_makes_next_to_no_unit_though_its_libraries_moved() {
-        let path = new_path("moved");
+        let (_file, path) = in_memory();
         let number = CASES.iter().position(|of| of.name == "imports").unwrap();
         // Units made, the stubs in libraries and in programs that lead far away, and of the units those made while the file was late with their
-        // page: no vCPU waits for it, and a full host may be late at any time.
+        // page.
         let start = || {
             let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
             machine.ram = Span {
@@ -639,7 +653,6 @@ mod tests {
         assert!(first[1] >= 9 << 10 && first[2] >= 1 << 10, "{first:?}");
         assert!(first[0] > 20 << 10, "{first:?}");
         assert!(second[0] < 200 + second[3], "{second:?}");
-        std::fs::remove_file(path).unwrap();
     }
 
     /// While a program has nothing to do, somebody asks which ways its branches take. The case runs its code again after a rest, and rests
