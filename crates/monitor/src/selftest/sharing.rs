@@ -12,7 +12,7 @@ use super::pages::{
 use super::programs::{Bench, WELL, load, own, shared};
 use super::{meet, rounds};
 use crate::vcpus::El;
-use crate::{apic, log, start, x86};
+use crate::{apic, log, patience, start, x86};
 
 /// Several entries that say of themselves that they are one mapping.
 const CONTIGUOUS: u64 = 1 << 52;
@@ -603,6 +603,12 @@ pub(super) fn devices_memory(t: &Test, b: &mut Bench) {
     at(entry).store(0, SeqCst);
     come_by(1000);
     assert!(allowed(t, b, ldr(2, 0, 8), own));
+    // One interrupt has to wake each that sleeps. If it came between the store and the sleep, nobody would send another.
+    for cpu in (1..cpus as usize).step_by(2) {
+        while !patience::is_asleep(cpu) {
+            core::hint::spin_loop();
+        }
+    }
     tell([0; 2]);
     assert!(!allowed(t, b, ldr(2, 0, 8), own));
 }
