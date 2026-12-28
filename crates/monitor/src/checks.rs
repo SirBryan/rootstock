@@ -17,6 +17,8 @@
 //!   placed, each way out leads to the unit of its ARM address and past no gate that it has to ask, each gate asks for its
 //!   own page's mark, and the page still has the words that the unit was made from. If it hasn't, the `IC IVAU` may be still to
 //!   come, so that is looked at again after some time.
+//! - **An interrupt between the call and the jump** with which a unit goes to a stub, once in each unit that is looked at, as if one
+//!   had come there: the only place where a word on the return stack is no half of a pair.
 //! - **The lookup table** of the context, some entries at each look.
 //! - **Each translation**, which is made a second time by a translator that has made nothing before, from the same words and
 //!   with the same answers from memory. And units that are there, of the file of an earlier start too: see [`again`].
@@ -330,6 +332,7 @@ impl Checks {
             self.done.clear();
         }
         self.done.insert(unit);
+        cache.stop_at_jumps(unit);
         cache.image(unit)
     }
 

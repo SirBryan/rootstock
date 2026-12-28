@@ -425,6 +425,8 @@ pub enum Malformed {
 pub const JMP: u8 = 0xe9;
 /// The first byte of `call rel32`.
 pub const CALL: u8 = 0xe8;
+/// A call of what is right behind it, and the first byte of that: a jump, to a stub that takes the word off the return stack.
+pub const CALL_NEXT: [u8; 6] = [CALL, 0, 0, 0, 0, JMP];
 /// The first byte of a conditional jump by 4 bytes. The second one is `0x80` with the condition.
 pub const JCC: u8 = 0x0f;
 
@@ -492,8 +494,7 @@ impl Unit {
     /// leads to takes the word off the return stack, and what is started again leaves it there: one place off, each return from then
     /// on compares the ARM address with a word that isn't one.
     fn starts_again_at(&self, host: u32) -> bool {
-        const NEXT: [u8; 6] = [CALL, 0, 0, 0, 0, JMP];
-        self.code[..=host as usize].ends_with(&NEXT)
+        self.code[..=host as usize].ends_with(&CALL_NEXT)
             && locate(&self.side, host).is_some_and(|row| host - row.host < row.commit.into())
     }
 

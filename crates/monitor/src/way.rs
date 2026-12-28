@@ -1301,6 +1301,12 @@ pub(crate) fn exception(f: &mut traps::Frame) -> Option<Back> {
         }
         (BREAK, Some(el)) => {
             let at = f.rip - 1;
+            #[cfg(feature = "checks")]
+            // SAFETY: the vCPU was in the unit, and has let go of nothing since.
+            if unsafe { host::cache().pass_jump(at) } {
+                f.rip = at;
+                return Some(leave(way, f, Left::Interrupted));
+            }
             // SAFETY: the vCPU was in the unit, and has let go of nothing since.
             if !unsafe { host::cache().pass(at) } {
                 return None;

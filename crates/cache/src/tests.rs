@@ -522,6 +522,29 @@ fn relocations_get_the_address_the_unit_is_at() {
 }
 
 #[test]
+fn a_vcpu_stops_once_at_the_jump_behind_a_stubs_call_and_the_code_is_as_it_was() {
+    let b = bench();
+    let mut unit = piece(0, 0);
+    unit.code.extend(unit::CALL_NEXT);
+    unit.code.extend([0; 4]);
+    let id = Stub::Svc;
+    unit.relocs = vec![Reloc::Stub { at: 14, id }];
+    let unit = b.place(key(1, A), &unit).unwrap();
+    let there = |host| u8::from_le_bytes(read(host));
+    let jump = unit.host + 13;
+    b.cache.stop_at_jumps(unit.unit);
+    assert_eq!(there(jump), INT3);
+    assert_eq!(b.cache.look_over_all(&b.at), None);
+    // SAFETY: this thread alone uses the cache, and hasn't been quiet since it placed the unit.
+    let pass = |host| unsafe { b.cache.pass_jump(host) };
+    assert!(!pass(unit.host + 3), "the unit's exit");
+    assert!(pass(jump));
+    assert_eq!(there(jump), JMP);
+    assert!(pass(jump), "another vCPU had the old byte at hand");
+    assert_eq!(b.cache.look_over_all(&b.at), None);
+}
+
+#[test]
 fn a_link_is_cut_when_its_target_goes() {
     let b = bench();
     let from = b.place(key(1, A), &piece(0, (B - A) as i64)).unwrap();

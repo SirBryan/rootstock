@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use unit::{Ctx, Reloc};
+use unit::{CALL_NEXT, Ctx, JMP, Reloc};
 
 use crate::links::{displacement_of, word_of};
 use crate::pages::Gate;
@@ -47,6 +47,16 @@ pub enum Flaw {
     Entry { pc: u64, host: u64 },
     /// The page has other words now than it was made from. Nobody has said so yet, which may be still to come.
     Words,
+}
+
+/// Where the jumps to stubs are that stand behind a call of themselves.
+fn jumps_of(code: &[u8], relocs: impl Iterator<Item = Reloc>) -> impl Iterator<Item = u32> {
+    relocs.filter_map(|reloc| {
+        let Reloc::Stub { at, .. } = reloc else {
+            return None;
+        };
+        code[..at as usize].ends_with(&CALL_NEXT).then(|| at - 1)
+    })
 }
 
 /// How many entries of a lookup table one look goes through.
@@ -166,6 +176,41 @@ impl Cache {
         let inner = self.inner.lock();
         let placed = inner.placed(unit)?;
         Some((placed.key, placed.image.clone()))
+    }
+
+    /// Has the next vCPU that comes to a stub's jump in this unit stop there: at an `int3`, for which it calls [`Cache::pass_jump`].
+    /// The call in front of the jump has left a word on the return stack, so this is where an interrupt does the most harm, and it
+    /// seldom comes there by itself.
+    pub fn stop_at_jumps(&self, unit: UnitId) {
+        let inner = self.inner.lock();
+        let Some(placed) = inner.placed(unit) else {
+            return;
+        };
+        let view = placed.image.view();
+        for at in jumps_of(view.code, view.relocs().flatten()) {
+            self.codes[level(placed.key.ctx)].store_byte(placed.at + at, INT3);
+        }
+    }
+
+    /// Puts the jump back, if there was one at the `int3` that a vCPU has come to at this address. It goes on there.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Cache::origin`].
+    #[must_use]
+    pub unsafe fn pass_jump(&self, host: u64) -> bool {
+        const BEFORE: u32 = CALL_NEXT.len() as u32 - 1;
+        // SAFETY: the caller's word.
+        let Some((_, level, unit, inside)) = (unsafe { self.left.place(host) }) else {
+            return false;
+        };
+        let code = &self.codes[level];
+        let is_jump = inside >= BEFORE
+            && (0..BEFORE).all(|n| code.byte(unit + inside - BEFORE + n) == CALL_NEXT[n as usize]);
+        if is_jump {
+            code.store_byte(unit + inside, JMP);
+        }
+        is_jump
     }
 
     /// The same for every unit that there is, but for the words, which nobody gives.
@@ -288,8 +333,9 @@ impl Inner {
                 put(at, &to.to_le_bytes());
             }
         }
-        for stop in self.stops.of(slot).iter().flatten() {
-            let host = stop.host();
+        let stops = self.stops.of(slot);
+        let stops = stops.iter().flatten().map(|stop| stop.host());
+        for host in stops.chain(jumps_of(view.code, view.relocs().flatten())) {
             if is[host as usize] == INT3 {
                 put(host, &[INT3]);
             }
