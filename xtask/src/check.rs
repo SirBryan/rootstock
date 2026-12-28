@@ -50,39 +50,50 @@ impl Wanted {
     fn has(self, step: &Step) -> bool {
         match self {
             Wanted::All => true,
-            Wanted::Part(part) => part.has(step.name),
+            Wanted::Part(part) => part.has(step),
             Wanted::Lints => step.is_lint(),
         }
     }
 }
 
-/// A part of the check, so that machines can share it: the first of N has all but the workspace's tests, and the others
-/// have these, by the hash of their names. All N together are the check.
+/// A part of the check, so that machines can share it: each has a share of the workspace's tests, by the hash of their names, and of the
+/// other steps. All N together are the check.
+///
+/// The tests are most of the work, so no part is without some: the slowest one says when a commit can land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Part {
-    number: u32,
-    of: u32,
+    number: usize,
+    of: usize,
 }
 
 impl Part {
-    /// From "2/3". There are two parts at least, or nobody would have the tests.
+    /// From "2/3".
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let (number, of) = text.split_once('/')?;
         let part = Self {
             number: number.parse().ok()?,
             of: of.parse().ok()?,
         };
-        (part.of >= 2 && (1..=part.of).contains(&part.number)).then_some(part)
+        (1..=part.of).contains(&part.number).then_some(part)
     }
 
-    /// Whether the step `name` is in this part.
-    fn has(self, name: &str) -> bool {
-        (name == TESTS) == (self.number > 1)
+    /// Whether `step` is in this part. Those with one target directory stay together, as they share what they build.
+    fn has(self, step: &Step) -> bool {
+        let mut before: Vec<&str> = Vec::new();
+        for other in STEPS {
+            if other.target_dir == step.target_dir {
+                break;
+            }
+            if !before.contains(&other.target_dir) {
+                before.push(other.target_dir);
+            }
+        }
+        step.name == TESTS || before.len() % self.of == self.number - 1
     }
 
     /// nextest's share of the tests.
     fn share(self) -> String {
-        format!("--partition=hash:{}/{}", self.number - 1, self.of - 1)
+        format!("--partition=hash:{}/{}", self.number, self.of)
     }
 }
 
@@ -404,11 +415,12 @@ pub(crate) fn run(root: &Path, wanted: Wanted) -> ExitCode {
                 packages.extend(part.map(Part::share));
             }
             let sender = sender.clone();
-            let alone = part.is_some_and(|part| part.number > 1);
-            scope.spawn(move || sender.send(run_step(root, step, &packages, alone)));
+            // Of a part the tests take the longest by far, so whoever waits for it sees each failure as it comes.
+            let live = part.is_some() && step.name == TESTS;
+            scope.spawn(move || sender.send(run_step(root, step, &packages, live)));
         }
         for (name, problems) in OWN {
-            if part.is_some_and(|part| !part.has(name)) {
+            if part.is_some_and(|part| part.number > 1) {
                 continue;
             }
             let sender = sender.clone();
@@ -468,13 +480,13 @@ fn package_args(packages: Packages, libraries: &[Library]) -> Option<Vec<String>
     (!args.is_empty()).then_some(args)
 }
 
-/// `alone`: nothing else runs beside it, so its output can be read as it comes, and a failure is known at once.
-fn run_step(root: &Path, step: &Step, packages: &[String], alone: bool) -> Outcome {
+/// `live`: its output can be read as it comes.
+fn run_step(root: &Path, step: &Step, packages: &[String], live: bool) -> Outcome {
     let start = Instant::now();
     // `cargo fmt` alone calls the workspace `--all`.
     let fmt = step.args.first() == Some(&"fmt");
     let to = || {
-        if alone {
+        if live {
             Stdio::inherit()
         } else {
             Stdio::piped()
@@ -547,23 +559,19 @@ mod tests {
 
     #[test]
     fn the_parts_together_are_the_whole_check() {
-        for of in 2..5 {
+        for of in 1..5 {
             let parts: Vec<Part> = (1..=of)
                 .map(|number| Part::parse(&format!("{number}/{of}")).unwrap())
                 .collect();
             for step in STEPS {
-                let with = parts.iter().filter(|part| part.has(step.name)).count();
-                // Each step once, and the tests in as many shares as there are other parts.
-                let expected = if step.name == TESTS {
-                    of as usize - 1
-                } else {
-                    1
-                };
+                let with = parts.iter().filter(|part| part.has(step)).count();
+                // Each step once, and a share of the tests in each part.
+                let expected = if step.name == TESTS { of } else { 1 };
                 assert_eq!(with, expected, "{}", step.name);
             }
-            let shares: Vec<String> = parts[1..].iter().map(|part| part.share()).collect();
-            let all: Vec<String> = (1..of)
-                .map(|share| format!("--partition=hash:{share}/{}", of - 1))
+            let shares: Vec<String> = parts.iter().map(|part| part.share()).collect();
+            let all: Vec<String> = (1..=of)
+                .map(|share| format!("--partition=hash:{share}/{of}"))
                 .collect();
             assert_eq!(shares, all);
         }
@@ -589,7 +597,7 @@ mod tests {
 
     #[test]
     fn a_part_that_would_leave_something_out_is_refused() {
-        for text in ["", "1", "1/1", "0/3", "4/3", "1/0", "-1/3", "a/b"] {
+        for text in ["", "1", "0/3", "4/3", "1/0", "-1/3", "a/b"] {
             assert_eq!(Part::parse(text), None, "{text}");
         }
     }
