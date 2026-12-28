@@ -3,6 +3,9 @@
 # Whoever runs them all gives them longer than any one of these, or a hang ends without the name of its test.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 5 }
+# This one wants CPUs of its own, as its machine fills all of a large heap: beside all the others it ran into any limit. `cargo xtask vm` says
+# how it is run.
+default-filter = "not (package(run-vm) and test(leaves_enough_of_a_larger_one))"
 fail-fast = false
 
 # Up to four vCPUs that wait for each other at each step.

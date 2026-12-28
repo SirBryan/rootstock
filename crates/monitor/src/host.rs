@@ -59,7 +59,7 @@ pub(crate) fn kept() -> &'static Kept<'static> {
     &MACHINE.get().kept
 }
 
-#[cfg(feature = "counts")]
+#[cfg(any(feature = "counts", feature = "selftest"))]
 pub(crate) fn cache_tally() -> cache::Tally {
     cache().tally()
 }
@@ -1293,7 +1293,15 @@ impl Monitor {
         better::tell_all();
         hearing::tell_all();
         #[cfg(feature = "selftest")]
-        percpu::stacks();
+        {
+            let gone = cache_tally();
+            let (notes, code) = (gone.gone_for_notes, gone.gone_for_code);
+            let all = notes + code;
+            log::log!(
+                "monitor: room: {all} units went for want of it, {code} of them for the code of others"
+            );
+            percpu::stacks();
+        }
         x86::call_vmm(call);
         x86::halt()
     }

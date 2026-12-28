@@ -11,6 +11,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write;
     use std::iter::repeat;
+    use std::ops::RangeInclusive;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -874,17 +875,49 @@ mod tests {
         u64::from(number("HOPS_SEED", 1)) << 32 | 0x9e37_79b9
     }
 
-    #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-    fn a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been() {
+    /// The programs that take longest, in parts. A test runs one part, and the last one all other programs, or a whole run waits for
+    /// a single test at its end.
+    const LONGEST: [&[&str]; 8] = [
+        &["order"],
+        &["recode"],
+        &["wakes"],
+        &["straddle-16k", "remap"],
+        &["straddle-4k", "pointers"],
+        &["regions", "endings"],
+        &["exclusives", "handoff"],
+        &["again", "hot", "interrupts-smp"],
+    ];
+
+    /// The programs of a part, from 1 on, with their places in the list; of `BARE_ONLY` alone, if that is set.
+    fn part(part: usize) -> impl Iterator<Item = (usize, &'static Program)> {
+        let only = std::env::var("BARE_ONLY").ok();
+        PROGRAMS.iter().enumerate().filter(move |(_, program)| {
+            let its = LONGEST
+                .iter()
+                .position(|names| names.contains(&program.name))
+                .unwrap_or(LONGEST.len());
+            its + 1 == part && only.as_ref().is_none_or(|only| only == program.name)
+        })
+    }
+
+    macro_rules! in_parts {
+        ($these:ident: $($name:ident $part:literal)*) => {$(
+            #[test]
+            #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+            fn $name() {
+                $these($part);
+            }
+        )*};
+    }
+
+    fn suspended(which: usize) {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
         let mut state = seed();
-        let only = std::env::var("BARE_ONLY").ok();
         let mut failed = Vec::new();
-        for (number, program) in PROGRAMS.iter().enumerate() {
+        for (number, program) in part(which) {
             let name = program.name;
-            if only.as_ref().is_some_and(|only| only != name) || NOT_YET.contains(&name) {
+            if NOT_YET.contains(&name) {
                 continue;
             }
             let machine = || of_program(&monitor, &programs, number, program);
@@ -905,6 +938,18 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    in_parts! { suspended:
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_9 1
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_9 2
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_9 3
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_4_of_9 4
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_5_of_9 5
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_6_of_9 6
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_7_of_9 7
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_8_of_9 8
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_9_of_9 9
     }
 
     /// A `dsb` waits for every vCPU that may still be in dropped code. One that stopped as if it were would never answer, and the one at the
@@ -1140,76 +1185,110 @@ mod tests {
         assert_eq!(outcome.end, End::Off, "{}\n{}", outcome.log, outcome.cpus);
     }
 
-    /// Each vCPU enters a line of 16,384 instructions at every one of them. That is a unit for each, most with 512
-    /// instructions, and all together need more than the monitor has for them. The second start finds more of them in the
-    /// file than it may have at hand.
+    /// Each vCPU enters a line of instructions at every one of them. That is a unit for each, most with 512 instructions, and all
+    /// together need more than the monitor has for them. The second start finds more of them in the file than it may have at hand.
+    ///
+    /// `line` is how many, and `mib` how much memory there is for the monitor's heap, and as much again for the code.
+    fn does_not_fit(cpus: u32, line: usize, mib: u64, starts: RangeInclusive<u32>) {
+        const MIB: u64 = 1 << 20;
+        let start = [
+            0xd280_0013_u32 | (cpus - 1) << 5, // mov x19, #(cpus - 1)
+            0xd2b8_8000,                       // 1: mov x0, #0xc4000000
+            0x9100_0c00,                       // add x0, x0, #3: CPU_ON
+            0xaa13_03e1,                       // mov x1, x19
+            0x1000_00a2,                       // adr x2, 2f
+            0xb400_0093,                       // cbz x19, 2f
+            0xd400_0002,                       // hvc #0
+            0xd100_0673,                       // sub x19, x19, #1
+            0x17ff_fff9,                       // b 1b
+            0xd503_201f,                       // 2: nop
+            0x1000_06d5,                       // adr x21, the line
+            0xd280_0016 | (line as u32) << 5,  // mov x22, #line
+            0xd280_0000,                       // 3: mov x0, #0
+            0xd63f_02a0,                       // blr x21
+            0xeb16_001f,                       // cmp x0, x22
+            0x5400_01a1,                       // b.ne 5f
+            0x9100_12b5,                       // add x21, x21, #4
+            0xd100_06d6,                       // sub x22, x22, #1
+            0xb5ff_ff56,                       // cbnz x22, 3b
+            0xd503_201f,                       // nop
+            0xd503_201f,                       // nop
+            0xd538_00a1,                       // mrs x1, mpidr_el1
+            0xf240_1c3f,                       // tst x1, #0xff
+            0xd2b0_8000,                       // mov x0, #0x84000000
+            0x9100_2000,                       // add x0, x0, #8: SYSTEM_OFF
+            0x5400_0040,                       // b.eq 4f
+            0xd100_1800,                       // sub x0, x0, #6: CPU_OFF
+            0xd400_0002,                       // 4: hvc #0
+            0xd2b0_8000,                       // 5: mov x0, #0x84000000
+            0x9100_2400,                       // add x0, x0, #9: SYSTEM_RESET
+            0xd400_0002,                       // hvc #0
+        ];
+        let mut words = start.to_vec();
+        words.resize(64, 0);
+        words.resize(64 + line, 0x9100_0400); // add x0, x0, #1
+        words.push(0xd65f_03c0); // ret
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let path = new_path(&format!("line-{cpus}-{line}"));
+        for start in starts {
+            let mut machine = Machine::new(monitor.clone());
+            (machine.heap, machine.cache) = (mib * MIB, mib * MIB);
+            machine.cpus = cpus;
+            machine.store = Some(path.clone());
+            machine.arm_entry = machine.ram.at + 0x8000;
+            machine.load.push((machine.arm_entry, bytes.clone()));
+            let outcome = machine.run().unwrap();
+            let log = format!("{}\n{}", outcome.log, outcome.cpus);
+            assert_eq!(outcome.end, End::Off, "{log}");
+            show_counts(&outcome.log);
+            // Or it says nothing of a heap that is full, and nobody would see it after a change of sizes.
+            // What is kept about units or their code: with four vCPUs either runs full first.
+            let told = |line: &str, before: &str| {
+                let line = outcome.log.lines().find_map(|told| told.split_once(line));
+                let number = line.and_then(|(_, line)| line.split_once(before));
+                let number = number.and_then(|(_, line)| line.split([' ', ',']).next());
+                number
+                    .and_then(|number| number.parse::<usize>().ok())
+                    .unwrap_or_else(|| panic!("no {before}: {log}"))
+            };
+            let gone = told("monitor: room", ": ");
+            let [read, left] =
+                ["pages: ", "lost: "].map(|what| told("of the translation file: ", what));
+            println!(
+                "vCPUs: {cpus}, start {start}: {:?}, {gone} units went, pages were read {read} times, {left} units left out",
+                outcome.took
+            );
+            assert!(gone > line / 4, "{gone} units went: does it all fit? {log}");
+            // The file has more of a page than may be at hand, and is not asked for the page again at each of its units.
+            assert!(
+                start == 1 || left > line / 4,
+                "{left} units had no room: {log}"
+            );
+            assert!(read < line / 4, "pages were read {read} times: {log}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
-    fn code_that_does_not_fit_in_the_monitors_heap_runs_all_the_same() {
-        const LINE: usize = 16384;
-        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
-        let words = |cpus: u32| {
-            let start = [
-                0xd280_0013_u32 | (cpus - 1) << 5, // mov x19, #(cpus - 1)
-                0xd2b8_8000,                       // 1: mov x0, #0xc4000000
-                0x9100_0c00,                       // add x0, x0, #3: CPU_ON
-                0xaa13_03e1,                       // mov x1, x19
-                0x1000_00a2,                       // adr x2, 2f
-                0xb400_0093,                       // cbz x19, 2f
-                0xd400_0002,                       // hvc #0
-                0xd100_0673,                       // sub x19, x19, #1
-                0x17ff_fff9,                       // b 1b
-                0xd503_201f,                       // 2: nop
-                0x1000_06d5,                       // adr x21, the line
-                0xd288_0016,                       // mov x22, #16384
-                0xd280_0000,                       // 3: mov x0, #0
-                0xd63f_02a0,                       // blr x21
-                0xeb16_001f,                       // cmp x0, x22
-                0x5400_01a1,                       // b.ne 5f
-                0x9100_12b5,                       // add x21, x21, #4
-                0xd100_06d6,                       // sub x22, x22, #1
-                0xb5ff_ff56,                       // cbnz x22, 3b
-                0xd503_201f,                       // nop
-                0xd503_201f,                       // nop
-                0xd538_00a1,                       // mrs x1, mpidr_el1
-                0xf240_1c3f,                       // tst x1, #0xff
-                0xd2b0_8000,                       // mov x0, #0x84000000
-                0x9100_2000,                       // add x0, x0, #8: SYSTEM_OFF
-                0x5400_0040,                       // b.eq 4f
-                0xd100_1800,                       // sub x0, x0, #6: CPU_OFF
-                0xd400_0002,                       // 4: hvc #0
-                0xd2b0_8000,                       // 5: mov x0, #0x84000000
-                0x9100_2400,                       // add x0, x0, #9: SYSTEM_RESET
-                0xd400_0002,                       // hvc #0
-            ];
-            let mut words = start.to_vec();
-            words.resize(64, 0);
-            words.resize(64 + LINE, 0x9100_0400); // add x0, x0, #1
-            words.push(0xd65f_03c0); // ret
-            words
-        };
-        let path = new_path("line");
-        for cpus in [1, 4] {
-            for start in [1, 2] {
-                let mut machine = Machine::new(monitor.clone());
-                assert_eq!(machine.heap, 64 << 20);
-                machine.cpus = cpus;
-                machine.store = Some(path.clone());
-                machine.arm_entry = machine.ram.at + 0x8000;
-                let bytes = words(cpus).into_iter().flat_map(u32::to_le_bytes);
-                machine.load.push((machine.arm_entry, bytes.collect()));
-                let outcome = machine.run().unwrap();
-                let kept = std::fs::metadata(&path).map_or(0, |file| file.len());
-                println!(
-                    "vCPUs: {cpus}, start {start}: {:?}, {kept} bytes kept",
-                    outcome.took
-                );
-                show_counts(&outcome.log);
-                let log = format!("{}\n{}", outcome.log, outcome.cpus);
-                assert_eq!(outcome.end, End::Off, "{log}");
-            }
-            std::fs::remove_file(&path).unwrap();
-        }
+    fn code_that_does_not_fit_in_the_monitors_heap_runs_all_the_same_on_one_vcpu() {
+        does_not_fit(1, 10_240, 32, 1..=2);
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn code_that_does_not_fit_in_the_monitors_heap_runs_all_the_same_on_four_vcpus() {
+        does_not_fit(4, 10_240, 32, 1..=2);
+    }
+
+    /// With twice the heap and code for more than twice as long a line, less of the heap was left at the least than in the test above: 0.6 to
+    /// 2.7 MiB of 64 where that had 2.5 to 5.1 of 32. A start is long on a full host, so there is one, and it is run alone:
+    /// `cargo xtask vm --ignore-default-filter leaves_enough_of_a_larger_one`.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn code_that_does_not_fit_in_the_monitors_heap_leaves_enough_of_a_larger_one() {
+        does_not_fit(4, 16_384, 64, 1..=1);
     }
 
     /// After a system call that the monitor did without leaving translated code, an exception whose handler

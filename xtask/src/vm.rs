@@ -12,11 +12,16 @@ pub(crate) const GUEST_TARGET: &str = "aarch64-unknown-none-softfloat";
 /// Of the tests that also run on the monitor as users get it: those that look at how much of each stack was used.
 const ON_DIST: &str = "binary(machinery) + test(bare_programs_see)";
 
+/// The test that `.config/nextest.toml` leaves out unless the option is given, as it wants CPUs of its own.
+const ALONE: [&str; 2] = ["--ignore-default-filter", "leaves_enough_of_a_larger_one"];
+
 /// Builds the monitor with its self-tests and the ARM programs of `bare`, and runs the ignored tests of run-vm on them.
 /// `tests` go to nextest as they are: a filter, or its options. But for a first `--counts`: then the monitor counts what
 /// leaves translated code, and the tests that start Linux show it. With `--checks` it compares what vCPUs may enter with
 /// ARM's tables instead, and the ARM programs fail where it finds something wrong. With `--better` it does that too, and makes second
 /// versions of all code that runs, which no other monitor makes yet. With `--work` units count the ARM instructions they do.
+///
+/// One test is left out unless it is asked for, [alone](ALONE), and that is said too.
 ///
 /// Without `tests` there is a second monitor beside the first, of the profile that users get: more is inlined there, so
 /// its functions take other parts of the stacks. [`ON_DIST`] runs on that one too, and each function's part has a limit.
@@ -95,6 +100,10 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             from.display(),
             checksum(&Path::new(&from).join("initramfs.cpio"))
         ),
+    }
+    let [option, name] = ALONE;
+    if !tests.contains(&option) {
+        eprintln!("NOT RUN: {name}, which wants CPUs of its own: cargo xtask vm {option} {name}");
     }
     if passed {
         ExitCode::SUCCESS
