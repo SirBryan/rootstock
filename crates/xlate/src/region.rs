@@ -662,6 +662,16 @@ const fn is_exclusive(raw: u32) -> bool {
     raw >> 24 & 0x3f == 0b00_1000 && raw >> 23 & 1 == 0 && (raw >> 21 & 1 == 0 || raw >> 31 != 0)
 }
 
+/// Whether a word reached straight on from `start` is in front of where the store-exclusive of the last load-exclusive may be.
+/// It looks back, as few units come to where another begins, and all of them go through their words.
+#[cold]
+fn is_in_pair(words: &[u32], start: u32, word: u32) -> bool {
+    let from = start.max(word.saturating_sub(PAIR - 1));
+    let before = &words[from as usize..word as usize];
+    let last = before.iter().rev().find(|&&raw| is_exclusive(raw));
+    last.is_some_and(|raw| raw >> 22 & 1 != 0)
+}
+
 /// All that is reached from the entry, `limit` words at most, without going through a word of `ends`: another unit begins
 /// there. Loops that go around the entry end at it if the second set has it.
 fn reached(
@@ -695,8 +705,12 @@ fn reached(
     let [ends, splits] = ends;
     // What is in front of an entry that is left when somebody comes back to it would go on into it.
     let is_left = splits.has(entry);
-    let is_end = |word: u32, in_pair: bool| {
-        word != entry && (ends.has(word) && !in_pair || splits.has(word) || is_left && word < entry)
+    // Where the unit ends inside a pair of exclusives, others may do anything there, and what is to be right then takes long.
+    let is_end = |word: u32, start: u32| {
+        word != entry
+            && (ends.has(word) && !is_in_pair(words, start, word)
+                || splits.has(word)
+                || is_left && word < entry)
     };
     let mut count = 0;
     // The first rounds of SHA-512, if they are to be done together: they count as one instruction.
@@ -704,17 +718,11 @@ fn reached(
     let mut may_have = true;
     while let Some(start) = open.pop() {
         let mut word = start;
-        // Up to where the store-exclusive of the last load-exclusive may be. Where the unit ends between them, others may do
-        // anything, and what is to be right then takes long.
-        let mut pair = start;
         while let Some(&raw) = words.get(word as usize)
             && !seen.has(word)
-            && !is_end(word, word < pair)
+            && !is_end(word, start)
             && count < limit
         {
-            if is_exclusive(raw) {
-                pair = word + if raw >> 22 & 1 != 0 { PAIR } else { 0 };
-            }
             seen.add(word);
             if may_have && rounds::is_sha512h(raw) {
                 may_have = false;
@@ -844,10 +852,12 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
     steps.clear();
     steps.reserve(places.count.into());
     let mut is_sure = true;
+    let mut has_pairs = false;
     for word in places.words.iter() {
         let raw = words[word as usize];
         let inst = decode(raw);
         let is_none = matches!(inst, Inst::Undefined(_));
+        has_pairs |= begins_pair(&inst);
         // A call has its function's number in X0, and its answer.
         let mut own = Mask::default();
         let (after, kind) = if is_plain(raw) && !is_none {
@@ -909,7 +919,9 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         targets
     });
     let switches: Vec<Vec<u32>> = switches.collect();
-    pairs(&mut steps);
+    if has_pairs {
+        pairs(&mut steps);
+    }
     Some(Region {
         steps,
         switches,
@@ -941,9 +953,6 @@ fn ends_pair(inst: &Inst) -> bool {
 
 /// Fills in [`Step::pair`].
 fn pairs(steps: &mut [Step]) {
-    if !steps.iter().any(|step| begins_pair(&step.inst)) {
-        return;
-    }
     let mut before = alloc::vec![false; steps.len()];
     loop {
         let mut changed = false;
