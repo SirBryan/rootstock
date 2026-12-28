@@ -19,6 +19,7 @@ pub mod found;
 pub mod halves;
 pub mod places;
 pub mod random;
+pub mod sha512;
 pub mod table;
 pub mod values;
 

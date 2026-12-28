@@ -10,8 +10,10 @@ mod lanes;
 mod memory;
 mod multiply;
 mod pairs;
+pub(crate) mod rounds;
 mod saturate;
 mod shift;
+mod together;
 
 use a64::{Lanes, Size, V};
 

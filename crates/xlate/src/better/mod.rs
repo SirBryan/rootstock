@@ -774,6 +774,7 @@ fn results(what: &Do) -> Vec<V> {
 mod tests {
     use alloc::vec;
 
+    use a64_tests::sha512::{Block, Choice};
     use state::Features;
     use unit::Made;
 
@@ -1060,6 +1061,34 @@ mod tests {
             breathe: &|| (),
         };
         made_from(&asked, true).is_ok()
+    }
+
+    #[test]
+    fn a_loop_whose_rounds_the_quick_version_does_together_has_no_second_one() {
+        let block = Block::new(&Choice::USUAL);
+        let back = block.words.iter().position(|word| word >> 24 == 0x54);
+        let back = back.unwrap() as u16;
+        // From behind the four loads of the state to the branch back.
+        let turn: Vec<u16> = (4..=back).collect();
+        let plan = Plan::for_macos(Features::default());
+        let mut asked = Improve {
+            words: &block.words,
+            pages: &[0],
+            entry: 4,
+            ctx: Ctx(0),
+            tagged: &[],
+            plan: &plan,
+            path: &turn.repeat(4),
+            loops: true,
+            must_pay: false,
+            breathe: &|| (),
+        };
+        assert!(made_from(&asked, true).is_err());
+        // One word less in the row, and they are done one by one there.
+        let mut words = block.words.clone();
+        words[block.rounds.start as usize + 100] = 0xd503_201f;
+        asked.words = &words;
+        assert_eq!(made_from(&asked, true).map(drop), Ok(()));
     }
 
     #[test]

@@ -22,6 +22,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `src/emit.rs`: what every emitter works with: registers, flags, the side table, the ways out.
 - `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/atomics.rs`, `src/system.rs`, `src/fp.rs`, `src/vector.rs`: one
   kind of instruction each.
+- `src/vector/rounds.rs`: finds all rounds of SHA-512 on a block where they stand in a row; `src/vector/together.rs` does them at once.
 - `src/asm.rs`, `src/vop.rs`: x86's encodings.
 - `src/better/`: a second version of a loop, or of a way through several functions, that runs often, made at leisure
   ([docs/interfaces.md](../../docs/interfaces.md), section 7).

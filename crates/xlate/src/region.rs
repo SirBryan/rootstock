@@ -11,6 +11,7 @@ use crate::emptied;
 use crate::maps::members;
 use crate::switch::{pointer, targets};
 use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
+use crate::vector::rounds::{self, Rounds};
 
 /// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
 /// target to its last.
@@ -208,10 +209,36 @@ pub(crate) struct Region {
     pub(crate) entry: usize,
     /// A branch to there leaves the unit.
     leaves: bool,
+    /// Rounds of SHA-512 that are to be done together. Nothing leads into their middle.
+    pub(crate) rounds: Option<Box<Rounds>>,
     places: Box<Places>,
 }
 
 impl Region {
+    /// Whether the rounds that are to be done together are all there, one after the other.
+    fn has_whole_rounds(&self) -> bool {
+        self.rounds.as_ref().is_none_or(|all| {
+            let first = self.places.of(all.first.into());
+            let is_next = |word: u32| {
+                let step = self.places.of(word.into()).map(|at| &self.steps[at]);
+                step.is_some_and(|step| !step.leader)
+            };
+            first.is_some() && all.behind_first().all(is_next)
+        })
+    }
+
+    /// The registers of rounds that are to be done together have no part in the choice of the unit's own places: it is for the
+    /// instructions one by one.
+    fn leave_out_rounds(&mut self) {
+        let Some(all) = &self.rounds else { return };
+        let words = all.first..all.behind_first().end;
+        for step in &mut self.steps {
+            if words.contains(&step.word) {
+                (step.uses, step.defs) = Default::default();
+            }
+        }
+    }
+
     /// Some instructions one after the other by themselves, none of them a branch. `live`: the flags that are read behind them.
     pub(crate) fn of_some(word: u32, some: &[Inst], mut live: u8) -> Region {
         let mut places = Box::<Places>::default();
@@ -247,6 +274,7 @@ impl Region {
             steps,
             switches: Vec::new(),
             pointers: Vec::new(),
+            rounds: None,
             places,
         }
     }
@@ -539,9 +567,10 @@ struct Reached {
     switches: Vec<(u32, Vec<u32>)>,
     /// The pointers that other such branches go to, and the word that each one's place is computed from.
     pointers: Vec<(u32, Pointer)>,
+    rounds: Option<Box<Rounds>>,
 }
 
-/// What [`region`] works with, kept from one unit to the next so that it takes no memory for each.
+/// What [`region_from`] works with, kept from one unit to the next so that it takes no memory for each.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Buffers {
     steps: Vec<Step>,
@@ -572,12 +601,31 @@ impl Buffers {
 
 /// Where a region begins, and what says what its words are.
 #[derive(Clone, Copy)]
-struct Start<'a> {
+pub(crate) struct Start<'a> {
     words: &'a [u32],
     entry: u32,
     ctx: Ctx,
     /// See [`ways`].
     sure: bool,
+    /// Whether these rounds of SHA-512 are to be done together.
+    together: &'a dyn Fn(&Rounds) -> bool,
+}
+
+impl<'a> Start<'a> {
+    pub(crate) fn new(
+        words: &'a [u32],
+        entry: u32,
+        ctx: Ctx,
+        together: &'a dyn Fn(&Rounds) -> bool,
+    ) -> Start<'a> {
+        Start {
+            words,
+            entry,
+            ctx,
+            sure: false,
+            together,
+        }
+    }
 }
 
 /// All that is reached from the entry, `limit` words at most, without going through a word of `ends`: another unit begins
@@ -594,6 +642,7 @@ fn reached(
         entry,
         ctx,
         sure,
+        ..
     } = from;
     let mut places = buffers.places.take().unwrap_or_default();
     let mut leaders = buffers.leaders.take().unwrap_or_default();
@@ -616,6 +665,9 @@ fn reached(
         word != entry && (ends.has(word) || splits.has(word) || is_left && word < entry)
     };
     let mut count = 0;
+    // The first rounds of SHA-512, if they are to be done together: they count as one instruction.
+    let mut together: Option<Box<Rounds>> = None;
+    let mut may_have = true;
     while let Some(start) = open.pop() {
         let mut word = start;
         while let Some(&raw) = words.get(word as usize)
@@ -624,7 +676,13 @@ fn reached(
             && count < limit
         {
             seen.add(word);
-            count += 1;
+            if may_have && rounds::is_sha512h(raw) {
+                may_have = false;
+                let found = rounds::rounds(words, start, word);
+                together = found.filter(from.together).map(Box::new);
+            }
+            let is_one = |all: &Rounds| all.behind_first().contains(&word);
+            count += u32::from(!together.as_deref().is_some_and(is_one));
             let (after, kind) = ways(raw, word, ctx, sure);
             if kind == Kind::JumpReg {
                 let targets = targets(words, word, peek);
@@ -660,11 +718,13 @@ fn reached(
         leaders,
         switches,
         pointers,
+        rounds: together,
     }
 }
 
 /// Everything reached from `entry` without leaving `words`, up to `limit` instructions, but for the words in `ends`
 /// and what is reached from those alone.
+#[cfg(test)]
 pub(crate) fn region(
     words: &[u32],
     entry: u32,
@@ -674,18 +734,32 @@ pub(crate) fn region(
     peek: &mut dyn Peek,
     buffers: &mut Buffers,
 ) -> Region {
-    let mut from = Start {
-        words,
-        entry,
-        ctx,
-        sure: false,
-    };
+    let from = Start::new(words, entry, ctx, &|_| false);
+    region_from(from, limit, ends, peek, buffers)
+}
+
+/// The same, with rounds of SHA-512 done together where [`Start::together`] says so.
+pub(crate) fn region_from(
+    mut from: Start<'_>,
+    limit: u32,
+    ends: [&Words; 2],
+    peek: &mut dyn Peek,
+    buffers: &mut Buffers,
+) -> Region {
     loop {
         let reached = reached(from, limit, ends, peek, buffers);
-        if let Some(region) = steps(from, reached, ends[1].has(entry), buffers) {
+        let leaves = ends[1].has(from.entry);
+        let Some(mut region) = steps(from, reached, leaves, buffers) else {
+            from.sure = true;
+            continue;
+        };
+        if region.has_whole_rounds() {
+            region.leave_out_rounds();
             return region;
         }
-        from.sure = true;
+        // Something leads into their middle, or ends the unit there.
+        from.together = &|_| false;
+        buffers.take_back(region);
     }
 }
 
@@ -697,12 +771,14 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         entry,
         ctx,
         sure,
+        ..
     } = from;
     let Reached {
         seen: places,
         leaders,
         switches: mut branches,
         pointers,
+        rounds,
     } = reached;
     for (_, targets) in &mut branches {
         // Some may have been too many for the limit.
@@ -797,6 +873,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         pointers,
         entry: places.of(entry.into()).unwrap_or_default(),
         leaves,
+        rounds,
         places,
     })
 }

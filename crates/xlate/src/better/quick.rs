@@ -14,10 +14,11 @@ use unit::{Ctx, Home};
 use super::code::{Code, Side};
 use super::trace::{Do, Flags, Op, Sum, Trace, Unknown, V};
 use crate::asm::{self, Asm, Gpr, RAX, RBP, RCX, RDX, RSP, Width};
+use crate::can_be_together;
 use crate::emit::{Alone, Made};
 use crate::memory::is_stack;
 use crate::region::is_users;
-use crate::vector::Zeros;
+use crate::vector::{Zeros, rounds};
 
 /// General registers of an instruction, and what they have.
 type Takes = Vec<(u8, Sum)>;
@@ -122,7 +123,7 @@ pub(super) const NZCV: u8 = 15;
 impl Trace<'_> {
     /// Any instruction but a branch.
     pub(super) fn quick(&mut self, inst: Inst) -> Result<(), Unknown> {
-        if !may(&inst) {
+        if !may(&inst) || self.is_in_rounds() {
             return Err(Unknown);
         }
         let (inst, takes, back) = self.with_place(inst);
@@ -188,6 +189,14 @@ impl Trace<'_> {
         }
         self.set(&results);
         Ok(())
+    }
+
+    /// Whether this is the first SHA512H of rounds that the quick version does together, which nothing here comes near.
+    fn is_in_rounds(&self) -> bool {
+        let is_one = self.words.get(self.word as usize);
+        is_one.is_some_and(|&word| rounds::is_sha512h(word))
+            && rounds::rounds(self.words, 0, self.word)
+                .is_some_and(|all| can_be_together(self.place.plan, self.place.ctx, &all))
     }
 
     /// An instruction and those behind it that its code may do as well, which is much quicker for the hashes, and for a comparison

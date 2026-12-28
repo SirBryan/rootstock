@@ -281,7 +281,7 @@ impl Emitter<'_> {
     }
 
     /// `t1` = SHA-2's lower-case sigma of `t0`: it rotated by `a`, by `b`, and shifted by `c`.
-    fn sigma(&mut self, esz: Size, [a, b, c]: [u8; 3]) {
+    pub(super) fn sigma(&mut self, esz: Size, [a, b, c]: [u8; 3]) {
         let [t0, t1, t2] = self.vector_scratch();
         self.vector_shift(of(PSRL, esz), t1, t0, c);
         if self.avx512() {
@@ -580,24 +580,56 @@ impl Emitter<'_> {
     }
 
     /// `to += from ror a ^ from ror b ^ from ror c`.
-    fn add_sigma(&mut self, to: Gpr, from: Gpr, by: [u8; 3]) {
-        self.asm.rorx(Width::B32, RAX, from, by[0]);
+    fn add_sigma(&mut self, width: Width, to: Gpr, from: Gpr, by: [u8; 3]) {
+        self.asm.rorx(width, RAX, from, by[0]);
         for by in [by[1], by[2]] {
-            self.asm.rorx(Width::B32, RCX, from, by);
-            self.asm.alu(Width::B32, Alu::Xor, RAX, RCX);
+            self.asm.rorx(width, RCX, from, by);
+            self.asm.alu(width, Alu::Xor, RAX, RCX);
         }
-        self.asm.alu(Width::B32, Alu::Add, to, RAX);
+        self.asm.alu(width, Alu::Add, to, RAX);
     }
 
     /// `to += if ? then : other`, bit by bit.
-    fn add_chosen(&mut self, to: Gpr, [if_, then, other]: [Gpr; 3]) {
+    fn add_chosen(&mut self, width: Width, to: Gpr, [if_, then, other]: [Gpr; 3]) {
         // No bit is in both parts.
-        self.asm.andn(Width::B32, RAX, if_, other);
-        self.asm.mov(Width::B32, RCX, if_);
-        self.asm.alu(Width::B32, Alu::And, RCX, then);
+        self.asm.andn(width, RAX, if_, other);
+        self.asm.mov(width, RCX, if_);
+        self.asm.alu(width, Alu::And, RCX, then);
         for part in [RAX, RCX] {
-            self.asm.alu(Width::B32, Alu::Add, to, part);
+            self.asm.alu(width, Alu::Add, to, part);
         }
+    }
+
+    /// A round of SHA-2, of SHA-256 in 32 bits and of SHA-512 in 64, with `word`, which has its constant, and the state from A to H
+    /// in `state`, for the next round too. `differ` has where B and C differ, and then where the new ones do.
+    pub(super) fn round_of_sha2(
+        &mut self,
+        width: Width,
+        state: &mut [Gpr; 8],
+        differ: &mut [Gpr; 2],
+        word: Mem,
+    ) {
+        let (big, small) = match width {
+            Width::B64 => ([28, 34, 39], [14, 18, 41]),
+            _ => ([2, 13, 22], [6, 11, 25]),
+        };
+        let [a, b, _, d, e, f, g, h] = *state;
+        self.asm.alu(width, Alu::Add, h, word);
+        // The sigma of E takes the longest, and the next round waits for this sum: so it comes last.
+        self.add_chosen(width, h, [e, f, g]);
+        self.add_sigma(width, h, e, small);
+        self.asm.alu(width, Alu::Add, d, h);
+        self.add_sigma(width, h, a, big);
+        // What most of A, B and C have is B, but where A and B differ and B and C do as well. One round's A and B are the next one's
+        // B and C.
+        let [before, now] = *differ;
+        self.asm.mov(width, now, a);
+        self.asm.alu(width, Alu::Xor, now, b);
+        self.asm.alu(width, Alu::And, before, now);
+        self.asm.alu(width, Alu::Xor, before, b);
+        self.asm.alu(width, Alu::Add, h, before);
+        *differ = [now, before];
+        state.rotate_right(1);
     }
 
     /// Four rounds of SHA-256 in [`ROUNDS_IN`], and the new state there: from A to H.
@@ -609,26 +641,11 @@ impl Emitter<'_> {
         for (n, &register) in state.iter().enumerate() {
             self.asm.mov(Width::B32, register, halves[n / 4](n % 4));
         }
-        // What most of A, B and C have is B, but where A and B differ and B and C do as well. One round's A and B are the next one's
-        // B and C.
         let mut differ = [last, RDX];
         self.asm.mov(Width::B32, last, state[1]);
         self.asm.alu(Width::B32, Alu::Xor, last, state[2]);
         for round in 0..4 {
-            let [a, b, _, d, e, f, g, h] = state;
-            self.asm.alu(Width::B32, Alu::Add, h, words(round));
-            self.add_sigma(h, e, [6, 11, 25]);
-            self.add_chosen(h, [e, f, g]);
-            self.asm.alu(Width::B32, Alu::Add, d, h);
-            self.add_sigma(h, a, [2, 13, 22]);
-            let [before, now] = differ;
-            self.asm.mov(Width::B32, now, a);
-            self.asm.alu(Width::B32, Alu::Xor, now, b);
-            self.asm.alu(Width::B32, Alu::And, before, now);
-            self.asm.alu(Width::B32, Alu::Xor, before, b);
-            self.asm.alu(Width::B32, Alu::Add, h, before);
-            differ = [now, before];
-            state.rotate_right(1);
+            self.round_of_sha2(Width::B32, &mut state, &mut differ, words(round));
         }
         state
     }
@@ -649,7 +666,7 @@ impl Emitter<'_> {
             self.asm.rorx(Width::B32, RAX, a, 27);
             self.asm.alu(Width::B32, Alu::Add, e, RAX);
             if op == Crypto3Op::Sha1c {
-                self.add_chosen(e, [b, c, d]);
+                self.add_chosen(Width::B32, e, [b, c, d]);
             } else {
                 self.asm.mov(Width::B32, RAX, b);
                 self.asm.alu(Width::B32, Alu::Xor, RAX, c);

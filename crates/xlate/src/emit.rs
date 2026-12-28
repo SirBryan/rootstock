@@ -18,7 +18,7 @@ use core::mem::{offset_of, take};
 use core::ops::Range;
 use core::sync::atomic::AtomicU64;
 
-use a64::{Cond, Inst, Reg, Shift, V};
+use a64::{Cond, Inst, Reg, Shift, Size, V};
 use state::{Cpu, Plan, Vcpu, Work};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
 
@@ -30,9 +30,20 @@ use crate::memory::Tested;
 use crate::region::{Kind, Region, Step, is_users};
 use crate::system::SWITCHED;
 use crate::vector::Zeros;
+use crate::vector::rounds::Rounds;
 
 /// [`Row::commit`] of an instruction that may always be started again.
 pub(crate) const NEVER: u16 = u16::MAX;
+
+/// [`Row::len`] of so many instructions. It has room for the most that end in a branch, which is what it is asked for.
+fn row_length(instructions: u16) -> u8 {
+    instructions.min(u8::MAX.into()) as u8
+}
+
+/// A vector register's place in a [`Set`].
+const fn vector_bit(register: V) -> Set {
+    1 << (32 + register.0)
+}
 
 /// What EFLAGS says about NZCV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,7 +243,7 @@ pub(crate) struct Emitter<'a> {
     /// it is among those, that don't: if it is one that goes there at times, a jump leads to them.
     turned: Option<usize>,
     /// How many ARM instructions it has taken in.
-    fused: u8,
+    fused: u16,
     /// How many of them are done where the code is now, with the registers and flags they leave.
     done: u8,
     /// How many of them have their code in a row already.
@@ -670,6 +681,10 @@ impl<'a> Emitter<'a> {
             // Nobody reads the flags there are, so losing them is no reason not to start again.
             self.flags = Flags::SAVED;
         }
+        if self.begins_rounds().is_some() {
+            // They ask for the plan's places, as the unit's own are chosen without them.
+            self.rearrange(self.maps.plan(), step.word, NEVER);
+        }
         let before = self.maps.before(&self.now, self.at, step.uses, step.defs);
         if let Some((there, gains)) = before.filter(|_| !is_border(step)) {
             self.rearrange(there, step.word, NEVER);
@@ -921,7 +936,7 @@ impl<'a> Emitter<'a> {
     fn end(&mut self, word: u32) {
         self.gains = 0;
         self.now = self.there();
-        self.end_row(word, self.fused);
+        self.end_row(word, row_length(self.fused));
     }
 
     /// The same where only the first `done` of the instructions done together have their code by now. The code
@@ -989,7 +1004,7 @@ impl<'a> Emitter<'a> {
         self.out.side.push(Row {
             host,
             word,
-            len: self.fused,
+            len: row_length(self.fused),
             flags,
             map,
             commit,
@@ -1276,7 +1291,7 @@ impl<'a> Emitter<'a> {
     /// The instruction `skipped` after [`Emitter::next`], if nothing else leads to it, and the flags that
     /// are read before they are written behind it. Ask for those before it first.
     pub(crate) fn ahead(&self, skipped: u8) -> Option<(Inst, u8)> {
-        let by = self.fused + skipped;
+        let by = self.fused + u16::from(skipped);
         let at = self.at + usize::from(by);
         let step = self.steps.get(at)?;
         let follows = step.word == self.word() + u32::from(by)
@@ -1284,6 +1299,12 @@ impl<'a> Emitter<'a> {
             && self.maps.fixed(at).is_none()
             && self.maps.same_part(at, self.at);
         follows.then_some((step.inst, step.live))
+    }
+
+    /// The rounds of SHA-512 that begin with this instruction, if they are to be done together: [`crate::vector::rounds`].
+    pub(crate) fn begins_rounds(&self) -> Option<&'a Rounds> {
+        let all = self.region.rounds.as_deref()?;
+        (all.first == self.word()).then_some(all)
     }
 
     /// Makes [`Emitter::next`] a part of this instruction.
@@ -1391,6 +1412,11 @@ impl<'a> Emitter<'a> {
     /// more than the scratch ones. What is in them goes to its place in the vCPU, and a row of its own,
     /// which begins here, says so. Comes before anything else that an emitter does.
     pub(crate) fn displace(&mut self, registers: &[Gpr]) {
+        self.displace_with(registers, &[]);
+    }
+
+    /// The same with the homes of some ARM vector registers.
+    pub(crate) fn displace_with(&mut self, registers: &[Gpr], vectors: &[V]) {
         let mut map = self.now;
         for at in 0..32 {
             if let Some(host) = self.maps.host(&self.now, at).map(Gpr)
@@ -1401,11 +1427,26 @@ impl<'a> Emitter<'a> {
                 map.own &= !(1 << at);
             }
         }
+        let mut homes = 0;
+        for &v in vectors {
+            if let Some(home) = self.vector_home(v) {
+                homes |= 1 << home.0;
+                self.asm.vector_store_all(Self::vector_slot(v), home);
+                map.plan &= !vector_bit(v);
+            }
+        }
         let word = self.word();
         self.end(word);
         self.displaced = Some(core::mem::replace(&mut self.now, map));
         self.begin();
         self.asm.free(registers);
+        self.asm.free_vectors(homes);
+    }
+
+    /// This vector register, whose home was displaced, has its value there by now.
+    pub(crate) fn vector_came_home(&mut self, register: V) {
+        self.now.plan |= vector_bit(register);
+        self.vector_is_now(register, Size::Q);
     }
 
     /// The registers go back to where they were. All that is left of the instruction is to leave them
@@ -1416,9 +1457,16 @@ impl<'a> Emitter<'a> {
         };
         let way = self.maps.way(&self.now, &before);
         for at in members(way.loads) {
-            if let Some(host) = self.maps.host(&before, at) {
-                self.asm
-                    .mov(Width::B64, Gpr(host), Self::slot(Reg(at as u8)));
+            match (self.maps.host(&before, at), at.checked_sub(32)) {
+                (Some(host), None) => {
+                    let slot = Self::slot(Reg(at as u8));
+                    self.asm.mov(Width::B64, Gpr(host), slot);
+                }
+                (Some(host), Some(v)) => {
+                    let slot = Self::vector_slot(V(v as u8));
+                    self.asm.vector_load_all(Xmm(host), slot);
+                }
+                (None, _) => {}
             }
         }
         self.now = before;

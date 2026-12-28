@@ -76,11 +76,15 @@ impl Mem {
     /// Whether a store there changes nothing the ARM side can see: the return stack, whose pairs only
     /// say what a register says too, and the scratch words.
     fn is_private(self) -> bool {
-        let scratch = Mem::state(offset_of!(Cpu, scratch)).disp;
+        let is_in = |at: usize, words: usize| {
+            let start = Mem::state(at).disp;
+            (start..start + 8 * words as i32).contains(&self.disp)
+        };
         self.base == RSP
             || self.base == RBP
                 && self.index.is_none()
-                && (scratch..scratch + 64).contains(&self.disp)
+                && (is_in(offset_of!(Cpu, scratch), Cpu::RESET.scratch.len())
+                    || is_in(offset_of!(Cpu, rounds), Cpu::RESET.rounds.len()))
     }
 }
 
@@ -285,6 +289,8 @@ pub(crate) struct Asm {
     /// The registers that hold no ARM register.
     scratch: u32,
     vector_scratch: u32,
+    /// The vector registers that hold none for this instruction: [`Asm::free_vectors`].
+    vector_free: u32,
     /// The second and the third of them, and how often they were written.
     kept: [Xmm; 2],
     scratch_writes: [u32; 2],
@@ -452,6 +458,7 @@ impl Asm {
             shortens: false,
             scratch: SCRATCH,
             vector_scratch: vector_scratch.iter().fold(0, |set, v| set | 1 << v),
+            vector_free: 0,
             kept: [Xmm(vector_scratch[1]), Xmm(vector_scratch[2])],
             scratch_writes: [0; 2],
             flags_lost: None,
@@ -476,7 +483,7 @@ impl Asm {
         self.flags_lost = None;
         self.changed = None;
         (self.halves, self.unkept) = (0, None);
-        self.scratch = SCRATCH;
+        (self.scratch, self.vector_free) = (SCRATCH, 0);
         self.started = self.position();
         self.written = 0;
         Mark {
@@ -571,6 +578,11 @@ impl Asm {
         }
     }
 
+    /// The same for vector registers, a bit for each.
+    pub(crate) fn free_vectors(&mut self, registers: u32) {
+        self.vector_free |= registers;
+    }
+
     /// What was just called has changed the ARM state.
     pub(crate) fn changed_elsewhere(&mut self) {
         self.change();
@@ -592,7 +604,7 @@ impl Asm {
         for (kept, writes) in self.kept.iter().zip(&mut self.scratch_writes) {
             *writes += u32::from(*kept == register);
         }
-        if self.vector_scratch & 1 << register.0 == 0 {
+        if (self.vector_scratch | self.vector_free) & 1 << register.0 == 0 {
             self.change();
         }
     }

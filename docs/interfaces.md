@@ -276,6 +276,10 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   In a context with `tbi`, a unit takes the tag out before the accesses at these words, and before any other from the same base register. As most pointers have no tag, the others pay nothing.
   Such a unit is right for an address without a tag as well, so `tagged` is part of no key, and nobody has to know which of the two a unit is. An address of the high half stays as it is, and what is
   written back or noted as an exclusive's address has the tag.
+- **All 80 rounds of SHA-512 on a block are one instruction** where a function has them in a row, some 480 words: `vector/rounds.rs` finds them by following what each half of a register is, a word of the hash or a part of its state, so
+  neither a name nor the choice of registers matters. They count as one towards `limit` too. Each constant is loaded once, in order, and no register changes before the last round, so an interrupt has them start again,
+  0.2 us at most. A fault that the host mends does the same. For one that the guest is to hear of, or a device's, the first of them goes into `tagged`, and a unit made with a word of theirs there has them one by one:
+  then the load that it belongs to faults, with the state before it. Only if the page goes between the host's look (`peek`) and its answer does the guest hear of the fault at the first of them, with the state before that.
 - **A unit ends where another of its page begins.** `ends` has all words at which units of the page are entered already, those in the translation file among them, and the unit goes only as far as the first of them on each
   way: code that several ways lead to is translated for one of them. So nothing is walked or translated in vain. That holds in a loop too: whoever began in the middle of
   it has all of it, and is gone on in by whoever comes from outside. Where a page is made again (`runtime::renew`), the first unit that comes to a loop from outside has all of it, or each turn would pay for the border from then on. A unit made earlier

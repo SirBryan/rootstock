@@ -47,12 +47,14 @@ use core::mem::take;
 
 use a64::Inst;
 use state::Plan;
-use unit::{Ctx, Peek, Stub, Unit, Words};
+use unit::{Ctx, Home, Peek, Stub, Unit, Words};
 
 use emit::{Done, Emitter, Uncovered};
 pub use maker::{MOST_BYTES, MadeBy, Maker, base};
+use region::Start;
 pub use region::goes_on;
 pub use system::{DC_ZVA, cleans_address};
+use vector::rounds::Rounds;
 
 include!(concat!(env!("OUT_DIR"), "/made_of.rs"));
 
@@ -120,11 +122,15 @@ fn translate_with(
 ) {
     let limit = request.limit.max(1);
     let (words, entry, ctx) = (request.words, request.entry, request.ctx);
-    let mut region = region::region(
-        words,
-        entry,
+    let together = |all: &Rounds| {
+        // A word that has met something else goes by itself.
+        let words = all.first..all.behind_first().end;
+        let met = |&word: &u16| words.contains(&word.into());
+        can_be_together(request.plan, ctx, all) && !request.tagged.iter().any(met)
+    };
+    let mut region = region::region_from(
+        Start::new(words, entry, ctx, &together),
         limit,
-        ctx,
         [request.ends, request.splits],
         peek,
         &mut buffers.region,
@@ -149,9 +155,22 @@ fn translate_with(
     buffers.region.take_back(region);
 }
 
+/// Whether these rounds of SHA-512 may be done together: [`vector::rounds`].
+fn can_be_together(plan: &Plan, ctx: Ctx, all: &Rounds) -> bool {
+    // What was counted was an instruction.
+    let as_always = cfg!(feature = "count") || ctx.has(Ctx::FP_TRAPPED);
+    // The words are worked on where they are.
+    let has_home = |v: &a64::V| matches!(plan.map.v[usize::from(v.0)], Home::Reg(_));
+    !as_always && all.words.iter().all(has_home)
+}
+
 fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
     if emitter.ctx.has(Ctx::FP_TRAPPED) && inst.needs_float() {
         emitter.stub(Stub::FloatTrapped);
+        return Ok(());
+    }
+    if let Some(all) = emitter.begins_rounds() {
+        emitter.all_rounds(all);
         return Ok(());
     }
     // No other has a branch.

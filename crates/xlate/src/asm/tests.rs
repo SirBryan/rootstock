@@ -757,6 +757,16 @@ fn the_first_change_counts_and_is_behind_its_instruction() {
     // Memory behind the scratch words is ARM state.
     let past = Mem::state(offset_of!(Cpu, scratch) + 64);
     assert!(commit(|a| a.store(Width::B64, past, RAX)).is_some());
+    let rounds = offset_of!(Cpu, rounds);
+    for (at, is_change) in [
+        (rounds - 8, true),
+        (rounds, false),
+        (rounds + 136, false),
+        (rounds + 144, true),
+    ] {
+        let changed = commit(|a| a.store(Width::B64, Mem::state(at), RAX));
+        assert_eq!(changed.is_some(), is_change, "{at}");
+    }
 }
 
 #[test]

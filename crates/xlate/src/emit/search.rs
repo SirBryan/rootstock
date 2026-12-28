@@ -253,10 +253,8 @@ impl Emitter<'_> {
             };
             last = Some(self.asm.jump_if(back.not()));
         }
-        (self.at, self.fused) = (
-            at,
-            search.length + if round.count.is_some() { 2 } else { 0 },
-        );
+        let length = u16::from(search.length);
+        (self.at, self.fused) = (at, length + if round.count.is_some() { 2 } else { 0 });
         self.end(word);
         // In the loop they are where the first round leaves them, up to the search of each round.
         let flags = self.flags;
@@ -300,17 +298,17 @@ impl Emitter<'_> {
             self.flags = Flags::SAVED;
             self.zero_of(search);
             self.go_with(Test::Always, search.to, None);
-            self.fused = search.length + 2;
+            self.fused = length + 2;
         } else {
             let again = self.asm.jump_if(Cc::E);
             self.asm.aim(again, start);
             self.land(Some(found_first));
             self.zero_of(search);
-            self.fused = search.length;
+            self.fused = length;
         }
         good &= self.asm.unkept().is_none();
         let length = self.fused;
-        self.fused += round.others.len() as u8;
+        self.fused += round.others.len() as u16;
         let first = word - round.others.len() as u32;
         self.push_mapped(rest, first, FlagsAt::Saved, self.now, 0);
         self.land(over);
