@@ -2032,6 +2032,58 @@ fn a_program_larger_than_its_room_still_runs() {
     }
 }
 
+/// Pages that sleep have all the room, and there is much to go through before anybody knows that none of it is free.
+#[test]
+fn a_vcpu_that_finds_much_to_free_takes_its_interrupts_in_between() {
+    const PAGES: u64 = 200;
+    let setup = Setup {
+        code: 64 * 2 * PAGES as usize,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        let place = |n: u64, word: u32| {
+            let unit = Unit {
+                code: vec![NOP; 8],
+                used: core::iter::once(word..word + 1).collect(),
+                entries: vec![EntryPoint { word, host: 0 }],
+                side: vec![Row {
+                    host: 0,
+                    word,
+                    len: 1,
+                    flags: FlagsAt::Saved,
+                    map: MapId::PLAN,
+                    commit: 0,
+                    enter: false,
+                }],
+                ..Unit::default()
+            };
+            let image = Image::new(&unit, &[0; PAGE_WORDS]).unwrap();
+            let key = Key {
+                frame: n << 14,
+                va_page: n << 14,
+                ctx: Ctx(0),
+            };
+            let cache = machine.cache;
+            cache.place(key, cache.now(), None, &image, &machine.stubs)
+        };
+        for page in 100..100 + PAGES {
+            assert!(place(page, 0).is_ok());
+        }
+        let last = (1..).find_map(|word| place(100, word).err());
+        assert!(matches!(last, Some(PlaceError::Full(_))));
+        // The other vCPU keeps them from being freed one by one.
+        machine.cache.quiet(1);
+        let frames = 100 << 14..=(100 + PAGES) << 14;
+        machine.cache.drop_frames(frames);
+        machine.cache.away(1);
+        // Nor is it asked in between as it makes this.
+        while machine.cache.begin_table(ctx(vcpu)) == Lookups::Unfinished {}
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        assert!(machine.breaths > 0);
+        assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+    });
+}
+
 #[test]
 fn a_context_that_finds_no_room_for_its_table_makes_some() {
     let crowded = true;

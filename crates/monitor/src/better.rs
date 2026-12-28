@@ -406,7 +406,12 @@ impl Made {
             if !image.is_of(&all) {
                 return Fate::Changed;
             }
-            placed = timed(|| host::cache().place_region(pages, now, image, code::get()));
+            let place = || timed(|| host::cache().place_region(pages, now, image, code::get()));
+            placed = place();
+            while matches!(placed, Err(cache::PlaceError::Later)) {
+                idle::breathe();
+                placed = place();
+            }
             if !matches!(placed, Err(cache::PlaceError::Overtaken)) {
                 break;
             }

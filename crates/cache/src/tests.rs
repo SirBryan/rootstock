@@ -2494,6 +2494,35 @@ fn a_page_that_comes_to_a_run_is_led_to_straight_once_nobody_is_there_who_has_no
 }
 
 #[test]
+fn a_page_that_many_links_lead_to_is_led_to_straight_by_some_at_a_time() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let count = 2 * AT_ONCE + 10;
+    let to_there = A.wrapping_sub(B) as i64;
+    let from: Vec<Found> = (0..count as u32)
+        .map(|n| b.place(key(2, B), &piece(2 * n, to_there)).unwrap())
+        .collect();
+    let walk = b.cache.find(1, &key(2, B), 0, b.cache.now(), all);
+    assert!(walk.is_some());
+    let to = b.place(key(1, A), &piece(0, 0)).unwrap();
+    for &from in &from {
+        assert!(b.cache.link(b.asked(from), to));
+    }
+    let straight = || {
+        let is_straight = |from: &&Found| jump(from.host + 3) == to.host;
+        from.iter().filter(is_straight).count()
+    };
+    assert_eq!(straight(), 0);
+    (0..2).for_each(|cpu| b.cache.quiet(cpu));
+    let mut goes_on = true;
+    while goes_on {
+        let before = straight();
+        goes_on = b.cache.reclaim(&mut b.cache.inner.lock());
+        assert!(straight() - before <= AT_ONCE);
+    }
+    assert_eq!(straight(), count);
+}
+
+#[test]
 fn a_page_that_is_dropped_again_and_again_is_looked_at_once_and_no_other_page_is() {
     let (b, _) = marking();
     let pages = [key(1, A), key(2, B), key(3, FAR)];
@@ -4484,6 +4513,105 @@ fn who_has_nothing_to_do_leaves_a_32nd_of_the_room_free() {
     (0..3).for_each(|cpu| b.cache.quiet(cpu));
     while b.cache.make_room_ahead() {}
     assert_eq!(b.cache.tally().code[0], after * 64);
+}
+
+/// Thousands may have waited for the same moment, and everybody else waits for the lock meanwhile.
+#[test]
+fn what_frees_nothing_goes_a_little_at_a_time_until_none_is_left() {
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let pages: Vec<Key> = (1..=1000).map(|n| key(n, A + n * PAGE)).collect();
+    let waits = || b.cache.inner.lock().retired.iter().count();
+    let sleep = || {
+        for page in &pages {
+            assert!(b.find(page, 0).is_some());
+        }
+        let mut inner = b.cache.inner.lock();
+        for &page in &pages {
+            b.cache.put_to_sleep(&mut inner, page);
+        }
+        drop(inner);
+        (0..2).for_each(|cpu| b.cache.quiet(cpu));
+        assert!(waits() >= pages.len());
+    };
+    for &page in &pages {
+        b.place(page, &piece(0, 0)).unwrap();
+    }
+    sleep();
+    loop {
+        let before = waits();
+        let goes_on = b.cache.reclaim(&mut b.cache.inner.lock());
+        assert!(before - waits() <= AT_ONCE);
+        if !goes_on {
+            break;
+        }
+    }
+    assert_eq!(waits(), 0);
+    // One call finds too much, and tells those who have nothing to do.
+    sleep();
+    assert!(b.cache.reclaim(&mut b.cache.inner.lock()));
+    assert!(waits() > 0);
+    while b.cache.make_room_ahead() {}
+    assert_eq!(waits(), 0);
+}
+
+#[test]
+fn a_page_with_many_units_goes_some_at_a_time() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let count = 2 * AT_ONCE + 10;
+    for n in 0..count as u32 {
+        b.place(key(1, A), &piece(2 * n, 0)).unwrap();
+    }
+    b.cache
+        .cut(&mut b.cache.inner.lock(), key(1, A), None, Why::Dropped);
+    (0..2).for_each(|cpu| b.cache.quiet(cpu));
+    let units = || b.cache.tally().units as usize;
+    assert_eq!(units(), count);
+    let mut goes_on = true;
+    while goes_on {
+        let before = units();
+        goes_on = b.cache.reclaim(&mut b.cache.inner.lock());
+        assert!(before - units() <= AT_ONCE);
+    }
+    assert_eq!((units(), b.cache.tally().code[0]), (0, 0));
+}
+
+/// The one piece of memory that it can have lies behind all that frees nothing.
+#[test]
+fn who_needs_room_behind_much_that_frees_none_asks_again_and_again() {
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let pages: Vec<Key> = (1..=1000).map(|n| key(n, A + n * PAGE)).collect();
+    for &page in &pages {
+        b.place(page, &piece(0, 0)).unwrap();
+    }
+    let mut inner = b.cache.inner.lock();
+    for &page in &pages[1..] {
+        b.cache.put_to_sleep(&mut inner, page);
+    }
+    b.cache.cut(&mut inner, pages[0], None, Why::Dropped);
+    drop(inner);
+    let all = core::iter::from_fn(|| b.cache.spaces[0].take(64, None));
+    let all: Vec<_> = all.collect();
+    assert!(!all.is_empty());
+    let waits = || b.cache.inner.lock().retired.iter().count();
+    let new = key(2000, A + 2000 * PAGE);
+    let place = || b.place(new, &piece(0, 0)).map(|_| ());
+    assert!(
+        matches!(place(), Err(PlaceError::Full(_))),
+        "nobody was quiet"
+    );
+    (0..2).for_each(|cpu| b.cache.quiet(cpu));
+    let mut times = 0;
+    loop {
+        let before = waits();
+        let placed = place();
+        assert!(before - waits() <= AT_ONCE);
+        if placed.is_ok() {
+            break;
+        }
+        assert_eq!(placed, Err(PlaceError::Later));
+        times += 1;
+    }
+    assert!(times >= pages.len() / AT_ONCE);
 }
 
 #[test]

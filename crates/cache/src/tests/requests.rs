@@ -79,7 +79,8 @@ fn a_unit_that_ever_so_many_exits_lead_to_is_cut_without_a_list_of_them() {
         core::iter::from_fn(|| inner.next_linked(&mut links)).count()
     };
     assert_eq!(many(&inner), PAGES as usize * EACH as usize);
-    let straight = largest(|| inner.straighten(&key(1, A), true, &b.cache.moments));
+    let moments = &b.cache.moments;
+    let straight = largest(|| while !inner.straighten(&key(1, A), true, &mut 64, moments) {});
     let cut = largest(|| inner.cut_links(0, to.unit.slot, None));
     assert_eq!(many(&inner), 0);
     assert!(

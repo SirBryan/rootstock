@@ -158,6 +158,7 @@ mod tests {
                 loop {
                     match cache.place(key, cache.now(), None, &unit(word), &at) {
                         Ok(_) => break,
+                        Err(PlaceError::Later) => {}
                         Err(PlaceError::Full(len)) => {
                             rooms += 1;
                             cache.make_room(&key, len, tries);

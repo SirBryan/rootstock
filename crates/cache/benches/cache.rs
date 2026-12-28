@@ -335,7 +335,7 @@ impl Bench {
                 .place(key, self.cache.now(), None, &image, &self.at)
             {
                 Ok(_) => return start.elapsed(),
-                Err(PlaceError::Overtaken) => {}
+                Err(PlaceError::Overtaken | PlaceError::Later) => {}
                 Err(error) => fail(&format!("unit {unit}: {error:?}")),
             }
         }
@@ -1880,7 +1880,7 @@ impl Bench {
             };
             match self.cache.place(key, since, None, &image, &self.at) {
                 Ok(_) => stats.places += 1,
-                Err(PlaceError::Overtaken) => {}
+                Err(PlaceError::Overtaken | PlaceError::Later) => {}
                 Err(PlaceError::Full(len)) => {
                     stats.full += 1;
                     let moment = self.cache.make_room(&key, len, tries);

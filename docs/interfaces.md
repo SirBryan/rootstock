@@ -497,7 +497,7 @@ impl Cache {
     pub unsafe fn again(&self, cpu: usize, place: &Middle) -> bool;   // whether it may go there without a walk: that very unit still stands and the vCPU has its page's mark; no lock
     /// `compare` and `tagged` take the lock only for a frame that may have been dropped or met a tag, and `digest` only for a page without units.
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
-    pub fn place(&self, k: Key, walk: impl Into<Walk>, digest: Option<PageDigest>, u: &Image, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
+    pub fn place(&self, k: Key, walk: impl Into<Walk>, digest: Option<PageDigest>, u: &Image, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte. `Err(Later)`: much waits to be freed, and a part of it is; the vCPU takes its interrupts and then asks again
     /// A unit with words of several pages, which is entered in the first ([below](#regions)). `since` is from before the first word of any of them was read. `Err(Alone)`: one of them sleeps, or no other unit begins there.
     pub fn place_region(&self, pages: &[Key], since: Moment, u: &Image, at: &dyn Addresses) -> Result<UnitId, PlaceError>;
     /// The rest of a page's units that the translation file has, some at a time, once the first of them that is asked for is there: `is_new` says beforehand that the page has none.

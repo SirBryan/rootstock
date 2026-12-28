@@ -142,6 +142,7 @@ impl Full {
             call.longest = call.longest.max(since.elapsed());
             let missing = match placed {
                 Ok(_) => return call,
+                Err(PlaceError::Later) => continue,
                 Err(PlaceError::Full(missing)) => missing,
                 Err(error) => panic!("{error:?}"),
             };

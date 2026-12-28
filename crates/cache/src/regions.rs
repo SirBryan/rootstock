@@ -23,8 +23,8 @@ use crate::area::Entry;
 use crate::placed::Bytes;
 use crate::x86::{EXIT_LEN, REGION_FRONT, region_gate};
 use crate::{
-    Addresses, Cache, Front, Image, Inner, Key, Moment, NONE, PAGE, PlaceError, Placed, Ready,
-    Retired, Slot, UnitId, Why, Written, entry_offset, level, slots_of,
+    Addresses, Cache, Frees, Front, Image, Inner, Key, Moment, NONE, PAGE, PlaceError, Placed,
+    Ready, Retired, Slot, UnitId, Why, Written, entry_offset, level, slots_of,
 };
 
 /// What a unit has that is a region.
@@ -94,6 +94,7 @@ impl Cache {
                 inner.changed.contains_key(&key.frame) || inner.recent.overtook(key, since)
             })
         };
+        let mut frees = Frees::new();
         let (written, mut inner) = loop {
             // Without the lock, as for any unit.
             if let Some(room) = self.spaces[level].take(ready.len, Some(key)) {
@@ -111,18 +112,14 @@ impl Cache {
             if is_overtaken(&inner) {
                 return Err(PlaceError::Overtaken);
             }
-            if !self.reclaim(&mut inner) {
-                return Err(PlaceError::Full(ready.len));
-            }
+            self.free_more(&mut inner, &mut frees, ready.len)?;
         };
         if is_overtaken(&inner) {
             return Err(PlaceError::Overtaken);
         }
-        self.reclaim(&mut inner);
+        self.free_some(&mut inner, &mut frees);
         while inner.noted() + ready.kept > inner.most_notes {
-            if !self.reclaim(&mut inner) {
-                return Err(PlaceError::Full(0));
-            }
+            self.free_more(&mut inner, &mut frees, 0)?;
         }
         let word = image.entries().next().map(|word| word as u16);
         let placed = inner.place_region(pages, ready, written);

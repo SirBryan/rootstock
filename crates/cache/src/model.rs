@@ -611,7 +611,7 @@ impl Vcpu<'_> {
             let unit = Image::new(&unit, &words).unwrap();
             match self.cache.place(key, since, None, &unit, &self.at) {
                 Ok(_) => self.did.large += u64::from(more >= Some(LARGE)),
-                Err(PlaceError::Overtaken) => {}
+                Err(PlaceError::Overtaken | PlaceError::Later) => {}
                 Err(PlaceError::Full(len)) => {
                     let moment = self.cache.make_room(&key, len, tries);
                     tries += 1;
@@ -669,7 +669,8 @@ impl Vcpu<'_> {
         };
         let keys: Vec<Key> = pages.iter().map(key).collect();
         let had = self.cache.has_region(&keys[0], (pc % PAGE / 4) as u32);
-        for tries in 0..4 {
+        let mut tries = 0;
+        while tries < 4 {
             let became = match self.cache.place_region(&keys, since, &image, &self.at) {
                 Ok(_) => {
                     self.did.large += u64::from(more >= Some(LARGE));
@@ -680,8 +681,10 @@ impl Vcpu<'_> {
                 Err(PlaceError::Full(len)) => {
                     self.cache.make_room(&keys[0], len, tries);
                     self.quiet();
+                    tries += 1;
                     continue;
                 }
+                Err(PlaceError::Later) => continue,
                 Err(error) => panic!("{error:?}"),
             };
             self.did.made[became] += 1;
@@ -1266,13 +1269,19 @@ fn assert_all_can_be_had(cache: &Cache, world: &World, addresses: &At) {
     let all = world.code as u32 - 512;
     fill(&mut unit, seed(world.frames, 0, 0), Some(all));
     let unit = Image::new(&unit, &vec![0; world.words as usize]).unwrap();
-    for tries in 0..MOST_TRIES {
+    let mut tries = 0;
+    while tries < MOST_TRIES {
         cache.quiet(0);
         match cache.place(key, cache.now(), None, &unit, addresses) {
             Ok(_) => return cache.away(0),
-            Err(PlaceError::Full(len)) => cache.make_room(&key, len, tries),
+            // What waits goes a little at a time, and there is only so much of it.
+            Err(PlaceError::Later) => {}
+            Err(PlaceError::Full(len)) => {
+                cache.make_room(&key, len, tries);
+                tries += 1;
+            }
             Err(error) => panic!("{error:?}"),
-        };
+        }
     }
     panic!("no unit can have all of the area any more");
 }

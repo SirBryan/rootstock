@@ -305,6 +305,16 @@ impl Inner {
         Some(exit)
     }
 
+    /// The exits that are linked to a unit by its gate.
+    pub(crate) fn bent_to(&self, slot: u32) -> impl Iterator<Item = u32> + '_ {
+        let [mut linked, _] = self.slots[slot].linked_here;
+        core::iter::from_fn(move || {
+            let link = (linked != NONE).then(|| self.links.get(linked))?;
+            linked = link.after;
+            Some(link.exit)
+        })
+    }
+
     /// Has the exits of a unit ask again that are linked to other pages than its own.
     pub(crate) fn cut_own(&mut self, slot: u32, key: &Key) {
         let level = level(key.ctx);

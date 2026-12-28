@@ -43,6 +43,10 @@ impl<T> Queue<T> {
         self.0.back()?.back()
     }
 
+    pub(crate) fn front_mut(&mut self) -> Option<&mut T> {
+        self.0.front_mut()?.front_mut()
+    }
+
     pub(crate) fn pop_front(&mut self) -> Option<T> {
         let first = self.0.front_mut()?;
         let value = first.pop_front();

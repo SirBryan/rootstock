@@ -183,6 +183,8 @@ enum Start {
     Entry(Found),
     /// What [`came`] says of it.
     Row,
+    /// It takes a while. Interrupts come first.
+    Later,
 }
 
 /// The same for the frame: an entry is a host address.
@@ -333,11 +335,16 @@ impl<'a> Runtime<'a> {
                 }
                 Err(stopped) => return Way::Stop(stopped),
             };
+            if matches!(start, Start::Later) {
+                let next = host.breathe(vcpu).unwrap_or(Next::Resume);
+                return after(next, pc);
+            }
             // Asked for again, as making room for the code lets go of it.
             if let Some(table) = self.table(ctx) {
                 let found = match start {
                     Start::Entry(found) => found,
                     Start::Row => break (To::Row, table),
+                    Start::Later => unreachable!("it has breathed"),
                 };
                 // Translated code gets there by itself next time. The cache refuses what another vCPU has just dropped.
                 match exit {
@@ -641,6 +648,7 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(false) => return Err(Stopped::Unit(None)),
                 Err(PlaceError::Overtaken) => {}
+                Err(PlaceError::Later) => return Ok(Ok(Start::Later)),
                 Err(PlaceError::Full(len)) if tries < 2 * TRIES => {
                     tries += 1;
                     *exit = None;
@@ -760,7 +768,7 @@ impl<'a> Runtime<'a> {
                 if let Some(keys) = keys
                     && image.is_of(&words)
                 {
-                    // It is there to be faster, and refused if one of its pages has just gone.
+                    // It is there to be faster, and refused if one of its pages has just gone or there is much to free first.
                     let _ = self.cache.place_region(&keys, since, image, self.addresses);
                 }
             }

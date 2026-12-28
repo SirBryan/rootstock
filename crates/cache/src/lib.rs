@@ -302,6 +302,8 @@ pub enum PlaceError {
     /// There is no room, though everything that could be used again was: for so many bytes of code in one piece, or if none, for what is
     /// kept beside it.
     Full(u32),
+    /// So much waits to be freed that this one had better take the interrupts that came, and then ask again.
+    Later,
     /// A stub or function is unknown, or further than 2 GiB from the code.
     OutOfReach,
     /// It has words of other pages than those that it is placed for. Or, of a [region](Cache::place_region): one of its pages is asleep,
@@ -502,6 +504,9 @@ struct Inner {
     asked: u64,
     /// In the order of their moments.
     retired: Queue<(Moment, Retired)>,
+    /// Of the page that waits there first: how many of the links to it go to gates though they have been looked at, and how many of its own
+    /// exits have been.
+    straightened: (usize, usize),
     /// The bytes its units take in the code areas of EL0 and EL1.
     unfreed: [u32; 2],
     /// Units that have a slot.
@@ -925,6 +930,42 @@ const LOOKED_AT: usize = 32;
 /// The order model has small pages.
 const LINKS_AT_ONCE: usize = if cfg!(feature = "orders") { 1 } else { 32 };
 
+/// What one [`Cache::reclaim`] goes through at most of each kind: links to look at, units, and all else that waits.
+///
+/// On a Zen 4 a link takes 0.09 us, a page that only slept 0.2, an old list or number up to 0.5 and a unit up to 1. So this is some 100 us
+/// at most. A page can have thousands of links, and of units: it is no unit of work.
+const AT_ONCE: usize = 64;
+
+/// How much more may be gone through in one piece.
+struct Frees {
+    /// Of what vCPUs without the lock may have been reading.
+    old: usize,
+    /// Of the rest, each link and unit by itself.
+    others: usize,
+    /// One of the two was too little.
+    is_over: bool,
+}
+
+impl Frees {
+    fn new() -> Frees {
+        Frees {
+            old: orders::few(AT_ONCE),
+            others: orders::few(AT_ONCE),
+            is_over: false,
+        }
+    }
+}
+
+/// What came of it.
+#[derive(PartialEq, Eq)]
+enum Freed {
+    /// The units of a page, or a table.
+    Some,
+    /// Neither, but there is more to go through.
+    Little,
+    Nothing,
+}
+
 /// How many units `drop_changed` compares at one taking of the lock.
 const COMPARED_AT_ONCE: usize = 64;
 /// So many slots of units that changed are gathered, to cut off those of a page together.
@@ -1009,6 +1050,7 @@ impl Cache {
                 lookups: Vec::new(),
                 asked: 0,
                 retired: Queue::new(),
+                straightened: (0, 0),
                 unfreed: [0; 2],
                 units: 0,
                 notes: 0,
@@ -1390,6 +1432,7 @@ impl Cache {
         let is_overtaken = |inner: &Inner| {
             inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, since)
         };
+        let mut frees = Frees::new();
         let (written, mut inner) = loop {
             // Without the lock, as most of the time goes into this.
             if let Some(room) = self.spaces[level].take(ready.len, Some(&key)) {
@@ -1400,14 +1443,12 @@ impl Cache {
             if is_overtaken(&inner) {
                 return Err(PlaceError::Overtaken);
             }
-            if !self.reclaim(&mut inner) {
-                return Err(PlaceError::Full(ready.len));
-            }
+            self.free_more(&mut inner, &mut frees, ready.len)?;
         };
         if is_overtaken(&inner) {
             return Err(PlaceError::Overtaken);
         }
-        self.reclaim(&mut inner);
+        self.free_some(&mut inner, &mut frees);
         if inner.is_crowded(&key, 0) {
             self.cut(&mut inner, key, None, Why::Notes);
         }
@@ -1423,9 +1464,7 @@ impl Cache {
             inner.units > 0 && inner.noted() + ready.kept + PAGE_NOTES > inner.most_notes
         };
         while is_much(&inner) || !inner.has_number(page) {
-            if !self.reclaim(&mut inner) {
-                return Err(PlaceError::Full(0));
-            }
+            self.free_more(&mut inner, &mut frees, 0)?;
         }
         let mut starts = Vec::new();
         let placed = inner.place((key, page), ready, written, &mut starts);
@@ -1831,20 +1870,26 @@ impl Cache {
         if inner.old_bytes > MOST && first == Some(moment) {
             self.moments.next();
         }
-        self.free_old(inner);
+        // What is left goes with the next `reclaim`.
+        self.free_old(inner, &mut Frees::new().old);
     }
 
-    /// Frees what a vCPU without the lock may have been reading, if all have been quiet since.
-    fn free_old(&self, inner: &mut Inner) {
+    /// Frees what a vCPU without the lock may have been reading, if all have been quiet since: so many, which go off. False if there are more.
+    fn free_old(&self, inner: &mut Inner, left: &mut usize) -> bool {
         while let Some((moment, _)) = inner.old.front()
             && self.moments.passed(*moment)
         {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
             match inner.old.pop_front() {
                 Some((_, Old::Page(number))) => inner.records.free(number),
                 Some((_, Old::Starts(starts))) => inner.old_bytes -= starts.bytes(),
                 None => {}
             }
         }
+        true
     }
 
     /// Whether vCPU `cpu` may go to the code of a page without a walk: the mark says it for one that has a number.
@@ -2117,8 +2162,8 @@ impl Cache {
         self.drop_oldest(inner, level..level + 1, Why::Code, lacks)
     }
 
-    /// Drops one page if less than a 32nd of the room is left, or frees one that went. Whether there was any. For a vCPU without work, so
-    /// that those that have some find room.
+    /// Drops one page if less than a 32nd of the room is left, or frees a little of what went. Whether there was any. For a vCPU
+    /// without work, so that those that have some find room.
     pub fn make_room_ahead(&self) -> bool {
         if !self.is_short.load(Ordering::Relaxed) {
             return false;
@@ -2411,23 +2456,56 @@ impl Cache {
 
     /// Frees the memory of the units dropped first, one page's, if every vCPU has been quiet since.
     /// Whoever drops a page or places a unit calls this, so what waits to be freed does not pile up.
+    ///
+    /// Much of what waits frees nothing, and thousands may have waited for one moment. All others wait for the lock meanwhile, so it is
+    /// no more than [`AT_ONCE`] of each kind; whoever has nothing to do goes on with the rest. True as long as there may be more to do.
     fn reclaim(&self, inner: &mut Inner) -> bool {
-        self.free_old(inner);
-        while let Some((moment, first)) = inner.retired.front()
+        self.free_some(inner, &mut Frees::new()) != Freed::Nothing
+    }
+
+    /// The same for whoever cannot go on without, and calls it again until there is enough: `frees` is for all of these calls. No interrupt
+    /// reaches the vCPU meanwhile. `len` is what [`PlaceError::Full`] says if there is nothing more.
+    fn free_more(&self, inner: &mut Inner, frees: &mut Frees, len: u32) -> Result<(), PlaceError> {
+        if frees.is_over {
+            return Err(PlaceError::Later);
+        }
+        match self.free_some(inner, frees) {
+            Freed::Some => {}
+            Freed::Nothing => return Err(PlaceError::Full(len)),
+            // Maybe that was enough.
+            Freed::Little => frees.is_over = true,
+        }
+        Ok(())
+    }
+
+    fn free_some(&self, inner: &mut Inner, frees: &mut Frees) -> Freed {
+        // Apart from the units, which would wait for all of these otherwise while others need their room.
+        let is_old_through = self.free_old(inner, &mut frees.old);
+        let (mut is_through, mut has_freed) = (true, false);
+        while !has_freed
+            && let Some((moment, first)) = inner.retired.front()
             && self.moments.passed(*moment)
         {
-            let frees = matches!(first, Retired::Table { .. })
-                || matches!(first, Retired::Units(_, slot, _) if *slot != NONE);
-            if let Retired::Came(key) | Retired::Parted(key) = first {
-                let (key, all) = (*key, matches!(first, Retired::Came(_)));
-                inner.straighten(&key, all, &self.moments);
+            if frees.others == 0 {
+                is_through = false;
+                break;
             }
-            inner.reclaim_first();
-            if frees {
-                return true;
+            has_freed = matches!(first, Retired::Table { .. })
+                || matches!(first, Retired::Units(_, slot, _) if *slot != NONE);
+            is_through = inner.reclaim_first(&mut frees.others, &self.moments);
+            if !is_through {
+                break;
             }
         }
-        false
+        is_through &= is_old_through;
+        if !is_through {
+            self.is_short.store(true, Ordering::Relaxed);
+        }
+        match (has_freed, is_through) {
+            (true, _) => Freed::Some,
+            (false, false) => Freed::Little,
+            (false, true) => Freed::Nothing,
+        }
     }
 
     /// [`Tally::taken_over`] alone. The rest of a tally goes through all there is, and the histories ask at the end of each order.
@@ -3141,50 +3219,64 @@ impl Inner {
             || self.placed.run(from_slot) == to_run && has_come(from_slot) && has_come(to_slot)
     }
 
-    /// Has the links from a page to others of its run go there straight, if they may, and if `all` those to it as well.
-    fn straighten(&mut self, key: &Key, all: bool, moments: &Moments) {
+    /// Has the links from a page to others of its run go there straight, if they may, and if `all` those to it as well: so many are looked
+    /// at, which go off. False if there may be more, and the next call goes on with them. If the page gets or loses units meanwhile it
+    /// may miss some, and they keep their gates.
+    fn straighten(&mut self, key: &Key, all: bool, left: &mut usize, moments: &Moments) -> bool {
+        let (mut kept, mut own) = core::mem::take(&mut self.straightened);
         let Some(page) = self.pages.get(key).filter(|page| !page.asleep) else {
-            return;
+            return true;
         };
         if let Some(code) = self.records.code(page.code) {
             // It has slept since. Then it is noted once more, if there is anything to do.
             if !moments.passed(code.came()) {
-                return;
+                return true;
             }
-            if all {
+            // What gets a gate from here on is noted anew.
+            if all && (kept, own) == (0, 0) {
                 code.set_bent(false);
             }
         }
         let level = level(key.ctx);
-        for slot in slots_of(&page.starts) {
-            let mut links = self.linked_to(slot);
-            while all && let Some(exit) = self.next_linked(&mut links) {
-                self.go_straight(level, exit, moments);
-            }
-            for exit in self.exits_of(slot) {
-                self.go_straight(level, exit, moments);
-            }
+        let slots = slots_of(&page.starts);
+        let slots = || slots.iter().copied();
+        let mut links = Vec::new();
+        if all {
+            let to_here = slots().flat_map(|slot| self.bent_to(slot));
+            links.extend(to_here.skip(kept).take(*left));
         }
+        let to_here = links.len();
+        let from_here = slots().flat_map(|slot| self.exits_of(slot));
+        links.extend(from_here.skip(own).take(*left - to_here));
+        let is_through = links.len() < *left;
+        *left -= links.len();
+        own += links.len() - to_here;
+        for (at, exit) in links.into_iter().enumerate() {
+            // Those that have been turned are in another list from then on.
+            kept += usize::from(!self.go_straight(level, exit, moments) && at < to_here);
+        }
+        if !is_through {
+            self.straightened = (kept, own);
+        }
+        is_through
     }
 
-    /// The same for the link of one exit, if it has one.
-    fn go_straight(&mut self, level: usize, exit: u32, moments: &Moments) {
+    /// Whether the exit is linked past the gate now.
+    fn go_straight(&mut self, level: usize, exit: u32, moments: &Moments) -> bool {
         let Some(slot) = self.link_of(level, exit).map(Link::to) else {
-            return;
+            return false;
         };
         let Some((from_slot, from, pc)) = self.exit(level, exit) else {
-            return;
+            return false;
         };
         let to = self.placed.of(slot);
         if !self.may_go_straight((from_slot, from), (slot, to), moments) {
-            return;
+            return false;
         }
         let host = self
             .start_of(slot, pc)
             .map(|start| self.host_of(level, start));
-        if let Some(host) = host {
-            self.turn_link(level, exit, host, true);
-        }
+        host.is_some_and(|host| self.turn_link(level, exit, host, true))
     }
 
     /// The entry of a unit at an address.
@@ -3759,26 +3851,29 @@ impl Inner {
         Moment::PAST
     }
 
-    /// Frees what was dropped first. No vCPU can be in it.
-    fn reclaim_first(&mut self) {
-        let mut dropped = match self.retired.pop_front() {
-            None => return,
-            Some((_, Retired::Table { level, at, len })) => {
-                return self.tables[level].space.give(at, len);
-            }
-            Some((_, Retired::Number(number))) => {
-                if let Some(runs) = &mut self.runs {
-                    runs.give_back(number);
+    /// Frees what was dropped first, or a part of that: no more things than `left`, which go off. No vCPU can be in it. False if there is
+    /// more of it, for the next call.
+    fn reclaim_first(&mut self, left: &mut usize, moments: &Moments) -> bool {
+        let first = self.retired.front().map(|(_, first)| first);
+        let mut dropped = match first {
+            Some(Retired::Units(_, first, _)) => *first,
+            Some(Retired::Came(key) | Retired::Parted(key)) => {
+                let (key, all) = (*key, matches!(first, Some(Retired::Came(_))));
+                if !self.straighten(&key, all, left, moments) {
+                    return false;
                 }
-                return;
+                NONE
             }
-            Some((_, Retired::Came(_) | Retired::Parted(_))) => return,
-            Some((_, Retired::Units(key, first, _))) => {
-                self.places.parts.take(key.va_page);
-                first
-            }
+            _ => NONE,
         };
         while dropped != NONE {
+            if *left == 0 {
+                if let Some((_, Retired::Units(_, first, _))) = self.retired.front_mut() {
+                    *first = dropped;
+                }
+                return false;
+            }
+            *left -= 1;
             let slot = dropped;
             let Slot {
                 len, notes, next, ..
@@ -3813,6 +3908,20 @@ impl Inner {
                 self.slots[slot].next = core::mem::replace(&mut self.free_slots, slot);
             }
         }
+        *left = left.saturating_sub(1);
+        match self.retired.pop_front() {
+            Some((_, Retired::Table { level, at, len })) => {
+                self.tables[level].space.give(at, len);
+            }
+            Some((_, Retired::Number(number))) => {
+                if let Some(runs) = &mut self.runs {
+                    runs.give_back(number);
+                }
+            }
+            Some((_, Retired::Units(key, ..))) => self.places.parts.take(key.va_page),
+            Some((_, Retired::Came(_) | Retired::Parted(_))) | None => {}
+        }
+        true
     }
 }
 
