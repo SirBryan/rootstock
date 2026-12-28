@@ -27,6 +27,8 @@ use super::*;
 /// Where the program's page is.
 const PAGE: u64 = 0x10000;
 const FRAME: u64 = 5 << 14;
+/// Where the page is once it has moved.
+const OTHER_FRAME: u64 = 6 << 14;
 
 /// `op`, an operand and a register.
 const fn word(op: u32, operand: u32, register: u32) -> u32 {
@@ -211,6 +213,17 @@ const SET: u8 = 12;
 const HALF: u8 = 13;
 const WITH_HALF: u8 = 14;
 const ZF: u64 = 1 << 6;
+
+/// What another vCPU does to a page.
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    /// It writes to it.
+    Writes,
+    /// And is the first to look for code there, and has the units compared.
+    Looks,
+    /// It gives the address another frame.
+    Moves,
+}
 
 /// What a unit has behind the code of a load.
 #[derive(Clone, Copy, PartialEq)]
@@ -582,8 +595,11 @@ struct Machine<'a> {
     /// Both were good at some entry.
     both_ready: bool,
     ctx: Ctx,
-    /// At this one of the moments of a run another vCPU writes this program to the page, and may be the first to look for code there.
-    change: Option<(u32, &'static [u32], bool)>,
+    /// At this one of the moments of a run another vCPU has this program on the page.
+    change: Option<(u32, &'static [u32], Change)>,
+    /// The page's frame, and what was there before it had [`OTHER_FRAME`].
+    frame: u64,
+    before: &'static [u32],
     /// The unit has just asked for a write of a system register, and whether the host was given it.
     writes: Option<bool>,
     /// The unit has what [`HALF`] makes.
@@ -612,16 +628,23 @@ impl Machine<'_> {
 
     /// Another vCPU may write to the page between two things that the runtime does.
     fn moment(&mut self) {
-        let Some((left, program, looks)) = &mut self.change else {
+        let Some((left, program, change)) = &mut self.change else {
             return;
         };
         *left -= 1;
         if *left == 0 {
-            let looks = *looks;
+            let change = *change;
+            self.before = self.program;
             self.program = program;
             self.change = None;
+            if change == Change::Moves {
+                self.frame = OTHER_FRAME;
+                let all = SpaceId::own(0, 0)..=SpaceId::GLOBAL;
+                self.cache.forget(None, all, PAGE..=PAGE + 0x3fff);
+                return;
+            }
             self.cache.drop_frame(FRAME);
-            if looks {
+            if change == Change::Looks {
                 let mut words = vec![0; PAGE_WORDS];
                 words[..self.program.len()].copy_from_slice(self.program);
                 let key = Key {
@@ -897,15 +920,17 @@ impl Host for Machine<'_> {
         if core::mem::take(&mut self.lost) {
             return Err(Fault(4));
         }
-        Ok(CodePage {
+        let page = CodePage {
             words: PAGE_WORDS,
-            frame: FRAME,
-        })
+            frame: self.frame,
+        };
+        self.moment();
+        Ok(page)
     }
 
     fn look(&mut self, pages: &mut [Asked]) {
         for page in pages {
-            let is_there = (page.key.frame, page.key.va_page) == (FRAME, PAGE);
+            let is_there = (page.key.frame, page.key.va_page) == (self.frame, PAGE);
             let is_other = page.key.va_page > PAGE && page.key.frame / cache::PAGE % 2 == 0;
             page.found = (is_there || self.others && is_other).then_some(Mapping::PAGE);
         }
@@ -917,10 +942,13 @@ impl Host for Machine<'_> {
         page: &CodePage,
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<(), Fault> {
-        assert_eq!(page.frame, FRAME);
         self.copies += 1;
         self.moment();
-        to[..self.program.len()].copy_from_slice(self.program);
+        // Nobody has written to the one before.
+        let is_there = page.frame == self.frame;
+        assert!(is_there || page.frame == FRAME);
+        let program = if is_there { self.program } else { self.before };
+        to[..program.len()].copy_from_slice(program);
         if self.changes > 0 {
             self.changes -= u32::from(self.changes != EVER);
             self.cache.drop_frame(FRAME);
@@ -1373,6 +1401,8 @@ fn ready<T>(
         both_ready: false,
         ctx: Ctx(0),
         change: None,
+        frame: FRAME,
+        before: &[],
         writes: None,
         has_half: false,
         calls: None,
