@@ -9,7 +9,7 @@
 //! page here and there, and say nothing of all that lies between.
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
-use crate::cases::{Samples, now};
+use crate::cases::{Samples, is_counted, now};
 use crate::mmu::{
     Granule, MEMORY, NOT_GLOBAL, PXN, READ_ONLY, TABLE, Tables, USER, UXN, VALID, climb, fresh,
     reach, use_low,
@@ -125,6 +125,8 @@ struct Vcpu {
     cpu: usize,
     /// How many programs it has been to.
     visits: usize,
+    /// Whether what the CPU counts is to be of programs' ends alone.
+    counts: bool,
 }
 
 /// Ticks: of the ways back to programs, of the pages read then, and of a program's end.
@@ -186,12 +188,35 @@ impl Vcpu {
             took.back += back - since;
             took.pages += now() - back;
             if (self.visits + self.cpu * EACH / CPUS).is_multiple_of(EACH) {
+                if self.counts {
+                    say!("skip 0");
+                }
                 let since = now();
                 end();
                 took.end += now() - since;
+                if self.counts {
+                    say!("turn 1");
+                }
             }
         }
         took
+    }
+
+    /// Programs' ends as above, for what the CPU counts of them and of nothing between.
+    fn ends_alone(&mut self, name: &'static str) {
+        self.counts = true;
+        say!("begin {name}");
+        let mut end = Samples::beside(name);
+        for _ in 0..TURNS {
+            let took = self.turn();
+            if took.end != 0 {
+                end.add(took.end, 1);
+            }
+        }
+        say!("skip 0");
+        say!("end 0");
+        self.counts = false;
+        end.tell();
     }
 }
 
@@ -200,7 +225,11 @@ extern "C" fn main() {
     for cpu in 1..CPUS as u64 {
         crate::psci::start(cpu);
     }
-    let mut vcpu = Vcpu { cpu: 0, visits: 0 };
+    let mut vcpu = Vcpu {
+        cpu: 0,
+        visits: 0,
+        counts: false,
+    };
     vcpu.begin();
     for _ in 0..4 {
         vcpu.turn();
@@ -212,6 +241,7 @@ extern "C" fn main() {
                 "a way back as others end",
                 "a page of a library behind it",
                 "a program's end",
+                "a program's end alone",
             ],
         ),
         (
@@ -220,6 +250,7 @@ extern "C" fn main() {
                 "a way back as others end, some tables written",
                 "a page of a library behind it, some tables written",
                 "a program's end, some tables written",
+                "a program's end alone, some tables written",
             ],
         ),
     ] {
@@ -243,6 +274,9 @@ extern "C" fn main() {
         end.tell();
         let visits = TURNS * PROGRAMS;
         say!("{ends} programs ended on all vCPUs while this one went to {visits}");
+        if !is_counted() {
+            vcpu.ends_alone(names[3]);
+        }
     }
     IS_OVER.store(true, SeqCst);
     while READY.load(SeqCst) != 1 {
@@ -273,7 +307,11 @@ extern "C" fn main() {
 }
 
 pub(crate) fn other(cpu: usize) -> ! {
-    let mut vcpu = Vcpu { cpu, visits: 0 };
+    let mut vcpu = Vcpu {
+        cpu,
+        visits: 0,
+        counts: false,
+    };
     vcpu.begin();
     while !IS_OVER.load(SeqCst) {
         vcpu.turn();
