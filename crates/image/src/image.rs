@@ -19,6 +19,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
+#[cfg(debug_assertions)]
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use unit::{
     CALL, EntryPoint, Exit, JCC, JMP, Made, Malformed, MapId, RegisterMap, Reloc, Row, Stub, Unit,
@@ -483,6 +485,11 @@ pub struct Notes<'a> {
     pcs: &'a [u8],
 }
 
+/// How often notes were unpacked. To ask a unit for each word of a page took ten times as long as to translate it, and nobody saw it, so
+/// a test holds how often that may be.
+#[cfg(debug_assertions)]
+pub static UNPACKED: AtomicU64 = AtomicU64::new(0);
+
 /// What a unit's notes are made of.
 pub const PARTS: [&str; 9] = [
     "digests",
@@ -498,6 +505,8 @@ pub const PARTS: [&str; 9] = [
 
 impl<'a> Notes<'a> {
     fn read(bytes: &'a [u8]) -> Result<Notes<'a>, Short> {
+        #[cfg(debug_assertions)]
+        UNPACKED.fetch_add(1, Relaxed);
         let mut read = Reader(bytes);
         Ok(Notes {
             source: Source::read(&mut read)?,

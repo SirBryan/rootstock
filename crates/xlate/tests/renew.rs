@@ -212,3 +212,26 @@ fn a_page_that_learns_way_by_way_is_made_again_a_few_times_only() {
     };
     assert_eq!([1, 100, 900].map(makes), [10, 4, 1]);
 }
+
+/// Each time takes a hundred cycles or more, and no interrupt is looked for meanwhile.
+#[cfg(debug_assertions)]
+#[test]
+fn a_page_made_again_has_what_is_kept_of_its_units_unpacked_a_few_times() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const UNITS: u32 = 64;
+    const LEN: u32 = CODE.len() as u32;
+    let words = page(&CODE.repeat(UNITS as usize));
+    let file = InMemory::new(1 << 24);
+    let kept = open(&file);
+    let (begin, branches): (Vec<u32>, Vec<u32>) =
+        (0..UNITS).map(|n| (n * LEN, n * LEN + 1)).unzip();
+    for &word in &begin {
+        keep(&kept, &words, word, &[], &mut NoPeek).unwrap();
+    }
+    let before = image::UNPACKED.load(Relaxed);
+    let made = again(&kept, &words, [&[], &branches]);
+    assert_eq!(made, Renewed::Units(UNITS as usize));
+    let each = (image::UNPACKED.load(Relaxed) - before) / u64::from(UNITS);
+    println!("{each} times for each unit");
+    assert!(each <= 32, "{each} times for each unit");
+}
