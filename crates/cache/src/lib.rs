@@ -68,7 +68,7 @@ use unit::{Ctx, EntryPoint, JMP, Row, Stub, Words};
 pub use area::{Area, Entry};
 use area::{Entries, Room, Space};
 #[cfg(feature = "checks")]
-pub use checks::{Flaw, Marked, Place};
+pub use checks::{Flaw, Marked, Other, Place};
 use chunks::Chunks;
 use frames::{Absent, Frames};
 pub use guesses::SiteId;
@@ -1313,7 +1313,9 @@ impl Cache {
         {
             last = Bound::Excluded(key);
             for slot in slots_of(&page.starts) {
-                if inner.placed.of(slot).notes().source.is_of(words) {
+                let unit = inner.placed.of(slot);
+                if unit.notes().source.is_of(words) {
+                    unit.is_right(since);
                     continue;
                 }
                 inner.tagged.remove(frame);
@@ -1384,6 +1386,7 @@ impl Cache {
         inner.lead_to(&key, starts);
         self.keep(&mut inner);
         let (placed, at, number) = placed.ok_or(PlaceError::OutOfReach)?;
+        inner.placed.of(placed.slot).is_right(since);
         if inner.runs.is_none() {
             inner.wake(&key);
         }
@@ -1524,7 +1527,9 @@ impl Cache {
             if ready.view.entries().all(is_there) {
                 continue;
             }
-            inner.place((key, page), ready, written, &mut starts);
+            if let Some((unit, ..)) = inner.place((key, page), ready, written, &mut starts) {
+                inner.placed.of(unit.slot).is_right(since);
+            }
         }
         // All at once, as each time the page gets a new list.
         inner.lead_to(&key, starts);
@@ -1959,12 +1964,16 @@ impl Cache {
                 let live = inner.slots[slot].live;
                 let changed = inner.placed.get(slot).filter(|_| live);
                 let changed = changed.and_then(|unit| {
-                    let source = unit.notes().source;
+                    let (source, since) = (unit.notes().source, self.moments.now());
                     let read = source.ranges().all(|(start, end)| {
                         let words = page.get_mut(start as usize..end as usize);
                         words.is_some_and(|words| read(&unit.key, start, words))
                     });
-                    (!read || !source.is_of(&page)).then_some(unit.key)
+                    let is_changed = !read || !source.is_of(&page);
+                    if !is_changed {
+                        unit.is_right(since);
+                    }
+                    is_changed.then_some(unit.key)
                 });
                 if let Some(key) = changed {
                     self.cut(&mut inner, key, Some(slot), Why::Changed);
@@ -2740,6 +2749,9 @@ impl Inner {
             region: None,
             #[cfg(feature = "checks")]
             image: image.clone(),
+            // Until somebody says so, nothing is known of it.
+            #[cfg(feature = "checks")]
+            since: AtomicU64::new(u64::MAX),
         };
         let memory = at / GRAIN * GRAIN;
         self.placed.put(slot, memory..memory + len, placed);

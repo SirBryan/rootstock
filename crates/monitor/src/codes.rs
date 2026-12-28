@@ -195,6 +195,12 @@ impl Codes {
         self.is_low || self.is_own
     }
 
+    /// Whether EL1 has found code by the low half's tables as they are.
+    #[cfg(feature = "checks")]
+    pub(crate) const fn has_run_low(&self) -> bool {
+        self.is_low
+    }
+
     /// Whether it has found code in the high half that is for one ASID alone.
     #[cfg(test)]
     pub(crate) const fn has_own(&self) -> bool {

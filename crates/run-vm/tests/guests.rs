@@ -729,6 +729,56 @@ mod tests {
         ran_in_regions(least);
     }
 
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn the_checks_tell_of_a_tlbi_and_an_ic_that_are_worked_off_late() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let recode = |program: &Program| program.name == "recode";
+        let number = PROGRAMS.iter().position(recode).unwrap();
+        let mut failed = Vec::new();
+        // The monitor's `plant.rs` has these bits.
+        for (bit, told) in [
+            (61, "stays, whose words were others before the ic for All"),
+            (62, "stays, where the tables have"),
+            (63, "stays, whose words were others before the ic for Page"),
+        ] {
+            let mut machine = of_program(&monitor, &programs, number, &PROGRAMS[number]);
+            machine.arm_x0 |= 1 << bit;
+            machine.limit = Duration::from_secs(60);
+            let outcome = machine.run().unwrap();
+            let late = outcome
+                .log
+                .lines()
+                .filter(|line| line.contains("one was late"));
+            let (missed, noticed): (Vec<_>, Vec<_>) =
+                late.partition(|line| line.contains(", 0 times noticed"));
+            println!(
+                "bit {bit}: {:?}, {:?}, {} late ones noticed and {} not",
+                outcome.end,
+                outcome.took,
+                noticed.len(),
+                missed.len()
+            );
+            // A monitor without the checks has nothing late either.
+            if !outcome.log.contains("checks: ") {
+                return;
+            }
+            let lines = outcome.log.lines();
+            let (right, others): (Vec<_>, Vec<_>) = lines
+                .filter(|line| line.contains("checks: WRONG"))
+                .partition(|line| line.contains(told));
+            if outcome.end != End::Off || right.is_empty() || !others.is_empty() {
+                println!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
+                failed.push((bit, right.len(), others.len()));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "bits, and alarms by its rule and by others: {failed:?}"
+        );
+    }
+
     /// xorshift64.
     fn random(state: &mut u64) -> u64 {
         *state ^= *state << 13;

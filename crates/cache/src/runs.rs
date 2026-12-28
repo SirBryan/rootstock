@@ -178,6 +178,9 @@ pub(crate) struct Runs {
     pub(crate) wider: Wider,
     /// How vCPUs wait for one of these locks.
     waits: Waits,
+    /// How many `TLBI`s have begun, of all vCPUs.
+    #[cfg(feature = "checks")]
+    tlbis: AtomicU64,
 }
 
 /// Which runs there are. The cache's lock is held for it.
@@ -258,6 +261,9 @@ struct Vcpu {
     named: Option<(u64, u64)>,
     /// As [`Tally::given_back`](crate::Tally::given_back).
     given_back: [u64; 3],
+    /// Pages that its tables led to, as it used those of a space, and how many `TLBI`s had begun before the last look at each.
+    #[cfg(feature = "checks")]
+    looked: BTreeMap<(SpaceId, Key), u64>,
 }
 
 /// What the tables said by which some pages of a run are found, when a walk led to them all.
@@ -882,7 +888,25 @@ impl Vcpu {
             is_taken: false,
             named: None,
             given_back: [0; 3],
+            #[cfg(feature = "checks")]
+            looked: BTreeMap::new(),
         }
+    }
+
+    /// Its tables lead to these pages, by looks behind the time when so many `TLBI`s had [begun](Runs::begun).
+    fn has_looked(&mut self, space: SpaceId, pages: impl Iterator<Item = Key>, begun: u64) {
+        #[cfg(feature = "checks")]
+        for key in pages {
+            /// What is forgotten for room is not known, and no word against a mark.
+            const MOST: usize = 1 << 13;
+            if self.looked.len() == MOST {
+                self.looked.clear();
+            }
+            let last = self.looked.entry((space, key)).or_insert(begun);
+            *last = begun.max(*last);
+        }
+        #[cfg(not(feature = "checks"))]
+        let _ = (space, pages, begun);
     }
 
     /// The space that the vCPU goes by for a run.
@@ -941,7 +965,38 @@ impl Runs {
             aged: [const { AtomicU64::new(0) }; 2],
             noted: AtomicU64::new(0),
             waits,
+            #[cfg(feature = "checks")]
+            tlbis: AtomicU64::new(0),
         }
+    }
+
+    /// How many `TLBI`s have begun, for the feature `checks` alone. Without them it is always 0.
+    fn begun(&self) -> u64 {
+        #[cfg(feature = "checks")]
+        return self.tlbis.load(Ordering::SeqCst);
+        #[cfg(not(feature = "checks"))]
+        0
+    }
+
+    /// A `TLBI` begins. Its number.
+    #[cfg(feature = "checks")]
+    pub(crate) fn tlbi(&self) -> u64 {
+        self.tlbis.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// By which mapping a page of a run was found, and how many `TLBI`s had begun before vCPU `cpu` looked at it last.
+    #[cfg(feature = "checks")]
+    pub(crate) fn walked(
+        &self,
+        cpu: usize,
+        number: u32,
+        key: &Key,
+    ) -> Option<(Mapping, Option<u64>)> {
+        let run = self.run(number)?;
+        let by = *run.pages.get(key)?;
+        let vcpu = self.vcpu(cpu);
+        let its = (vcpu.space(run.whose), *key);
+        Some((by, vcpu.looked.get(&its).copied()))
     }
 
     /// Takes one of the locks. Each is held for a few reads and writes, but for the last of [`TRIES`].
@@ -1145,7 +1200,7 @@ impl Runs {
     /// A `TLBI` is for these pages of a run, some of them global or not, of these spaces or of all. A vCPU may be in it by a mark that
     /// this took, or that it lost before: [`Run::left`] is for both.
     ///
-    /// `stays` is a vCPU whose tables have led to all of the pages since the `TLBI`. It would be given the mark at once if it asked, so it
+    /// `stays` is a vCPU whose tables have led to all of the pages since the `TLBI`, and what [had begun](Runs::begun) before it looked. It would be given the mark at once if it asked, so it
     /// keeps the one that it has.
     fn unmark(
         &self,
@@ -1153,10 +1208,15 @@ impl Runs {
         run: &mut Run,
         (pages, is_global): (&[Key], bool),
         spaces: Option<&RangeInclusive<SpaceId>>,
-        stays: Option<usize>,
+        stays: Option<(usize, u64)>,
         moments: &Moments,
     ) {
-        let stays = stays.map(|cpu| (cpu, self.vcpu(cpu).space(run.whose)));
+        let stays = stays.map(|(cpu, begun)| {
+            let vcpu = &mut *self.vcpu(cpu);
+            let space = vcpu.space(run.whose);
+            vcpu.has_looked(space, pages.iter().copied(), begun);
+            (cpu, space)
+        });
         let any = self.take(number, run, moments, |set| {
             let is_named = spaces.is_none_or(|spaces| spaces.contains(&set.1));
             (is_named || is_global || set.1.is_always()) && Some(set) != stays
@@ -1299,6 +1359,7 @@ impl Runs {
             let known = seen.and_then(|seen| seen.to);
             vcpu.asks[why].0 += 1;
             let (end, times, noted) = (run.end(), vcpu.times, self.noted.load(Ordering::SeqCst));
+            let begun = self.begun();
             run.read = end;
             // The last time nobody gets in between.
             let kept = (tries > TRIES).then_some((run, vcpu));
@@ -1385,6 +1446,8 @@ impl Runs {
             if vcpu.times != times || is_noted {
                 continue;
             }
+            let looked = pages.iter().flatten().take(walked);
+            vcpu.has_looked(space, looked.map(|page| page.key), begun);
             let mut found = pages.iter().flatten().filter_map(|page| page.found);
             // Those that it has not looked at now are as it found them before.
             let is_left = || {
@@ -1451,7 +1514,7 @@ impl Runs {
             loop {
                 lost.clear();
                 looks.clear();
-                let times = {
+                let (times, begun) = {
                     let vcpu = self.vcpu(cpu);
                     let runs = vcpu.sets.get(&space).into_iter();
                     let to = Bound::Included((last, u32::MAX));
@@ -1464,7 +1527,7 @@ impl Runs {
                         lost.push((its, *end));
                         looks.push(Look::new(says));
                     }
-                    vcpu.times
+                    (vcpu.times, self.begun())
                 };
                 let Some(&(behind, _)) = lost.last() else {
                     break;
@@ -1480,7 +1543,7 @@ impl Runs {
                         continue;
                     };
                     let run = self.run(its.1).filter(|_| is_same);
-                    let (who, says) = ((cpu, times), &look.says);
+                    let (who, says) = ((cpu, times, begun), &look.says);
                     let is_back = |run| self.has_as_before(who, (space, its), (run, end), says);
                     if run.is_some_and(is_back) {
                         back += 1;
@@ -1520,7 +1583,7 @@ impl Runs {
     /// A page is found by its entry, by the rights that the tables above leave, and by what the registers say of tables. All three are
     /// compared, so it doesn't matter whose walks they were.
     fn has_again(&self, cpu: usize, number: u32, walks: &mut dyn Walks) -> bool {
-        let (space, its, times, end, all) = {
+        let (space, its, (times, begun), end, all) = {
             let Some(run) = self.run(number) else {
                 return false;
             };
@@ -1542,7 +1605,7 @@ impl Runs {
             let others = others.filter(|says| own.is_none_or(|own| !Arc::ptr_eq(own, says)));
             let mut says = own.into_iter().chain(others).cloned();
             let all: [_; TABLES + 1] = core::array::from_fn(|_| says.next());
-            (space, its, vcpu.times, run.end(), all)
+            (space, its, (vcpu.times, self.begun()), run.end(), all)
         };
         step();
         let it = all.iter().flatten().find(|says| {
@@ -1554,14 +1617,14 @@ impl Runs {
         let (Some(says), Some(run)) = (it, self.run(number)) else {
             return false;
         };
-        self.has_as_before((cpu, times), (space, its), (run, end), says)
+        self.has_as_before((cpu, times, begun), (space, its), (run, end), says)
     }
 
-    /// Gives the vCPU the mark if it was made to forget nothing since the [time](Vcpu::times) that is given, and the
+    /// Gives the vCPU the mark if it was made to forget nothing since the [time](Vcpu::times) that is given, with what [had begun](Runs::begun) then, and the
     /// run's log ends where it did when a table said what the vCPU's says now.
     fn has_as_before(
         &self,
-        (cpu, times): (usize, u64),
+        (cpu, times, begun): (usize, u64, u64),
         (space, its): (SpaceId, Its),
         (mut run, end): (Guard<'_, Run>, u64),
         says: &Arc<Says>,
@@ -1581,6 +1644,7 @@ impl Runs {
         if (vcpu.space(run.whose), run.whose.1) != (space, its.0) {
             return false;
         }
+        vcpu.has_looked(space, run.pages.iter().map(|(key, _)| key), begun);
         let is_its = |seen: &&mut Seen| {
             let known = seen.known.as_ref();
             !seen.has && known.is_some_and(|known| known.0 == end && Arc::ptr_eq(&known.1, says))
@@ -1999,7 +2063,7 @@ impl Cache {
         tried: Option<&[u32]>,
         walks: &mut dyn Walks,
     ) -> Turn {
-        let times = runs.vcpu(cpu).times;
+        let (times, begun) = (runs.vcpu(cpu).times, runs.begun());
         // The walk that counts: a `TLBI` for it was before this, and then the walk sees what is there now, or takes the mark.
         let mut found = [Asked::new(*key)];
         walks.look(&mut found);
@@ -2056,6 +2120,7 @@ impl Cache {
             let has = seen.is_some_and(|seen| seen.has);
             if vcpu.times == times && (has || is_first) {
                 let is_wide = is_wide(by.bits) || has && seen.is_some_and(|seen| seen.is_wide);
+                vcpu.has_looked(space, core::iter::once(*key), begun);
                 runs.mark(number, &mut run, (cpu, vcpu), space, (None, is_wide));
             }
         }
@@ -2309,7 +2374,7 @@ impl Cache {
                 };
                 // Before the run's lock. If another `TLBI` comes between, it takes the mark, and this one gives none. Unless it is for
                 // a mapping that is noted only then.
-                let noted = runs.noted.load(Ordering::SeqCst);
+                let (noted, begun) = (runs.noted.load(Ordering::SeqCst), runs.begun());
                 let found = sender.as_mut().and_then(|sender| {
                     let keys: Vec<Key> = pages.iter().map(|&(_, key)| key).collect();
                     runs.found_by(sender, number, &keys)
@@ -2338,7 +2403,7 @@ impl Cache {
                     runs.looked[usize::from(stand)].fetch_add(1, Ordering::Relaxed);
                 }
                 let stays = sender.as_ref().filter(|_| stand == Some(true));
-                let stays = stays.map(|sender| sender.cpu);
+                let stays = stays.map(|sender| (sender.cpu, begun));
                 let pages = (&keys[..], is_global);
                 runs.unmark(number, &mut run, pages, spaces, stays, &self.moments);
                 // Not only of whom this took a mark: another `TLBI` may have done so a moment ago, with the vCPU still in the page.

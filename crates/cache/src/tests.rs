@@ -5264,6 +5264,45 @@ fn others_have_the_caches_lock_while_a_tlbi_for_a_page_waits_for_its_run() {
 
 #[cfg(feature = "checks")]
 #[test]
+fn a_mark_is_as_old_as_the_walk_that_it_came_by() {
+    let (b, _) = marking();
+    let page = key(1, A);
+    b.place(page, &piece(0, 0)).unwrap();
+    let find = |cpu| b.cache.find(cpu, &page, 0, b.cache.now(), all).unwrap();
+    let marked = |cpu| {
+        // Each call looks through some of the numbers.
+        let mut place = Place::FIRST;
+        (0..MARKS / checks::NUMBERS).find_map(|_| b.cache.marked(cpu, false, &mut place))
+    };
+    let since = |cpu| {
+        let marked = marked(cpu).unwrap();
+        b.cache
+            .walked(cpu, marked.number, &page)
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    for cpu in 0..2 {
+        find(cpu);
+    }
+    // One that takes it from vCPU 1, while the vCPU that sends it looks and keeps its own.
+    let first = b.cache.tlbi();
+    assert!([0, 1].iter().all(|&cpu| since(cpu) <= first));
+    let look = &mut |pages: &mut [Asked]| all(pages);
+    let sender = Some(Sender { cpu: 0, look });
+    b.cache.unmark_by(sender, Some(&only(5)), A..=A);
+    assert!(marked(1).is_none());
+    find(1);
+    assert!([0, 1].iter().all(|&cpu| since(cpu) > first));
+    // Nobody looks for one that is for something else, nor to find the page by the mark that it has.
+    let second = b.cache.tlbi();
+    b.cache.unmark(Some(&only(5)), B..=B);
+    find(0);
+    assert!([0, 1].iter().all(|&cpu| since(cpu) <= second));
+}
+
+#[cfg(feature = "checks")]
+#[test]
 fn each_flaw_of_a_unit_and_of_a_way_to_it_is_seen() {
     const PC: u64 = 0x4_0000;
     let (b, _) = marking();
@@ -5280,7 +5319,11 @@ fn each_flaw_of_a_unit_and_of_a_way_to_it_is_seen() {
 
     // Other words, until somebody says so.
     let other = WORDS.map(|word| word ^ 1);
-    assert_eq!(looks(to.host, &other), Some(Flaw::Words));
+    let of_words = || match looks(to.host, &other) {
+        Some(Flaw::Words(other)) => other,
+        flaw => panic!("{flaw:?}"),
+    };
+    assert_eq!(of_words().lines, [1, 0, 0, 0]);
 
     let start = b.at.0;
     let change = |host: u64, more: u8| {
@@ -5331,6 +5374,15 @@ fn each_flaw_of_a_unit_and_of_a_way_to_it_is_seen() {
     // Who has slept has other gates later, and no links from other pages.
     b.cache.forget(None, SpaceId::all_of(0), EVERYWHERE);
     assert_eq!([from, to].map(|it| looks(it.host, &WORDS)), [None; 2]);
+
+    // A unit is as old as the last copy that it was right in.
+    let began = b.cache.now();
+    assert!(of_words().since <= began);
+    b.cache.drop_frame(0xc000);
+    b.cache.compare(0xc000, b.cache.now(), &WORDS);
+    let again = b.find(&key(0xc000, PC + PAGE), 0).unwrap();
+    assert_eq!(again.host, to.host);
+    assert!(of_words().since > began);
 }
 
 /// A page that slept wakes, and somebody may still be in it from before. Once a link leads there that is noted with its earlier moment

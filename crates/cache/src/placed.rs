@@ -41,9 +41,20 @@ pub(crate) struct Placed {
     /// What it was placed from, to compare with.
     #[cfg(feature = "checks")]
     pub(crate) image: crate::Image,
+    /// Its page's words were its own in a copy that was begun behind this moment.
+    #[cfg(feature = "checks")]
+    pub(crate) since: core::sync::atomic::AtomicU64,
 }
 
 impl Placed {
+    /// Its page's words are its own in a copy that was begun behind this moment.
+    pub(crate) fn is_right(&self, since: crate::Moment) {
+        #[cfg(feature = "checks")]
+        self.since.store(since.0, Ordering::Relaxed);
+        #[cfg(not(feature = "checks"))]
+        let _ = since;
+    }
+
     pub(crate) fn notes(&self) -> Notes<'_> {
         Notes::of(&self.notes)
     }

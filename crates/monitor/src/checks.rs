@@ -7,16 +7,16 @@
 //!
 //! - **The space.** EL0 runs by the marks of the program whose tables are in use.
 //! - **The marks**, as gates read them, of some pages at each look, and all of them in turn. ARM's tables lead to the same
-//!   frame. An entry that is another needs a `TLBI` and its `dsb` before it, which take the mark away. An entry that is gone
-//!   may have its `TLBI` still to come, so that is looked at again after some time. One exception: what EL0 has found by a
-//!   global mapping counts for all programs, as in a TLB, also for one whose own tables don't have that part yet.
+//!   frame. An entry that is gone or another may have its `TLBI` still to come, and only one that has been says that the mark
+//!   should be gone: [`said`](crate::said). One exception: what EL0 has found by a global mapping counts for all programs, as in a
+//!   TLB, also for one whose own tables don't have that part yet.
 //! - **The return stack**, which leads behind the gates. It has whole pairs where an instruction begins. Each pair's unit is of
 //!   a page that the vCPU has the mark of, or is about to let go of, and ARM's tables lead to its frame. The code there goes on at
 //!   the pair's ARM address.
 //! - **Units**: the one to be entered, those of the return stack, and some of the pages with marks. Their code is what was
 //!   placed, each way out leads to the unit of its ARM address and past no gate that it has to ask, each gate asks for its
 //!   own page's mark, and the page still has the words that the unit was made from. If it hasn't, the `IC IVAU` may be still to
-//!   come, so that is looked at again after some time.
+//!   come, and only one that has been says that the unit should be gone: [`said`](crate::said).
 //! - **An interrupt between the call and the jump** with which a unit goes to a stub, once in each unit that is looked at, as if one
 //!   had come there: the only place where a word on the return stack is no half of a pair.
 //! - **The lookup table** of the context, some entries at each look.
@@ -24,36 +24,47 @@
 //!   with the same answers from memory. And units that are there, of the file of an earlier start too: see [`again`].
 //!
 //! What it does not see: registers and flags on the way in, and a translation that is wrong each time. The tests of `xlate` and
-//! the program `endings` of `bare` are for those.
+//! the program `endings` of `bare` are for those. Nor a `dsb` that ends too early: a vCPU that goes on in old code meanwhile
+//! enters nothing, so nobody looks. So a run without a line here says nothing of that. The programs `recode` and `straddle` of
+//! `bare` do, whose own answers would be others.
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+#[cfg(feature = "selftest")]
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use cache::{Flaw, Key, Place, UnitId};
-use mmu::{Access, Regime, Tables, Walker};
+use cache::{Flaw, Key, Moment, UnitId};
+use mmu::{Access, Op, Regime, Tables, Walker};
 use unit::Ctx;
 
 use crate::codes::{Around, Codes, Shared, words};
+use crate::host::cache;
+use crate::lock::Lock;
 use crate::log::log;
+use crate::said::{self, Place, Said};
 use crate::vcpus::{self, El};
-use crate::x86;
-use crate::{code, guest};
+use crate::{code, guest, store};
 use again::Came;
 
 pub(crate) mod again;
 
 /// Every so many entries to EL0, and to EL1.
 const EVERY: [u64; 2] = [4, 16];
-/// Cycles, about 2 ms: longer than a `TLBI` is on its way.
-const LONG: u64 = 1 << 23;
 /// Pairs of the return stack at each look.
 const PAIRS: u64 = 6;
-const DOUBTS: usize = 64;
 /// Units of the pages with marks at each look.
 const UNITS: usize = 4;
 /// So many units aren't made again soon.
 const LAST: usize = 1 << 14;
 /// Lines about what is wrong, of each vCPU.
 const LINES: u64 = 24;
+
+static SAID: Lock<Said> = Lock::new(Said::new());
+/// The entries that were looked at, of all vCPUs.
+#[cfg(feature = "selftest")]
+pub(crate) static LOOKS: AtomicU64 = AtomicU64::new(0);
+/// What they found wrong.
+#[cfg(feature = "selftest")]
+pub(crate) static ALARMS: AtomicU64 = AtomicU64::new(0);
 
 /// What ARM's tables say of a page of code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,23 +94,11 @@ fn found(tables: &impl Tables, regime: &Regime, key: &Key, el0: bool) -> Found {
     }
 }
 
-/// A page with a mark that ARM's tables did not lead to.
-struct Doubt {
-    number: u32,
-    key: Key,
-    is_common: bool,
-    el0: bool,
-    /// ARM's ASID and table then.
-    program: (u16, u64),
-    since: u64,
-}
-
 pub(crate) struct Checks {
     entries: [u64; 2],
-    places: [Place; 2],
-    doubts: Vec<Doubt>,
-    /// Units whose page had other words, and at which turn and time.
-    old: Vec<(UnitId, usize, u64)>,
+    places: [cache::Place; 2],
+    /// EL0's `ic`s since the last `dsb`.
+    named: Vec<(Place, Moment)>,
     /// A page's words.
     words: Vec<u32>,
     turn: usize,
@@ -118,13 +117,19 @@ pub(crate) struct Checks {
     told: u64,
 }
 
+fn is_one_late() -> bool {
+    #[cfg(feature = "selftest")]
+    return crate::plant::is_any();
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
 impl Checks {
     pub(crate) const fn new() -> Checks {
         Checks {
             entries: [0; 2],
-            places: [Place::FIRST; 2],
-            doubts: Vec::new(),
-            old: Vec::new(),
+            places: [cache::Place::FIRST; 2],
+            named: Vec::new(),
             words: Vec::new(),
             turn: 0,
             next: None,
@@ -139,6 +144,8 @@ impl Checks {
 
     fn say(&mut self, cpu: usize, what: core::fmt::Arguments) {
         self.wrong += 1;
+        #[cfg(feature = "selftest")]
+        ALARMS.fetch_add(1, Relaxed);
         if self.wrong <= LINES {
             log!("checks: WRONG on cpu {cpu}: {what}");
         }
@@ -156,7 +163,8 @@ impl Checks {
         let el0 = el == El::El0;
         let level = usize::from(!el0);
         self.entries[level] += 1;
-        if !self.entries[level].is_multiple_of(EVERY[level]) || !regime.on {
+        let is_due = is_one_late() || self.entries[level].is_multiple_of(EVERY[level]);
+        if !is_due || !regime.on {
             return;
         }
         if el0 {
@@ -169,7 +177,9 @@ impl Checks {
                 return;
             }
         }
-        self.look_at_marks((cpu, shared), regime, around, el0);
+        #[cfg(feature = "selftest")]
+        LOOKS.fetch_add(1, Relaxed);
+        self.look_at_marks((cpu, codes, shared), regime, around, el0);
         self.look_at_returns((cpu, shared), regime, around, (el, rip, rsp));
         self.look_at_unit((cpu, shared), rip);
         self.turn = self.turn.wrapping_add(1);
@@ -185,18 +195,23 @@ impl Checks {
             log!(
                 "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units, and made {again} parts of units again, {elsewhere} of them with others beside and {unknown} by what nobody knows any more: {wrong} wrong; {without} times a vCPU had no memory to make a unit again"
             );
+            for (why, times) in SAID.lock().open().filter(|&(_, times)| times != 0) {
+                log!(
+                    "checks: all vCPUs: {times} times other words or an entry elsewhere, but {why}"
+                );
+            }
         }
     }
 
     fn look_at_marks(
         &mut self,
-        (cpu, shared): (usize, &Shared),
+        (cpu, codes, shared): (usize, &Codes, &Shared),
         regime: &Regime,
         around: &mut impl Around,
         el0: bool,
     ) {
-        let (cache, now) = (&shared.cache, x86::rdtsc());
-        let program = crate::codes::program(regime);
+        let (cache, before) = (&shared.cache, shared.cache.now());
+        let asid = crate::codes::program(regime).0;
         let place = &mut self.places[usize::from(!el0)];
         let marked = cache.marked(cpu, !el0, place);
         let pages = marked.iter().flat_map(|its| &its.pages);
@@ -207,8 +222,8 @@ impl Checks {
             let words = &mut self.words;
             let flaw =
                 cache.look_over_one_of(key, self.turn, code::get(), |key| guest::words(key, words));
-            if let Some(flaw) = flaw.filter(|&flaw| flaw != Flaw::Words) {
-                self.say(cpu, format_args!("a unit of {key:x?} has {flaw:x?}"));
+            if let Some(flaw) = flaw {
+                self.has(cpu, format_args!("a unit of {key:x?}"), key, flaw, before);
             }
         }
         for (number, is_common, key) in marked.iter().flat_map(|its| {
@@ -216,50 +231,40 @@ impl Checks {
                 .iter()
                 .map(|&key| (its.number, its.is_common, key))
         }) {
-            // What EL1 finds in the low half may be of the space before.
-            if !el0 && crate::codes::is_low(key.va_page) {
+            // Where EL1 has run nothing in the low half, its marks there may be of the tables before: nobody took them.
+            if !el0 && !codes.has_run_low() && crate::codes::is_low(key.va_page) {
                 continue;
             }
             self.compared[0] += 1;
             let is = around.look(|tables| found(tables, regime, &key, el0));
             self.borrowed += u64::from(is.is_borrowed(is_common));
-            let is_right = is == Found::Same || is.is_borrowed(is_common);
-            let is_new = !self.doubts.iter().any(|doubt| doubt.key == key);
-            if !is_right && is_new && self.doubts.len() < DOUBTS && cache.lets_in(cpu, number, &key)
-            {
-                self.doubts.push(Doubt {
-                    number,
-                    key,
-                    is_common,
-                    el0,
-                    program,
-                    since: now,
-                });
+            if is == Found::Same || is.is_borrowed(is_common) {
+                continue;
             }
-        }
-        let doubts = core::mem::take(&mut self.doubts);
-        for doubt in doubts {
-            let Doubt {
-                number,
+            // An entry may change at any time, and the `tlbi` come much later. Only what the vCPU has walked to counts.
+            let Some((by, since)) = cache.walked(cpu, number, &key) else {
+                continue;
+            };
+            let page = said::Marked {
                 key,
-                is_common,
+                by,
+                asid: (!is_common).then_some(asid),
                 since,
-                ..
-            } = doubt;
-            if !cache.lets_in(cpu, number, &key) {
-                continue;
-            }
-            let is_here = doubt.el0 == el0 && (!el0 || doubt.program == program);
-            if now.wrapping_sub(since) < LONG || !is_here {
-                self.doubts.push(doubt);
-                continue;
-            }
-            let is = around.look(|tables| found(tables, regime, &key, el0));
-            let is_right = is == Found::Same || is.is_borrowed(is_common);
-            if !is_right && cache.lets_in(cpu, number, &key) {
+            };
+            let tlbi = SAID.lock().has_unmapped(cpu, &page);
+            // Neither lost nor given again meanwhile.
+            let is_still = || {
+                cache.lets_in(cpu, number, &key)
+                    && cache.walked(cpu, number, &key) == Some((by, since))
+            };
+            if let Ok(op) = tlbi
+                && is_still()
+            {
                 self.say(
                     cpu,
-                    format_args!("the mark of {key:x?} stays, where the tables have {is:x?}"),
+                    format_args!(
+                        "the mark of {key:x?} stays, where the tables have {is:x?}, behind {op:x?}"
+                    ),
                 );
             }
         }
@@ -377,35 +382,67 @@ impl Checks {
 
     /// The unit that has a host address, where the vCPU is about to be.
     fn look_at_unit(&mut self, (cpu, shared): (usize, &Shared), at: u64) {
-        let words = &mut self.words;
+        let (words, before) = (&mut self.words, shared.cache.now());
         let looked = (shared.cache).look_over(at, code::get(), |key| guest::words(key, words));
-        let Some((unit, key, flaw)) = looked else {
+        let Some((_, key, flaw)) = looked else {
             return;
         };
         self.compared[3] += 1;
-        // Without the mark it stands before a shut gate, or is about to let go of the unit.
-        let flaw = flaw.filter(|&flaw| flaw != Flaw::Words || shared.cache.has_mark(cpu, &key));
-        let now = x86::rdtsc();
-        let before = self.old.iter().position(|&(old, ..)| old == unit);
-        match (flaw, before) {
-            (Some(Flaw::Words), None) if self.old.len() < DOUBTS => {
-                self.old.push((unit, self.turn, now))
-            }
-            (Some(Flaw::Words), Some(n))
-                if self.old[n].1 != self.turn && now.wrapping_sub(self.old[n].2) > LONG =>
-            {
-                self.old.swap_remove(n);
-                let what = "is entered long after its words have changed";
-                self.say(cpu, format_args!("the unit of {key:x?} at {at:#x} {what}"));
-            }
-            (None | Some(Flaw::Words), None) | (Some(Flaw::Words), Some(_)) => {}
-            (None, Some(n)) => drop(self.old.swap_remove(n)),
-            (Some(flaw), _) => {
-                self.say(
-                    cpu,
-                    format_args!("the unit of {key:x?} at {at:#x} has {flaw:x?}"),
-                );
-            }
+        if let Some(flaw) = flaw {
+            let unit = format_args!("the unit of {key:x?} at {at:#x}");
+            self.has(cpu, unit, &key, flaw, before);
         }
     }
+
+    /// A unit has a flaw, whose page's words are at hand. `before`: a moment before the look.
+    fn has(
+        &mut self,
+        cpu: usize,
+        unit: core::fmt::Arguments,
+        key: &Key,
+        flaw: Flaw,
+        before: Moment,
+    ) {
+        let Flaw::Words(other) = flaw else {
+            return self.say(cpu, format_args!("{unit} has {flaw:x?}"));
+        };
+        let ic = SAID.lock().has_dropped(key, &other, before);
+        if let Ok(ic) = ic {
+            self.say(
+                cpu,
+                format_args!("{unit} stays, whose words were others before the ic for {ic:x?}"),
+            );
+        }
+    }
+
+    /// EL0's `ic ivau` for the line of a physical address, which is worked off by the time that its `dsb` ends.
+    pub(crate) fn names(&mut self, pa: u64) {
+        /// More than any program names between two `dsb`s, but for one that tries.
+        const MOST: usize = 1 << 10;
+        let began = cache().now();
+        if self.named.len() < MOST && self.named.try_reserve(1).is_ok() {
+            self.named.push((Place::line(pa), began));
+        } else {
+            SAID.lock().dropped(Place::All, began, began, false);
+        }
+    }
+
+    /// All that this vCPU has named is worked off.
+    pub(crate) fn has_worked_off(&mut self) {
+        for (line, began) in self.named.drain(..) {
+            dropped(line, began);
+        }
+    }
+}
+
+/// An `ic` is worked off that began behind the moment `began`.
+pub(crate) fn dropped(place: Place, began: Moment) {
+    let (ended, room) = (cache().now(), store::has_room_to_spare());
+    SAID.lock().dropped(place, began, ended, room);
+}
+
+/// The marks that a `tlbi` is for are taken: `number` is the [cache's](cache::Cache::tlbi), and `cpu` the only vCPU that it is for.
+pub(crate) fn unmapped(number: u64, op: Op, cpu: Option<usize>) {
+    let room = store::has_room_to_spare();
+    SAID.lock().unmapped(number, op, cpu, room);
 }

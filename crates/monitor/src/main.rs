@@ -25,7 +25,7 @@
 //!   virtual machine costs.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
-//! `frames`, `slabs`, `sizes`, `joined`, `copies`, `spaces`, `calls`, `walk` and `path` are tested there.
+//! `frames`, `slabs`, `sizes`, `joined`, `copies`, `spaces`, `calls`, `said`, `walk` and `path` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(any(target_os = "none", test))]
@@ -47,6 +47,8 @@ mod frames;
 mod lock;
 #[cfg(any(target_os = "none", test))]
 mod rest;
+#[cfg(any(all(target_os = "none", feature = "checks"), test))]
+mod said;
 #[cfg(any(target_os = "none", test))]
 mod shares;
 #[cfg(any(target_os = "none", test))]
@@ -123,6 +125,8 @@ mod patience {
 }
 #[cfg(target_os = "none")]
 mod percpu;
+#[cfg(all(target_os = "none", feature = "selftest", feature = "checks"))]
+mod plant;
 #[cfg(all(target_os = "none", feature = "counts"))]
 mod quiet;
 #[cfg(all(target_os = "none", feature = "counts"))]

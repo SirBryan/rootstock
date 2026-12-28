@@ -295,6 +295,9 @@ impl Inner {
             })),
             #[cfg(feature = "checks")]
             image: image.clone(),
+            // A region's words are not compared with those of its pages.
+            #[cfg(feature = "checks")]
+            since: core::sync::atomic::AtomicU64::new(u64::MAX),
         };
         let memory = at - REGION_FRONT;
         self.placed.put(slot, memory..memory + len, placed);

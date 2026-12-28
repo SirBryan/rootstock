@@ -1,16 +1,17 @@
 //! What a vCPU may enter, for a monitor that compares it with ARM's tables: the feature `checks`.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use unit::{CALL_NEXT, Ctx, JMP, Reloc};
 
 use crate::links::{displacement_of, word_of};
 use crate::pages::Gate;
-use crate::runs::Runs;
+use crate::runs::{Mapping, Runs};
 use crate::x86::{
     EXIT_CALL, FRONT, FRONT_GATE_LEN, INT3, SHUT_LEN, displacement, front_gate, gate_to,
 };
-use crate::{Addresses, Cache, Image, Inner, Key, MARKS, UnitId, level};
+use crate::{Addresses, Cache, Image, Inner, Key, MARKS, Moment, UnitId, level};
 
 /// Some pages of a run whose mark a vCPU has, as the gates read it.
 #[derive(Debug)]
@@ -46,8 +47,21 @@ pub enum Flaw {
     /// The lookup table leads to something else than the way to the ARM address.
     Entry { pc: u64, host: u64 },
     /// The page has other words now than it was made from. Nobody has said so yet, which may be still to come.
-    Words,
+    Words(Other),
 }
+
+/// Where a page has other words than one of its units.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Other {
+    /// They were the unit's in a copy that was begun behind this moment. Whatever was [dropped](Cache::drop_frame) since is
+    /// no word for the unit, so if this page was, the unit should have gone.
+    pub since: Moment,
+    /// A bit for each line of 64 bytes, from the page's first on, that has another word than the unit was made from.
+    pub lines: [u64; 4],
+}
+
+/// The words of a line that an `ic ivau` is for.
+const LINE: usize = 16;
 
 /// Where the jumps to stubs are that stand behind a call of themselves.
 fn jumps_of(code: &[u8], relocs: impl Iterator<Item = Reloc>) -> impl Iterator<Item = u32> {
@@ -64,7 +78,7 @@ const ENTRIES: u32 = 32;
 
 /// How many pages one look gives, and how many numbers it goes through for them.
 const PAGES: usize = 32;
-const NUMBERS: usize = 2048;
+pub(crate) const NUMBERS: usize = 2048;
 
 impl Cache {
     /// The next pages, in the order of the runs' numbers and round again, that gates let vCPU `cpu` into at a level.
@@ -98,12 +112,18 @@ impl Cache {
         (self.runs.as_ref()).is_some_and(|runs| runs.has_page(number, key) && runs.has(cpu, number))
     }
 
-    /// Whether vCPU `cpu` has the mark of a page.
+    /// A `TLBI` begins, of any vCPU. Its number, one more each time.
     #[must_use]
-    pub fn has_mark(&self, cpu: usize, key: &Key) -> bool {
-        let number = self.inner.lock().number(key);
-        let of = self.runs.as_ref().zip(number);
-        of.is_some_and(|(runs, number)| runs.has(cpu, number))
+    pub fn tlbi(&self) -> u64 {
+        self.runs.as_ref().map_or(0, |runs| runs.tlbi())
+    }
+
+    /// By which mapping a page of the run with that number was found, and how many `TLBI`s had begun before vCPU `cpu` looked last whether
+    /// its tables lead there. One with that number or a later one is none that the look has seen all of. `None`: that is not known, or the
+    /// page is not of the run.
+    #[must_use]
+    pub fn walked(&self, cpu: usize, number: u32, key: &Key) -> Option<(Mapping, Option<u64>)> {
+        self.runs.as_ref()?.walked(cpu, number, key)
     }
 
     /// Whether vCPU `cpu`, which is in no translated code, has lost the mark of a page without a moment for it: it would go on there
@@ -296,8 +316,21 @@ impl Inner {
             let is_known = self.changed.contains_key(&unit.key.frame);
             // A region has words of other pages as well.
             let is_asked = self.slots[slot].live && is_awake && !is_known && unit.region.is_none();
-            let is_old = || !unit.notes().source.is_of(words(&unit.key));
-            (is_asked && is_old()).then_some(Flaw::Words)
+            if !is_asked {
+                return None;
+            }
+            let words = words(&unit.key);
+            if unit.notes().source.is_of(words) {
+                return None;
+            }
+            let mut lines = [0; 4];
+            for (at, was) in unit.image.view().words() {
+                if words.get(at as usize) != Some(&was) {
+                    lines[at as usize / LINE / 64] |= 1 << (at as usize / LINE % 64);
+                }
+            }
+            let since = Moment(unit.since.load(Ordering::Relaxed));
+            Some(Flaw::Words(Other { since, lines }))
         })
     }
 

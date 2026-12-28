@@ -33,6 +33,10 @@ file has brought is compared too. The feature `checks` does the same with any ot
 what is wrong and how much it has compared. Every third large piece of memory is one [whose frames don't lie together](src/joined.rs) then,
 which is seldom needed otherwise. What it can't see is said in [`checks.rs`](src/checks.rs).
 
+It looks at every fourth entry to EL0 and every sixteenth to EL1, so what is wrong for a few milliseconds may pass unseen, and a
+run without a line says less than it seems. `cargo xtask vm --checks the_checks_tell` shows that they find what they are there
+for: in its machines some `TLBI`s and `IC`s take effect 40 ms late, and every entry is looked at meanwhile. See [`plant.rs`](src/plant.rs).
+
 To see where the time goes, `cargo xtask vm --counts --no-capture linux_runs` starts Linux on a monitor with the
 feature `counts`. It names everything that translated code is left for, how often that was and how long it took. A
 program can ask for the same between two of its own instructions: see [`counts.rs`](src/counts.rs). Lines with

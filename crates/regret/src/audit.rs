@@ -16,7 +16,7 @@ use crate::CONSTANTS;
 const CRATES: [&str; 5] = ["cache", "image", "mmu", "monitor", "runtime"];
 
 /// Files that only look at the rest, by how their paths begin.
-const LOOK: [&str; 11] = [
+const LOOK: [&str; 12] = [
     "cache/checks",
     "cache/model",
     "cache/orders",
@@ -25,6 +25,7 @@ const LOOK: [&str; 11] = [
     "monitor/counts",
     "monitor/orders",
     "monitor/quiet",
+    "monitor/said",
     "monitor/samples",
     "monitor/selftest",
     "monitor/timeline",
@@ -231,6 +232,10 @@ const OTHERS: &[(&str, &[&str])] = &[
     (
         "Whoever makes a region ends it there, and goes on from it by a jump",
         &["image/lib.rs REGION_PAGES"],
+    ),
+    (
+        "Of the feature `checks` alone, which counts what it can't tell for want of it",
+        &["cache/runs.rs MOST"],
     ),
     (
         "After so many TLBIs a table counts as settled",

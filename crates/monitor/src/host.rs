@@ -130,10 +130,15 @@ pub(crate) fn make() {
     suspend::make();
     match saved {
         Some(saved) => suspend::resume(&saved),
-        None => system::power()[0].set(Switch::Ordered {
-            entry: start::boot().arm_entry,
-            context: start::boot().arm_x0,
-        }),
+        None => {
+            let context = start::boot().arm_x0;
+            #[cfg(all(feature = "selftest", feature = "checks"))]
+            let context = crate::plant::without(context);
+            system::power()[0].set(Switch::Ordered {
+                entry: start::boot().arm_entry,
+                context,
+            });
+        }
     }
     // All at once: nobody runs ARM code while another's switch isn't what it is to be.
     MADE.store(true, SeqCst);
@@ -1154,6 +1159,8 @@ impl Monitor {
 
     /// Drops mappings, `all` vCPUs' or this one's, and the code that was reached by them.
     fn unmap(&mut self, vcpu: &mut Vcpu, op: Op, all: bool) {
+        #[cfg(feature = "checks")]
+        let number = cache().tlbi();
         counts::part(What::Unmap, || {
             if all {
                 self.shadow.invalidate(&self.here, op);
@@ -1161,6 +1168,10 @@ impl Monitor {
                 self.shadow.invalidate_here(&self.here, &self.regime, op);
             }
         });
+        #[cfg(all(feature = "selftest", feature = "checks"))]
+        if all {
+            crate::plant::tlbi(number, op);
+        }
         counts::part(What::Uncache, || {
             let ready = &mut vcpu.private.ready[El::El0 as usize];
             let mut around = Waits {
@@ -1170,6 +1181,8 @@ impl Monitor {
             self.codes
                 .unmap(shared(), &self.regime, &mut around, (op, all), ready);
         });
+        #[cfg(feature = "checks")]
+        crate::checks::unmapped(number, op, (!all).then_some(self.here.number));
     }
 
     /// The vCPU's registers that say how addresses are translated have changed.
@@ -1311,20 +1324,34 @@ impl Monitor {
                     Err(next) => return next,
                 };
                 if El::of(vcpu.private.ctx) == El::El0 {
+                    #[cfg(feature = "checks")]
+                    self.checks.names(pa);
                     self.codes.name(shared(), pa, copy);
                     return Next::Resume;
                 }
+                #[cfg(feature = "checks")]
+                let began = cache().now();
+                #[cfg(all(feature = "selftest", feature = "checks"))]
+                crate::plant::ic(crate::said::Place::page(pa), began);
                 // Pages of either size may have been copied from there.
                 for size in [PAGE, cache::PAGE] {
                     let frame = cache::frame(pa, size as usize / 4);
                     self.codes.queue(cache().drop_frame(frame));
                 }
+                #[cfg(feature = "checks")]
+                crate::checks::dropped(crate::said::Place::page(pa), began);
                 vcpu.private.recalled = value & !(PAGE - 1);
             }
             // IC IALLUIS, IC IALLU
             (0, IC, 1 | 5, 0) => {
                 let read = |key: &cache::Key, first, words: &mut [u32]| copy(key.at(first), words);
+                #[cfg(feature = "checks")]
+                let began = cache().now();
+                #[cfg(all(feature = "selftest", feature = "checks"))]
+                crate::plant::ic(crate::said::Place::All, began);
                 self.codes.queue(cache().drop_changed(read));
+                #[cfg(feature = "checks")]
+                crate::checks::dropped(crate::said::Place::All, began);
             }
             // DC by address, and by set and way: data and instructions are coherent, as they are on the
             // host.
@@ -1644,6 +1671,8 @@ impl Host for Monitor {
     fn synchronize(&mut self, vcpu: &mut Vcpu, _: u32) -> Next {
         counts::about(What::Dsb);
         self.codes.work_off(shared(), copy);
+        #[cfg(feature = "checks")]
+        self.checks.has_worked_off();
         let others = self.codes.behind(shared());
         self.shadow.finish(&self.here, others);
         let mut around = Waits {
