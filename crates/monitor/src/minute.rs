@@ -1,5 +1,7 @@
 //! A line a minute: for how much of it the vCPUs had something to do, and for how much the host had no CPU for them. Where macOS stutters
 //! on somebody else's machine, this says whether the machine was full, and with whose work, as nothing else in a log does.
+//! It also says how much of the heap is left and how large the largest block of that is: only after hours small pieces may lie everywhere, so
+//! that large ones are [joined](crate::joined) from single frames.
 //!
 //! A vCPU that begins to rest adds nothing until it is over, so a minute may lack up to one rest of each.
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -48,8 +50,9 @@ mod told {
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::Then;
+    use crate::frames::FRAME;
     use crate::percpu::me;
-    use crate::{hearing, log, patience, start, x86};
+    use crate::{apart, heap, hearing, log, patience, start, x86};
 
     /// For how many cycles each vCPU had nothing to do so far, spare work included. Each writes its own.
     static RESTED: [AtomicU64; abi::MAX_CPUS as usize] =
@@ -101,9 +104,13 @@ mod told {
         MINUTE.set(all);
         WORST.store(0, Relaxed);
         SECONDS.store(0, Relaxed);
+        let kib = |frames: u64| frames * FRAME / 1024;
+        let [left, largest] = heap::stands().map(kib);
+        let [_, joined, _] = apart::told();
         log::log!(
-            "monitor: the minute until {} ms after the start: the vCPUs had something to do for {busy} % of it, and the host had no CPU for them for {taken} %, {worst} % in the worst second",
+            "monitor: the minute until {} ms after the start: the vCPUs had something to do for {busy} % of it, and the host had no CPU for them for {taken} %, {worst} % in the worst second; the heap has {left} KiB left, the largest block {largest} KiB, and joined pieces had {} KiB when one was last made",
             hearing::since_start(),
+            kib(joined)
         );
     }
 }

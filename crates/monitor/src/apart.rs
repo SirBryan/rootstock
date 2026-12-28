@@ -136,7 +136,7 @@ pub(crate) fn pass() {
 /// As it was when a large piece was last asked for in single frames: those left, those in use as such pieces, and the pages whose addresses wait.
 static TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// For the message of a crash.
+/// For the message of a crash and the line of each [`minute`](crate::minute).
 pub(crate) fn told() -> [u64; 3] {
     TOLD.each_ref().map(|told| told.load(Relaxed))
 }

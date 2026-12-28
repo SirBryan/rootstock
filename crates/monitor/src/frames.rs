@@ -70,6 +70,12 @@ impl Frames {
         self.left
     }
 
+    /// How many frames the largest block has. 0: none is left.
+    pub(crate) fn largest(&self) -> u64 {
+        let order = self.free.iter().rposition(|&first| first != NONE);
+        order.map_or(0, |order| 1 << order)
+    }
+
     fn state(&self, index: u64, reach: Reach) -> u8 {
         assert!(index < self.count);
         // SAFETY: `new` was given this memory, and the byte is one of the `count` there.
@@ -212,6 +218,7 @@ mod tests {
             for (at, order) in held {
                 f.give(at, order, reach);
             }
+            assert_eq!(f.largest(), 1 << all.ilog2(), "{frames} frames");
             let mut largest = 0;
             while f.take(all.ilog2() as usize, reach).is_some() {
                 largest += 1;

@@ -58,6 +58,12 @@ pub(crate) fn left() -> u64 {
     FRAMES.lock().left()
 }
 
+/// Frames left, and how many the largest block of these has.
+pub(crate) fn stands() -> [u64; 2] {
+    let frames = FRAMES.lock();
+    [frames.left(), frames.largest()]
+}
+
 /// The guest-physical addresses of `len` bytes of an allocation, from its first on, in as few parts as they lie in.
 pub(crate) fn parts(at: *const u8, len: u64) -> impl Iterator<Item = (u64, u64)> {
     let first = apart::page(at as u64);
