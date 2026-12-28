@@ -2584,33 +2584,6 @@ impl Cache {
         }
     }
 
-    /// Has all pages sleep that nobody has a mark for, so that they make room before those that are run. When a page was asked for
-    /// last doesn't tell: one that is run all the time is asked for once.
-    pub(crate) fn sleep_unused<'a>(&self, mut inner: Guard<'a, Inner>) -> Guard<'a, Inner> {
-        let mut last = Bound::Unbounded;
-        while let Some(runs) = &self.runs
-            && let Some(names) = &inner.runs
-            && let Some((&whose, numbers)) = names.at.range((last, Bound::Unbounded)).next()
-        {
-            let unused = |number: &&u32| runs.is_unused(**number, &self.moments);
-            let unused: Vec<u32> = numbers.iter().filter(unused).copied().collect();
-            for number in unused {
-                // Each that sleeps is of no run any more.
-                let next = || {
-                    let run = runs.run(number)?;
-                    let first = run.pages.iter().next();
-                    first.map(|(key, _)| key)
-                };
-                while let Some(key) = next() {
-                    self.put_to_sleep(&mut inner, key);
-                }
-            }
-            last = Bound::Excluded(whose);
-            inner = inner.give_way();
-        }
-        inner
-    }
-
     /// Without marks nobody knows who has found what: the pages are for whoever finds them again.
     fn drop_mapping(&self, va: RangeInclusive<u64>) -> Moment {
         let at = (va.start() & !(PAGE - 1), *va.end());

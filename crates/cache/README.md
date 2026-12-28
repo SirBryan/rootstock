@@ -18,6 +18,7 @@ What makes that hard is that ARM code changes while other vCPUs run it. The cach
 - When there is no room, pages are dropped, a 64th of the memory at a time: those that have slept for longest. How often a page
   runs is known to nobody, as no unit counts that. So pages are put to sleep before the memory is full, and those that run wake.
   Of those that come back after they went, most go first again (`src/trial.rs`): so who goes round more than fits keeps most of it.
+  For a unit that is longer than any piece that is free, only what lies next to each other goes (`src/stretch.rs`).
 
 The [crate's documentation](src/lib.rs) has the calls in the order a vCPU makes them, and rules 3 to 6 of
 [docs/interfaces.md](../../docs/interfaces.md), section 9, say why.

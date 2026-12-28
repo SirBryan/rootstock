@@ -86,7 +86,7 @@ impl Cache {
         if self.runs.is_none() || image.pages() != pages.len() {
             return Err(PlaceError::Alone);
         }
-        let ready = Ready::region(image).ok_or(PlaceError::Full)?;
+        let ready = Ready::region(image).ok_or(PlaceError::Full(0))?;
         let level = level(key.ctx);
         let is_overtaken = |inner: &Inner| {
             pages.iter().any(|key| {
@@ -111,7 +111,7 @@ impl Cache {
                 return Err(PlaceError::Overtaken);
             }
             if !self.reclaim(&mut inner) {
-                return Err(PlaceError::Full);
+                return Err(PlaceError::Full(ready.len));
             }
         };
         if is_overtaken(&inner) {
@@ -120,7 +120,7 @@ impl Cache {
         self.reclaim(&mut inner);
         while inner.noted() + ready.kept > inner.most_notes {
             if !self.reclaim(&mut inner) {
-                return Err(PlaceError::Full);
+                return Err(PlaceError::Full(0));
             }
         }
         let word = image.entries().next().map(|word| word as u16);
@@ -244,13 +244,13 @@ impl Inner {
         let record = self.pages.get(&first).map(|page| page.code);
         let record = record.ok_or(PlaceError::Alone)?;
         let before = self.region_at(&first, pc);
-        let shut = self.way_to(&first, quick).ok_or(PlaceError::Full)?;
+        let shut = self.way_to(&first, quick).ok_or(PlaceError::Full(0))?;
         let slot = match self.free_slots {
             NONE => self.slots.len() as u32,
             free => free,
         };
         if !self.placed.make(slot) {
-            return Err(PlaceError::Full);
+            return Err(PlaceError::Full(0));
         }
         let marks = gates.map_or(0, |gates| gates.marks);
         numbers.iter_mut().for_each(|number| *number += marks);

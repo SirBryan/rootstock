@@ -42,6 +42,8 @@ const NOT_YET: &[&str] = &[
     "cache/lib.rs MOST_STARTS",
     // How much goes at once for room, and from when on. What comes back of it is in the cache's tally, but not what another share would cost.
     "cache/lib.rs BITE",
+    "cache/lib.rs STRETCHES",
+    "cache/stretch.rs LOOKED",
     "cache/lib.rs LAST",
     "cache/trial.rs LAST",
     // A page gets no more of its units from the file at once if so little is free: they come one by one.

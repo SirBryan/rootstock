@@ -564,7 +564,7 @@ fn ahead() {
     // What whoever finds no room does by itself, before it goes on.
     let before = b.cache.tally().pages;
     let start = Instant::now();
-    b.cache.make_room(Ctx(0), 0);
+    b.cache.make_room(Ctx(0), 0, 0);
     println!(
         "a 64th of the room at once: {} pages in {:.1} ms",
         before - b.cache.tally().pages,
@@ -1881,9 +1881,9 @@ impl Bench {
             match self.cache.place(key, since, None, &image, &self.at) {
                 Ok(_) => stats.places += 1,
                 Err(PlaceError::Overtaken) => {}
-                Err(PlaceError::Full) => {
+                Err(PlaceError::Full(len)) => {
                     stats.full += 1;
-                    let moment = self.cache.make_room(key.ctx, tries);
+                    let moment = self.cache.make_room(key.ctx, len, tries);
                     tries += 1;
                     while !self.cache.passed(moment) {
                         asked.store(true, Ordering::Relaxed);

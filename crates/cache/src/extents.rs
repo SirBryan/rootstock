@@ -44,6 +44,17 @@ impl Extents {
         self.free
     }
 
+    /// How far it is free from here on, if it is.
+    pub(crate) fn free_at(&self, at: u32) -> Option<u32> {
+        let (&from, &len) = self.by_offset.range(..=at).next_back()?;
+        (from + len).checked_sub(at).filter(|&len| len > 0)
+    }
+
+    /// The bytes of the largest range.
+    pub(crate) fn largest(&self) -> u32 {
+        self.by_len.last().map_or(0, |&(len, _)| len)
+    }
+
     pub(crate) fn take(&mut self, len: u32) -> Option<u32> {
         let len = grains(len)?;
         let &(found, at) = self.by_len.range((len, 0)..).next()?;

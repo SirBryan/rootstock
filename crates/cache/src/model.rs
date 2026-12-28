@@ -334,8 +334,8 @@ impl Vcpu<'_> {
             let unit = Image::new(&unit, &[version; WORDS as usize]).unwrap();
             match self.cache.place(key, since, None, &unit, &self.at) {
                 Ok(_) | Err(PlaceError::Overtaken) => {}
-                Err(PlaceError::Full) => {
-                    self.cache.make_room(Ctx(0), tries);
+                Err(PlaceError::Full(len)) => {
+                    self.cache.make_room(Ctx(0), len, tries);
                     tries += 1;
                     self.quiet();
                     std::thread::yield_now();
@@ -388,8 +388,8 @@ impl Vcpu<'_> {
                 Ok(_) => 0,
                 Err(PlaceError::Alone) => 1,
                 Err(PlaceError::Overtaken) => 2,
-                Err(PlaceError::Full) => {
-                    self.cache.make_room(Ctx(0), tries);
+                Err(PlaceError::Full(len)) => {
+                    self.cache.make_room(Ctx(0), len, tries);
                     self.quiet();
                     continue;
                 }

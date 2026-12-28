@@ -310,8 +310,12 @@ impl Inner {
 
     /// The bytes of a unit's guesses.
     pub(crate) fn guess_bytes(&self, slot: u32) -> u32 {
-        let blocks = self.asked(slot).flat_map(|id| self.sites.all[id].blocks());
-        blocks.count() as u32 * Guesses::LEN
+        self.guess_blocks(slot).count() as u32 * Guesses::LEN
+    }
+
+    /// Where they are.
+    pub(crate) fn guess_blocks(&self, slot: u32) -> impl Iterator<Item = u32> {
+        self.asked(slot).flat_map(|id| self.sites.all[id].blocks())
     }
 
     /// Lets the guesses of a unit be right for its page's new address, where nobody is in it.

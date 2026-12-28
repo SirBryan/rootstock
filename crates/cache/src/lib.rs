@@ -49,6 +49,7 @@ mod regions;
 mod runs;
 mod stops;
 pub mod store;
+mod stretch;
 #[cfg(test)]
 mod tests;
 mod trial;
@@ -286,8 +287,9 @@ struct Lookup {
 pub enum PlaceError {
     /// The page was dropped after `since`: copy it again and translate it again.
     Overtaken,
-    /// There is no room, though everything that could be used again was.
-    Full,
+    /// There is no room, though everything that could be used again was: for so many bytes of code in one piece, or if none, for what is
+    /// kept beside it.
+    Full(u32),
     /// A stub or function is unknown, or further than 2 GiB from the code.
     OutOfReach,
     /// It has words of other pages than those that it is placed for. Or, of a [region](Cache::place_region): one of its pages is asleep,
@@ -475,6 +477,10 @@ struct Inner {
     changed: Frames<Changed>,
     /// Where [`Cache::drop_lines`] is at work, once for each: units of there stay at their addresses, or it could pass some by.
     compared: Vec<u64>,
+    /// Of each level, where the next search for a [stretch] begins.
+    swept: [u32; 2],
+    /// As [`Tally::largest_go`].
+    largest_go: [u64; 2],
     /// Where the last access by hand for a tag was, at a place by its ARM physical address.
     met: Box<[u64]>,
     lookups: Vec<Lookup>,
@@ -581,6 +587,9 @@ pub struct Tally {
     /// Units that went to make room for what is kept about others, or for the code of others.
     pub gone_for_notes: u64,
     pub gone_for_code: u64,
+    /// Of the call of [`Cache::make_room`] for which the most code went, the bytes that were asked for in one piece, or 0 if the oldest pages
+    /// went, and those that went.
+    pub largest_go: [u64; 2],
     /// Those made from words that are others now, and those made again as an address turned out to have a tag.
     pub changed: u64,
     pub tagged: u64,
@@ -876,6 +885,9 @@ const BITE: u32 = 6;
 /// The same for somebody to whom smaller ones were of no use.
 const LARGEST_BITE: u32 = 3;
 
+/// So many times room in one piece is made for the same unit, as others may have taken from it, before the oldest pages go.
+const STRETCHES: u32 = 8;
+
 /// The share that is the last to fill. While it does, pages are put to sleep, until as large a share of them sleeps.
 const LAST: usize = 8;
 
@@ -972,6 +984,8 @@ impl Cache {
                 runs: None,
                 tagged,
                 splits,
+                swept: [0; 2],
+                largest_go: [0; 2],
                 changed,
                 compared: Vec::new(),
                 met: alloc::vec![0; MET].into(),
@@ -1348,7 +1362,7 @@ impl Cache {
             return Err(PlaceError::Alone);
         }
         let has_gates = self.runs.is_some();
-        let ready = Ready::new(image, has_gates).ok_or(PlaceError::Full)?;
+        let ready = Ready::new(image, has_gates).ok_or(PlaceError::Full(0))?;
         let level = level(key.ctx);
         // Units of a frame that nobody has compared since are asleep, all of them.
         let is_overtaken = |inner: &Inner| {
@@ -1365,7 +1379,7 @@ impl Cache {
                 return Err(PlaceError::Overtaken);
             }
             if !self.reclaim(&mut inner) {
-                return Err(PlaceError::Full);
+                return Err(PlaceError::Full(ready.len));
             }
         };
         if is_overtaken(&inner) {
@@ -1388,7 +1402,7 @@ impl Cache {
         };
         while is_much(&inner) || !inner.has_number(page) {
             if !self.reclaim(&mut inner) {
-                return Err(PlaceError::Full);
+                return Err(PlaceError::Full(0));
             }
         }
         let mut starts = Vec::new();
@@ -2001,25 +2015,37 @@ impl Cache {
 
     /// Drops the pages that have slept for longest, so that there is room for units of `ctx` once every vCPU has been
     /// quiet since the moment returned. What still waits for that counts as room. It is a 64th of all, and twice as much for each of
-    /// `tries`, the times that this was not enough for the same unit, up to an eighth: a large one may need more, and all in one piece.
-    pub fn make_room(&self, ctx: Ctx, tries: u32) -> Moment {
+    /// `tries`, the times that this was not enough for the same unit, up to an eighth.
+    ///
+    /// For `len` bytes of code in one piece, if that many were [missing](PlaceError::Full), it is only what lies in the way, for the first
+    /// tries.
+    pub fn make_room(&self, ctx: Ctx, len: u32, tries: u32) -> Moment {
         let bite = BITE.saturating_sub(tries).max(LARGEST_BITE);
         let bite = |of: usize| (of >> bite).max(1);
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
+        if len > 0 && tries < STRETCHES {
+            match self.make_stretch(inner, level(ctx), len) {
+                Ok(moment) => return moment,
+                Err(guard) => inner = guard,
+            }
+        }
         let has_runs = inner.runs.as_ref().is_none_or(Names::has_left);
         if !has_runs || !inner.records.has_left() {
             let enough = inner.pages.len().saturating_sub(bite(inner.pages.len()));
-            let lacks = |inner: &Inner| inner.pages.len() > enough;
+            let lacks = |inner: &Inner, _| inner.pages.len() > enough;
             return self.drop_oldest(inner, 0..1, Why::Notes, lacks);
         }
-        // Which of the two ran out. Notes are those of both levels.
-        let much = bite(inner.most_notes);
-        if inner.noted() - inner.waiting() > inner.most_notes - much {
-            return self.drop_noted(inner, much);
+        // Which of the two ran out. Notes are those of both levels. Others may free meanwhile what goes here, so it is not what waits for
+        // that which says whether it is enough.
+        let most = inner.most_notes - bite(inner.most_notes);
+        let is_much = |inner: &Inner| inner.noted() - inner.waiting() > most;
+        if is_much(&inner) {
+            return self.drop_oldest(inner, 0..2, Why::Notes, |inner, _| is_much(inner));
         }
         let level = level(ctx);
-        let enough = bite(inner.code[level].area.len() as usize) as u32;
-        let lacks = |inner: &Inner| inner.unfreed[level] < enough;
+        let enough = bite(inner.code[level].area.len() as usize) as u64;
+        let waits = u64::from(inner.unfreed[level]);
+        let lacks = |_: &Inner, went| waits + went < enough;
         self.drop_oldest(inner, level..level + 1, Why::Code, lacks)
     }
 
@@ -2057,7 +2083,7 @@ impl Cache {
                 if left >= all >> share {
                     break;
                 }
-                let Some(key) = inner.oldest(levels.clone(), 0) else {
+                let Some(key) = inner.oldest(levels.clone(), 0, |_| false) else {
                     break;
                 };
                 inner.remember(&key);
@@ -2085,7 +2111,7 @@ impl Cache {
     }
 
     fn drop_noted(&self, inner: Guard<'_, Inner>, enough: usize) -> Moment {
-        self.drop_oldest(inner, 0..2, Why::Notes, |inner| inner.waiting() < enough)
+        self.drop_oldest(inner, 0..2, Why::Notes, |inner, _| inner.waiting() < enough)
     }
 
     /// Has a few pages sleep that have been awake for longest, if there is little room left. Who still uses one wakes it, and then it
@@ -2094,7 +2120,7 @@ impl Cache {
     fn tire(&self, inner: &mut Inner, level: usize) {
         for (what, levels) in [(Why::Notes, 0..2), (Why::Code, level..level + 1)] {
             for _ in 0..inner.too_few_sleep(what, levels.clone()).min(TIRED) {
-                let Some(key) = inner.awake_longest(levels.clone(), LOOKS) else {
+                let Some(key) = inner.awake_longest(levels.clone(), LOOKS, |_| false) else {
                     break;
                 };
                 self.put_to_sleep(inner, key);
@@ -2102,24 +2128,65 @@ impl Cache {
         }
     }
 
-    /// Drops the pages of these levels that [`Inner::oldest`] names, while `lacks` says that it isn't enough.
+    /// As [`Cache::cut_oldest`]. Returns when they are free.
     fn drop_oldest(
         &self,
-        mut inner: Guard<'_, Inner>,
+        inner: Guard<'_, Inner>,
         levels: core::ops::Range<usize>,
         why: Why,
-        lacks: impl Fn(&Inner) -> bool,
+        lacks: impl Fn(&Inner, u64) -> bool,
     ) -> Moment {
-        if lacks(&inner) {
-            inner = self.sleep_unused(inner);
-        }
-        while lacks(&inner)
-            && let Some(key) = inner.oldest(levels.clone(), usize::MAX)
-        {
-            inner.remember(&key);
-            self.cut(&mut inner, key, None, why);
+        self.all_free(&self.cut_oldest(inner, levels, why, lacks))
+    }
+
+    /// Drops the pages of these levels that [`Inner::oldest`] names, while `lacks` says that it isn't enough, given the bytes of code that
+    /// went.
+    fn cut_oldest<'a>(
+        &self,
+        mut inner: Guard<'a, Inner>,
+        levels: core::ops::Range<usize>,
+        why: Why,
+        lacks: impl Fn(&Inner, u64) -> bool,
+    ) -> Guard<'a, Inner> {
+        // When somebody asked for a page last doesn't tell: one that is run all the time is asked for once. So those that a vCPU has the
+        // mark of go last.
+        let is_run = |number| {
+            let runs = self.runs.as_ref();
+            runs.is_some_and(|runs| !runs.is_unused(number, &self.moments))
+        };
+        let (mut passed_by, mut went) = (0, 0);
+        while lacks(&inner, went) {
+            let awake: usize = inner.by_age[0][levels.clone()]
+                .iter()
+                .map(BTreeMap::len)
+                .sum();
+            let has_more = passed_by < awake;
+            let next = if has_more {
+                inner.oldest(levels.clone(), LOOKS, is_run)
+            } else {
+                inner.oldest(levels.clone(), usize::MAX, |_| false)
+            };
+            match next {
+                Some(key) => {
+                    inner.remember(&key);
+                    let before = inner.unfreed;
+                    self.cut(&mut inner, key, None, why);
+                    let level = level(key.ctx);
+                    went += u64::from(inner.unfreed[level] - before[level]);
+                }
+                None if has_more => passed_by += LOOKS,
+                None => break,
+            }
             inner = inner.give_way();
         }
+        if matches!(why, Why::Code) {
+            inner.note_go(0, went);
+        }
+        inner
+    }
+
+    /// When all that was dropped is free.
+    fn all_free(&self, inner: &Inner) -> Moment {
         let last = inner.retired.back();
         let last = last.map_or(Moment::PAST, |&(moment, _)| moment);
         // What waits there counts as room too. Its moment may be one that is to come yet.
@@ -2257,7 +2324,8 @@ impl Cache {
         let wide = inner.wide(&key);
         // Before the page itself goes: it may still be run.
         inner.places.parts.add(key.va_page);
-        let is_split = matches!(why, Why::Split);
+        // Its words are as they were, and so are the others'.
+        let is_split = matches!(why, Why::Split | Why::Code);
         let (first, units, number) = inner.cut(&key, only, is_split, &self.moments);
         self.retire_regions(inner);
         self.keep(inner);
@@ -2342,6 +2410,7 @@ impl Cache {
             ],
             gone_for_notes: gone(Why::Notes),
             gone_for_code: gone(Why::Code),
+            largest_go: inner.largest_go,
             changed: gone(Why::Changed),
             tagged: gone(Why::Tagged),
             dropped: gone(Why::Dropped),
@@ -2806,7 +2875,7 @@ impl Inner {
             let gone = self.made_room.get_mut(key.frame);
             let used = gone.map_or(0, |gone| core::mem::take(&mut gone.used));
             if used != 0 {
-                let next = self.unused_longest(level..level + 1, LOOKS);
+                let next = self.unused_longest(level..level + 1, LOOKS, |_| false);
                 let next = next.and_then(|key| Some(self.pages.get(&key)?.used));
                 self.trials[level].comes_back(key, self.ages, used, next);
             }
@@ -3191,7 +3260,12 @@ impl Inner {
 
     /// The page to make room first, of these levels: one [on trial](trial), the one that has been asleep for longest, or if none is,
     /// awake.
-    fn oldest(&mut self, levels: core::ops::Range<usize>, looks: usize) -> Option<Key> {
+    fn oldest(
+        &mut self,
+        levels: core::ops::Range<usize>,
+        looks: usize,
+        is_run: impl Fn(u32) -> bool,
+    ) -> Option<Key> {
         let came = |key: &Key| Some(self.pages.get(key)?.came);
         for level in levels.clone() {
             let its = [0, 1].map(|asleep| self.by_age[asleep][level].len());
@@ -3201,21 +3275,33 @@ impl Inner {
                 return tried;
             }
         }
-        self.unused_longest(levels, looks)
+        self.unused_longest(levels, looks, is_run)
     }
 
     /// The same without those on trial. `None`: of so many that are awake somebody has come to each.
-    fn unused_longest(&mut self, levels: core::ops::Range<usize>, looks: usize) -> Option<Key> {
+    fn unused_longest(
+        &mut self,
+        levels: core::ops::Range<usize>,
+        looks: usize,
+        is_run: impl Fn(u32) -> bool,
+    ) -> Option<Key> {
         let asleep = first(&self.by_age[1][levels.clone()]).map(|(_, key)| key);
-        asleep.or_else(|| self.awake_longest(levels, looks))
+        asleep.or_else(|| self.awake_longest(levels, looks, is_run))
     }
 
-    /// The page of these levels that has been awake for longest since anybody came to it. `None` if it is not among so many.
-    fn awake_longest(&mut self, levels: core::ops::Range<usize>, looks: usize) -> Option<Key> {
+    /// The page of these levels that has been awake for longest since anybody came to it, and whose number `is_run` doesn't say that
+    /// somebody runs it. `None` if it is not among so many.
+    fn awake_longest(
+        &mut self,
+        levels: core::ops::Range<usize>,
+        looks: usize,
+        is_run: impl Fn(u32) -> bool,
+    ) -> Option<Key> {
         for _ in 0..looks {
             let (age, key) = first(&self.by_age[0][levels.clone()])?;
             let page = self.pages.get_mut(&key)?;
-            if !self.records.code(page.code).is_some_and(Code::was_used) {
+            let was_used = self.records.code(page.code).is_some_and(Code::was_used);
+            if !was_used && !page.number.is_some_and(&is_run) {
                 return Some(key);
             }
             // Somebody has come to it since, so others go before it.

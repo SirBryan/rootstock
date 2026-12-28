@@ -249,6 +249,16 @@ impl Space {
     pub(crate) fn free(&self) -> u64 {
         self.free.extents.lock().free()
     }
+
+    /// How far it is free from a place on, if it is.
+    pub(crate) fn free_at(&self, at: u32) -> Option<u32> {
+        self.free.extents.lock().free_at(at)
+    }
+
+    /// Those of them in one piece at most.
+    pub(crate) fn largest(&self) -> u32 {
+        self.free.extents.lock().largest()
+    }
 }
 
 /// A part of an [`Area`] that nobody else knows of, to be written without the cache's lock. It is free again if it isn't kept.

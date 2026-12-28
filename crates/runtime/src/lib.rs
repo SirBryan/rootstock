@@ -125,7 +125,8 @@ impl Known {
 }
 
 /// How often a unit or a table finds the cache full, though room was just made, before there is none for
-/// it. For a unit an eighth of the cache goes from the fourth time on, so by then everything has gone several times.
+/// it. For a unit the cache first makes room in one piece, eight times at most, and then an eighth of it goes each time, so by the end
+/// everything has gone several times.
 /// Fewer would do for a single vCPU; others may fill the room first.
 const TRIES: u32 = 32;
 /// So many jumps go by the second lookup table until one comes here, for the first one to get its address: a hundredth of the
@@ -615,13 +616,13 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(false) => return Err(Stopped::Unit(None)),
                 Err(PlaceError::Overtaken) => {}
-                Err(PlaceError::Full) if tries < 2 * TRIES => {
+                Err(PlaceError::Full(len)) if tries < 2 * TRIES => {
                     tries += 1;
                     *exit = None;
-                    let moment = self.cache.make_room(key.ctx, tries - 1);
+                    let moment = self.cache.make_room(key.ctx, len, tries - 1);
                     self.wait_for(moment, vcpu, host);
                 }
-                Err(PlaceError::Full) => return Err(Stopped::NoRoom),
+                Err(PlaceError::Full(_)) => return Err(Stopped::NoRoom),
                 Err(error) => return Err(Stopped::Unit(Some(error))),
             }
         }

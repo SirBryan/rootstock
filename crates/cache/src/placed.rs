@@ -477,6 +477,12 @@ impl Units {
         }
     }
 
+    /// The slot of the unit that last had a grain of a level's area. It may be gone.
+    pub(crate) fn last_at(&self, level: usize, at: u32) -> Option<u32> {
+        let slot = self.shared.areas[level].slots.get(at / GRAIN)?;
+        Some(slot.load(Ordering::Relaxed)).filter(|&slot| slot != NONE)
+    }
+
     /// Takes a unit out, that no vCPU is in any more.
     pub(crate) fn take(&mut self, slot: u32) -> Option<Placed> {
         let unit = self.shared.slot(slot)?.unit.get();

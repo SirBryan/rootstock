@@ -1,6 +1,9 @@
 //! A spin lock. It is held for short, bounded work alone, never while waiting for another vCPU, and
 //! in the monitor with interrupts off (docs/interfaces.md, rule 5).
 
+#[cfg(test)]
+extern crate std;
+
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -32,7 +35,75 @@ pub(crate) struct Lock<T> {
     waiting: Line<AtomicU32>,
     had: AtomicU32,
     waits: Waits,
+    #[cfg(test)]
+    pub(crate) watch: watch::Watch,
     value: UnsafeCell<T>,
+}
+
+/// The longest hold of a lock and the longest wait for it, and where it was taken.
+#[cfg(test)]
+pub(crate) mod watch {
+    use core::panic::Location;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use super::std::sync::Mutex;
+    use super::std::time::{Duration, Instant};
+
+    type Longest = (Duration, Option<&'static Location<'static>>);
+
+    pub(crate) struct Watch {
+        is_on: AtomicBool,
+        now: Mutex<Option<(Instant, &'static Location<'static>)>>,
+        longest: Mutex<[Longest; 2]>,
+    }
+
+    impl Watch {
+        pub(super) const fn new() -> Watch {
+            Watch {
+                is_on: AtomicBool::new(false),
+                now: Mutex::new(None),
+                longest: Mutex::new([(Duration::ZERO, None); 2]),
+            }
+        }
+
+        pub(crate) fn start(&self) {
+            self.is_on.store(true, Ordering::Relaxed);
+        }
+
+        /// The longest hold and the longest wait since the start.
+        pub(crate) fn stop(&self) -> (Longest, Longest) {
+            self.is_on.store(false, Ordering::Relaxed);
+            let [held, waited] = *self.longest.lock().unwrap();
+            (held, waited)
+        }
+
+        fn note(&self, which: usize, since: Instant, at: &'static Location<'static>) {
+            let took = since.elapsed();
+            let longest = &mut self.longest.lock().unwrap()[which];
+            if took > longest.0 {
+                *longest = (took, Some(at));
+            }
+        }
+
+        #[track_caller]
+        pub(super) fn waited(&self, since: Instant) {
+            if self.is_on.load(Ordering::Relaxed) {
+                self.note(1, since, Location::caller());
+            }
+        }
+
+        #[track_caller]
+        pub(super) fn taken(&self) {
+            let (is_on, now) = (self.is_on.load(Ordering::Relaxed), Instant::now());
+            *self.now.lock().unwrap() = is_on.then_some((now, Location::caller()));
+        }
+
+        pub(super) fn given(&self) {
+            if let Some((since, at)) = self.now.lock().unwrap().take() {
+                self.note(0, since, at);
+            }
+        }
+    }
 }
 
 /// Something with a cache line of its own, so that whoever waits for it takes none that its neighbours
@@ -52,6 +123,8 @@ impl<T> Lock<T> {
             waiting: Line(AtomicU32::new(0)),
             had: AtomicU32::new(0),
             waits: Waits::SPINNING,
+            #[cfg(test)]
+            watch: watch::Watch::new(),
             value: UnsafeCell::new(value),
         }
     }
@@ -82,16 +155,24 @@ impl<T> Lock<T> {
         (free && self.take(self.waits)).then(|| Guard(self))
     }
 
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn lock(&self) -> Guard<'_, T> {
         self.lock_by(self.waits)
     }
 
     /// The same for whoever knows better than the lock how vCPUs wait.
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn lock_by(&self, waits: Waits) -> Guard<'_, T> {
         step();
         if !self.take(waits) {
+            #[cfg(test)]
+            let since = std::time::Instant::now();
             self.wait(waits);
+            #[cfg(test)]
+            self.watch.waited(since);
         }
+        #[cfg(test)]
+        self.watch.taken();
         Guard(self)
     }
 
@@ -128,6 +209,7 @@ impl<'a, T> Guard<'a, T> {
     /// Lets one of those have the lock who wait for it, if any do. Giving it up for a moment would not do that: the
     /// CPU that had it is nearly always the first to have it again, and one that naps between two looks at it
     /// never sees it free.
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn give_way(self) -> Guard<'a, T> {
         let lock = self.0;
         let had = lock.had.load(Ordering::Relaxed);
@@ -142,10 +224,7 @@ impl<'a, T> Guard<'a, T> {
         }
         // What others do in between is what the tests are about.
         #[cfg(test)]
-        {
-            extern crate std;
-            std::thread::yield_now();
-        }
+        std::thread::yield_now();
         lock.lock()
     }
 }
@@ -167,6 +246,8 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        self.0.watch.given();
         self.0.held.0.store(0, Ordering::Release);
         step();
     }
