@@ -12,6 +12,7 @@ mod apps;
 mod atomics;
 mod back;
 mod begin;
+mod blocks;
 mod branches;
 mod busy;
 mod calls;
@@ -61,6 +62,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "apps" => apps::run(),
         "atomics" => atomics::run(),
         "back" => back::run(),
+        "blocks" => blocks::many(),
+        "one-block" => blocks::one(),
         "branches" => branches::run(),
         "busy" => busy::run(false),
         "starved" => busy::run(true),

@@ -897,6 +897,32 @@ mod tests {
         the_checks_tell_of_an_ic_for_a_page_that_is_worked_off_late 2
     }
 
+    /// The kernel comes to more x86 page tables than a vCPU has, or to a new one each time that it uses the same block, and a program that
+    /// was forgotten needs some again. A monitor stood there with interrupts off for good, after 30 ms here and after half an hour of macOS.
+    fn finds_page_tables(which: usize) {
+        let name = ["blocks", "one-block"][which];
+        let number = CASES.iter().position(|of| of.name == name).unwrap();
+        let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+        machine.ram = Span {
+            at: RAM,
+            len: RAM_LEN,
+        };
+        machine.load.push((LOAD, file("ROOTSTOCK_BARE")));
+        machine.arm_entry = LOAD;
+        machine.arm_x0 = (PROGRAMS.len() + number) as u64;
+        // It takes less than half a second.
+        machine.limit = Duration::from_secs(10);
+        let outcome = machine.run().unwrap();
+        println!("{:?}, {}", outcome.took, outcome.console);
+        let (log, cpus) = (&outcome.log, &outcome.cpus);
+        assert_eq!(outcome.end, End::Off, "{log}\n{cpus}");
+    }
+
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" finds_page_tables:
+        a_program_finds_page_tables_beside_more_blocks_than_there_are 0
+        a_program_finds_page_tables_beside_a_block_that_comes_and_goes 1
+    }
+
     /// xorshift64.
     fn random(state: &mut u64) -> u64 {
         *state ^= *state << 13;
