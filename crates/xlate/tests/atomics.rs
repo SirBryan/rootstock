@@ -6,13 +6,14 @@
 
 mod several;
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::thread;
 
-use state::{Cpu, to_arm};
+use state::{Cpu, Features, Plan, Vcpu, to_arm};
 use unit::FlagsAt;
 
-use several::{CODE_AT, Machine, VCPUS, starting_at};
+use several::{CODE_AT, Machine, Meanwhile, VCPUS, starting_at};
 
 /// Adds one, in several sizes: twice at X0, then two bytes at X0 + 16, then 8 bytes at X0 + 24.
 const ADD: &[u32] = &[
@@ -201,6 +202,73 @@ const ALL: &[u32] = &[
     0x4822_7c24, // casp x2, x3, x4, x5, [x1]
 ];
 
+/// A thread takes a node of a list that is its own, by plain accesses, writes it and puts it back. X9 is where the list is, by the register
+/// that the kernel has for each thread: the first node's address, and a count of 16 bits.
+const LIST_OF_A_THREAD: &[u32] = &[
+    0xd53b_d069, // mrs x9, tpidrro_el0
+    0xf940_012a, // ldr x10, [x9]
+    0xf940_014b, // ldr x11, [x10]
+    0xf900_012b, // str x11, [x9]
+    0x7940_112c, // ldrh w12, [x9, #8]
+    0x5100_058c, // sub w12, w12, #1
+    0x7900_112c, // strh w12, [x9, #8]
+    0xa900_0d42, // stp x2, x3, [x10]
+    0xa940_1544, // ldp x4, x5, [x10]
+    0xf940_012b, // ldr x11, [x9]
+    0xf800_854b, // str x11, [x10], #8
+    0xf81f_855f, // str xzr, [x10], #-8
+    0xf900_012a, // str x10, [x9]
+    0x7940_112c, // ldrh w12, [x9, #8]
+    0x1100_058c, // add w12, w12, #1
+    0x7900_112c, // strh w12, [x9, #8]
+];
+
+/// The first word of a list is taken and given back as an allocator does it, and what a compare and swap found is asked for at once: one that
+/// fails and one that doesn't, of each size. X5 says at the end which ways were taken.
+const TAKE_AND_FREE: &[u32] = &[
+    0xf940_000c, // ldr x12, [x0]
+    0x9100_058c, // add x12, x12, #1
+    0xaa0c_03f0, // mov x16, x12
+    0xc8b0_7c02, // cas x16, x2, [x0]
+    0xeb0c_021f, // cmp x16, x12
+    0x5400_0420, // b.eq +33
+    0xaa10_03ec, // mov x12, x16
+    0xaa0c_03f0, // mov x16, x12
+    0xc8b0_7c02, // cas x16, x2, [x0]
+    0xeb0c_021f, // cmp x16, x12
+    0x5400_0381, // b.ne +28
+    0xf900_006c, // str x12, [x3]
+    0xf900_0464, // str x4, [x3, #8]
+    0xaa02_03ed, // mov x13, x2
+    0xc8ad_fc0c, // casl x13, x12, [x0]
+    0xeb02_01bf, // cmp x13, x2
+    0xaa0d_03e2, // mov x2, x13
+    0x54ff_ff81, // b.ne -4
+    0x2a0c_03ee, // mov w14, w12
+    0x2a0e_03ef, // mov w15, w14
+    0x88ef_fc04, // casal w15, w4, [x0]
+    0x6b0e_01ff, // cmp w15, w14
+    0x5400_0040, // b.eq +2
+    0xd280_0025, // mov x5, #1
+    0xaa0c_03f0, // mov x16, x12
+    0xaa04_03f1, // mov x17, x4
+    0xaa02_03e6, // mov x6, x2
+    0xaa03_03e7, // mov x7, x3
+    0x4870_fd06, // caspal x16, x17, x6, x7, [x8]
+    0xeb0c_021f, // cmp x16, x12
+    0xfa44_0220, // ccmp x17, x4, #0, eq
+    0x5400_00e0, // b.eq +7
+    0x9100_08a5, // add x5, x5, #2
+    0x2a02_03e9, // mov w9, w2
+    0x08a9_7c03, // casb w9, w3, [x0]
+    0x6b22_013f, // cmp w9, w2, uxtb
+    0x5400_0040, // b.eq +2
+    0x9100_10a5, // add x5, x5, #4
+    0x9a9f_17ea, // cset x10, eq
+    0x8b0a_00a5, // add x5, x5, x10
+    0xd503_201f, // nop
+];
+
 /// The same inside 16 aligned bytes but not aligned themselves, with the flags of an instruction before.
 const INSIDE_16: &[u32] = &[
     0x9100_1009, // add x9, x0, #4
@@ -386,7 +454,7 @@ fn bits_and_bounds_of_several_vcpus_dont_disturb_each_other() {
 struct After {
     x: [u64; 31],
     sp: u64,
-    monitor: (u64, [u64; 2]),
+    monitor: (Option<u64>, [u64; 2]),
     memory: Vec<u64>,
 }
 
@@ -395,7 +463,7 @@ impl After {
         After {
             x: cpu.x,
             sp: cpu.sp,
-            monitor: (cpu.excl_addr, cpu.excl_val),
+            monitor: (cpu.exclusive_address(), cpu.excl_val),
             memory: memory.all(),
         }
     }
@@ -414,6 +482,9 @@ fn interrupt_everywhere(words: &'static [u32]) {
         (vcpu.cpu.x[0], vcpu.cpu.x[1]) = (memory.at(0), memory.at(16));
         (vcpu.cpu.x[7], vcpu.cpu.sp) = (memory.at(32), memory.at(48));
         (vcpu.cpu.x[11], vcpu.cpu.x[12]) = (memory.at(0), memory.at(16));
+        vcpu.shown.tpidrro_el0 = memory.at(40);
+        memory.0[40].store(memory.at(44), SeqCst);
+        memory.0[44].store(memory.at(46), SeqCst);
         vcpu
     };
     let expected: Vec<After> = (0..=words.len())
@@ -425,7 +496,22 @@ fn interrupt_everywhere(words: &'static [u32]) {
             After::new(&vcpu.cpu, &memory)
         })
         .collect();
-    let machine = Machine::new(words);
+    for plan in [Plan::new, Plan::for_macos] {
+        for meanwhile in [Meanwhile::Nothing, Meanwhile::Drops] {
+            let mut machine = Machine::new(words);
+            (machine.plan, machine.meanwhile) = (plan(Features::default()), meanwhile);
+            everywhere(&machine, &memory, &start, &expected);
+        }
+    }
+}
+
+fn everywhere(
+    machine: &Machine,
+    memory: &Shared,
+    start: &dyn Fn() -> Box<Vcpu>,
+    expected: &[After],
+) {
+    let words = expected.len() - 1;
     let mut vcpu = start();
     machine.run(0, &mut vcpu, None, &|_| ());
     let nzcv = |cpu: &Cpu| to_arm(FlagsAt::Saved, cpu.flags, 0);
@@ -436,14 +522,14 @@ fn interrupt_everywhere(words: &'static [u32]) {
         let check = |cpu: &Cpu| {
             let word = (cpu.pc - CODE_AT) as usize / 4;
             assert_eq!(
-                After::new(cpu, &memory),
+                After::new(cpu, memory),
                 expected[word],
                 "before word {word}, at {at}"
             );
         };
         let interrupted = machine.run(0, &mut vcpu, Some(at), &check);
         assert_eq!(
-            Some(&After::new(&vcpu.cpu, &memory)),
+            Some(&After::new(&vcpu.cpu, memory)),
             expected.last(),
             "at {at}"
         );
@@ -453,7 +539,7 @@ fn interrupt_everywhere(words: &'static [u32]) {
         }
         at += 1;
     }
-    assert!(at as usize > words.len(), "it was never interrupted");
+    assert!(at as usize > words, "it was never interrupted");
 }
 
 #[test]
@@ -466,7 +552,91 @@ fn an_interrupt_finds_one_that_is_not_aligned_done_or_not_begun() {
     interrupt_everywhere(INSIDE_16);
 }
 
+/// Nothing else guards such a list. And a kernel may put the thread's PC back to where a sequence like this began: only if the PC says
+/// exactly what has been done is that right.
+#[test]
+fn an_interrupt_finds_each_access_of_a_threads_own_list_done_or_not_begun() {
+    interrupt_everywhere(LIST_OF_A_THREAD);
+}
+
 #[test]
 fn an_interrupt_finds_an_exclusive_done_or_not_begun() {
     interrupt_everywhere(EXCLUSIVES);
+}
+
+/// Whatever another vCPU does to the unit meanwhile, and wherever this one is: the way that is taken behind a compare and swap is that of
+/// what it found, and nothing is done twice.
+#[test]
+fn a_block_is_taken_and_given_back_once_wherever_it_is_interrupted() {
+    let memory = Shared::new();
+    let start = || {
+        for (index, cell) in (0..).zip(&memory.0) {
+            cell.store(0x22a_9000_0041_0a00 + index * 0x0101_0101, SeqCst);
+        }
+        let mut vcpu = starting_at(0);
+        vcpu.cpu.x = std::array::from_fn(|at| 0x0123_4567_89ab_cdef * (at as u64 + 1));
+        (vcpu.cpu.x[0], vcpu.cpu.x[3]) = (memory.at(0), memory.at(16));
+        (vcpu.cpu.x[8], vcpu.cpu.x[5]) = (memory.at(32), 0);
+        vcpu
+    };
+    let states = Mutex::new(Vec::new());
+    let mut last = None;
+    for plan in [Plan::new, Plan::for_macos] {
+        for meanwhile in [
+            Meanwhile::Nothing,
+            Meanwhile::Drops,
+            Meanwhile::Stops,
+            Meanwhile::StopsAndGoesBy,
+            Meanwhile::InterruptsAtStop,
+        ] {
+            let mut machine = Machine::new(TAKE_AND_FREE);
+            (machine.plan, machine.meanwhile) = (plan(Features::default()), meanwhile);
+            let first =
+                machine.plan == Plan::new(Features::default()) && meanwhile == Meanwhile::Nothing;
+            let mut at = 0;
+            loop {
+                let mut vcpu = start();
+                // Between two words it is always as it was the first time.
+                let check = |cpu: &Cpu| {
+                    let is = (cpu.pc, After::new(cpu, &memory));
+                    let mut states = states.lock().unwrap();
+                    if !states.contains(&is) {
+                        assert!(first, "{meanwhile:?} at {at}: {is:x?}");
+                        states.push(is);
+                    }
+                };
+                let interrupted = machine.run(0, &mut vcpu, Some(at), &check);
+                let is = After::new(&vcpu.cpu, &memory);
+                assert_eq!(is.x[5], 6, "{meanwhile:?} at {at}");
+                let last = last.get_or_insert_with(|| After::new(&vcpu.cpu, &memory));
+                assert_eq!(&is, &*last, "{meanwhile:?} at {at}");
+                if !interrupted {
+                    break;
+                }
+                at += 1;
+            }
+            assert!(
+                at as usize > TAKE_AND_FREE.len(),
+                "it was never interrupted"
+            );
+            let passed = machine.passed.load(SeqCst);
+            let stops = !matches!(meanwhile, Meanwhile::Nothing | Meanwhile::Drops);
+            assert_eq!(
+                passed > at as usize / 2,
+                stops,
+                "{meanwhile:?}: {passed} of {at}"
+            );
+        }
+    }
+    // One to a word, as each is come to once, and none is halfway through one.
+    let mut words: Vec<u64> = states
+        .into_inner()
+        .unwrap()
+        .iter()
+        .map(|(pc, _)| *pc)
+        .collect();
+    words.sort_unstable();
+    let all = words.len();
+    words.dedup();
+    assert_eq!(words.len(), all, "a word was found in two states");
 }
