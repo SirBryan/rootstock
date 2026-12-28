@@ -554,7 +554,7 @@ impl<'a> Notes<'a> {
 }
 
 /// What an allocation takes by the monitor's allocator: up to 8192 bytes it has eight sizes between one power of two and the
-/// next, and above that powers of two.
+/// next, and above that any number of 4 KiB.
 pub fn block<T: ?Sized>(of: &T) -> usize {
     rounded(size_of_val(of))
 }
@@ -565,7 +565,7 @@ pub const fn rounded(bytes: usize) -> usize {
         0 => 0,
         bytes @ 1..=128 => bytes.next_multiple_of(16),
         bytes @ ..=8192 => bytes.next_multiple_of(1 << ((bytes - 1).ilog2() - 3)),
-        bytes => bytes.next_power_of_two(),
+        bytes => bytes.next_multiple_of(4096),
     }
 }
 

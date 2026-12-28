@@ -58,8 +58,8 @@ pub enum Act {
     ReadAhead(Range<usize>),
 }
 
-/// The bytes of a batch. With what one more record adds it stays below a power of two, as the monitor's heap has only such
-/// blocks.
+/// The bytes of a batch. With what one more record adds it stays below a power of two, as the monitor's heap has to have such a block
+/// free to cut it from.
 const BATCH: usize = 7 << 17;
 /// The bytes that go at once: they take a vCPU a fraction of a millisecond, which is how long an interrupt, or the program that needs
 /// another unit, may have to wait for it. Fewer would waste more of the file, as a batch ends at a multiple of [`ALIGN`].
@@ -3528,9 +3528,9 @@ mod tests {
     /// However many units a page has, they stay within their room, and the file doesn't grow at each start.
     #[test]
     fn a_page_with_more_units_than_may_be_at_hand_has_those_that_were_asked_for_last() {
-        // Four units of 32 KiB in a half, as each takes a block of 64.
+        // Four units of 32 KiB in a half, as each takes nine frames with its notes.
         let room = Room {
-            at_hand: 128 * ALIGN,
+            at_hand: 72 * ALIGN,
             ..ROOM
         };
         let (mut disk, mut size) = (Disk::default(), None);
@@ -3559,7 +3559,7 @@ mod tests {
                 let new = kept.new.lock();
                 for half in &new.at_hand.of {
                     let taken: usize = half.values().filter_map(List::size).sum();
-                    assert!(taken <= room.at_hand / 2 + 17 * ALIGN, "{taken}");
+                    assert!(taken <= room.at_hand / 2 + 10 * ALIGN, "{taken}");
                 }
             }
             assert!(kept.save());
@@ -4347,7 +4347,8 @@ mod tests {
     #[test]
     fn what_runs_use_stays_in_a_full_file_though_new_units_have_no_room() {
         const USED: Range<u64> = 0..200;
-        let mut disk = Disk::new(16 * BATCH);
+        // What one run makes has room, or all that leaves would be of the run itself, which saves each page but once.
+        let mut disk = Disk::new(18 * BATCH);
         let mut unit = full(0);
         unit.code.resize(PIECE / 4, 0x90);
         let room = Room {

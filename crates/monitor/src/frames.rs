@@ -3,6 +3,8 @@
 //! It keeps physical addresses only, and reaches the memory through `reach`, so it stands as it is when the monitor moves
 //! from the VMM's page tables to its own.
 
+use core::ops::Range;
+
 pub(crate) const FRAME: u64 = 4096;
 /// Blocks of up to 2^14 frames, 64 MiB.
 const ORDERS: usize = 15;
@@ -140,6 +142,12 @@ impl Frames {
     /// The physical address of 2^`order` frames. They hold what was there before. Blocks are aligned to their size
     /// from `base`, not from 0.
     pub(crate) fn take(&mut self, order: usize, reach: Reach) -> Option<u64> {
+        let at = self.cut(order, reach)?;
+        self.least = self.least.min(self.left);
+        Some(at)
+    }
+
+    fn cut(&mut self, order: usize, reach: Reach) -> Option<u64> {
         let from = (order..ORDERS).find(|&o| self.free[o] != NONE)?;
         let index = self.free[from];
         self.unlink(index, from, reach);
@@ -147,8 +155,75 @@ impl Frames {
             self.push(index + (1 << o), o, reach);
         }
         self.left -= 1 << order;
-        self.least = self.least.min(self.left);
         Some(self.base + index * FRAME)
+    }
+
+    /// The physical address of so many frames, any number. They hold what was there before, and are aligned to the next power of
+    /// two from `base`.
+    ///
+    /// Where such a piece was before, small ones may have what was left of its block for long. So a hole of its size comes first: else each
+    /// piece would break up one more block, until none is whole.
+    pub(crate) fn take_some(&mut self, count: u64, reach: Reach) -> Option<u64> {
+        let all = count.checked_next_power_of_two()?;
+        if let Some(at) = self.take_hole(count, all, reach) {
+            self.least = self.least.min(self.left);
+            return Some(at);
+        }
+        let at = self.cut(all.ilog2() as usize, reach)?;
+        for (first, order) in blocks(count..all) {
+            self.give(at + first * FRAME, order, reach);
+        }
+        self.least = self.least.min(self.left);
+        Some(at)
+    }
+
+    /// The first `count` frames of a block of `all` whose last ones are in use. It looks at a few blocks only.
+    fn take_hole(&mut self, count: u64, all: u64, reach: Reach) -> Option<u64> {
+        const LOOKS: usize = 32;
+        // The first half is free then, and what is free of the other one begins right behind it.
+        let order = all.ilog2().checked_sub(1)?;
+        let mut next = *self.free.get(order as usize)?;
+        for _ in 0..LOOKS {
+            if next == NONE || count == all {
+                return None;
+            }
+            let index = next;
+            next = self.links(index, reach)[0];
+            if !index.is_multiple_of(all) {
+                continue;
+            }
+            let mut end = 0;
+            while end < count && index + end < self.count {
+                let state = self.state(index + end, reach);
+                if state & FREE == 0 {
+                    break;
+                }
+                end += 1 << (state & !FREE);
+            }
+            if end < count {
+                continue;
+            }
+            let mut from = 0;
+            while from < end {
+                let order = (self.state(index + from, reach) & !FREE) as usize;
+                self.unlink(index + from, order, reach);
+                from += 1 << order;
+            }
+            self.left -= end;
+            let at = self.base + index * FRAME;
+            for (first, order) in blocks(count..end) {
+                self.give(at + first * FRAME, order, reach);
+            }
+            return Some(at);
+        }
+        None
+    }
+
+    /// Takes back what `take_some` gave for the same number.
+    pub(crate) fn give_some(&mut self, at: u64, count: u64, reach: Reach) {
+        for (first, order) in blocks(0..count) {
+            self.give(at + first * FRAME, order, reach);
+        }
     }
 
     /// Takes back what `take` gave with the same order, or a part of that.
@@ -174,6 +249,17 @@ impl Frames {
     }
 }
 
+/// The largest blocks that make up a part of one: where each begins, and its order.
+fn blocks(mut part: Range<u64>) -> impl Iterator<Item = (u64, usize)> {
+    core::iter::from_fn(move || {
+        let left = part.end - part.start;
+        let order = left.checked_ilog2()?.min(part.start.trailing_zeros());
+        let first = part.start;
+        part.start += 1 << order;
+        Some((first, order as usize))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,7 +279,7 @@ mod tests {
             let all = f.left();
             let mut least = all;
             let mut owner = vec![0u32; frames as usize];
-            let mut held: Vec<(u64, usize)> = vec![];
+            let mut held: Vec<(u64, u64)> = vec![];
             let mut seed = 1u64;
             let mut random = |n: u64| {
                 seed = seed
@@ -203,33 +289,30 @@ mod tests {
             };
             for step in 1..20_000u32 {
                 if random(5) < 3 || held.is_empty() {
-                    let order = random(6) as usize;
-                    let Some(at) = f.take(order, reach) else {
+                    let count = 1 + random(40);
+                    let Some(at) = f.take_some(count, reach) else {
                         continue;
                     };
                     let first = ((at - start) / FRAME) as usize;
-                    for o in &mut owner[first..first + (1 << order)] {
+                    for o in &mut owner[first..first + count as usize] {
                         assert_eq!(*o, 0);
                         *o = step;
                     }
-                    held.push((at, order));
+                    held.push((at, count));
                 } else {
-                    let (at, order) = held.swap_remove(random(held.len() as u64) as usize);
+                    let (at, count) = held.swap_remove(random(held.len() as u64) as usize);
                     let first = ((at - start) / FRAME) as usize;
-                    owner[first..first + (1 << order)].fill(0);
+                    owner[first..first + count as usize].fill(0);
                     // SAFETY: the block is this test's until the next line.
-                    unsafe { reach(at).write_bytes(0xff, (FRAME << order) as usize) };
-                    f.give(at, order, reach);
+                    unsafe { reach(at).write_bytes(0xff, (FRAME * count) as usize) };
+                    f.give_some(at, count, reach);
                 }
-                assert_eq!(
-                    f.left(),
-                    all - held.iter().map(|h| 1u64 << h.1).sum::<u64>()
-                );
+                assert_eq!(f.left(), all - held.iter().map(|h| h.1).sum::<u64>());
                 least = least.min(f.left());
                 assert_eq!(f.least(), least);
             }
-            for (at, order) in held {
-                f.give(at, order, reach);
+            for (at, count) in held {
+                f.give_some(at, count, reach);
             }
             assert_eq!(f.largest(), 1 << all.ilog2(), "{frames} frames");
             let mut largest = 0;
@@ -238,6 +321,32 @@ mod tests {
             }
             assert_eq!(largest, 1, "{frames} frames");
         }
+    }
+
+    /// Pieces of eleven frames come and go, and what is left of their blocks goes to single frames that stay. As many pieces as there were find
+    /// room again, in the same frames.
+    #[test]
+    fn a_piece_finds_the_hole_of_one_before_it() {
+        const ALL: u64 = 1024;
+        let memory = vec![0u8; ((ALL + 2) * FRAME) as usize];
+        let start = (memory.as_ptr() as u64).next_multiple_of(FRAME);
+        // SAFETY: the frames lie inside `memory`.
+        let mut f = unsafe { Frames::new(start, start + (ALL + 1) * FRAME, reach) };
+        let mut held: Vec<u64> = core::iter::from_fn(|| f.take_some(11, reach)).collect();
+        assert_eq!(held.len() as u64, ALL / 16);
+        while f.take(0, reach).is_some() {}
+        for _ in 0..3 {
+            held.iter().for_each(|&at| f.give_some(at, 11, reach));
+            assert_eq!(f.largest(), 8);
+            let mut again: Vec<u64> = core::iter::from_fn(|| f.take_some(11, reach)).collect();
+            again.sort_unstable();
+            held.sort_unstable();
+            assert_eq!(again, held);
+        }
+        // And a smaller one leaves the rest of a hole for others.
+        f.give_some(held[0], 11, reach);
+        assert_eq!(f.take_some(9, reach), Some(held[0]));
+        assert_eq!(f.left(), 2);
     }
 
     #[test]

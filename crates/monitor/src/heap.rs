@@ -129,10 +129,6 @@ fn pages(l: Layout) -> u64 {
     (l.size() as u64).div_ceil(FRAME)
 }
 
-fn order(l: Layout) -> usize {
-    pages(l).next_power_of_two().ilog2() as usize
-}
-
 impl Heap {
     /// Memory for the layout. `None`: there is none.
     fn block(&self, l: Layout) -> Option<*mut u8> {
@@ -140,7 +136,7 @@ impl Heap {
             if l.align() as u64 > FRAME {
                 return None;
             }
-            let block = || Some(reach(FRAMES.lock().take(order(l), reach)?));
+            let block = || Some(reach(FRAMES.lock().take_some(pages(l), reach)?));
             let joined = || apart::take(pages(l));
             return if apart::is_first() {
                 joined().or_else(block)
@@ -186,7 +182,7 @@ unsafe impl GlobalAlloc for Heap {
         }
         let at = of_block(block);
         let Some(class) = class(l) else {
-            FRAMES.lock().give(at, order(l), reach);
+            FRAMES.lock().give_some(at, pages(l), reach);
             return;
         };
         // SAFETY: the caller gives the block back, and it was one of this size.
