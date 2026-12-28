@@ -320,7 +320,7 @@ struct New {
     /// The words that [`Kept::outdate`] was told of: of no use is what lies in the file before this place and was made from one.
     outdated: BTreeMap<Page, Vec<(u32, u64)>>,
     /// The pages of those that were outdated while a batch was on its way, whose place isn't known yet. A run has very many others.
-    unplaced: Vec<Page>,
+    unplaced: BTreeSet<Page>,
     /// That of the next record: [`Place::age`].
     age: u32,
     /// What was there of `batch` and `known` by their ages at the last mark but one, and at the last with its time: [`Kept::rest`].
@@ -971,7 +971,7 @@ impl New {
 
     /// What was outdated while a batch was on its way: that one is before this place.
     fn settle_outdated(&mut self, end: u64) {
-        for page in self.unplaced.drain(..) {
+        for page in take(&mut self.unplaced) {
             let words = self.outdated.get_mut(&page).into_iter().flatten();
             words
                 .filter(|its| its.1 == u64::MAX)
@@ -1182,7 +1182,7 @@ impl<'a> Kept<'a> {
                 filter,
                 ring,
                 outdated: BTreeMap::new(),
-                unplaced: Vec::new(),
+                unplaced: BTreeSet::new(),
                 age: NEW,
                 old: [0; 2],
                 mark: (0, [0; 2]),
@@ -2073,7 +2073,7 @@ impl<'a> Kept<'a> {
             unplaced.clear();
         }
         let before = if leaving.is_some() {
-            unplaced.push(key);
+            unplaced.insert(key);
             u64::MAX
         } else {
             ring.end()
@@ -4295,7 +4295,9 @@ mod tests {
             kept.put(other, Ctx(0), 3, &full(0), &WORDS);
             assert!(kept.hand_over(UNITS, 0, u64::MAX, BATCH, Who::Rests));
             assert!(kept.new.lock().leaving.is_some());
-            kept.outdate(PAGE, Ctx(0), 4);
+            // However long the disk takes, and however many words it is for, a page is noted once.
+            (4..9).for_each(|word| kept.outdate(PAGE, Ctx(0), word));
+            assert_eq!(kept.new.lock().unplaced.len(), 1);
             assert_eq!(find(), None);
         }
     }
