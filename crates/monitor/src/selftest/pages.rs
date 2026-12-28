@@ -11,7 +11,7 @@ use super::arm::*;
 use super::programs::{self, Bench, FLAGS, SERIAL, WELL, WRONG, load, own, shared};
 use super::{end, meet, rounds, sharing};
 use crate::vcpus::El;
-use crate::{apic, guest, host, log, percpu, start, x86};
+use crate::{apic, guest, host, log, patience, percpu, start, x86};
 
 pub(super) const MIB: u64 = 1 << 20;
 
@@ -76,7 +76,7 @@ impl Form {
     }
 
     /// Where it has them to read, write and run, for `el`.
-    fn free(self, pa: u64, el: El) -> u64 {
+    pub(super) fn free(self, pa: u64, el: El) -> u64 {
         self.code(pa) + ((1 + el as u64) << 32)
     }
 
@@ -221,19 +221,27 @@ pub(super) struct Test {
     high: u64,
 }
 
+/// Code that a `dsb` has ended, while each vCPU has a CPU or while they share one.
+pub(super) fn left(number: u32) -> ! {
+    let mut b = Bench::new(number);
+    let t = Test::new(number, FORMS[1]);
+    for el in [El::El0, El::El1] {
+        b.el = el;
+        sharing::left_code(&t, &mut b);
+    }
+    b.host.translate(b.vcpu, &host::reset());
+    meet();
+    if number == 0 {
+        let left = patience::LEFT.load(SeqCst);
+        log::log!("{left} times a DSB left a vCPU without a CPU behind");
+    }
+    end(number)
+}
+
 pub(super) fn run(number: u32) -> ! {
     let mut b = Bench::new(number);
-    static HIGH: AtomicU64 = AtomicU64::new(0);
     for form in FORMS {
-        meet();
-        if number == 0 {
-            HIGH.store(make_high(form), SeqCst);
-        }
-        meet();
-        let t = Test {
-            form,
-            high: HIGH.load(SeqCst),
-        };
+        let t = Test::new(number, form);
         // Many vCPUs take turns on fewer CPUs, so each level gets one form of tables there.
         let many = start::boot().cpus > 4;
         for el in [El::El0, El::El1] {
@@ -277,6 +285,20 @@ pub(super) fn run(number: u32) -> ! {
 }
 
 impl Test {
+    /// Every vCPU calls this at once.
+    fn new(number: u32, form: Form) -> Test {
+        static HIGH: AtomicU64 = AtomicU64::new(0);
+        meet();
+        if number == 0 {
+            HIGH.store(make_high(form), SeqCst);
+        }
+        meet();
+        Test {
+            form,
+            high: HIGH.load(SeqCst),
+        }
+    }
+
     /// Uses the tables `low`, for the address space `asid`.
     pub(super) fn space(&self, b: &mut Bench, asid: u64, low: u64) {
         b.host

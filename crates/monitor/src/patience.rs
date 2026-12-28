@@ -174,6 +174,10 @@ pub(crate) fn is_held(cpu: usize) -> bool {
     ALL[cpu].kvm.preempted.load(SeqCst) != 0
 }
 
+/// How often a `dsb` left a vCPU behind that [had no CPU](is_held) and might be in old code.
+#[cfg(feature = "selftest")]
+pub(crate) static LEFT: AtomicU64 = AtomicU64::new(0);
+
 /// Whatever this vCPU waited for, it goes on.
 pub(crate) fn done() {
     if own().waiting.load(Relaxed) {

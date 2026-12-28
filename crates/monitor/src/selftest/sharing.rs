@@ -9,7 +9,7 @@ use super::pages::{
     DEVICE, FLAG, Form, LOOK, LOW, MIB, NOT_GLOBAL, PAGES, READ_ONLY, TABLE, Tables, Test, USER,
     at, block, by_address, by_range, change, look, own_tables, ram,
 };
-use super::programs::{Bench, WELL, own, shared};
+use super::programs::{Bench, WELL, load, own, shared};
 use super::{meet, rounds};
 use crate::vcpus::El;
 use crate::{apic, log, start, x86};
@@ -156,6 +156,107 @@ pub(super) fn reused_pages(t: &Test, b: &mut Bench) {
             let end = x86::rdtsc() + start::boot().tsc_hz / 100_000;
             while x86::rdtsc() < end {
                 still_mine(n - 1);
+            }
+        }
+        at(stop).store(1, SeqCst);
+    }
+}
+
+/// One vCPU puts another page of code in the place of the one that all others are in, each in a loop inside one unit, which only an
+/// interrupt ends. Each page's code counts in a word of its own. Behind the DSB the old one goes on by one at most, for an instruction
+/// that had begun, however late the host lets the vCPU go on: it may have had no CPU at the DSB.
+///
+/// It fails if a vCPU without a CPU gets no interrupt. It proves nothing of the wait for those that have one, nor of what comes between the
+/// interrupt and the look at who has no CPU: with a DSB that waits for nobody it passes, where KVM does the sending. A CPU that sends by itself
+/// may tell more.
+pub(super) fn left_code(t: &Test, b: &mut Bench) {
+    /// How many words of 8 bytes lie between two of a vCPU's.
+    const APART: u64 = 8;
+    let form = t.form;
+    let cpus = u64::from(start::boot().cpus);
+    let stop = shared();
+    let seen_at = stop + 1024;
+    let page = |n: u64| ram(80 * MIB) + n % 3 * form.size();
+    let own_words = |cpu: u64| own(cpu as u32) + 8 * cache::PAGE;
+    let word = |n: u64, cpu: u64| own_words(cpu) + n % 3 * APART * 8;
+    let rights = USER | READ_ONLY | NOT_GLOBAL;
+    let value = |n| form.value(page(n), form.page, rights);
+    let first = b.number == 0;
+    for (tlbi, operand) in for_all(form, ASID, LOW) {
+        meet();
+        let mut entry = 0;
+        if first {
+            entry = Tables::new(form, common_tables(0)).entry(LOW, form.page);
+            at(stop).store(0, SeqCst);
+            for n in 0..3 {
+                let words = [
+                    add(1, 1, 1),
+                    str(1, 10, (n * APART * 8) as u32),
+                    ldr(7, 6, 0),
+                    cbz(7, -3),
+                    svc(WELL),
+                ];
+                load(page(n), &words);
+                (1..cpus).for_each(|cpu| at(word(n, cpu)).store(0, SeqCst));
+            }
+            t.space(b, ASID, common_tables(0));
+            set(t, b, entry, value(0), (TLBI_VMALLE1IS, 0));
+        }
+        meet();
+        if !first {
+            t.space(b, ASID, common_tables(0));
+            let counts = form.free(own_words(b.number.into()), b.el);
+            b.run(LOW, &[(1, 0), (6, form.code(stop)), (10, counts)]);
+            continue;
+        }
+        let mut before = [0; abi::MAX_CPUS as usize];
+        for n in 1..=rounds(100) {
+            let mut seen = [0; abi::MAX_CPUS as usize];
+            for cpu in 1..cpus {
+                // By now the code of the last round is over, and this vCPU has a CPU.
+                while at(word(n - 1, cpu)).load(SeqCst) == before[cpu as usize] {
+                    core::hint::spin_loop();
+                }
+                before[cpu as usize] = at(word(n, cpu)).load(SeqCst);
+            }
+            // The words are read right behind the DSB.
+            let program = [
+                str(2, 4, 0),
+                DSB_ISH,
+                tlbi | 5,
+                DSB_ISH,
+                ldr(9, 8, 0),
+                str(9, 11, 0),
+                add_high(8, 8, 256),
+                add(11, 11, 8),
+                sub(0, 0, 1),
+                cbnz(0, -5),
+                svc(WELL),
+            ];
+            let registers = [
+                (0, cpus - 1),
+                (2, value(n)),
+                (4, form.all(entry)),
+                (5, operand),
+                (8, form.all(word(n - 1, 1))),
+                (11, form.all(seen_at + 8)),
+            ];
+            t.kernel(b, &program, &registers);
+            for cpu in 1..cpus {
+                let seen = &mut seen[cpu as usize];
+                *seen = at(seen_at + cpu * 8).load(SeqCst);
+                loop {
+                    let goes_on = at(word(n, cpu)).load(SeqCst) != before[cpu as usize];
+                    let now = at(word(n - 1, cpu)).load(SeqCst);
+                    assert!(
+                        now <= *seen + 1,
+                        "old code of vCPU {cpu} went on from {seen} to {now} behind the DSB"
+                    );
+                    if goes_on {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
             }
         }
         at(stop).store(1, SeqCst);

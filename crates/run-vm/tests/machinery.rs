@@ -191,6 +191,36 @@ mod tests {
 
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn old_code_ends_at_a_dsb_even_on_vcpus_that_have_no_cpu() {
+        for (cpus, share_one) in [(2, false), (4, false), (2, true), (3, true)] {
+            if share_one {
+                stay_here();
+            }
+            let mut machine = selftest(16, cpus);
+            machine.ram.len = 512 << 20;
+            let outcome = machine.run().unwrap();
+            ends(&outcome, &End::Off);
+            println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
+            let none = outcome.log.contains("\n0 times a DSB left");
+            assert!(!share_one || !none, "each vCPU had a CPU at all DSBs");
+        }
+    }
+
+    /// This thread, and those that it starts from now on, stay on the CPU that it is on.
+    fn stay_here() {
+        // SAFETY: asks for the CPU that this thread runs on.
+        let cpu = unsafe { libc::sched_getcpu() };
+        // SAFETY: a set of CPUs is bits, for which 0 is a value.
+        let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: the kernel's own number of a CPU is one that the set has room for.
+        unsafe { libc::CPU_SET(cpu.try_into().unwrap(), &mut one) };
+        // SAFETY: the set is read for its size.
+        let kept = unsafe { libc::sched_setaffinity(0, size_of_val(&one), &raw const one) };
+        assert_eq!(kept, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn an_arm_system_starts_where_it_is_loaded_and_switches_itself_off() {
         // add x0, x0, #8; hvc #0: SYSTEM_OFF, if X0 is what the machine was given. Then a word that
         // is no instruction: no vector is set, so what follows never ends, and the log says so.
