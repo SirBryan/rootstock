@@ -3,6 +3,7 @@
 //!
 //! A machine that joins its translations has joined these to others in both directions, and may have a name for all pages of a table
 //! together. Then it matters what it undoes for a page that nobody runs meanwhile, and what the others pay that never left.
+//! And once all pages have been away, some at a time, a program goes on as fast as before only if they are joined again.
 //!
 //! At last half of a library loses the flag, while the others write code of their own, each to its page, and run it: they have nothing to
 //! do with the library, but may have to wait for whoever parts its pages. One of these is what thousands of places in the others go
@@ -168,6 +169,11 @@ fn those(which: usize, time: usize) -> impl Iterator<Item = u64> + Clone {
     pages.map(move |page| piece(which, page * PIECES))
 }
 
+/// As a `TLBI` for a range has it.
+const fn page_of(at: u64) -> u64 {
+    at >> 14 & ((1 << 37) - 1)
+}
+
 fn age(program: &Program, those: impl Iterator<Item = u64> + Clone) {
     for page in those.clone() {
         let entry = program.entry(page);
@@ -213,16 +219,22 @@ fn part(name: &'static str, times: usize, step: usize, program: &Program, which:
     }
 }
 
-fn all(program: &Program, first: usize, names: [&'static str; 5]) {
-    let [still, ran, lose, stay, come] = names;
-    whole(program, first, 0);
-    for (name, on) in [(still, false), (ran, true)] {
+/// Goes through a library that stays as it is.
+fn quiet(program: &Program, which: usize, names: [&'static str; 3]) {
+    let goes = [(false, false), (true, false), (false, true)];
+    whole(program, which, 0);
+    for (name, (on, named)) in names.into_iter().zip(goes) {
         let once = || {
+            if named {
+                // The kernel comes back from a program that has something else there.
+                let range = 2 << 46 | 1 << 44 | (PAGES as u64 / 64) << 39 | page_of(library(which));
+                maintain!(".arch_extension tlb-rmi\ntlbi rvaae1", range);
+            }
             let since = now();
             if on {
-                whole(program, first, 0);
+                whole(program, which, 0);
             } else {
-                kept(program, first, 0);
+                kept(program, which, 0);
             }
             now() - since
         };
@@ -234,9 +246,16 @@ fn all(program: &Program, first: usize, names: [&'static str; 5]) {
         }
         samples.tell();
     }
+}
+
+fn all(program: &Program, first: usize, names: [&'static str; 9]) {
+    let [still, ran, back, lose, stay, come, worn @ ..] = names;
+    quiet(program, first, [still, ran, back]);
     part(lose, AGED, 0, program, first);
     part(stay, 1, 1, program, first + 1);
     part(come, 1, 2, program, first + 2);
+    // By now all but a few of its pages have lost the flag once, some at a time.
+    quiet(program, first, worn);
 }
 
 /// What the others pay for each page while this goes on, and at most for one, which they were at then or began. And what it takes itself.
@@ -371,9 +390,13 @@ extern "C" fn main() {
         [
             "a program calls into 328 pages",
             "it goes through all of 336 pages, 32 times each",
+            "a TLBI names all 336, and then it calls into the 328",
             "8 of these lose their access flag, for each",
             "then it calls into the 328 others",
             "then it goes through all, and misses 8",
+            "once each has lost it: it calls into 328",
+            "once each has lost it: it goes through all of 336, 32 times each",
+            "once each has lost it: a TLBI names all 336, and then it calls into the 328",
         ],
     );
     together(CPUS as u64);
@@ -384,9 +407,13 @@ extern "C" fn main() {
         [
             "beside 3 others: a program calls into 328 pages",
             "beside 3 others: it goes through all of 336 pages, 32 times each",
+            "beside 3 others: a TLBI names all 336, and then it calls into the 328",
             "beside 3 others: 8 of these lose their access flag, for each",
             "beside 3 others: then it calls into the 328 others",
             "beside 3 others: then it goes through all, and misses 8",
+            "beside 3 others, once each has lost it: it calls into 328",
+            "beside 3 others, once each has lost it: it goes through all of 336, 32 times each",
+            "beside 3 others, once each has lost it: a TLBI names all 336, and then it calls into the 328",
         ],
     );
     STOP.set(1);
