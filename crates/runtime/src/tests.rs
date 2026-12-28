@@ -481,6 +481,8 @@ struct Machine<'a> {
     device: bool,
     /// How often the CPU was refused it.
     by_hand: usize,
+    /// The access that the host was told of last for its alignment, where that is all that is asked of it.
+    unaligned: Option<Access>,
     /// [`Memory::read`] has just failed.
     failed: bool,
     /// How often the runtime was asked for the code of an address.
@@ -817,6 +819,10 @@ impl Host for Machine<'_> {
                 Next::Resume
             }
             Exception::Svc(2) => Next::Leave,
+            Exception::Unaligned(access) if self.unaligned.is_some() => {
+                self.unaligned = Some(access);
+                Next::Leave
+            }
             Exception::Unaligned(Access { va, write }) => {
                 assert_eq!(self.faults % 2, 1, "the CPU told the address");
                 match self.data_fault(vcpu, self.at(vcpu.cpu.pc), va, write) {
@@ -1119,6 +1125,7 @@ fn ready<T>(
         went: false,
         device,
         by_hand: 0,
+        unaligned: None,
         failed: false,
         lookups: Cell::new(0),
         walks: 0,
@@ -2056,6 +2063,27 @@ fn a_fault_is_told_as_the_arm_instruction_has_it() {
         as_arm_has_it(fault(0x1000, false), None),
         fault(0x1000, false)
     );
+}
+
+/// An atomic reads first, and that is what fails.
+#[test]
+fn a_misaligned_access_is_told_as_a_write_if_it_reads_nothing() {
+    ready(DEVICE, None, |machine, vcpu, _, _| {
+        for (read, write) in [(true, false), (true, true), (false, true)] {
+            let va = 0x1001;
+            let reach = Reach {
+                va,
+                bytes: 8,
+                read,
+                write,
+                user: false,
+            };
+            machine.unaligned = Some(Access { va: 0, write: read });
+            let answer = without_address(vcpu, machine, 0, reach);
+            assert!(answer == AfterFault::Next(Next::Leave));
+            assert_eq!(machine.unaligned, Some(Access { va, write: !read }));
+        }
+    });
 }
 
 #[test]

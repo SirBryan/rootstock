@@ -4,6 +4,8 @@ use std::boxed::Box;
 use std::collections::BTreeMap;
 use std::format;
 use std::string::ToString;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use a64::{SysOp, SysReg};
@@ -1781,6 +1783,47 @@ fn a_vcpu_is_switched_on_once_and_off_again() {
     let on = [0x8400_0003, 7 << 32 | 1, entry, 9 << 32 | 8];
     assert_eq!(call(&mut fixture, &power, on), (Call::Wake(1), 0));
     assert_eq!(power[1].orders(), Some((entry, 8)));
+}
+
+/// On two real CPUs, if the host has them: one gives orders while the other looks for them all the time.
+#[test]
+fn a_vcpu_that_starts_has_all_of_its_orders() {
+    let power = [Power::new(true), Power::new(false)];
+    let (begun, is_over) = (Instant::now(), AtomicBool::new(false));
+    let mut wrong = None;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut fixture = Fixture::new();
+            for time in 1.. {
+                let on = [0xc400_0003, 1, time * 4, !time];
+                while call(&mut fixture, &power, on).1 != 0 {
+                    if is_over.load(SeqCst) {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        });
+        for time in 1..20_000 {
+            let orders = loop {
+                match power[1].orders() {
+                    Some(orders) => break orders,
+                    None => std::thread::yield_now(),
+                }
+            };
+            if orders != (time * 4, !time) {
+                wrong = Some((time, orders));
+                break;
+            }
+            power[1].set_off();
+            // Where others have the CPUs, each turn takes as long as they want.
+            if begun.elapsed() > Duration::from_secs(1) {
+                break;
+            }
+        }
+        is_over.store(true, SeqCst);
+    });
+    assert_eq!(wrong, None);
 }
 
 #[test]
