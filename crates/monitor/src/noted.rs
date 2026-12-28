@@ -225,6 +225,9 @@ impl Own {
                 ways: &ways,
             };
             let translator = self.translator.get_or_insert_with(host::translator);
+            // A page that has gone gets these when it comes back, and the checks have to know what they were made with.
+            #[cfg(feature = "checks")]
+            let translator = &mut crate::checks::again::Twice(translator);
             let mut times = 0;
             loop {
                 let what = renew(kept, digest, &page, translator, &mut idle::breathe);
