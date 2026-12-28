@@ -23,8 +23,9 @@ says which word it was. `Tester` takes any translator: xlate's own tests give it
 one, in `src/small.rs`, whose units they know byte by byte.
 
 Real programs, busybox, Lua, SQLite's own tests, a C compiler and Python among them, are built in a container on an ARM
-host with Docker, where each also shows what is right. Any x86-64 host then compares, without a store, with one, and
-with units made by false words (`--misled`):
+host with Docker, where each also shows what is right. They are built twice, for any ARM CPU and, in DIR/signed, for ARMv8.4 with
+signed returns, and both have to say the same: the host's CPU needs what Apple's have for that. Any x86-64 host then compares, without a store, with one, and
+with units made by false words (`--misled`). On an arm64 host, where nothing is translated, each runs once:
 
 ```sh
 cargo xtask programs make DIR

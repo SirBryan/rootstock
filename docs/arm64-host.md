@@ -243,6 +243,36 @@ The same crate serves a Linux process, which is where instructions and programs 
   instructions have addresses above it, so they are run in a small virtual machine of the test's own, which needs
   `/dev/kvm`.
 
+**What has run there**, on the Cortex-A72 on 28 December 2026, by `cargo xtask programs run`. Each program said the same as the plain one on an Apple chip.
+
+| Programs | Built | Result |
+|---|---|---|
+| busybox with 19 of its tools, Lua, SQLite with its speed test and its eight fuzz files, OpenSSL's hashes, a C compiler that also runs what it made, CPython 3.12 with 1,206 of its own tests, which skip 30: 41 runs | plain, by gcc 13 | all right |
+| The same 41 | *signed*: ARMv8.4, `-mbranch-protection=standard`, so returns are `RETAA` | all right; without us the two tried end with SIGILL |
+| Lua, SQLite with its speed test, the hashes, the C compiler, tests of the C library: 11 runs | *arm64e*: clang 23 for `apple-m1` with signed calls, returns, pointers in data and computed gotos; the libraries of C and OpenSSL plain | all right |
+
+Not shown: programs with threads or other processes, which `run-user` has none of; C++ and Objective-C, whose tables and classes arm64e signs too; and a program of
+Apple's, whose format and system calls are macOS's. Pointers in data were written plain into the arm64e files, as the start of such a program would leave them here.
+
+Seconds of the CPU's time, best of three, `dist`:
+
+| | Plain, by itself | Plain, by us | Signed, by us | Signed to the first |
+|---|---|---|---|---|
+| lua | 4.13 | 4.14 | 4.12 | 100 % |
+| gzip | 2.77 | 2.84 | 2.80 | 99 % |
+| sqlite | 4.88 | 5.11 | 5.14 | 95 % |
+| awk | 7.13 | 7.91 | 7.83 | 91 % |
+| sha256, OpenSSL | 1.70 | 1.89 | 1.89 | 90 % |
+| tcc | 2.12 | 2.33 | 2.39 | 89 % |
+| sha3 | 1.54 | 1.82 | 1.82 | 85 % |
+| python | 2.93 | 3.34 | 3.52 | 83 % |
+| sha512, OpenSSL | 0.63 | 0.75 | 0.75 | 83 % |
+| sha256, busybox | 1.66 | 2.17 | 2.17 | 77 % |
+| sort | 2.33 | 3.51 | 3.58 | 65 % |
+
+Signing costs 0 to 5 %. The rest is lost by plain programs too, and more of it than in a virtual machine (section 1), as a process has only signals: each system call is one. `sort` spends 0.9 s in the
+system where it spends 0.1 by itself; why is not known.
+
 ## 6. In a virtual machine
 
 The monitor (crate `monitor-arm64`) is a flat file that QEMU starts with KVM on its plain `virt` machine, in place of a kernel. It runs at EL1 with 4 KiB pages. The guest's machine is in it: `el1` for registers,

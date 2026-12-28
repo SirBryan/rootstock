@@ -2,7 +2,7 @@
 //!
 //! `make DIR` builds them in a container and notes what each does there: it needs Docker on an ARM
 //! host. `record DIR` only notes that again, after a script that they run has changed. `run DIR` then
-//! compares, on any host that run-user runs on, and `speed DIR` compares the loads of
+//! compares, on any host that run-user runs on, x86-64 or arm64, and `speed DIR` compares the loads of
 //! `scripts/programs/loads` with the same programs made for this CPU. DIR moves between hosts as a
 //! whole, and no part of it by itself; it stays out of the repository, as it holds other people's programs.
 
@@ -17,6 +17,8 @@ use crate::vm::succeeded;
 
 const IMAGE: &str = "alpine:3.20";
 const MISLED: &str = "-misled";
+/// The same programs for ARMv8.4, with signed returns and atomics in one instruction, in a directory beside the others.
+const SIGNED: &str = "signed";
 /// The sum over DIR/src that the outputs beside it, in DIR/expected, are of.
 const SOURCES: &str = "expected.sources";
 /// Far more than any takes, even beside other work.
@@ -224,7 +226,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> ExitCode {
 /// Builds the programs, and records what they do.
 fn make(root: &Path, directory: &Path) -> io::Result<bool> {
     let mount = |path: &Path, to: &str| format!("{}:{to}", path.display());
-    for cpu in ["arm64", "amd64"] {
+    for (cpu, what) in [("arm64", ""), ("arm64", SIGNED), ("amd64", "")] {
         let status = Command::new("docker")
             .args([
                 "run",
@@ -235,9 +237,9 @@ fn make(root: &Path, directory: &Path) -> io::Result<bool> {
             .arg(mount(&root.join("scripts/programs"), "/source:ro"))
             .arg("--volume")
             .arg(mount(directory, "/made"))
-            .args([IMAGE, "sh", "/source/build.sh"])
+            .args([IMAGE, "sh", "/source/build.sh", what])
             .status();
-        if !succeeded(&format!("building the programs for {cpu}"), status) {
+        if !succeeded(&format!("building the programs for {cpu} {what}"), status) {
             return Ok(false);
         }
     }
@@ -266,23 +268,34 @@ fn record(root: &Path, directory: &Path) -> io::Result<bool> {
     let expected = directory.join("expected");
     fs::create_dir_all(&expected)?;
     let mut right = true;
+    let signed = directory.join("signed-says");
     for (name, arguments) in PROGRAMS {
-        let mut command = Command::new("docker");
-        command
-            .args(["run", "--rm", "--platform=linux/arm64", "--network=none"])
-            .args(["--volume", &mount(directory, "/made:ro"), "--workdir=/made"]);
-        for (key, value) in ENVIRONMENT {
-            command.arg(format!("--env={key}={value}"));
+        for (programs, to) in [("aarch64", &expected.join(name)), (SIGNED, &signed)] {
+            let mut command = Command::new("docker");
+            command
+                .args(["run", "--rm", "--platform=linux/arm64", "--network=none"])
+                .args(["--volume", &mount(directory, "/made:ro"), "--workdir=/made"]);
+            for (key, value) in ENVIRONMENT {
+                command.arg(format!("--env={key}={value}"));
+            }
+            command.args([IMAGE, &format!("{programs}/{}", arguments[0])]);
+            command.args(&arguments[1..]);
+            let ran = output(command, to)?;
+            // Docker's own failures.
+            if ran.status.is_none_or(|status| (125..128).contains(&status)) {
+                eprintln!("{name}: {programs} did not run: {}", ran.said.join("\n"));
+                right = false;
+            }
         }
-        command.args([IMAGE, &format!("aarch64/{}", arguments[0])]);
-        command.args(&arguments[1..]);
-        let ran = output(command, &expected.join(name))?;
-        // Docker's own failures.
-        if ran.status.is_none_or(|status| (125..128).contains(&status)) {
-            eprintln!("{name}: did not run: {}", ran.said.join("\n"));
+        let [expects, says] = [&expected.join(name), &signed].map(fs::read);
+        let (expects, says) = (expects?, says?);
+        if expects != says {
+            let difference = first_difference(&expects, &says);
+            eprintln!("{name}: the signed one says something else here: {difference}");
             right = false;
         }
     }
+    fs::remove_file(signed)?;
     // Last, so that outputs of which only some are new have the old sum, or none.
     if right {
         fs::write(directory.join(SOURCES), sum(&sources)?)?;
@@ -334,8 +347,9 @@ fn of_other_sources(directory: &Path) -> io::Result<Option<String>> {
     }))
 }
 
-/// Runs the programs as they are, then twice with a store: once to fill it, once to take from it. And once with units that
-/// were made with false words around theirs, which must not matter (`crates/run-user/src/misled.rs`).
+/// Runs the programs as they are, and the signed ones, which have the same to say. Where they are translated, twice more
+/// with a store: once to fill it, once to take from it. And once with units that were made with false words around theirs,
+/// which must not matter (`crates/run-user/src/misled.rs`).
 fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
     if let Some(wrong) = of_other_sources(directory)? {
         eprintln!("xtask: programs: {wrong}");
@@ -355,6 +369,10 @@ fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
     fs::create_dir_all(&made)?;
     let mut right = true;
     let mut out = io::stdout().lock();
+    let has_signed = directory.join(SIGNED).is_dir();
+    if !has_signed {
+        writeln!(out, "no signed programs are there: `make` makes them")?;
+    }
     for name in wanted {
         if !PROGRAMS.iter().any(|(other, _)| other == name) {
             writeln!(out, "{name}: no such program")?;
@@ -375,12 +393,15 @@ fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
         // What run-user or the program said, and what differs, but the same thing once only.
         let mut notes: Vec<String> = Vec::new();
         write!(out, "{name:16}")?;
-        for (how, store) in [
-            ("", None),
-            ("-filling", Some(&store)),
-            ("-stored", Some(&store)),
-            (MISLED, None),
-        ] {
+        let is_translated = cfg!(target_arch = "x86_64");
+        let ways = [
+            ("", None, true),
+            (SIGNED, None, has_signed),
+            ("-filling", Some(&store), is_translated),
+            ("-stored", Some(&store), is_translated),
+            (MISLED, None, is_translated),
+        ];
+        for (how, store, _) in ways.into_iter().filter(|(.., runs)| *runs) {
             let mut command = Command::new(target.join("release/run-user"));
             command.current_dir(directory).env_clear().envs(ENVIRONMENT);
             if let Some(store) = store {
@@ -389,7 +410,8 @@ fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
             if how == MISLED {
                 command.args(["--misled", "1"]);
             }
-            command.arg(Path::new("aarch64").join(arguments[0]));
+            let programs = if how == SIGNED { SIGNED } else { "aarch64" };
+            command.arg(Path::new(programs).join(arguments[0]));
             command.args(&arguments[1..]);
             let to = made.join(format!("{name}{how}"));
             let ran = output(command, &to)?;

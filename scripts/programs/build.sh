@@ -1,10 +1,20 @@
 #!/bin/sh
 # Builds the programs of `cargo xtask programs`, static and for the CPU it runs on, in a container of
-# Alpine 3.20 that has this directory as /source and the one for what it makes as /made. Both CPUs' ones
+# Alpine 3.20 that has this directory as /source and the one for what it makes as /made. With the argument
+# `signed` they are for ARMv8.4 with signed returns, and nothing but the programs goes there. Both CPUs' ones
 # come from the same sources, compiler and flags, so that their speed can be compared. The programs are
 # C, as they are for testing the translator with what C compilers make of C libraries.
 set -eu
-bin=/made/$(uname -m)
+made=/made
+bin=$made/$(uname -m)
+if [ "${1:-}" = signed ]; then
+  made=/build/made
+  bin=$made/signed
+  mkdir -p /build/first
+  printf '#!/bin/sh\nexec /usr/bin/gcc "$@" -march=armv8.4-a -mbranch-protection=standard\n' > /build/first/gcc
+  chmod +x /build/first/gcc
+  PATH=/build/first:$PATH
+fi
 
 fetch() { # URL SHA256: into the working directory, and nothing else runs before the checksum is right
   wget -q -O archive "$1"
@@ -14,8 +24,8 @@ fetch() { # URL SHA256: into the working directory, and nothing else runs before
 apk add -q expat-dev expat-static gcc linux-headers lua5.4-dev make musl-dev \
   openssl-dev openssl-libs-static perl python3 \
   tcl unzip xz xz-dev xz-static zlib-dev zlib-static
-mkdir -p "$bin" /made/fuzz /made/python/lib /made/src
-cp /source/src/* /made/src
+mkdir -p "$bin" $made/fuzz $made/python/lib $made/src
+cp /source/src/* $made/src
 
 cd /source/src
 flags="-static -Wall -Werror"
@@ -52,9 +62,9 @@ gcc -O2 -static -I. $options test/speedtest1.c sqlite3.o -o $bin/speedtest1 -lm
 if [ "$(uname -m)" = aarch64 ]; then
   make fuzzcheck LTLINK_EXTRAS=-all-static >> log 2>&1
   cp fuzzcheck $bin
-  cp test/fuzzdata*.db /made/fuzz
+  cp test/fuzzdata*.db $made/fuzz
 fi
-cp sqlite3.c sqlite3.h /made/src
+cp sqlite3.c sqlite3.h $made/src
 
 # A small C compiler, twice: `tcc` compiles for ARM and runs what it made, `cc` compiles for x86-64 on
 # both CPUs, so that both have the same to do. It expects a signed `char`, which ARM's is not. `cc-pie` is
@@ -83,8 +93,8 @@ if [ "$(uname -m)" = aarch64 ]; then
   make tcc libtcc1.a $cc >> log 2>&1
   cp tcc $bin
   cp $cc $bin/cc
-  headers /made/tcc/include
-  cp libtcc1.a /made/tcc
+  headers $made/tcc/include
+  cp libtcc1.a $made/tcc
 else
   make $cc >> log 2>&1
   cp $cc $bin/cc
@@ -102,6 +112,11 @@ tar xf archive && cd Python-*
   LINKFORSHARED=" " MODULE_BUILDTYPE=static py_cv_module__ctypes=n/a > log 2>&1
 make -j"$(nproc)" LDFLAGS=-static LINKFORSHARED=" " python pybuilddir.txt >> log 2>&1
 cp python $bin
+if [ $made != /made ]; then
+  mkdir -p /made/signed
+  cp $bin/* /made/signed
+  exit
+fi
 # How it was built, which its own tests ask for.
 mkdir -p /made/python/lib/python3.12
 cp "$(cat pybuilddir.txt)"/_sysconfigdata_*.py /made/python/lib/python3.12
