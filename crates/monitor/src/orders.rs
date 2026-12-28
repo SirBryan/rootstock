@@ -19,7 +19,8 @@
 //! ORDERS_SECONDS=600 ORDERS_FIRST=1 cargo test --release -p monitor random_histories -- --nocapture
 //! ```
 //!
-//! `ORDERS_FIRST` is another number each time, so that short runs add up; what goes wrong says which it was. With
+//! `ORDERS_FIRST` is another number each time, so that short runs add up; what goes wrong says which it was. `ORDERS` is how many
+//! random orders each named history gets, 3,000 without it. With
 //! `ORDERS_SECONDS` each history gets so many as well, but no fault has needed more than its first orders yet. Whoever adds
 //! a step that others may see, a load or a store of what vCPUs share, puts a `step()` before it, and has a history for it
 //! that goes wrong without it.

@@ -121,11 +121,14 @@ fn needs(history: &History) -> impl Iterator<Item = Event> {
         .filter_map(|(event, is_so)| is_so.then_some(event))
 }
 
-/// How many random orders each history gets. A fault that 200 of them passed by was found between the 19th and the 1,388th, from ten
-/// beginnings.
-const ORDERS: u64 = 3000;
+/// How many random orders each history gets, unless `ORDERS` in the environment says another number, as a landing does for a change that touches
+/// none of `order-tests.paths`. The fault that needed most so far was found from all of 60 beginnings within 2,000, from 53 within 1,000, and
+/// from 19 within 200.
+fn orders() -> u64 {
+    number("ORDERS").unwrap_or(3000)
+}
 
-/// Each event that it [needs] has to come several times: with an average of one or two in all [`ORDERS`], other random numbers would
+/// Each event that it [needs] has to come several times: with an average of one or two in all [`orders`], other random numbers would
 /// have none. So where one is seldom it gets more orders until it has, and only one that never comes, or next to never, uses them up.
 #[track_caller]
 fn assert_had(history: &History, lacks: &[Event]) {
@@ -143,9 +146,9 @@ fn assert_had(history: &History, lacks: &[Event]) {
         assert!(
             more < MORE,
             "{event:?} in only {count} of {} orders of {history:#x?}",
-            ORDERS + more
+            orders() + more
         );
-        try_orders(history, ORDERS + more, 100);
+        try_orders(history, orders() + more, 100);
         more += 100;
     }
 }
@@ -306,7 +309,7 @@ fn try_some(history: &History) {
 fn try_these(history: &History) {
     let end = Instant::now() + Duration::from_secs(number("ORDERS_SECONDS").unwrap_or(0));
     let mut first = 0;
-    while first < ORDERS || Instant::now() < end {
+    while first < orders() || Instant::now() < end {
         try_orders(history, first, 100);
         first += 100;
     }
@@ -2060,9 +2063,13 @@ fn a_program_that_begins_again_gets_its_code_beside_one_that_computes() {
         units: 32,
     };
     HAD.take();
-    try_orders(&history, 0, ORDERS);
+    try_orders(&history, 0, orders());
     let moved = HAD.get()[Event::Moved as usize];
-    assert!(u64::from(moved) > ORDERS / 2, "{moved} of {ORDERS} orders");
+    assert!(
+        u64::from(moved) > orders() / 2,
+        "{moved} of {} orders",
+        orders()
+    );
 }
 
 #[test]

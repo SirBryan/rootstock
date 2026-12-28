@@ -25,7 +25,8 @@ checks of the workspace run on every host.
 Whether a vCPU can ever run code that an ARM CPU could not run there any more is asked by [`orders`](src/orders.rs): the
 real runtime, code cache and spaces, with a small guest, one step at a time in an order that the test decides.
 It is part of the crate's tests and runs on any host; its documentation says how long to run it for which change, and what
-it can't show.
+it can't show. A change to what [`order-tests.paths`](order-tests.paths) names gets 3,000 random orders of each history before it lands, any
+other may do with 2,000 (`ORDERS=2000`).
 
 `cargo xtask vm --checks bare_programs_see` asks the same of the monitor as it runs: before some of the entries into
 translated code it compares the marks, the space and the return stack with ARM's tables, and units, gates, links and the lookup

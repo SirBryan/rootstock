@@ -44,3 +44,7 @@ threads-required = 4
 [profile.long]
 slow-timeout = { period = "60s", terminate-after = 15 }
 fail-fast = false
+
+# Without the monitor's order tests, for whoever knows that they have passed on these very files (`NEXTEST_PROFILE=known-orders`).
+[profile.known-orders]
+default-filter = "not (package(run-vm) and test(leaves_enough_of_a_larger_one)) and not (package(monitor) and test(orders::))"

@@ -1,0 +1,31 @@
+# What decides when a vCPU may run code: marks, TLBIs, drops, moments, and the tests of these. A landing that touches one of these files gives each
+# history of `orders` its 3,000 random orders, and any other 2,000. A path of this repository a line, a file or a directory; tools read this.
+crates/cache/src/extents.rs
+crates/cache/src/frames.rs
+crates/cache/src/guesses.rs
+crates/cache/src/leads.rs
+crates/cache/src/lib.rs
+crates/cache/src/lines.rs
+crates/cache/src/links.rs
+crates/cache/src/lock.rs
+crates/cache/src/marks.rs
+crates/cache/src/moments.rs
+crates/cache/src/orders.rs
+crates/cache/src/pages
+crates/cache/src/pages.rs
+crates/cache/src/parts.rs
+crates/cache/src/queue.rs
+crates/cache/src/regions.rs
+crates/cache/src/runs.rs
+crates/cache/src/stops.rs
+crates/cache/src/ways.rs
+crates/monitor/order-tests.paths
+crates/monitor/src/codes.rs
+crates/monitor/src/lock.rs
+crates/monitor/src/orders
+crates/monitor/src/orders.rs
+crates/monitor/src/spaces.rs
+crates/runtime/src/exits.rs
+crates/runtime/src/host.rs
+crates/runtime/src/lib.rs
+crates/runtime/src/slots.rs
