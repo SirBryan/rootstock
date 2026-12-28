@@ -3,7 +3,8 @@
 # Alpine 3.20 that has this directory as /source and the one for what it makes as /made. With the argument
 # `signed` they are for ARMv8.4 with signed returns, and nothing but the programs goes there. Both CPUs' ones
 # come from the same sources, compiler and flags, so that their speed can be compared. The programs are
-# C, as they are for testing the translator with what C compilers make of C libraries.
+# C, as they are for testing the translator with what C compilers make of C libraries, and one is C++, whose
+# exceptions read return addresses from the stack.
 set -eu
 made=/made
 bin=$made/$(uname -m)
@@ -11,8 +12,10 @@ if [ "${1:-}" = signed ]; then
   made=/build/made
   bin=$made/signed
   mkdir -p /build/first
-  printf '#!/bin/sh\nexec /usr/bin/gcc "$@" -march=armv8.4-a -mbranch-protection=standard\n' > /build/first/gcc
-  chmod +x /build/first/gcc
+  for cc in gcc g++; do
+    printf '#!/bin/sh\nexec /usr/bin/%s "$@" -march=armv8.4-a -mbranch-protection=standard\n' $cc > /build/first/$cc
+    chmod +x /build/first/$cc
+  done
   PATH=/build/first:$PATH
 fi
 
@@ -21,7 +24,7 @@ fetch() { # URL SHA256: into the working directory, and nothing else runs before
   echo "$2  archive" | sha256sum -c -s
 }
 
-apk add -q expat-dev expat-static gcc linux-headers lua5.4-dev make musl-dev \
+apk add -q expat-dev expat-static g++ gcc linux-headers lua5.4-dev make musl-dev \
   openssl-dev openssl-libs-static perl python3 \
   tcl unzip xz xz-dev xz-static zlib-dev zlib-static
 mkdir -p "$bin" $made/fuzz $made/python/lib $made/src
@@ -34,6 +37,7 @@ gcc $flags -O2 libc.c -o $bin/libc -lm
 gcc $flags -O0 libc.c -o $bin/libc-O0 -lm
 gcc $flags -O2 -I/usr/include/lua5.4 lua.c -o $bin/lua /usr/lib/lua5.4/liblua.a -lm
 gcc $flags -O2 digest.c -o $bin/digest -lcrypto
+g++ $flags -O2 -std=c++20 throws.cc -o $bin/throws
 
 # busybox, with its symbols. It would use SHA instructions of x86-64 but not ARM's; `digest` uses both.
 mkdir -p /build/busybox && cd /build/busybox

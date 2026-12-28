@@ -38,6 +38,7 @@ const PROGRAMS: &[(&str, &[&str])] = &[
     ("hello", &["hello", "x"]),
     ("libc", &["libc"]),
     ("libc-O0", &["libc-O0"]),
+    ("throws", &["throws"]),
     ("echo", &["busybox", "echo", "hi"]),
     ("sh", &["busybox", "sh", "src/script.sh"]),
     ("awk", &["busybox", "awk", AWK]),
@@ -256,7 +257,10 @@ fn record(root: &Path, directory: &Path) -> io::Result<bool> {
         if fs::read(&theirs).is_ok_and(|old| old == new) {
             continue;
         }
-        if ours.extension().is_some_and(|extension| extension == "c") {
+        if ours
+            .extension()
+            .is_some_and(|extension| extension == "c" || extension == "cc")
+        {
             eprintln!(
                 "{} is not what the programs were made of: `make` them again",
                 ours.display()

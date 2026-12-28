@@ -251,7 +251,12 @@ The same crate serves a Linux process, which is where instructions and programs 
 | The same 41 | *signed*: ARMv8.4, `-mbranch-protection=standard`, so returns are `RETAA` | all right; without us the two tried end with SIGILL |
 | Lua, SQLite with its speed test, the hashes, the C compiler, tests of the C library: 11 runs | *arm64e*: clang 23 for `apple-m1` with signed calls, returns, pointers in data and computed gotos; the libraries of C and OpenSSL plain | all right |
 
-Not shown: programs with threads or other processes, which `run-user` has none of; C++ and Objective-C, whose tables and classes arm64e signs too; and a program of
+| C++ with the libraries of C++: 5,000 exceptions, thrown through up to 60 calls, on again and around others, out of a sort and a coroutine; unwinding goes by the return addresses on the stack | plain, *signed*, and *arm64e* | all right |
+
+Threads need the guest of section 6, as `run-user` has none: four in one program, with locks, atomics, waiting for each other in turn, barriers, 2,000 signals in between, jumps out of a handler, a
+`fork` and a cancelled thread. *Signed* and *arm64e*, each three times on 1 and 3 vCPUs under Linux with pages of 16 KiB and of 4, all right, as was the C++ program there.
+
+Not shown: Objective-C, whose classes arm64e signs too, and a program of
 Apple's, whose format and system calls are macOS's. Pointers in data were written plain into the arm64e files, as the start of such a program would leave them here.
 
 Seconds of the CPU's time, best of three, `dist`:
@@ -271,7 +276,8 @@ Seconds of the CPU's time, best of three, `dist`:
 | sort | 2.33 | 3.51 | 3.58 | 65 % |
 
 Signing costs 0 to 5 %. The rest is lost by plain programs too, and more of it than in a virtual machine (section 1), as a process has only signals: each system call is one. `sort` spends 0.9 s in the
-system where it spends 0.1 by itself; why is not known.
+system where it spends 0.1 by itself. It makes 33,000 calls, and 565 of them are `mremap` to grow a block, which `linux-user` refuses: the C library then copies the block to new memory,
+which takes 94,665 page faults in place of 7,010. In a virtual machine `sort` is at 90 % (section 1).
 
 ## 6. In a virtual machine
 
