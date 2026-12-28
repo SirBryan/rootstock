@@ -1,4 +1,4 @@
-//! Side tables, packed: some 1.8 bytes for a row instead of 16. macOS runs some 22 million different
+//! Side tables, packed: some 1.6 bytes for a row instead of 16. macOS runs some 22 million different
 //! instructions from its start to a desktop with a few apps, and each has a row.
 //!
 //! Most rows say one of few things: how long their code is, how much of it is before `commit`, and that their word and
@@ -47,8 +47,8 @@ const ENTER: u8 = 1 << 7;
 /// Stands for `u16::MAX` in a byte for `commit`: the instruction may always be started again.
 const NEVER: u8 = u8::MAX;
 
-/// Every fault goes over half of so many, on average.
-const BLOCK: usize = 16;
+/// Every fault goes over half of so many, on average, and most of them are a byte each: a block is about half a line of the cache.
+const BLOCK: usize = 32;
 
 /// Where a row begins, and what the one before it leaves: the word behind its own, and its map.
 #[derive(Clone, Copy, Default)]
@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_row_takes_a_byte_and_half_of_one_for_the_index() {
+    fn an_ordinary_row_takes_a_byte_and_a_quarter_of_one_for_the_index() {
         let mut rows = rows(4096, 0);
         for (row, host) in rows.iter_mut().zip((0..).step_by(4)) {
             (row.host, row.commit, row.flags) = (host, 4, FlagsAt::Saved);
@@ -632,6 +632,6 @@ mod tests {
             row.word = word;
         }
         let size = packed(&rows).len();
-        assert!(size < 4096 * 8 / 5, "{size} bytes");
+        assert!(size < 4096 * 13 / 10, "{size} bytes");
     }
 }
