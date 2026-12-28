@@ -289,6 +289,20 @@ impl System {
         timer::allow(vcpu, from);
     }
 
+    /// Units write a deadline by themselves only while the CPU's timer comes no later than that. If they were told of a time that it has been put
+    /// off from, such a deadline would pass unheard.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn check_told(&self, vcpu: &mut Vcpu) {
+        let me = percpu::me();
+        // Its interrupt may just have come: then the vCPU is back at once, and asks for the next.
+        let has_come = me.marks.get() >> (apic::TIMER - 0xe0) & 1 != 0;
+        let (told, set) = (Place::TimerFrom.get(vcpu), me.timer.get());
+        assert!(
+            told == u64::MAX || has_come || set != 0 && timer::count(&vcpu.shown, set) <= told,
+            "units were told that the timer comes by {told:#x}, and it is set for {set:#x}"
+        );
+    }
+
     /// The time-stamp counter's value at which there is something to do for the ARM timers; 0 if there is nothing.
     pub(crate) fn deadline(&self, vcpu: &Vcpu) -> u64 {
         tsc(vcpu, timer::next(vcpu))

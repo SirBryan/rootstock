@@ -1577,6 +1577,10 @@ impl Host for Monitor {
         let own: *mut Monitor = self;
         percpu::me().way.serve(Some(own));
         counts::enter();
+        #[cfg(feature = "selftest")]
+        if !self.is_alone() {
+            self.system.check_told(vcpu);
+        }
         #[cfg(feature = "checks")]
         self.check(vcpu, frame);
         self.go_in();
