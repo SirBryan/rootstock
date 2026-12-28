@@ -491,6 +491,10 @@ struct Machine<'a> {
     steps: u64,
     interrupt_at: u64,
     interrupts: u32,
+    /// So often the runtime was between two parts of something, and one arrived as it was there for that time.
+    breaths: u32,
+    breath_with_interrupt: u32,
+    breath_to_leave_at: u32,
     /// Where the vCPU was at the last one.
     interrupted: Option<u64>,
     /// At an interrupt the vCPU goes on at the same place with the registers of another program.
@@ -885,6 +889,14 @@ impl Host for Machine<'_> {
         Next::Resume
     }
 
+    fn breathe(&mut self, vcpu: &mut Vcpu) -> Option<Next> {
+        self.breaths += 1;
+        if self.breaths == self.breath_to_leave_at {
+            return Some(Next::Leave);
+        }
+        (self.breaths == self.breath_with_interrupt).then(|| self.interrupted(vcpu))
+    }
+
     /// There is none.
     fn call_others(&mut self) {}
 }
@@ -932,6 +944,8 @@ struct Setup {
     hands: bool,
     /// Other contexts have taken all the room for lookup tables.
     crowded: bool,
+    /// The lookup tables of programs have a second part of 128 KiB.
+    large: bool,
     /// The cache says who has found what.
     marking: bool,
 }
@@ -946,6 +960,7 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
         device: false,
         hands: false,
         crowded: false,
+        large: false,
         marking: false,
     })
     .0
@@ -1011,6 +1026,32 @@ fn a_page_is_copied_only_to_make_a_unit_of_it_or_to_compare_it() {
     }
 }
 
+#[test]
+fn an_interrupt_is_seen_to_while_a_large_lookup_table_is_made() {
+    let setup = Setup {
+        large: true,
+        ..DEVICE
+    };
+    // The table takes five parts.
+    for breath in 1..=5 {
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            machine.breath_with_interrupt = breath;
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+            assert_eq!(machine.breaths, 4);
+            // It came before the first instruction, or not at all.
+            let at = (breath <= 4).then_some(PAGE);
+            assert_eq!(machine.interrupted, at, "{breath}");
+        });
+    }
+    // What is to be done then comes before the rest of the table.
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        machine.breath_to_leave_at = 2;
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        assert_eq!((machine.breaths, vcpu.cpu.pc), (2, PAGE));
+    });
+}
+
 /// Has `run` do something with all that it takes to run the program.
 fn ready<T>(
     setup: Setup,
@@ -1025,11 +1066,12 @@ fn ready<T>(
         device,
         hands,
         crowded,
+        large,
         marking,
     } = setup;
     let level = || Level {
         code: area(code),
-        tables: area(4096),
+        tables: area(if large { 256 << 10 } else { 4096 }),
     };
     let (user, kernel) = (level(), level());
     // Before the code area's first byte: nothing runs there.
@@ -1045,6 +1087,9 @@ fn ready<T>(
         });
         marks = Some(sets[0]);
         cache = cache.marking(sets.into());
+    }
+    if large {
+        cache = cache.backed(8192);
     }
     if crowded {
         let mut others = (1..).map(|n| cache.table(Ctx(n << 8)));
@@ -1075,6 +1120,9 @@ fn ready<T>(
         called: 0,
         interrupt_at,
         interrupts: 0,
+        breaths: 0,
+        breath_with_interrupt: u32::MAX,
+        breath_to_leave_at: u32::MAX,
         interrupted: None,
         switches: false,
         written: None,
@@ -1453,6 +1501,7 @@ const DEVICE: Setup = Setup {
     device: true,
     hands: true,
     crowded: false,
+    large: false,
     marking: false,
 };
 

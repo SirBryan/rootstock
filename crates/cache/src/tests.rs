@@ -5284,6 +5284,66 @@ fn the_table_asked_for_longest_ago_makes_room_and_waits_for_the_vcpus_in_it() {
 }
 
 #[test]
+fn a_large_table_is_made_in_parts_with_room_for_others_between_them() {
+    // The first table of a context has 256 bytes here, the second one 128 KiB: five parts, and there is room for two of them.
+    const SECOND: u32 = 8192;
+    let level = || Level {
+        code: area(CODE),
+        tables: area(260 << 10),
+    };
+    let (user, kernel) = (level(), level());
+    let at = At(user.code.run(0));
+    let cache = Cache::new(user, kernel, 3, 16).backed(SECOND);
+    let b = Bench { cache, at };
+    let ctx = |n: u32| Ctx(n << 8);
+    let mut found = None;
+    let make = |n, found: &mut Option<Found>| {
+        for part in 0..64 {
+            match b.cache.begin_table(ctx(n)) {
+                Lookups::There(table) => return (part, table),
+                Lookups::Unfinished => {}
+                Lookups::Full => panic!("no room for {n}"),
+            }
+            if part == 1 {
+                // The cache is as good as ever for the others.
+                *found = Some(b.place(key(1, A), &piece(0, 0)).unwrap());
+                assert!(b.cache.table(EL1).is_some());
+            }
+        }
+        panic!("{n} is never there");
+    };
+    // Nobody finds a thing in it, wherever an address may lead.
+    let is_empty = |table: Table| {
+        let mut firsts = (0..16).map(|n| n * 4);
+        let mut seconds = (0..u64::from(SECOND)).map(|n| n * 4);
+        assert!(firsts.all(|pc| b.cache.look_up(table, pc).is_none()));
+        assert!(seconds.all(|pc| b.cache.look_up_second(table, pc).is_none()));
+    };
+    let (parts, first) = make(0, &mut found);
+    assert_eq!(parts, 4);
+    is_empty(first);
+    assert!(b.cache.enter(first, found.unwrap()));
+    assert!(b.cache.look_up_second(first, A).is_some());
+
+    // One is begun for a program and finished for another, which has it alone.
+    assert_eq!(b.cache.begin_table(ctx(1)), Lookups::Unfinished);
+    let (parts, second) = make(2, &mut None);
+    assert_eq!((parts, second.ctx()), (3, ctx(2)));
+    assert_eq!(b.cache.table(ctx(2)), Some(second));
+    assert_eq!(b.cache.begin_table(ctx(1)), Lookups::Full);
+
+    // The memory of one that had something in it is as good as new.
+    b.cache.drop_table(EL0);
+    for cpu in 0..3 {
+        b.cache.quiet(cpu);
+    }
+    let (parts, again) = make(1, &mut None);
+    assert_eq!((parts, again.at), (4, first.at));
+    is_empty(again);
+    assert!(b.cache.look_up(again, A).is_none() && b.cache.look_up_second(again, A).is_none());
+}
+
+#[test]
 fn a_region_with_a_stub_that_returns_is_refused() {
     let map = RegisterMap {
         x: [Home::Slot; 32],

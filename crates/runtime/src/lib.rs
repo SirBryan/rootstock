@@ -19,8 +19,8 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::{Kept, PageDigest};
 use cache::{
-    Addresses, Asked, Cache, ExitId, Found, Image, Key, Look, Middle, Moment, Origin, PlaceError,
-    SiteId, Table, Walks, WayBack,
+    Addresses, Asked, Cache, ExitId, Found, Image, Key, Look, Lookups, Middle, Moment, Origin,
+    PlaceError, SiteId, Table, Walks, WayBack,
 };
 use regret::Bound;
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
@@ -299,6 +299,11 @@ impl<'a> Runtime<'a> {
             exit = None;
         }
         let ctx = ctx(vcpu);
+        while !self.has_table(ctx) {
+            if let Some(next) = host.breathe(vcpu) {
+                return after(next, pc);
+            }
+        }
         let asks = core::mem::replace(&mut self.asks, Asks::Host);
         // It may go on in the middle of what one unit has already.
         let returns = exit.is_none() && asks == Asks::Host;
@@ -412,6 +417,20 @@ impl<'a> Runtime<'a> {
             self.dropped = dropped;
         }
         self.seen = Some(now);
+        true
+    }
+
+    /// Whether the lookup table of a context is there, or there is no memory for it now. If not, a part of it was made.
+    fn has_table(&mut self, ctx: Ctx) -> bool {
+        let last = &mut self.tables[usize::from(ctx.has(Ctx::EL1))];
+        if last.is_some_and(|table| table.ctx() == ctx) {
+            return true;
+        }
+        match self.cache.begin_table(ctx) {
+            Lookups::There(table) => *last = Some(table),
+            Lookups::Unfinished => return false,
+            Lookups::Full => {}
+        }
         true
     }
 

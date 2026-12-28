@@ -1766,6 +1766,12 @@ impl Host for Monitor {
         self.system.go_on(vcpu, vcpu.cpu.pc, Next::Resume)
     }
 
+    fn breathe(&mut self, vcpu: &mut Vcpu) -> Option<Next> {
+        x86::interrupts_for_a_moment();
+        let is_noted = percpu::me().way.take_noted();
+        is_noted.then(|| self.interrupted(vcpu))
+    }
+
     fn call_others(&mut self) {
         apic::send_others(apic::REQUEST);
     }

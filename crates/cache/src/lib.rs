@@ -266,6 +266,16 @@ impl Table {
     }
 }
 
+/// What comes of asking for a lookup table: [`Cache::begin_table`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookups {
+    There(Table),
+    /// A part of one more was made.
+    Unfinished,
+    /// There is no memory for one before others go: [`Cache::drop_table`].
+    Full,
+}
+
 /// Where the entry of an ARM address is in the second table of a context ([`Cache::backed`]), in bytes. Higher bits of the address
 /// count as well: what has one place in the first table is apart here.
 #[must_use]
@@ -424,6 +434,8 @@ struct Inner {
     table_len: u32,
     /// Bytes of the second table right behind each of EL0's, a power of two, or 0 if there is none.
     second_len: u32,
+    /// For each level, memory for the next lookup table: where it is, and how many of its bytes are empty entries already.
+    making: [Option<(u32, u32)>; 2],
     stops: Arc<Stops>,
     /// The units, and what changes about them, at the same places.
     placed: Units,
@@ -960,6 +972,7 @@ impl Cache {
                 tables: [user.tables, kernel.tables].map(|area| Pool::new(area, Waits::SPINNING)),
                 table_len,
                 second_len: 0,
+                making: [None; 2],
                 stops,
                 placed,
                 slots: Chunks::new(),
@@ -1860,10 +1873,24 @@ impl Cache {
     /// ask who may enter. `None` if there is no room: [`Cache::drop_table`] makes some.
     #[must_use]
     pub fn table(&self, ctx: Ctx) -> Option<Table> {
+        loop {
+            match self.begin_table(ctx) {
+                Lookups::Unfinished => {}
+                Lookups::There(table) => return Some(table),
+                Lookups::Full => return None,
+            }
+        }
+    }
+
+    /// The same, but makes a part of it at most: whoever asks does so again until it is there, and may see to other things in between. The
+    /// table of a program has 5 MiB, and where the host has to find each page of that, or is short of memory, it takes tens of milliseconds
+    /// or more.
+    #[must_use]
+    pub fn begin_table(&self, ctx: Ctx) -> Lookups {
         let mut inner = self.inner.lock();
         loop {
             let table = inner.table(ctx);
-            if table.is_some() || !self.reclaim(&mut inner) {
+            if !matches!(table, Lookups::Full) || !self.reclaim(&mut inner) {
                 return table;
             }
         }
@@ -3163,7 +3190,9 @@ impl Inner {
         of_word.find(|start| start.slot == slot)
     }
 
-    fn table(&mut self, ctx: Ctx) -> Option<Table> {
+    fn table(&mut self, ctx: Ctx) -> Lookups {
+        /// So many bytes are made at once.
+        const PART: u32 = 32 << 10;
         self.asked += 1;
         let (level, len, asked) = (level(ctx), self.table_len, self.asked);
         let known = self.lookups.iter_mut().find(|lookup| lookup.ctx == ctx);
@@ -3171,10 +3200,24 @@ impl Inner {
             lookup.asked = asked;
             lookup.at
         } else {
-            let second = self.second_of(level);
-            let at = self.tables[level].space.take(len + second, None)?.keep();
-            self.tables[level].area.empty_entries(at, len);
-            self.tables[level].area.empty_entries(at + len, second);
+            let all = len + self.second_of(level);
+            let tables = &mut self.tables[level];
+            // Nobody has its context yet: it is for whoever asks as the last of it is made.
+            let begun = self.making[level].take();
+            let begun = begun.or_else(|| Some((tables.space.take(all, None)?.keep(), 0)));
+            let Some((at, from)) = begun else {
+                return Lookups::Full;
+            };
+            let to = all.min(from + PART);
+            tables.area.empty_entries(at, from.min(len)..to.min(len));
+            let second = |to: u32| to.saturating_sub(len);
+            tables
+                .area
+                .empty_entries(at + len, second(from)..second(to));
+            if to < all {
+                self.making[level] = Some((at, to));
+                return Lookups::Unfinished;
+            }
             self.lookups.push(Lookup { ctx, at, asked });
             at
         };
@@ -3182,7 +3225,7 @@ impl Inner {
         let mask = |len: u32| u64::from(len.saturating_sub(size_of::<Entry>() as u32));
         let second_len = self.second_of(level);
         let second = if second_len == 0 { at } else { at + len };
-        Some(Table {
+        Lookups::There(Table {
             at: area.run(at),
             mask: mask(len),
             second: area.run(second),

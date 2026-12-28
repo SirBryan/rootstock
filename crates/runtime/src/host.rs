@@ -336,6 +336,12 @@ pub trait Host: Memory {
     /// An interrupt or a request arrived. [`Next::Resume`]: go on where it was.
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next;
 
+    /// Between two parts of something long that the runtime does for this vCPU. The host may see here to what has come meanwhile, as in
+    /// [`Host::interrupted`]: then the vCPU goes on from what this returns, as after that, and else with what it was at.
+    fn breathe(&mut self, _vcpu: &mut Vcpu) -> Option<Next> {
+        None
+    }
+
     /// Has every other vCPU leave translated code, or not enter it before its next [`Host::interrupted`],
     /// and does not wait for that. The [`crate::Runtime`] of each then calls [`cache::Cache::quiet`] by
     /// itself. The vCPU is out of translated code here, too.

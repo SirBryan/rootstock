@@ -159,16 +159,18 @@ impl Area {
         unsafe { store_16(to, entry) };
     }
 
-    /// Fills a lookup table of `len` bytes with empty entries. No CPU uses it yet.
-    pub(crate) fn empty_entries(&mut self, at: u32, len: u32) {
-        assert!(at.is_multiple_of(16), "an entry is not aligned");
-        let to = self.at(at, len as usize).cast::<Entry>();
-        for index in 0..len / size_of::<Entry>() as u32 {
+    /// Fills these bytes of the lookup table at `at` with empty entries. No CPU uses it yet.
+    pub(crate) fn empty_entries(&mut self, at: u32, part: Range<u32>) {
+        const ENTRY: u32 = size_of::<Entry>() as u32;
+        let is_whole = |at: u32| at.is_multiple_of(ENTRY);
+        assert!(is_whole(at) && is_whole(part.start) && is_whole(part.end));
+        let to = self.at(at, part.end as usize).cast::<Entry>();
+        for index in part.start / ENTRY..part.end / ENTRY {
             // SAFETY: `at` checked the range, which this stays in.
             let to = unsafe { to.add(index as usize) };
             // SAFETY: it is aligned, and only this area's holder writes it. Nobody reads it before the
             // caller hands the table out.
-            unsafe { to.write(Entry::empty(index * size_of::<Entry>() as u32)) };
+            unsafe { to.write(Entry::empty(index * ENTRY)) };
         }
     }
 
