@@ -265,6 +265,8 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   part of `used`. False for what would fault, for devices, and where there is no memory behind the words, as ahead of time.
 - **A stub between libraries goes straight to where its pointer led.** Behind ADRP, perhaps ADD, and LDR, the unit compares the pointer with the one that was there when the unit was made, and leaves by a branch
   out like any other if it is the same. The unit holds how far the pointer leads from its own place, so it is good where both have moved together.
+  macOS puts each program at another place in every start, some 2.3 GiB from its libraries, so there they have not: the file's unit would be wrong, and all of its page would go with it. So over 2 GiB `pointer`
+  says how far it is only for code that all programs have (`Host::is_shared`), which is as far from other such code in each start, and else `AWAY`, where no branch goes. The unit then jumps by the lookup.
   Many a pointer leads to a function that puts another in its place at the first call, which is when the unit is made. And often it can't be read then, as its page comes in with this very load. So with another
   pointer, or with any if the unit knows none, the unit asks the runtime (`Moved`). That has it made again with the pointer as it is then: a unit that knew another one at the second time, as it may be the last, and one that knew none at the first, and
   at once: a later start with the translation file would find it there, and drop its whole page for it. The BR's word is in `tagged` from then on, in any
@@ -391,6 +393,7 @@ pub trait Host: Memory {
     /// made of it, or compared with it, comes from the one copy. Asked only when the cache has no unit there: in a start of Linux, after a third of the walks.
     fn copy_code(&mut self, vcpu: &Vcpu, page: &CodePage, to: &mut [u32; 4096]) -> Result<(), Fault>;
     fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool;                    // RAM as the context may read it, for `Peek`; never a device, never a fault
+    fn is_shared(&mut self, vcpu: &Vcpu, va: u64) -> bool;                              // whether all programs have the code there: its mapping is global
     fn target(&self, vcpu: &Vcpu, pc: u64) -> u64;                                      // the PC after a jump to `pc`: without a tag
     fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc, unaligned access
     fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault;   // of the instruction `word`, at `pc`
