@@ -54,6 +54,13 @@ pub(crate) fn is_anothers(cpu: usize) -> bool {
     word != 0 && !owns(word, cpu)
 }
 
+/// Whether whoever waits may end it now.
+fn may_be_ended(word: u64) -> bool {
+    // The counter's highest bits are not there, and the difference is right without them.
+    let since = (x86::rdtsc() << 8).wrapping_sub(word & !0xff).cast_signed();
+    word & FIRM == 0 && since >= 0
+}
+
 /// Waits until no other vCPU keeps this one out. It is in no ARM code, and says so to whoever asks.
 #[cold]
 pub(crate) fn wait(cpu: usize) {
@@ -62,9 +69,7 @@ pub(crate) fn wait(cpu: usize) {
         if word == 0 || owns(word, cpu) {
             return;
         }
-        // The counter's highest bits are not there, and the difference is right without them.
-        let since = (x86::rdtsc() << 8).wrapping_sub(word & !0xff).cast_signed();
-        if word & FIRM == 0 && since >= 0 {
+        if may_be_ended(word) {
             let _ = ALONE.0.compare_exchange(word, 0, SeqCst, SeqCst);
             continue;
         }
@@ -96,6 +101,22 @@ pub(crate) fn keep_others_out(cpu: usize, tries: &mut Tries, all_out: impl FnOnc
         let while_ = start::boot().tsc_hz >> SHORTEST.saturating_sub(tries.ended).max(LONGEST);
         ALONE.0.store((x86::rdtsc() + while_) << 8 | own, SeqCst);
     }
+}
+
+/// Others may end it once its while is over, but not from the moment that the store has begun.
+#[cfg(feature = "selftest")]
+pub(crate) fn selftest(cpu: usize) {
+    let mut tries = Tries::default();
+    keep_others_out(cpu, &mut tries, || {
+        assert!(!may_be_ended(ALONE.0.load(SeqCst)), "while they come out");
+    });
+    while !may_be_ended(ALONE.0.load(SeqCst)) {
+        core::hint::spin_loop();
+    }
+    assert!(is_kept(cpu), "nobody ended it");
+    assert!(!may_be_ended(ALONE.0.load(SeqCst)), "its store has begun");
+    done(&mut tries);
+    assert!(!is_kept(cpu), "it is done");
 }
 
 /// The store is done.

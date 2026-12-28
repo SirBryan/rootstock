@@ -155,6 +155,7 @@ fn machinery(number: u32) -> ! {
     if number == 0 {
         deaf();
         listens();
+        crate::alone::selftest(0);
     }
     meet();
     crumbs(number);
