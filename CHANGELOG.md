@@ -26,7 +26,7 @@ and so does one that was suspended under this version.
 - A program that loads something between LDXR and STXR no longer stops the other virtual processors, unless the address of that load comes from what LDXR has read. In an iOS
   simulator the runtime does this whenever it gives an object another class, and that still slowed the whole guest down in 0.1.0-beta.4. While a simulator with iOS 26.5 started in macOS 27.3.1, with
   8 virtual processors, 5,234 such pairs a minute kept the others out, for 0.08 s of that minute in all. With beta.4 it was 0.3 to 2 million, for 2.3 to 12.5 s.
-  A new iPhone 17 with iOS 26.5 took 1:47 to start in one try and 3:21 in another, by `simctl bootstatus`, and we don't know yet what the slower one waited for. With beta.4 it took 4:20 and with beta.3 9:46,
+  A new iPhone 17 with iOS 26.5 took 1:47, 3:21 and 1:52 to start for the first time, by `simctl bootstatus`. We don't know yet what the slow one waited for. With beta.4 it took 4:20 and with beta.3 9:46,
   one try each. That was in macOS 27.3.1 on a Ryzen 7 8745H with 8 virtual processors.
 
 ### Known limits
