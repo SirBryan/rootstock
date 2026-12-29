@@ -388,7 +388,7 @@ fn timer_control(b: &mut Bench) {
 }
 
 /// A write of the timer's distance sets its deadline, and has the host see to the CPU's timer only if that may come too
-/// late, or the write ends an interrupt.
+/// late, or the write ends an interrupt. An interrupt of the CPU's timer has it do so too, whatever is written.
 fn timer_put_off(b: &mut Bench) {
     const HIGH: u64 = 1;
     const NEVER: u64 = u64::MAX;
@@ -406,6 +406,7 @@ fn timer_put_off(b: &mut Bench) {
     let counter = (b.vcpu.shown.cntvct_mul, b.vcpu.shown.cntvct_offset);
     (b.vcpu.shown.cntvct_mul, b.vcpu.shown.cntvct_offset) = (1 << 26, 1 << 40);
     let now = |b: &Bench| el1::timer::count(&b.vcpu.shown, x86::rdtsc());
+    let waits = || percpu::me().marks.get() >> (apic::TIMER - 0xe0) & 1 != 0;
     let (far, soon) = (now(b) + (1 << 30), now(b) + (1 << 20));
     for (line, from, value, asks) in [
         (0, 0, 0x4000_0000, false),
@@ -417,19 +418,28 @@ fn timer_put_off(b: &mut Bench) {
         (0, far, 0xffff_ffff, true),
         (HIGH, NEVER, 0x4000_0000, true),
     ] {
-        // The timer is masked, so that none of this interrupts.
-        for (place, value) in places.into_iter().zip([0b11, line, from, 0]) {
-            b.vcpu.private.regs[place] = value;
-        }
-        let ahead = i64::from(value as i32);
-        let first = now(b).wrapping_add_signed(ahead);
-        b.run(at, &[(1, value)]);
-        let last = now(b).wrapping_add_signed(ahead);
-        let [_, line_then, from_then, deadline] = places.map(|place| b.vcpu.private.regs[place]);
-        assert!(
-            (first..=last).contains(&deadline),
-            "{value:#x}: {deadline} is not in {first}..={last}"
-        );
+        let [line_then, from_then] = loop {
+            // The timer is masked, so that none of this interrupts the ARM CPU.
+            for (place, value) in places.into_iter().zip([0b11, line, from, 0]) {
+                b.vcpu.private.regs[place] = value;
+            }
+            let ahead = i64::from(value as i32);
+            // In this order, so that one that comes in between is seen.
+            let (taken, waits) = (percpu::taken(apic::TIMER), waits());
+            let first = now(b).wrapping_add_signed(ahead);
+            b.run(at, &[(1, value)]);
+            let last = now(b).wrapping_add_signed(ahead);
+            let [_, line, from, deadline] = places.map(|place| b.vcpu.private.regs[place]);
+            assert!(
+                (first..=last).contains(&deadline),
+                "{value:#x}: {deadline} is not in {first}..={last}"
+            );
+            // On a full host the vCPU may nap for a lock as the program is translated, and that timer may come behind the nap.
+            // The host tells units anew then, as they went by a time that is over. The row is about the write alone.
+            if !waits && percpu::taken(apic::TIMER) == taken {
+                break [line, from];
+            }
+        };
         // Only the host writes these.
         assert_eq!(
             (line_then, from_then) != (line, from),
@@ -437,6 +447,14 @@ fn timer_put_off(b: &mut Bench) {
             "{value:#x}, line {line}, from {from}"
         );
     }
+    // The timer's interrupt comes as soon as the vCPU is in ARM code, with a write that needs no host. What units went by is gone with it.
+    for (place, value) in places.into_iter().zip([0b11, 0, 0, 0]) {
+        b.vcpu.private.regs[place] = value;
+    }
+    apic::timer_waits();
+    b.run(at, &[(1, 0x4000_0000)]);
+    let [.., from, _] = places.map(|place| b.vcpu.private.regs[place]);
+    assert_ne!(from, 0, "units go by a timer that has come");
     (b.vcpu.shown.cntvct_mul, b.vcpu.shown.cntvct_offset) = counter;
     for (place, before) in places.into_iter().zip(before) {
         b.vcpu.private.regs[place] = before;
