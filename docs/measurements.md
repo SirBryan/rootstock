@@ -37,6 +37,8 @@ Built, measured and left out:
 
 - **Moving a pair of registers with one move of 16 bytes**, through a vector register, for LDP and STP of two X registers. The programs execute 1.0 to 3.3 % fewer x86 instructions, and take no fewer cycles: the C compiler +0.2 %,
   Python 0.0, Lua +5.6 %, awk −0.7 %, sort −0.6 % (Intel, `dist`, 26 December 2026). A pair is mostly saved with its higher register first, which needs a shuffle: 3 instructions and 16 bytes instead of 4 and 18.
+- **Two loads of 4 bytes for an LDP of two W registers.** ARM promises such a pair whole inside 16 aligned bytes (FEAT_LSE2, which the guest is told), so it is one load of 8 bytes, and the litmus tests ask for it. That one waits some 30 cycles
+  on a Core Ultra 9 where a half was just stored: `script`, which keeps a number and its kind side by side, would take 200 million cycles a round for 324. JavaScriptCore and SQLite have under 2 such loads in 1,000 ARM instructions, `script` has 10.
 - **BMI, LZCNT and POPCNT for the monitor's own code.** The translator executes 3.0 % fewer instructions in 1 to 2 % fewer cycles (Core Ultra 9), and page faults, `fork`, `exec` and `mmap` take as long as before (Zen 4, `dist`,
   26 December 2026). It would take a check before any Rust runs, as an old CPU would stop at such an instruction without a word.
 - **Keeping a register that a loop writes first at hand at its head as soon as one way there has it there**, and not only if the way that is taken most does. It saves stores in SQLite's loops and adds loads and stores to awk's.
