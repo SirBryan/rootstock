@@ -59,7 +59,19 @@ jobs:
           tool: cargo-nextest@0.9.151
       # Before `cargo xtask`, which would bring a stale lockfile up to date.
       - run: cargo metadata --locked --format-version 1 > /dev/null
-      - run: $RUN
+      - run: eval "$RUN"
+
+  # A tenth of the recorded blocks of code, another one each time, with an interrupt at every place, and the tests beside the runtime as optimized code.
+  blocks:
+    if: github.ref == 'refs/heads/public/next'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      BLOCKS_EVERY: 10
+      RUN: >-
+        BLOCKS_FIRST=$((GITHUB_RUN_NUMBER % 10)) cargo nextest run --profile long --release --locked -p xlate --test blocks interrupted &&
+        cargo nextest run --release --locked -p runtime -p cache -p state -p unit
+    steps: *steps
 
   # Few Macs run at a time, and optimized code, which has other races and other timing, takes long to test: so these don't hold up what is about to land.
   after:
