@@ -9,11 +9,12 @@
 //! Between them and the ring is the [`table`](super::table).
 
 use alloc::vec;
+use core::mem::replace;
 use core::ops::Range;
 
 use super::sums::sum;
 use super::table::{Has, Shape};
-use super::{ALIGN, Differs, File, IDENTITY};
+use super::{ALIGN, Differs, File, IDENTITY, TRANSLATOR, Translator, translator};
 use image::reader::{Reader, Short};
 
 /// A head starts with this. Its last byte is the version of the form.
@@ -23,7 +24,9 @@ const HEADS: u64 = 2;
 const HEAD: usize = 8 + 8 * 9 + IDENTITY + 8;
 /// Behind that, where the newest [`Listing`](super::Listing) is, plus one, and a sum of both. A monitor that knows nothing of it doesn't look there.
 const LISTED: usize = 8 + 8;
-pub(super) type Head = [u8; HEAD + LISTED];
+/// And behind that the [`Old`] ones, with a sum of its own as well.
+const OLD: usize = TRANSLATOR + 8 + 8;
+pub(super) type Head = [u8; HEAD + LISTED + OLD];
 /// So many blocks behind the last batch the head says that there may be more: 2 MiB. A start looks at each for one.
 const AHEAD: u64 = 512;
 /// A file with fewer blocks is not used.
@@ -35,6 +38,15 @@ const LAST: u64 = 1 << 32;
 #[cfg(test)]
 pub(super) const fn head_len() -> usize {
     HEAD
+}
+
+/// What is known of the translators that wrote units before the one of now.
+#[derive(Clone, Copy)]
+struct Old {
+    /// The last one before it.
+    before: Translator,
+    /// Before this place there is nothing any more of any other but these two.
+    parted: u64,
 }
 
 pub(super) struct Ring {
@@ -56,6 +68,8 @@ pub(super) struct Ring {
     is_new: bool,
     /// For which identity units go there, or went.
     by: [u8; IDENTITY],
+    /// `None`: there was no other, or a monitor has written since that knows nothing of this.
+    old: Option<Old>,
     shape: Shape,
 }
 
@@ -141,13 +155,14 @@ impl Ring {
             start: 1,
             is_new: true,
             by: [0; IDENTITY],
+            old: None,
             shape,
         };
         (new, false)
     }
 
     fn read(file: &dyn File, at: usize) -> Result<Ring, Short> {
-        let mut all = vec![0; HEAD + LISTED];
+        let mut all = vec![0; HEAD + LISTED + OLD];
         if file.size() < at + all.len() || !file.read(at, &mut all) {
             return Err(Short);
         }
@@ -183,6 +198,11 @@ impl Ring {
         let listed = u64::from_le_bytes(behind.array()?);
         let is_sound = behind.array()? == Ring::sum_behind(head, listed);
         let listed = listed.checked_sub(1).filter(|_| is_sound);
+        let old = Old {
+            before: behind.array()?,
+            parted: u64::from_le_bytes(behind.array()?),
+        };
+        let is_sound = behind.array()? == Ring::sum_of_old(head, &old);
         Ok(Ring {
             blocks: Blocks(shape.end(), blocks),
             first,
@@ -195,8 +215,14 @@ impl Ring {
             start: u32::try_from(start).map_err(|_| Short)?,
             is_new: true,
             by: read.array()?,
+            old: is_sound.then_some(old),
             shape,
         })
+    }
+
+    /// What stands behind a head that knows of others.
+    fn sum_of_old(head: &[u8], Old { before, parted }: &Old) -> [u8; 8] {
+        sum(sum(*parted, &head[HEAD - 8..HEAD]), before).to_le_bytes()
     }
 
     /// What stands behind a head that says where a list is.
@@ -211,8 +237,38 @@ impl Ring {
     /// From now on units of this identity go there. In what it differs from that before.
     pub(super) fn taken_by(&mut self, identity: &[u8; IDENTITY]) -> Option<Differs> {
         let differs = Differs::of(&self.by, identity);
-        self.by = *identity;
+        let before = translator(&replace(&mut self.by, *identity));
+        // Two machines with other CPUs have one translator, and each its units.
+        if !self.is_empty() && before != translator(identity) {
+            let parted = self.old.map_or(self.first, |old| old.parted);
+            self.old = Some(Old { before, parted });
+        }
         differs
+    }
+
+    /// Whether nothing was ever written.
+    const fn is_empty(&self) -> bool {
+        self.number == 0
+    }
+
+    /// The translators whose units stay, and from where on there may be some of others, all of them in the table, which may [go](Ring::part).
+    /// `None`: that isn't known, or there is only one translator.
+    pub(super) fn old(&self) -> Option<([Translator; 2], Range<u64>)> {
+        let Old { before, parted } = self.old?;
+        let places = parted.max(self.first)..self.merged.min(self.end);
+        Some(([translator(&self.by), before], places))
+    }
+
+    /// Those are gone before this place. The next head says so.
+    pub(super) fn part(&mut self, to: u64) {
+        if let Some(old) = &mut self.old {
+            old.parted = to;
+        }
+    }
+
+    /// The head that says so now.
+    pub(super) fn parted(&mut self) -> (usize, Head) {
+        self.head(AHEAD)
     }
 
     pub(super) const fn shape(&self) -> Shape {
@@ -316,7 +372,7 @@ impl Ring {
         self.is_new = false;
         self.told = (self.end + ahead).min(self.first + self.blocks.1);
         let at = (self.number % HEADS) as usize * ALIGN;
-        let mut head = [0; HEAD + LISTED];
+        let mut head = [0; HEAD + LISTED + OLD];
         let numbers = [
             self.number,
             self.first,
@@ -337,8 +393,21 @@ impl Ring {
         head[HEAD - 8..HEAD].copy_from_slice(&written.to_le_bytes());
         let listed = self.listed.map_or(0, |place| place + 1);
         let its_sum = Ring::sum_behind(&head[..HEAD], listed);
-        head[HEAD..HEAD + 8].copy_from_slice(&listed.to_le_bytes());
-        head[HEAD + 8..].copy_from_slice(&its_sum);
+        let old = self
+            .old
+            .map(|old| (old, Ring::sum_of_old(&head[..HEAD], &old)));
+        let listed = listed.to_le_bytes().into_iter().chain(its_sum);
+        let old = old.map(|(Old { before, parted }, its_sum)| {
+            let all = before.into_iter().chain(parted.to_le_bytes());
+            all.chain(its_sum)
+        });
+        // Without others zeros stand there, which are no sum of them.
+        for (to, byte) in head[HEAD..]
+            .iter_mut()
+            .zip(listed.chain(old.into_iter().flatten()))
+        {
+            *to = byte;
+        }
         (at, head)
     }
 }

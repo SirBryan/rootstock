@@ -111,7 +111,7 @@ beside macOS's memory. That is worth a warning, not a refusal, as most of it is 
 `reims-ctl` leaves 4 GiB for the monitor and gives a new macOS half of what the PC has beside that, but 4 GiB at least and 16 at most.
 Nobody has shown a gain by more than 8.
 
-**Files.** The translation file is sparse: it says 64 GiB, or a tenth of what the disk has free, and takes what was written, some GiB. It belongs into no backup, copy or report. Whoever
+**Files.** The translation file is sparse: it says 64 GiB, or a tenth of what the disk has free, and takes what was written, some GiB. What a version leaves in it, the second after that gives back to the disk. It belongs into no backup, copy or report. Whoever
 starts the machine may delete it while the machine is off, and the next start is slower. QEMU only names files of `~/.cache/rootstock` that no start has used for 60 days, and deletes nothing.
 
 Not for others are QEMU's options that begin with `x-`, and the environment variables of our own test scripts. `ROOTSTOCK_STORE`, a directory for files without `store=`, is for our tests too.

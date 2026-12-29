@@ -29,6 +29,9 @@ again.
 
 - From the next version on, an update that doesn't change how code is translated keeps what was translated before. Until now, one that changed only a test
   of the translator, or a part of it that is switched off, had everything translated anew. This version still does that once.
+- The translation file gives the disk back what older versions left in it, a minute after a start, but for the last version before this one. A copy of
+  a real file went from 3.2 GiB to 1.5 with the first update, and to 0.2 with the next. A machine that was suspended under a version older than that goes on,
+  and translates again what it needs.
 
 ### Fixed
 

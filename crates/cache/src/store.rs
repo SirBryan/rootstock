@@ -267,6 +267,14 @@ impl Profile {
 /// Magic, identity, place, length, count, 4 bytes to spare.
 const FIXED: usize = 8 + IDENTITY + 8 + 8 + 4 + 4;
 const IDENTITY: usize = 8 * PARTS.len();
+/// What of an identity is the translator's: the first two parts. The others are the machine's.
+const TRANSLATOR: usize = 8 * 2;
+type Translator = [u8; TRANSLATOR];
+
+fn translator(identity: &[u8; IDENTITY]) -> Translator {
+    from_fn(|n| identity[n])
+}
+
 const HEADER: usize = FIXED + 8;
 const INDEX_ROW: usize = 8 + 8 + 4 + 4 + 4 + 4 + 8;
 /// The most records a batch has. So nobody makes room for more because of a damaged count.

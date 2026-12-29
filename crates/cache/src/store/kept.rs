@@ -19,8 +19,9 @@ use super::last::{self, Begins, Told, Wanted};
 use super::ring::{Blocks, Placed, Ring};
 use super::table::{self, Filter, Has, Merge, Rows, Shape, Step, Write};
 use super::{
-    ALIGN, Batch, File, Found, Given, IDENTITY, Identity, Index, Kind, Late, Listing, MOST_RECORDS,
-    Miss, Opened, PageDigest, Profile, Record, Region, Store, Written, bit, regions, wanted,
+    ALIGN, Batch, File, Found, Given, IDENTITY, Identity, Index, Kind, LISTS, Late, Listing,
+    MOST_RECORDS, Miss, Opened, PROFILES, PageDigest, Profile, Record, Region, Store, Written, bit,
+    regions, translator, wanted,
 };
 use crate::lock::{Guard, Lock, Waits};
 use crate::look::look;
@@ -80,6 +81,8 @@ const LEAST: u64 = 512;
 const NEXT: u64 = 256;
 /// A vCPU saves so many pages of a batch that goes in one step: some 100 microseconds.
 const SAVED: usize = 8;
+/// A vCPU looks at so many batches in one step for what older translators have made.
+const OLD: usize = 8;
 /// So many pages are remembered whose units had no room on the way to the file, to be added once vCPUs rest.
 const REFUSED: usize = 1 << 15;
 /// What is known of a page, and units that were made with more care, stay in the file for so many starts that don't ask for them.
@@ -343,6 +346,8 @@ struct New {
     oldest: Option<Oldest>,
     /// The last that was done for the file was to make room there.
     freed: bool,
+    /// Whether there may be units of older translators that nobody has looked for in this run.
+    has_old: bool,
     /// The pages of units that aren't on their way to the file, as they had no room or as nobody knew yet what the file has of the page, and how many.
     refused: BTreeMap<Page, Refused>,
     /// The pages of which nobody knew what is known in the file when somebody asked. That stays there: what this run writes would take its place.
@@ -1275,6 +1280,7 @@ impl<'a> Kept<'a> {
                     leaving: None,
                     oldest: None,
                     freed: false,
+                    has_old: false,
                     refused: BTreeMap::new(),
                     unsure: BTreeSet::new(),
                     again: [const { BTreeSet::new() }; 2],
@@ -2335,6 +2341,8 @@ impl<'a> Kept<'a> {
         }
         if self.wanted.is_done(now, age.saturating_mul(FIRST)) {
             self.note_wanted();
+            // Behind what a user waits for.
+            self.new.lock().has_old = true;
         }
         // Whoever sleeps often asks often, and mostly there is nothing: that costs one look.
         if now < self.next_rest.load(Ordering::Relaxed) {
@@ -2361,7 +2369,11 @@ impl<'a> Kept<'a> {
         let frees = is_short && (due.is_none() || !new.freed);
         if frees {
             (new.busy, new.freed) = (true, true);
-        } else if due.is_none() && !new.has_merge(self.rows) && new.refused.is_empty() {
+        } else if due.is_none()
+            && !new.has_merge(self.rows)
+            && new.refused.is_empty()
+            && !new.has_old
+        {
             self.next_rest.store(new.mark.0 + age, Ordering::Relaxed);
         }
         drop(new);
@@ -2375,6 +2387,74 @@ impl<'a> Kept<'a> {
             || self.list(Listing::RECORDS)
             || self.merge()
             || self.offer()
+            || self.part()
+    }
+
+    /// Gives the disk back what the units of older translators take in the file, a little at a time. Whether it did something.
+    ///
+    /// Those of this one stay, and of the one before it: a machine that was suspended with that may go on, and a user may go back to it. What
+    /// any monitor may use stays as well. Whoever still knows of a batch that went finds zeros there, whose sum is none of a record's, so
+    /// it makes the units anew: a machine that goes on with an older monitor, one that ended before a head said so, or this one. If the power
+    /// fails, and the disk has the head but not all that was to go before it, that stays until the ring comes round.
+    fn part(&self) -> bool {
+        let mut new = self.new.lock();
+        let is_away = new.leaving.is_some() || new.merges;
+        if !new.has_old || new.busy || is_away || !self.file.ready() || !self.file.room() {
+            return false;
+        }
+        let Some((stay, places)) = new.ring.old() else {
+            new.has_old = false;
+            return false;
+        };
+        // What this run has written is its own.
+        let end = places.end.min(self.since);
+        new.busy = true;
+        drop(new);
+        let (mut at, mut is_done) = (places.start, false);
+        let mut gone: Vec<Range<u64>> = Vec::new();
+        for _ in 0..OLD {
+            if at >= end {
+                // The next start sees to what isn't in the table yet.
+                is_done = true;
+                break;
+            }
+            match Index::look(self.file, self.blocks, at) {
+                Ok(index) if stay.contains(&translator(&index.identity)) => {
+                    is_done = true;
+                    break;
+                }
+                Ok(index) => {
+                    let next = end.min(at + (index.len / ALIGN) as u64);
+                    match gone.last_mut() {
+                        _ if [PROFILES, LISTS].contains(&index.identity) => {}
+                        Some(last) if last.end == at => last.end = next,
+                        _ => gone.push(at..next),
+                    }
+                    at = next;
+                }
+                // Torn, left over before the ring began again, or given back by a run that couldn't say so any more.
+                Err(Miss::Gone) => at += 1,
+                Err(Miss::Late) => break,
+            }
+        }
+        let pieces = gone
+            .iter()
+            .flat_map(|gone| self.blocks.pieces(gone.clone()));
+        let pieces = pieces.filter(|piece| !piece.is_empty());
+        let mut acts: Vec<Act> = pieces.map(Act::GiveBack).collect();
+        let mut new = self.new.lock();
+        new.ring.part(at);
+        if is_done {
+            new.has_old = false;
+            acts.push(put_head(new.ring.parted()));
+        }
+        drop(new);
+        let did = !acts.is_empty() || at > places.start;
+        if !acts.is_empty() {
+            self.file.hand(acts);
+        }
+        self.new.lock().busy = false;
+        did
     }
 
     /// Has the units of a page go to the file that aren't on their way there, if they are at hand still and there is room now, but for
@@ -2856,7 +2936,7 @@ mod tests {
     use std::thread::ThreadId;
 
     use super::super::tests::{IDENTITY, WORDS, full, records, units};
-    use super::super::{InMemory, LISTS, MAGIC, Part};
+    use super::super::{InMemory, LISTS, MAGIC, Part, ring};
     use super::*;
     use unit::{EntryPoint, FlagsAt, MapId, Row, Unit};
 
@@ -5173,7 +5253,7 @@ mod tests {
                 ..plain
             };
             let without = heads().map(|(to, head)| {
-                let len = super::super::ring::head_len();
+                let len = ring::head_len();
                 let mut bytes = vec![0; ALIGN];
                 bytes[..len].copy_from_slice(&head[..len]);
                 Act::Write { to, bytes }
@@ -5534,5 +5614,196 @@ mod tests {
             let found = kept.get(PageDigest(page), Ctx(cpu), 3, &WORDS);
             assert!(found.is_some(), "page {page} of {cpu}");
         }
+    }
+
+    /// The translator of that number, on one machine.
+    fn by(translator: u64) -> Identity {
+        Identity {
+            units: translator,
+            ..IDENTITY
+        }
+    }
+
+    const PAGES: Range<u64> = 0..12;
+
+    /// Each translator's units are others: they leave for another page.
+    fn unit_by(translator: u64) -> Unit {
+        full(translator.cast_signed() << 14)
+    }
+
+    /// Two runs of a machine: in the second one the table has all that others left.
+    fn run_by(disk: Disk, identity: Identity) -> Disk {
+        run_once_by(run_once_by(disk, identity), identity)
+    }
+
+    /// It makes units of all pages, says something of one, and rests.
+    fn run_once_by(disk: Disk, identity: Identity) -> Disk {
+        let kept = Kept::open(&disk, identity, few_rows(4));
+        for page in PAGES {
+            let unit = unit_by(identity.units);
+            kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
+            // So that they are many batches.
+            if page % 4 == 0 {
+                rest_long(&kept);
+            }
+        }
+        let page = PageDigest(1000 + identity.units);
+        kept.profiled(page, Ctx(0), &Profile::new(&[7; 30]).unwrap());
+        rest_long(&kept);
+        assert!(kept.save() && kept.save());
+        disk.restarted()
+    }
+
+    /// How many pages the file has units of by this identity. It has no others.
+    fn has_by(disk: &Disk, identity: Identity) -> usize {
+        let kept = Kept::open(disk, identity, ROOM);
+        let unit = |page: &u64| kept.get(PageDigest(*page), Ctx(0), 3, &WORDS);
+        let units = PAGES.filter_map(|page| unit(&page));
+        units
+            .inspect(|unit| assert_eq!(*unit, unit_by(identity.units)))
+            .count()
+    }
+
+    /// The first bytes of all batches with units, by whom they are.
+    fn batches_by(disk: &Disk, identity: Identity) -> usize {
+        let start = [&MAGIC[..], &wanted(&identity)[UNITS]].concat();
+        let is_one = |at: &usize| {
+            let mut first = vec![0; start.len()];
+            disk.file.read(*at, &mut first) && first == start
+        };
+        (0..disk.size()).step_by(ALIGN).filter(is_one).count()
+    }
+
+    #[test]
+    fn the_disk_gets_back_what_all_translators_made_but_the_last_two() {
+        let mut disk = Disk::default();
+        let all = PAGES.count();
+        for last in 1..6 {
+            disk = run_by(disk, by(last));
+            for one in 1..=last {
+                let (stays, batches) = (last - one < 2, batches_by(&disk, by(one)));
+                assert_eq!(batches > 0, stays, "{one} of {last}: {batches}");
+                assert_eq!(has_by(&disk, by(one)), if stays { all } else { 0 });
+                // This is good for any.
+                let kept = Kept::open(&disk, by(last), ROOM);
+                assert!(kept.profile(PageDigest(1000 + one), Ctx(0)).is_some());
+            }
+        }
+        // One of them once more, and then the other.
+        disk = run_by(run_by(disk, by(4)), by(5));
+        assert_eq!((has_by(&disk, by(4)), has_by(&disk, by(5))), (all, all));
+    }
+
+    #[test]
+    fn a_machine_with_another_cpu_has_its_units_as_long_as_the_translator() {
+        let other = |translator| Identity {
+            cpu: 5,
+            ..by(translator)
+        };
+        let mut disk = Disk::default();
+        for identity in [by(1), other(1), by(1), by(2), other(2)] {
+            disk = run_by(disk, identity);
+        }
+        for identity in [by(1), other(1), by(2), other(2)] {
+            assert_eq!(has_by(&disk, identity), PAGES.count(), "{identity:?}");
+        }
+        disk = run_by(disk, by(3));
+        for (identity, stays) in [(by(1), false), (other(1), false), (other(2), true)] {
+            assert_eq!(batches_by(&disk, identity) > 0, stays, "{identity:?}");
+        }
+    }
+
+    #[test]
+    fn what_goes_is_missed_by_nobody_who_knew_of_it() {
+        let disk = run_by(run_by(Disk::default(), by(1)), by(2));
+        // It was suspended with this file, and goes on when the third has had it.
+        let asleep = Kept::open(&disk, by(1), few_rows(4));
+        assert_eq!(
+            asleep.get(PageDigest(0), Ctx(0), 3, &WORDS),
+            Some(unit_by(1))
+        );
+        let third = Kept::open(&disk, by(3), few_rows(4));
+        for page in PAGES {
+            third.put(PageDigest(page), Ctx(0), 3, &unit_by(3), &WORDS);
+        }
+        assert!(third.save());
+        rest_long(&third);
+        assert!(third.save());
+        assert_eq!(batches_by(&disk, by(1)), 0);
+        for page in PAGES.skip(1) {
+            assert_eq!(asleep.get(PageDigest(page), Ctx(0), 3, &WORDS), None);
+            asleep.put(PageDigest(page), Ctx(0), 3, &unit_by(1), &WORDS);
+        }
+        rest_long(&asleep);
+        assert!(asleep.save() && asleep.save());
+        // Each finds its own or none: `has_by` looks at all that it gets.
+        for translator in 1..4 {
+            has_by(&disk, by(translator));
+        }
+    }
+
+    #[test]
+    fn a_disk_that_took_only_a_part_of_it_has_no_wrong_unit() {
+        const HEADS: usize = 2 * ALIGN;
+        let disk = run_by(run_by(Disk::default(), by(1)), by(2));
+        let read = |disk: &Disk| {
+            let mut all = vec![0; disk.size()];
+            assert!(disk.file.read(0, &mut all));
+            all
+        };
+        let put = |bytes: &[u8]| {
+            let disk = Disk::default();
+            let bytes = bytes.to_vec();
+            disk.file.hand(Vec::from([Act::Write { to: 0, bytes }]));
+            disk
+        };
+        let before = read(&disk);
+        let after = read(&run_by(disk, by(3)));
+        // The power fails: every other block that was given back is as it was, and so is what says where batches are, or not.
+        for is_head_old in [false, true] {
+            let mut torn = after.clone();
+            for at in (HEADS..torn.len()).step_by(2 * ALIGN) {
+                let block = at..at + ALIGN;
+                if torn[block.clone()].iter().all(|byte| *byte == 0) {
+                    torn[block.clone()].copy_from_slice(&before[block]);
+                }
+            }
+            if is_head_old {
+                torn[..HEADS].copy_from_slice(&before[..HEADS]);
+            }
+            let disk = put(&torn);
+            has_by(&disk, by(1));
+            assert_eq!(has_by(&disk, by(2)), PAGES.count());
+            if !is_head_old {
+                assert_eq!(has_by(&disk, by(3)), PAGES.count());
+            }
+            let disk = run_by(run_by(disk, by(3)), by(4));
+            for (translator, has) in [(2, 0), (3, PAGES.count()), (4, PAGES.count())] {
+                assert_eq!(has_by(&disk, by(translator)), has, "{translator}");
+            }
+            // Where the head was quicker than what goes, that stays until the ring comes round.
+            assert_eq!(has_by(&disk, by(1)) == 0, is_head_old);
+        }
+    }
+
+    /// The monitors up to 0.1.0-beta.2 write heads without it.
+    #[test]
+    fn who_does_not_know_which_translator_was_before_gives_nothing_back() {
+        let mut disk = run_by(run_by(Disk::default(), by(1)), by(2));
+        for slot in 0..2 {
+            let mut head = vec![0; ALIGN];
+            assert!(disk.file.read(slot * ALIGN, &mut head));
+            // Behind the head and what it says of the newest list.
+            head[ring::head_len() + 16..].fill(0);
+            let (to, bytes) = (slot * ALIGN, head);
+            disk.file.hand(Vec::from([Act::Write { to, bytes }]));
+        }
+        disk = run_by(disk, by(2));
+        assert_eq!(has_by(&disk, by(1)), PAGES.count());
+        disk = run_by(disk, by(3));
+        assert_eq!(
+            (has_by(&disk, by(1)), has_by(&disk, by(2))),
+            (0, PAGES.count())
+        );
     }
 }
