@@ -46,6 +46,7 @@ mod pairs;
 mod queue;
 mod range;
 mod relay;
+mod retain;
 mod send;
 mod slept;
 mod slide;
@@ -115,6 +116,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "queue-of-8" => queue::run(8),
         "range" => range::run(),
         "relay" => relay::run(),
+        "retain" => retain::run(8),
+        "retain-on-14" => retain::run(14),
         "fill" => fill::run(),
         "begin" => begin::run(),
         "ends" => ends::run(),
@@ -152,6 +155,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "begins" => begins::other(number),
         "range" => range::other(),
         "relay" => relay::other(),
+        "retain" | "retain-on-14" => retain::other(),
         "fill" => fill::other(number),
         "aged" => aged::other(number),
         "begin" => begin::other(number),

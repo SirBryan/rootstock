@@ -233,6 +233,8 @@ pub const CASES: &[Case] = cases! {
     "crowd" 8
     "queue" 14
     "queue-of-8" 8
+    "retain" 8
+    "retain-on-14" 14
     "drag" 4
     "blocks" 1
     "one-block" 1
