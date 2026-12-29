@@ -3,7 +3,8 @@
 //!
 //! What [`Machine`] says of the monitor's heap and cache does not hold here, as QEMU has sizes of its own.
 use crate::Error;
-use crate::machine::{Control, Devices, End, Machine, Outcome, Watcher, lock};
+use crate::calls::End;
+use crate::machine::{Control, Devices, Machine, Outcome, Watcher, lock};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};

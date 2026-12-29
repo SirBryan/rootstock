@@ -1,12 +1,14 @@
 //! The machine: what `abi` asks of a VMM, and nothing more.
+use crate::calls::{Asked, End, Log, move_line};
 use crate::exits::Counts;
 use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
-use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
+use crate::places::{SERIAL, SERIAL_LEN, SERIAL_SPI};
 use crate::serial::Serial;
 use crate::sleep::Stop;
+use crate::start::{self, BOOT, IMAGE, LOW_BASE, MIB, PAGE, SHARED, TABLES};
 use crate::stored::Stored;
 use crate::{Error, Linux, clock, qemu};
-use abi::{Boot, Call, Item, Registers, Shared, Span};
+use abi::{Boot, Item, Registers, Shared, Span};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::c_ulong;
@@ -21,16 +23,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-
-const MIB: u64 = 1 << 20;
-const PAGE: u64 = 4096;
-/// The first page tables: a top, one below it, and four with 2 MiB pages.
-const TABLES: u64 = 0x1000;
-const BOOT: u64 = 0x8000;
-const SHARED: u64 = 0xc000;
-const IMAGE: u64 = 2 * MIB;
-/// Where the ARM machine's first 4 GiB are, and the translation file.
-const LOW_BASE: u64 = 1 << 38;
 
 pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 type Look<'a> = Box<dyn FnMut(&[Registers]) + 'a>;
@@ -155,23 +147,6 @@ pub struct Machine<'a> {
     pub(crate) watcher: Watcher<'a>,
     pub(crate) listener: Watcher<'a>,
     pub(crate) look: Option<(Duration, Look<'a>)>,
-}
-
-/// How a run ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum End {
-    Off,
-    Reset,
-    /// The monitor gave up; the log says why.
-    Crash,
-    /// The limit passed first.
-    Late,
-    /// As [`Machine::suspend`] says. [`Outcome::saved`] has it.
-    Suspended,
-    /// The monitor can't go on from [`Machine::from`]; the log says why.
-    NoState,
-    /// Something no monitor should do, or KVM's own error.
-    Broken(String),
 }
 
 /// All that a run left.
@@ -300,15 +275,8 @@ impl Control<'_> {
 
 impl Own<'_> {
     fn line(&self, spi: usize, up: bool) -> Result<(), Error> {
-        let (word, bit) = (spi / 64, 1u64 << (spi % 64));
-        if up {
-            self.shared.level[word].fetch_or(bit, SeqCst);
-            self.shared.raised[word].fetch_or(bit, SeqCst);
-        } else {
-            self.shared.level[word].fetch_and(!bit, SeqCst);
-        }
         self.vm
-            .interrupt(self.shared.irq_cpu.load(SeqCst), abi::VECTOR)
+            .interrupt(move_line(self.shared, spi, up), abi::VECTOR)
     }
 
     /// Does something with the serial port, and moves its interrupt line if that changed.
@@ -609,11 +577,8 @@ struct Common<'a> {
 }
 
 struct Text<'a> {
-    log: Vec<u8>,
-    /// How much of the log's bytes, as `log_end` counts, is in `log`.
-    taken: u64,
-    /// How much of `log` the watcher has seen.
-    seen: usize,
+    /// The watcher has seen each line that it gave out.
+    log: Log,
     console: Vec<u8>,
     /// How much of `console` the listener has heard.
     heard: usize,
@@ -752,7 +717,7 @@ impl Common<'_> {
         if byte == b'\n' {
             let line = String::from_utf8_lossy(&text.console[text.heard..]);
             let control = Control(Devices::Own(Own {
-                log: &text.log,
+                log: &text.log.bytes,
                 ..self.devices(Some(vcpu))
             }));
             (text.listener)(line.trim_end(), &control);
@@ -762,22 +727,9 @@ impl Common<'_> {
 
     /// Takes what is new in the log and shows the watcher each whole line.
     fn take_log(&self) {
-        let shared = self.low.shared();
-        let mut text = lock(&self.text);
-        let end = shared.log_end.load(SeqCst);
-        if end - text.taken > abi::LOG_LEN as u64 {
-            text.log.extend_from_slice(b"[some of the log was lost]\n");
-            text.taken = end - abi::LOG_LEN as u64;
-        }
-        for n in text.taken..end {
-            let at = shared.log.0[(n % abi::LOG_LEN as u64) as usize].get();
-            // SAFETY: the monitor writes no byte before `log_end` again until the log is taken.
-            text.log.push(unsafe { at.read_volatile() });
-        }
-        text.taken = end;
-        while let Some(len) = text.log[text.seen..].iter().position(|b| *b == b'\n') {
-            let line = String::from_utf8_lossy(&text.log[text.seen..text.seen + len]).into_owned();
-            text.seen += len + 1;
+        let text = &mut *lock(&self.text);
+        text.log.take(self.low.shared());
+        while let Some(line) = text.log.line() {
             (text.watcher)(&line, &Control(Devices::Own(self.devices(None))));
         }
     }
@@ -907,8 +859,12 @@ impl<'a> Machine<'a> {
             return Err(Error::new("this KVM has no TSC deadline timer"));
         }
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let is_own = self.own_cpu && has_work_for_own(&self.monitor);
-        let own_cpus = u32::from(is_own && has_room_for_own(self.cpus, threads));
+        let own_cpus = u32::from(start::has_own(
+            &self.monitor,
+            self.own_cpu,
+            self.cpus,
+            threads,
+        ));
         let vcpus = (0..self.cpus + own_cpus)
             .map(|n| vm.make("KVM_CREATE_VCPU", kvm::CREATE_VCPU, c_ulong::from(n)))
             .collect::<Result<Vec<_>, _>>()?;
@@ -1004,9 +960,7 @@ impl<'a> Machine<'a> {
         }
 
         let text = Text {
-            log: Vec::new(),
-            taken: 0,
-            seen: 0,
+            log: Log::default(),
             heard: console.len(),
             console,
             cpus: BTreeMap::new(),
@@ -1088,7 +1042,7 @@ impl<'a> Machine<'a> {
             }),
         };
         let string = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-        let mut log = string(text.log);
+        let mut log = string(text.log.bytes);
         // The monitor doesn't know what the disk did.
         let longest = common
             .store
@@ -1143,86 +1097,29 @@ impl<'a> Machine<'a> {
         stored: Option<u64>,
         from: Option<&Saved>,
     ) -> Result<Memory, Error> {
-        let at = |field: usize| self.monitor.get(field..field + 8)?.try_into().ok();
-        let magic = at(8).map(u64::from_le_bytes);
-        let (Some(abi::MAGIC), Some(size)) = (magic, at(24).map(u64::from_le_bytes)) else {
-            return Err(Error::new("the monitor's file has no header"));
-        };
-        // The other half is the header's `reserved`.
-        let version = at(16).map_or(0, u64::from_le_bytes) as u32;
-        if version != abi::VERSION {
-            return Err(Error::new(format!(
-                "this monitor speaks version {version} and its starter {}: build both from one commit",
-                abi::VERSION
-            )));
-        }
-        let heap = IMAGE + size.next_multiple_of(2 * MIB);
-        let cache = heap + self.heap;
-        let state = Span {
-            at: cache + self.cache,
-            len: from
-                .map_or(0, |saved| saved.state.len() as u64)
-                .next_multiple_of(PAGE),
-        };
-        let end = state.at + state.len;
-        if end > abi::LOW_END || self.monitor.len() as u64 > size {
-            return Err(Error::new("the monitor, its heap and the cache don't fit"));
-        }
+        let of = |len| Span { at: 0, len };
+        let state = from.map_or(0, |saved| saved.state.len() as u64);
         let boot = Boot {
-            magic: abi::MAGIC,
-            version: abi::VERSION,
             cpus: self.cpus,
-            image: Span {
-                at: IMAGE,
-                len: size,
-            },
-            heap: Span {
-                at: heap,
-                len: self.heap,
-            },
-            cache: Span {
-                at: cache,
-                len: self.cache,
-            },
-            shared: Span {
-                at: SHARED,
-                len: size_of::<Shared>() as u64,
-            },
+            heap: of(self.heap),
+            cache: of(self.cache),
+            state: of(state.next_multiple_of(PAGE)),
             ram: self.ram,
-            low_base: LOW_BASE,
             arm_entry: self.arm_entry,
             arm_x0: self.arm_x0,
-            counter_hz: 24_000_000,
             tsc_hz,
-            pa_bits: 40,
-            spis: 512,
-            gicd: GICD,
-            gicr: GICR,
             store_len: stored.unwrap_or(0),
-            reserved: 0,
             firmware: self.firmware(),
             engine: self.engine,
             own_cpus,
             mwait_leaves: (!waits_inside).into(),
-            state,
+            ..Boot::default()
         };
+        let (boot, end) = start::place(&self.monitor, &boot)?;
         let low = Memory::new(end)?;
-        // SAFETY: `Boot` is made of numbers without gaps, which `abi` checks field by field.
-        low.put(BOOT, unsafe {
-            std::slice::from_raw_parts((&raw const boot).cast(), size_of::<Boot>())
-        })?;
-        low.put(IMAGE, &self.monitor)?;
-        let tables = [(0, TABLES + PAGE)].into_iter();
-        let middle = (0..4).map(|n| (PAGE + n * 8, TABLES + (2 + n) * PAGE));
-        for (offset, to) in tables.chain(middle) {
-            low.put(TABLES + offset, &(to | 3).to_le_bytes())?;
-        }
-        for n in 0..2048 {
-            let entry = (n * 2 * MIB) | 0x83;
-            low.put(TABLES + 2 * PAGE + n * 8, &entry.to_le_bytes())?;
-        }
+        start::fill(&self.monitor, &boot, |at, bytes| low.put(at, bytes))?;
         if let Some(saved) = from {
-            low.put(state.at, &saved.state)?;
+            low.put(boot.state.at, &saved.state)?;
             let shared = low.shared();
             for (to, saved) in [(&shared.level, saved.level), (&shared.raised, saved.raised)] {
                 for (word, value) in to.iter().zip(saved) {
@@ -1271,19 +1168,6 @@ fn open(path: &Path, len: u64) -> Result<(File, u64), Error> {
     let len = had.next_multiple_of(PAGE).max(len);
     file.set_len(len).map_err(told)?;
     Ok((file, len))
-}
-
-/// Whether the monitor in this file has work for a vCPU of its own.
-fn has_work_for_own(monitor: &[u8]) -> bool {
-    let from = std::mem::offset_of!(abi::ImageHeader, own_cpus);
-    let says = monitor.get(from..from + size_of::<u32>());
-    says.is_some_and(|says| says != [0; 4])
-}
-
-/// Whether the monitor may have a vCPU beside the `cpus` of the ARM machine, on a host that gives this process so many `threads`. With
-/// fewer it would take its time from theirs.
-fn has_room_for_own(cpus: u32, threads: usize) -> bool {
-    cpus < abi::MAX_CPUS && threads > cpus as usize
 }
 
 /// What this vCPU's CPUID says beyond KVM's own: its number, and the timer mode that KVM names
@@ -1643,13 +1527,13 @@ fn run_loop(common: &Common, number: u32, vcpu: &Fd, page: *mut u8) -> Result<()
 }
 
 fn call(common: &Common, number: u32, value: u32) {
-    match value {
-        v if v == Call::Log as u32 => common.take_log(),
-        v if v == Call::Ready as u32 => {
+    match Asked::of(value) {
+        Asked::Log => common.take_log(),
+        Asked::Ready => {
             common.ready.get_or_init(Instant::now);
             common.changed();
         }
-        v if v == Call::Parked as u32 => {
+        Asked::Parked => {
             let Some(of) = common.registers(number).map(|registers| registers.parked) else {
                 let what = format!("vCPU {number} is parked and shows no registers");
                 return common.end(End::Broken(what));
@@ -1665,18 +1549,15 @@ fn call(common: &Common, number: u32, value: u32) {
                 std::thread::sleep(Duration::from_micros(200));
             }
         }
-        v if v == Call::Off as u32 => common.end(End::Off),
-        v if v == Call::Reset as u32 => common.end(End::Reset),
-        v if v == Call::Crash as u32 => common.end(End::Crash),
-        v if v == Call::NoState as u32 => common.end(End::NoState),
-        v if v & 0xff == Call::Read as u32 => {
-            let (place, count) = (v >> 8 & 0xff, v >> 16);
+        Asked::Read { place, count } => {
             let stored = common.store.as_ref();
             if !stored.is_some_and(|stored| stored.read(&common.low, place, count)) {
-                common.end(End::Broken(format!("no reads at the places of {v:#x}")));
+                common.end(End::Broken(format!("no reads at the places of {value:#x}")));
             }
         }
-        _ => common.end(End::Broken(format!("the monitor called {value}"))),
+        // The host takes that call where there is a file.
+        Asked::Save => common.end(End::Broken("a list for no translation file".to_owned())),
+        Asked::Ends(end) => common.end(end),
     }
 }
 
@@ -1721,25 +1602,6 @@ fn registers(number: u32, vcpu: &Fd) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_vcpu_of_the_monitors_own_needs_a_thread_that_the_arm_machine_leaves() {
-        assert!(has_room_for_own(4, 5));
-        assert!(!has_room_for_own(4, 4));
-        assert!(!has_room_for_own(4, 1));
-        // No more numbers than the monitor has places for.
-        assert!(has_room_for_own(abi::MAX_CPUS - 1, 128));
-        assert!(!has_room_for_own(abi::MAX_CPUS, 128));
-    }
-
-    #[test]
-    fn a_monitor_that_says_nothing_of_a_vcpu_of_its_own_gets_none() {
-        let mut file = vec![0; size_of::<abi::ImageHeader>()];
-        assert!(!has_work_for_own(&file));
-        file[20..24].copy_from_slice(&1_u32.to_le_bytes());
-        assert!(has_work_for_own(&file));
-        assert!(!has_work_for_own(&[]));
-    }
 
     #[test]
     fn a_monitor_of_another_version_is_refused_by_name() {

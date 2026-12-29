@@ -77,6 +77,7 @@ There QEMU itself puts Linux into memory, with a device tree of all its devices.
 ## Where things are
 
 - `src/machine.rs`: the machine, its calls and its serial port. `src/kvm.rs`: KVM's interface.
+- `src/start.rs`: what is in the monitor's memory at its first instruction. `src/calls.rs`: what its calls, its log and the end mean.
 - `src/linux.rs`: where a kernel goes. `src/tree.rs`: the device tree. `src/serial.rs`: the PL011. `src/places.rs`: where
   devices are.
 - `src/qemu.rs`: the same machine in QEMU.

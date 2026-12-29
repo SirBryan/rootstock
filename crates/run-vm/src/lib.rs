@@ -9,6 +9,11 @@
     not(all(target_os = "linux", target_arch = "x86_64")),
     allow(dead_code, reason = "only its tests run without the machine")
 )]
+mod calls;
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code, reason = "only its tests run without the machine")
+)]
 mod clock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod exits;
@@ -33,13 +38,16 @@ mod serial;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sleep;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod start;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stored;
 mod tree;
 
+pub use calls::End;
 pub use image::flat;
 pub use linux::{Linux, Placed};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use machine::{Control, End, Machine, Outcome, Saved};
+pub use machine::{Control, Machine, Outcome, Saved};
 
 /// The device tree that a kernel gets in this machine, without first programs or random bytes.
 #[must_use]
