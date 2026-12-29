@@ -194,7 +194,8 @@ jobs:
       && (needs.check.result == 'success' || (needs.check.result == 'skipped'
       && (needs.due.outputs.checked == 'true' || github.event_name == 'push'))) }}
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ inputs.wait && 330 || 20 }}
+    # `word` may wait for five hours of them.
+    timeout-minutes: 330
     # This one and `text` may write.
     permissions:
       contents: write
@@ -210,8 +211,7 @@ jobs:
         with:
           name: release
           path: out
-      - if: inputs.wait
-        run: .github/release.sh word "$GITHUB_SHA"
+      - run: .github/release.sh word "$GITHUB_SHA" ${{ inputs.wait && 'asked' || '' }}
       - if: needs.due.outputs.nightly == 'true'
         run: .github/release.sh publish nightly "$VERSION" "$GITHUB_SHA" out
       - if: needs.due.outputs.weekly == 'true'
