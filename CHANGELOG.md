@@ -16,14 +16,13 @@ start after the update translates everything anew.
 
 ### Fixed
 
-- Programs in an iOS simulator could be many times too slow, and slow down everything else in the guest, in all betas before this one. They count who uses an
-  object with a pair of instructions, LDXR and STXR, and look at a flag in between. The monitor stopped all other virtual processors for each such count. Now such
-  a count stops nobody. macOS's own programs count in another way. The table below is from a small program of ours that only counts, as a simulator's programs do. A real
-  program does other work as well, so it gains less. We haven't timed a real simulator yet.
+- Programs that count who uses an object with a pair of instructions, LDXR and STXR, and look at a flag in between, stopped all other virtual processors for each such count, in all betas before
+  this one. Now such a count stops nobody. Programs that are built for CPUs without the newer atomic instructions count so; macOS's own count in another way. The table
+  below is from a small program of ours that does nothing but count.
 - The kernel of macOS uses a register of Apple's when it runs an Intel program. The monitor didn't have it, so the first such program stopped the whole guest. Now it
   keeps what is written there. Intel programs in macOS remain unsupported: we haven't started one yet.
 - One thread of a guest could hold up all of its other vCPUs for up to 16 ms, again and again: with a load-exclusive, another load, and a store-exclusive that it never tries a second time,
-  or in the middle of which it loses its vCPU. Now that takes 0.1 ms at a time, and a twentieth of any 10 ms at most. No program is known to have done it.
+  or in the middle of which it loses its vCPU. Now that takes 0.1 ms at a time, and a twentieth of any 10 ms at most.
 
 Time for one count, the middle of five starts, with the least and the most (`cargo xtask case retain`, 8 virtual processors, Intel Core i9-13900H, 29 December 2026):
 
@@ -60,7 +59,8 @@ comes out wrong.
 
 ### Known limits
 
-- The flag that a simulator's program looks at when it counts can be out of date, if other processors changed the count and changed it back in that moment. It can hurt code that is right only because the
+- The iOS simulator is still slow in this version. We have found more code that stops the other virtual processors, and are working on it.
+- The flag that a program looks at when it counts so can be out of date, if other processors changed the count and changed it back in that moment. It can hurt code that is right only because the
   store-exclusive also vouches for what it looked at in between. We know of no such program. [docs/plan.md](docs/plan.md) has it among the
   differences from an ARM CPU. The same program built with newer instructions has that on every CPU.
 
