@@ -1,9 +1,12 @@
 //! ARM guests in the machine: `cargo xtask vm` builds the monitor and the programs of `bare`, and runs these.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[cfg(test)]
+mod counters;
+#[cfg(test)]
 mod judge;
 #[cfg(test)]
 mod tests {
+    use crate::counters;
     use crate::judge::{self, file, heap, of_program};
     use abi::{Registers, Span};
     use bare::{CASES, COMPARED, ENGINE, LOAD, PROGRAMS, Program, RAM, RAM_LEN, RESTS_AT};
@@ -1656,7 +1659,11 @@ mod tests {
             machine.load.push((machine.arm_entry, bytes.clone()));
             machine.host_sleeps = Some((Duration::from_millis(400), seconds));
             let outcome = machine.run().unwrap();
-            assert_eq!(outcome.end, End::Off, "{}\n{}", outcome.log, outcome.cpus);
+            if outcome.end != End::Off {
+                // Its own CPUs may have gone out of step: then the guest saw what any program sees there.
+                let host = counters::compared();
+                panic!("{seconds} s: {:?}\n{}\n{host}", outcome.end, outcome.log);
+            }
             println!("{seconds} s: ran {:?}", outcome.ran);
             // Its own 0.96 s, and the 0.3 s in which no vCPU ran.
             assert!(outcome.ran > Duration::from_millis(1250));

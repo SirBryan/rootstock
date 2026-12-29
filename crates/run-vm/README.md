@@ -146,4 +146,5 @@ What has passed there: [docs/windows.md](../../docs/windows.md).
 - `src/qemu.rs`: the same machine in QEMU.
 - `src/image.rs`: `flat`, which makes the monitor's flat file from the linker's ELF file.
 - `tests/machinery.rs`: the monitor's own tests. `tests/guests.rs`: ARM guests. `tests/windows.rs`: the programs of `bare` on Windows.
-  `tests/judge`: how such a program's answers are compared with a real chip's.
+  `tests/judge`: how such a program's answers are compared with a real chip's. `tests/counters`: whether the counters of the host's own CPUs are
+  in step.
