@@ -54,7 +54,6 @@ mod frames;
 mod heap;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[expect(dead_code, reason = "the other monitor has a use for the rest")]
-#[expect(unexpected_cfgs, reason = "only the other monitor counts")]
 #[path = "../../monitor/src/lock.rs"]
 mod lock;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]

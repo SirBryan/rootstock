@@ -21,9 +21,9 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 use cache::store::{Kept, PageDigest};
 use cache::{
     Addresses, Asked, Cache, ExitId, Found, Image, Key, Look, Lookups, Middle, Moment, Origin,
-    PlaceError, SiteId, Table, Walks, WayBack,
+    PlaceError, SiteId, Table, Took, Walks, WayBack,
 };
-use regret::Bound;
+use regret::{Bound, locks};
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
 use unit::notes::Notes;
 use unit::{AWAY, Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
@@ -80,6 +80,10 @@ pub struct Runtime<'a> {
     asks: Asks,
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
+    /// Since when it has been getting code that nobody had at hand, if it did so when it last looked for some.
+    gets_code: Option<u64>,
+    /// The same for room.
+    makes_room: Option<u64>,
     float_traps: u64,
     traps: Traps,
     exits: Exits<'a>,
@@ -235,6 +239,8 @@ impl<'a> Runtime<'a> {
             dropped: 0,
             asks: Asks::Host,
             interrupted: false,
+            gets_code: None,
+            makes_room: None,
             float_traps: 0,
             traps: Traps::default(),
             exits: Exits::new(plan),
@@ -484,12 +490,14 @@ impl<'a> Runtime<'a> {
         /// So often it finds its page changed again. Then the vCPU takes the interrupts that came, and asks anew.
         const LATE: u32 = 8;
         let (mut tries, mut gave, mut late) = (0, 0, 0);
+        (self.gets_code, self.makes_room) = (None, None);
         // What came too late, as somebody wrote to its page meanwhile, which a program does for as long as it likes if it makes code beside
         // code that others run. Mostly the unit's own words are the same, and then it fits: to look takes far less time than to translate,
         // so there are fewer writes meanwhile.
         let mut made_late = None;
         loop {
             if late == LATE {
+                self.has_code();
                 return Ok(Ok(Start::Later));
             }
             let since = self.cache.now();
@@ -573,6 +581,8 @@ impl<'a> Runtime<'a> {
             {
                 return Ok(Ok(found));
             }
+            // The translation file may have it, or it is translated, which takes tens of microseconds, and there may be no room for it.
+            self.gets_code.get_or_insert_with(locks::clock);
             // Nothing that follows can do with less than it asks for. After so many times an eighth of the notes has gone, which is
             // more than one unit takes.
             if gave < 8 && self.kept.is_some_and(|kept| !kept.has_room()) {
@@ -707,6 +717,7 @@ impl<'a> Runtime<'a> {
                                 continue;
                             }
                         }
+                        self.has_code();
                         return Ok(Ok(found));
                     }
                     // Another vCPU has dropped it already.
@@ -718,8 +729,7 @@ impl<'a> Runtime<'a> {
                 Err(PlaceError::Full(len)) if tries < 2 * TRIES => {
                     tries += 1;
                     *exit = None;
-                    let moment = self.cache.make_room(&key, len, tries - 1);
-                    self.wait_for(moment, vcpu, host);
+                    self.make_room(&key, (len, tries - 1), vcpu, host);
                 }
                 Err(PlaceError::Full(_)) => return Err(Stopped::NoRoom),
                 Err(error) => return Err(Stopped::Unit(Some(error))),
@@ -843,6 +853,30 @@ impl<'a> Runtime<'a> {
             }
         }
         true
+    }
+
+    /// It goes on now, after it has got some.
+    #[inline(never)]
+    fn has_code(&self) {
+        if let Some(since) = self.gets_code {
+            self.cache.took(Took::Code, since);
+        }
+    }
+
+    /// See [`Cache::make_room`]. By itself, as the frame of who calls this is the largest of all.
+    #[cold]
+    #[inline(never)]
+    fn make_room(
+        &mut self,
+        key: &Key,
+        (len, tries): (u32, u32),
+        vcpu: &Vcpu,
+        host: &mut impl Host,
+    ) {
+        let since = *self.makes_room.get_or_insert_with(locks::clock);
+        let moment = self.cache.make_room(key, len, tries);
+        self.wait_for(moment, vcpu, host);
+        self.cache.took(Took::Room, since);
     }
 
     /// Waits until the memory of what was dropped at `moment` can be used again.

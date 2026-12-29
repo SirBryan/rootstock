@@ -1,89 +1,221 @@
-//! Who waits for which lock, for how long, and who had it. The place that takes a lock names it, and the holder's says in which step he was.
-//! Without the feature `counts` nothing here has a size, and every call is empty.
-#[cfg(any(test, feature = "counts"))]
+//! Who waits for which lock, for how long, and who had it. A lock's word has who holds it and the place in the program that took it, so whoever waits
+//! knows both, and nobody has to do anything else for that who finds the lock free.
+//!
+//! What a wait [came to](Waited) is for whoever has the lock to make something of, in every build. With the feature `counts` all waits
+//! of one place for another are counted here as well.
 use core::panic::Location;
-#[cfg(any(test, feature = "counts"))]
-use core::ptr::null_mut;
-#[cfg(any(test, feature = "counts"))]
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
+use core::ptr::{from_ref, with_exposed_provenance};
+use core::sync::atomic::{AtomicU64, Ordering::*};
 
-/// The place where a lock was taken last: a part of the lock.
+/// A place in the program: the lowest half of the address of what the compiler says of it. The program is far smaller than what that tells apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place(u32);
+
+impl Place {
+    /// None at all.
+    pub const NOWHERE: Place = Place(0);
+
+    /// Where this is called.
+    #[track_caller]
+    #[inline(always)]
+    #[must_use]
+    pub fn here() -> Place {
+        Place(from_ref(Location::caller()).expose_provenance() as u32)
+    }
+
+    /// Its file and line. `None`: it is [nowhere](Place::NOWHERE).
+    #[must_use]
+    pub fn location(self) -> Option<&'static Location<'static>> {
+        if self == Place::NOWHERE {
+            return None;
+        }
+        // The other half is that of any other place, or one more or less.
+        let near = from_ref(Location::caller()).addr();
+        let distance = self.0.wrapping_sub(near as u32).cast_signed();
+        let at = near.wrapping_add_signed(distance as isize);
+        // SAFETY: `here` alone makes one, of a reference that lives for ever. The program has not moved since: it does so before there is a
+        // second vCPU, and whoever is alone waits for no lock.
+        unsafe { with_exposed_provenance::<Location<'static>>(at).as_ref() }
+    }
+}
+
+/// The word of a lock: who has it, and where that one took it; or 0.
+pub struct Held(AtomicU64);
+
+/// Who has a lock.
+#[derive(Clone, Copy, Debug)]
 pub struct Holder {
-    #[cfg(any(test, feature = "counts"))]
-    at: AtomicPtr<Location<'static>>,
+    /// What he goes by, which is not 0.
+    pub name: u32,
+    pub place: Place,
+}
+
+impl Held {
+    #[must_use]
+    #[expect(clippy::new_without_default, reason = "a lock is made in a constant")]
+    pub const fn new() -> Held {
+        Held(AtomicU64::new(0))
+    }
+
+    /// Whether `name` has it now.
+    #[track_caller]
+    #[inline(always)]
+    pub fn take(&self, name: u32) -> bool {
+        let word = u64::from(Place::here().0) << 32 | u64::from(name);
+        self.0.compare_exchange(0, word, Acquire, Relaxed).is_ok()
+    }
+
+    /// Whoever has it gives it back.
+    #[inline(always)]
+    pub fn give(&self) {
+        self.0.store(0, Release);
+    }
+
+    /// Who has it at this moment.
+    #[inline(always)]
+    #[must_use]
+    pub fn holder(&self) -> Option<Holder> {
+        let word = self.0.load(Relaxed);
+        (word != 0).then_some(Holder {
+            name: word as u32,
+            place: Place((word >> 32) as u32),
+        })
+    }
 }
 
 /// A wait that goes on.
 #[must_use]
 pub struct Wait {
     #[cfg(any(test, feature = "counts"))]
-    here: &'static Location<'static>,
-    #[cfg(any(test, feature = "counts"))]
-    holder: *mut Location<'static>,
-    #[cfg(any(test, feature = "counts"))]
+    here: Place,
     since: u64,
+    /// Who has the lock, and since when.
+    now: (Place, u64),
+    /// Who had it for longest before, and for how long.
+    longest: (Place, u64),
 }
 
-impl Holder {
-    #[must_use]
-    #[expect(clippy::new_without_default, reason = "a lock is made in a constant")]
-    pub const fn new() -> Holder {
-        Holder {
-            #[cfg(any(test, feature = "counts"))]
-            at: AtomicPtr::new(null_mut()),
-        }
-    }
-
-    /// The caller has the lock now.
-    #[cfg_attr(any(test, feature = "counts"), track_caller)]
-    #[inline(always)]
-    pub fn takes(&self) {
-        #[cfg(any(test, feature = "counts"))]
-        self.at
-            .store(core::ptr::from_ref(Location::caller()).cast_mut(), Relaxed);
-    }
-
-    /// The caller begins to wait for it. Who has it then may be one that has just taken it, and is still said to be the one before.
-    #[cfg_attr(any(test, feature = "counts"), track_caller)]
-    #[inline(always)]
-    pub fn waits(&self) -> Wait {
-        Wait {
-            #[cfg(any(test, feature = "counts"))]
-            here: Location::caller(),
-            #[cfg(any(test, feature = "counts"))]
-            holder: near(self.at.load(Relaxed), Location::caller()),
-            #[cfg(any(test, feature = "counts"))]
-            since: crate::now(),
-        }
-    }
-}
-
-/// A place in the program, or null if it is said to be so far from another one that they can't be in one program: it was noted
-/// before the program moved to where it is now. The monitor's first vCPU takes the heap's lock before that, and that is who the lock names
-/// until the next one has it.
-#[cfg(any(test, feature = "counts"))]
-fn near(at: *mut Location<'static>, other: &'static Location<'static>) -> *mut Location<'static> {
-    const FAR: usize = 1 << 31;
-    let is_near = at.addr().abs_diff(core::ptr::from_ref(other).addr()) < FAR;
-    if is_near { at } else { null_mut() }
+/// What a wait came to.
+#[derive(Clone, Copy, Debug)]
+pub struct Waited {
+    /// When it began and when it was over, by the CPU's clock. Both are 0 on a CPU whose clock this doesn't know.
+    pub since: u64,
+    pub until: u64,
+    /// The place that had the lock for longest meanwhile.
+    pub holder: Place,
 }
 
 impl Wait {
+    /// The caller begins to wait for a lock.
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    #[inline]
+    pub fn begins() -> Wait {
+        let since = clock();
+        Wait {
+            #[cfg(any(test, feature = "counts"))]
+            here: Place::here(),
+            since,
+            now: (Place::NOWHERE, since),
+            longest: (Place::NOWHERE, 0),
+        }
+    }
+
+    /// This one has the lock at this moment.
+    #[inline]
+    pub fn sees(&mut self, holder: &Holder) {
+        if self.now.0 == Place::NOWHERE {
+            // Whoever has it when the wait begins may well have had it before.
+            self.now.0 = holder.place;
+        } else if self.now.0 != holder.place {
+            self.turns_to(holder.place, clock());
+        }
+    }
+
+    fn turns_to(&mut self, next: Place, at: u64) {
+        let (place, since) = core::mem::replace(&mut self.now, (next, at));
+        let took = at.wrapping_sub(since);
+        if self.longest.0 == Place::NOWHERE || took > self.longest.1 {
+            self.longest = (place, took);
+        }
+    }
+
     /// It is over.
-    #[inline(always)]
-    pub fn ends(self) {
+    #[inline]
+    pub fn ends(mut self) -> Waited {
+        let until = clock();
+        self.turns_to(Place::NOWHERE, until);
+        let waited = Waited {
+            since: self.since,
+            until,
+            holder: self.longest.0,
+        };
         #[cfg(any(test, feature = "counts"))]
-        note(&self, crate::now().wrapping_sub(self.since));
+        note(self.here, &waited);
+        waited
+    }
+}
+
+/// Cycles of the CPU's clock, or 0 where this has none.
+#[must_use]
+pub fn clock() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every x86-64 CPU has it, and the monitor lets no code turn it off.
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    #[cfg(not(target_arch = "x86_64"))]
+    let now = 0;
+    now
+}
+
+/// The longest of some waits, with where and when, for whoever asks now and then.
+pub struct Longest {
+    /// How long in the upper half, in steps of [`STEP`] cycles, and the [`Place`].
+    word: AtomicU64,
+    until: AtomicU64,
+}
+
+/// 2^32 of these are a quarter of an hour at the least.
+const STEP: u32 = 10;
+
+impl Longest {
+    #[must_use]
+    #[expect(clippy::new_without_default, reason = "it is in a static")]
+    pub const fn new() -> Longest {
+        Longest {
+            word: AtomicU64::new(0),
+            until: AtomicU64::new(0),
+        }
+    }
+
+    /// One of so many cycles is over, or goes on still.
+    pub fn note(&self, cycles: u64, holder: Place, until: u64) {
+        let steps = (cycles >> STEP).min(u32::MAX.into());
+        let word = steps << 32 | u64::from(holder.0);
+        if word > self.word.load(Relaxed) && word > self.word.fetch_max(word, Relaxed) {
+            // Two that are the longest within a moment of each other may leave the time of the other one.
+            self.until.store(until, Relaxed);
+        }
+    }
+
+    /// How many cycles the longest took so far, and where the lock was held.
+    #[must_use]
+    pub fn so_far(&self) -> (u64, Place) {
+        let word = self.word.load(Relaxed);
+        (word >> 32 << STEP, Place(word as u32))
+    }
+
+    /// The same, and when it was over. It begins anew.
+    pub fn take(&self) -> (u64, Place, u64) {
+        let word = self.word.swap(0, Relaxed);
+        let until = self.until.load(Relaxed);
+        (word >> 32 << STEP, Place(word as u32), until)
     }
 }
 
 /// All waits of one place for another one.
 #[cfg(any(test, feature = "counts"))]
 struct Row {
-    /// Whose it is, or 0.
+    /// The two places, or 0.
     name: AtomicU64,
-    here: AtomicPtr<Location<'static>>,
-    holder: AtomicPtr<Location<'static>>,
     times: AtomicU64,
     cycles: AtomicU64,
     longest: AtomicU64,
@@ -102,59 +234,48 @@ impl Row {
     const fn new() -> Row {
         Row {
             name: AtomicU64::new(0),
-            here: AtomicPtr::new(null_mut()),
-            holder: AtomicPtr::new(null_mut()),
             times: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
             longest: AtomicU64::new(0),
         }
     }
 
-    fn is_for(&self, name: u64, wait: &Wait) -> bool {
+    fn is_for(&self, name: u64) -> bool {
         // Nearly always it is there, and then the row's line isn't taken from the other CPUs for this.
         let its = self.name.load(Relaxed);
         if its != 0 {
             return its == name;
         }
-        match self.name.compare_exchange(0, name, Relaxed, Relaxed) {
-            Ok(_) => {
-                self.here
-                    .store(core::ptr::from_ref(wait.here).cast_mut(), Relaxed);
-                self.holder.store(wait.holder, Relaxed);
-                true
-            }
-            Err(its) => its == name,
-        }
+        let taken = self.name.compare_exchange(0, name, Relaxed, Relaxed);
+        taken.map_or_else(|its| its == name, |_| true)
     }
 }
 
 #[cfg(any(test, feature = "counts"))]
-fn note(wait: &Wait, cycles: u64) {
-    let row = row_for(&ROWS, wait);
+fn note(here: Place, waited: &Waited) {
+    let row = row_for(&ROWS, (here, waited.holder));
+    let cycles = waited.until.wrapping_sub(waited.since);
     row.times.fetch_add(1, Relaxed);
     row.cycles.fetch_add(cycles, Relaxed);
     row.longest.fetch_max(cycles, Relaxed);
 }
 
 #[cfg(any(test, feature = "counts"))]
-fn row_for<'a>(rows: &'a [Row], wait: &Wait) -> &'a Row {
-    let here = core::ptr::from_ref(wait.here).addr();
-    let name = crate::hash(&[here as u64, wait.holder.addr() as u64]) | 1;
+fn row_for(rows: &[Row], (here, holder): (Place, Place)) -> &Row {
+    let name = u64::from(here.0) << 32 | u64::from(holder.0);
     let last = rows.len() - 1;
-    let first = name as usize % last;
+    let first = crate::hash(&[name]) as usize % last;
     let mut some = rows[first..last].iter().chain(&rows[..first]).take(LOOKS);
-    some.find(|row| row.is_for(name, wait))
-        .unwrap_or(&rows[last])
+    some.find(|row| row.is_for(name)).unwrap_or(&rows[last])
 }
 
 /// What the waits of one place for another one came to, in cycles of the CPU's clock.
 #[cfg(any(test, feature = "counts"))]
 #[derive(Clone, Copy, Debug)]
-pub struct Waited {
+pub struct Pair {
     /// Where the lock was asked for. `None`: these are the waits that found no row.
     pub here: Option<&'static Location<'static>>,
-    /// Where he took it who had it as the wait began. Others may have had it after him.
-    /// `None`: nobody had, or that was before the program moved.
+    /// The place that had it for longest meanwhile. `None`: nobody was seen with it.
     pub holder: Option<&'static Location<'static>>,
     pub times: u64,
     pub cycles: u64,
@@ -163,93 +284,123 @@ pub struct Waited {
 
 /// Each pair of places, in no order.
 #[cfg(any(test, feature = "counts"))]
-pub fn told() -> impl Iterator<Item = Waited> {
-    let of = |at: &AtomicPtr<Location<'static>>| {
-        // SAFETY: it is null or was made from a reference that lives for ever, and is where it was then, as `near` says.
-        unsafe { at.load(Relaxed).as_ref() }
-    };
+pub fn told() -> impl Iterator<Item = Pair> {
     let rows = ROWS.iter().filter(|row| row.times.load(Relaxed) > 0);
-    rows.map(move |row| Waited {
-        here: of(&row.here),
-        holder: of(&row.holder),
-        times: row.times.load(Relaxed),
-        cycles: row.cycles.load(Relaxed),
-        longest: row.longest.load(Relaxed),
+    rows.map(|row| {
+        let name = row.name.load(Relaxed);
+        Pair {
+            here: Place((name >> 32) as u32).location(),
+            holder: Place(name as u32).location(),
+            times: row.times.load(Relaxed),
+            cycles: row.cycles.load(Relaxed),
+            longest: row.longest.load(Relaxed),
+        }
     })
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
+
+    fn line(place: Place) -> u32 {
+        place.location().map_or(0, Location::line)
+    }
+
+    #[test]
+    fn a_place_in_half_a_word_leads_back_to_its_file_and_line() {
+        let here = Place::here();
+        let its = here.location().unwrap();
+        assert_eq!((its.file(), its.line()), (file!(), line!() - 2));
+        assert!(Place::NOWHERE.location().is_none());
+    }
+
+    #[test]
+    fn a_lock_s_word_says_who_has_it_and_where_it_was_taken() {
+        let held = Held::new();
+        assert!(held.holder().is_none());
+        assert!(held.take(7));
+        let at = line!() - 1;
+        assert!(!held.take(8), "it has one");
+        let holder = held.holder().unwrap();
+        assert_eq!((holder.name, line(holder.place)), (7, at));
+        held.give();
+        assert!(held.holder().is_none() && held.take(u32::MAX));
+        assert_eq!(held.holder().unwrap().name, u32::MAX);
+    }
 
     #[test]
     fn a_wait_is_counted_for_the_place_that_waits_and_the_one_that_had_the_lock() {
-        let lock = Holder::new();
-        let its = |line: u32| {
-            told().find(|its| {
-                let here = its.here.filter(|here| here.file() == file!());
-                here.is_some_and(|here| here.line() == line)
-            })
-        };
-        lock.takes();
-        let holder = line!() - 1;
-        let mut waits = 0;
-        let mut last = 0;
-        for _ in 0..3 {
-            let wait = lock.waits();
-            last = line!() - 1;
-            wait.ends();
-            waits += 1;
-        }
-        let told = its(last).unwrap();
-        assert_eq!((told.times, told.holder.unwrap().line()), (waits, holder));
-        assert!(told.longest <= told.cycles);
-        // Another one has it, and the same place waits for him: a row of its own.
-        lock.takes();
-        for n in 0..2 {
-            if n == 1 {
-                lock.takes();
+        let held = Held::new();
+        // Another one has it each time, and the same place waits for him: a row of its own.
+        let takes: [fn(&Held) -> bool; 2] = [|held| held.take(1), |held| held.take(1)];
+        for take in takes {
+            assert!(take(&held));
+            let line = line(held.holder().unwrap().place);
+            for _ in 0..3 {
+                let mut wait = Wait::begins();
+                wait.sees(&held.holder().unwrap());
+                assert_eq!(self::line(wait.ends().holder), line);
             }
-            lock.waits().ends();
+            held.give();
         }
-        let lines = holder..line!();
-        let own = |its: &Waited| {
+        let begins = line!() - 6;
+        let own = |its: &Pair| {
             let here = its.here.filter(|here| here.file() == file!());
-            here.is_some_and(|here| lines.contains(&here.line()))
+            here.is_some_and(|here| here.line() == begins)
         };
-        let times: u64 = super::told().filter(own).map(|its| its.times).sum();
-        assert_eq!(times, 5);
+        let mut rows: Vec<_> = told().filter(own).collect();
+        rows.sort_unstable_by_key(|its| its.holder.unwrap().column());
+        assert_eq!(rows.iter().map(|its| its.times).collect::<Vec<_>>(), [3, 3]);
+        assert!(rows.iter().all(|its| its.longest <= its.cycles));
     }
 
-    /// Nothing is mapped there any more, so whoever reads the place's name faults.
+    /// Of several that had the lock one after the other it says who kept others waiting.
     #[test]
-    fn a_holder_from_before_the_program_moved_is_nobody() {
-        let lock = Holder::new();
-        let before = core::ptr::without_provenance_mut(0x4c_72f8);
-        lock.at.store(before, Relaxed);
-        lock.waits().ends();
-        let line = line!() - 1;
-        let is_its = |its: &Waited| its.here.is_some_and(|here| here.line() == line);
-        let its = told().find(is_its).unwrap();
-        assert!(its.holder.is_none(), "{its:?}");
-        assert_eq!(its.times, 1);
+    fn a_wait_names_who_had_the_lock_for_longest() {
+        let mut wait = Wait::begins();
+        let places = [Place(8), Place(16), Place(24)];
+        wait.now = (places[0], 100);
+        wait.turns_to(places[1], 150);
+        wait.turns_to(places[2], 950);
+        wait.turns_to(Place::NOWHERE, 1000);
+        assert_eq!(wait.longest, (places[1], 800));
+        let nobody = Wait::begins().ends();
+        assert_eq!(nobody.holder, Place::NOWHERE);
+    }
+
+    #[test]
+    fn the_longest_of_some_is_told_once_with_where_and_when() {
+        let longest = Longest::new();
+        let steps = |n: u64| n << STEP;
+        for (cycles, place, until) in [(3, 5, 10), (9, 6, 20), (9, 5, 30), (4, 9, 40)] {
+            longest.note(steps(cycles), Place(place), until);
+        }
+        assert_eq!(longest.take(), (steps(9), Place(6), 20));
+        assert_eq!(longest.take().0, 0);
+        longest.note(steps(1), Place(5), 50);
+        assert_eq!(longest.take(), (steps(1), Place(5), 50));
+        longest.note(u64::MAX, Place(5), 60);
+        assert_eq!(longest.take().0, steps(u32::MAX.into()));
     }
 
     /// A table that was full had each wait go through all of it, by whoever had the lock then.
     #[test]
     fn a_wait_that_finds_no_row_soon_goes_to_the_last_one() {
-        let lock = Holder::new();
         let rows = [const { Row::new() }; 4 * LOOKS];
         let is_last = |row: &Row| core::ptr::eq(row, &rows[rows.len() - 1]);
-        let wait = lock.waits();
-        let first = row_for(&rows, &wait);
+        let pair = (Place(8), Place(16));
+        let first = row_for(&rows, pair);
         assert!(!is_last(first));
-        assert!(core::ptr::eq(row_for(&rows, &wait), first), "it has one");
+        assert!(core::ptr::eq(row_for(&rows, pair), first), "it has one");
         // All that are near are others' now, and most of the table is free.
         let name = first.name.load(Relaxed);
         let at = rows.iter().position(|row| core::ptr::eq(row, first));
         let near = (0..LOOKS).map(|n| (at.unwrap() + n) % (rows.len() - 1));
         near.for_each(|n| rows[n].name.store(name ^ 2, Relaxed));
-        assert!(is_last(row_for(&rows, &wait)));
+        assert!(is_last(row_for(&rows, pair)));
     }
 }

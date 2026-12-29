@@ -4,6 +4,8 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering::*};
 
+use regret::locks::{self, Wait};
+
 use crate::patience;
 
 /// Before what other vCPUs may see: a test says who goes on.
@@ -16,9 +18,8 @@ pub(crate) fn step() {
 /// Whoever runs may take it, whatever the order they came in: were it kept for the next in a row, all would wait
 /// whenever the host does not run that one.
 pub(crate) struct Lock<T> {
-    /// Its holder's [`patience::name`], or 0.
-    holder: AtomicU32,
-    place: regret::locks::Holder,
+    /// Its holder by [`patience::name`].
+    word: locks::Held,
     value: UnsafeCell<T>,
 }
 
@@ -30,28 +31,19 @@ pub(crate) struct Held<'a, T>(&'a Lock<T>);
 impl<T> Lock<T> {
     pub(crate) const fn new(value: T) -> Self {
         Lock {
-            holder: AtomicU32::new(0),
-            place: regret::locks::Holder::new(),
+            word: locks::Held::new(),
             value: UnsafeCell::new(value),
         }
     }
 
-    #[cfg_attr(feature = "counts", track_caller)]
+    #[track_caller]
     pub(crate) fn lock(&self) -> Held<'_, T> {
         let me = patience::name();
         step();
-        if !self.take(me) {
-            let wait = self.place.waits();
+        if !self.word.take(me) {
             self.wait(me);
-            wait.ends();
         }
-        self.place.takes();
         Held(self)
-    }
-
-    fn take(&self, me: u32) -> bool {
-        let taken = self.holder.compare_exchange(0, me, Acquire, Relaxed);
-        taken.is_ok()
     }
 
     #[expect(
@@ -59,25 +51,31 @@ impl<T> Lock<T> {
         reason = "the lock is free, and a few of them come before the next try"
     )]
     #[cold]
+    #[track_caller]
     fn wait(&self, me: u32) {
         /// Pauses after a try that came too late, so that many waiters don't all try at each release.
         const MOST: u32 = 64;
+        let mut wait = Wait::begins();
         let mut pauses = 1;
         loop {
-            match self.holder.load(Relaxed) {
-                0 if self.take(me) => break,
-                0 => {
+            match self.word.holder() {
+                None if self.word.take(me) => break,
+                None => {
                     (0..pauses).for_each(|_| core::hint::spin_loop());
                     pauses = MOST.min(pauses * 2);
                 }
-                holder => patience::pause_for_holder(holder),
+                Some(holder) => {
+                    wait.sees(&holder);
+                    patience::pause_for_holder(holder.name);
+                }
             }
         }
+        patience::waited(&wait.ends());
     }
 
     /// Whether some vCPU holds it at this moment.
     pub(crate) fn held(&self) -> bool {
-        self.holder.load(Relaxed) != 0
+        self.word.holder().is_some()
     }
 }
 
@@ -98,7 +96,7 @@ impl<T> DerefMut for Held<'_, T> {
 
 impl<T> Drop for Held<'_, T> {
     fn drop(&mut self) {
-        self.0.holder.store(0, Release);
+        self.0.word.give();
         step();
     }
 }

@@ -11,3 +11,6 @@ pub(crate) fn name() -> u32 {
 pub(crate) fn pause_for_holder(_: u32) {
     core::hint::spin_loop();
 }
+
+/// Such a wait is over. Nobody tells of them here.
+pub(crate) fn waited(_: &regret::locks::Waited) {}

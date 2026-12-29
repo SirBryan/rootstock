@@ -5,6 +5,7 @@
 //! different from others a moment later. And how often [frames for page tables](crate::tables::KERNELS_GIVEN_UP) ran out by the kernel's part of them:
 //! a desktop as it begins has a sixth of them there and never gets to the half at which that goes. And how often a vCPU that didn't answer was
 //! [thrown out](crate::patience::is_held) of the guest: thousands in a minute are a host that fetches the machine's memory from a disk.
+//! Two more behind it have what [waits for our own locks](crate::stands) came to, and how full the store for translated code is.
 //!
 //! A vCPU that begins to rest adds nothing until it is over, so a minute may lack up to one rest of each.
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -55,7 +56,7 @@ mod told {
     use super::Then;
     use crate::frames::FRAME;
     use crate::percpu::me;
-    use crate::{apart, heap, hearing, log, patience, start, tables, x86};
+    use crate::{apart, heap, hearing, log, patience, stands, start, tables, x86};
 
     /// For how many cycles each vCPU had nothing to do so far, spare work included. Each writes its own.
     static RESTED: [AtomicU64; abi::MAX_CPUS as usize] =
@@ -118,6 +119,7 @@ mod told {
             tables::KERNELS_GIVEN_UP.load(Relaxed),
             patience::THROWN_OUT.load(Relaxed)
         );
+        stands::tell();
     }
 }
 

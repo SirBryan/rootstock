@@ -69,6 +69,7 @@ use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
+use regret::locks::{self, Longest};
 use unit::{Ctx, EntryPoint, JMP, Row, Stub, Words};
 
 pub use area::{Area, Entry};
@@ -371,6 +372,8 @@ pub struct Cache {
     put_off: PutOff,
     /// Something is to do for [`Cache::make_room_ahead`].
     is_short: AtomicBool,
+    /// By [`Took`].
+    longest: [Longest; 2],
     /// A vCPU without work makes some. One at a time does, as all of it takes the lock: more would stand in the way of those that have work.
     has_helper: AtomicBool,
     /// Frames that `inner` knows no tags of, and no change.
@@ -562,6 +565,25 @@ enum Why {
     Tagged,
     Dropped,
     Split,
+}
+
+/// What a vCPU that was to go on did first. It hears nothing meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Took {
+    /// It got code that nobody had at hand, from the translation file or the translator, and made room for it if there was none.
+    Code,
+    /// It made that room.
+    Room,
+}
+
+/// What [`Cache::room`] says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoomLeft {
+    /// The percent of the room for the code of EL0 and EL1, and of that for notes, that nothing has let go of.
+    pub code: [u64; 2],
+    pub notes: u64,
+    /// How many units ever went to make room.
+    pub gone: u64,
 }
 
 /// What [`Cache::tally`] says.
@@ -1031,6 +1053,7 @@ impl Cache {
             busy: AtomicU64::new(0),
             put_off: PutOff::new(),
             is_short: AtomicBool::new(false),
+            longest: [const { Longest::new() }; 2],
             has_helper: AtomicBool::new(false),
             not_tagged: tagged.absent(),
             not_split: splits.absent(),
@@ -2232,6 +2255,33 @@ impl Cache {
         self.drop_oldest(inner, level..level + 1, Why::Code, lacks)
     }
 
+    /// A vCPU that was to go on has done something first, since [then](regret::locks::clock).
+    #[inline(never)]
+    pub fn took(&self, what: Took, since: u64) {
+        let now = locks::clock();
+        self.longest[what as usize].note(now.saturating_sub(since), locks::Place::NOWHERE, now);
+    }
+
+    /// For how many cycles one did so at the longest since this was last asked, and when that was over.
+    pub fn longest(&self, what: Took) -> (u64, u64) {
+        let (cycles, _, until) = self.longest[what as usize].take();
+        (cycles, until)
+    }
+
+    /// How full it is.
+    pub fn room(&self) -> RoomLeft {
+        let inner = self.inner.lock();
+        let percent = |what, level| {
+            let (stays, most) = (inner.stays(what, level), inner.most(what, level));
+            stays as u64 * 100 / (most as u64).max(1)
+        };
+        RoomLeft {
+            code: [0, 1].map(|level| percent(Why::Code, level)),
+            notes: percent(Why::Notes, 0),
+            gone: inner.gone[Why::Notes as usize] + inner.gone[Why::Code as usize],
+        }
+    }
+
     /// Drops some pages if less than a 32nd of the room is left, or frees some of what went. Whether there was any. For a vCPU
     /// without work, so that those that have some find room. While one does, others are told that there is none.
     ///
@@ -2743,6 +2793,13 @@ impl Cache {
     /// This vCPU has come out of translated code. What it was in stays as it is until it is quiet.
     pub fn come_out(&self, cpu: usize) {
         self.moments.come_out(cpu);
+    }
+
+    /// How often vCPUs have gone into translated code and come out of it, all together; `None` while one is there. Between two answers that
+    /// are the same none was.
+    #[must_use]
+    pub fn ways_in_and_out(&self) -> Option<u64> {
+        self.moments.ways()
     }
 
     /// Whether nobody runs what was dropped at `moment`, nor will: what a `dsb` waits for. No as well if it has somebody to ask so that

@@ -1305,6 +1305,7 @@ fn round(world: &World, number: u64) -> (Did, [u64; 4]) {
         Waits {
             name: || 1,
             pause: |_| std::thread::yield_now(),
+            ..Waits::SPINNING
         },
     );
     let mut cache = cache.taking(world.notes);

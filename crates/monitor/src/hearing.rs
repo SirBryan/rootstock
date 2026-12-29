@@ -151,10 +151,21 @@ pub(crate) fn begin() {
 
 /// How many milliseconds ago that was.
 pub(crate) fn since_start() -> u64 {
-    milliseconds(x86::rdtsc() - BEGAN.load(Relaxed))
+    after_start(x86::rdtsc())
 }
 
-fn milliseconds(cycles: u64) -> u64 {
+/// How many milliseconds after that the time-stamp counter had this value.
+pub(crate) fn after_start(at: u64) -> u64 {
+    milliseconds(at.saturating_sub(BEGAN.load(Relaxed)))
+}
+
+/// For how many cycles a vCPU has been halted for want of work, ever, but for the sleep that it is in.
+pub(crate) fn slept(cpu: usize) -> u64 {
+    OWN[cpu].slept.load(Relaxed)
+}
+
+/// So many cycles of the time-stamp counter.
+pub(crate) fn milliseconds(cycles: u64) -> u64 {
     cycles / (start::boot().tsc_hz / 1000).max(1)
 }
 

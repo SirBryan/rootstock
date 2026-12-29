@@ -2,7 +2,7 @@
 
 use alloc::boxed::Box;
 use core::ops::RangeInclusive;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use regret::Bound;
 
@@ -43,8 +43,8 @@ struct Asked {
 struct Seen {
     /// When the vCPU was quiet last, or [`AWAY`].
     quiet: AtomicU64,
-    /// It is in translated code, or about to be.
-    inside: AtomicBool,
+    /// How often it has gone into translated code and come out. Odd: it is there, or about to be.
+    ways: AtomicU64,
 }
 
 struct Owed {
@@ -62,7 +62,7 @@ impl Moments {
     pub(crate) fn new(cpus: usize) -> Moments {
         let seen = || Seen {
             quiet: AtomicU64::new(AWAY),
-            inside: AtomicBool::new(false),
+            ways: AtomicU64::new(0),
         };
         let seen = (0..cpus).map(|_| Line(seen())).collect();
         let owed = || Owed {
@@ -122,7 +122,8 @@ impl Moments {
 
     pub(crate) fn go_in(&self, cpu: usize) {
         step();
-        self.seen[cpu].0.inside.store(true, Ordering::Relaxed);
+        let ways = &self.seen[cpu].0.ways;
+        ways.store((ways.load(Ordering::Relaxed) + 1) | 1, Ordering::Relaxed);
     }
 
     pub(crate) fn missed(&self, cpu: usize) -> Option<Moment> {
@@ -141,7 +142,15 @@ impl Moments {
 
     pub(crate) fn come_out(&self, cpu: usize) {
         step();
-        self.seen[cpu].0.inside.store(false, Ordering::Release);
+        let ways = &self.seen[cpu].0.ways;
+        ways.store((ways.load(Ordering::Relaxed) + 1) & !1, Ordering::Release);
+    }
+
+    /// How often vCPUs have gone in and out, all together. `None`: one is in translated code. Between two answers that are the same
+    /// none was there: each goes only up.
+    pub(crate) fn ways(&self) -> Option<u64> {
+        let mut ways = (self.seen.iter()).map(|Line(seen)| seen.ways.load(Ordering::Relaxed));
+        ways.try_fold(0, |all, its| (its & 1 == 0).then_some(all + its))
     }
 
     /// Marks were taken from vCPU `cpu` that gates read, before a moment that has come. Whoever has its lock says so, and gives
@@ -229,7 +238,8 @@ impl Moments {
         self.seen.get(cpu).is_some_and(|Line(seen)| {
             step();
             // In this order: whoever has come out may go in again, but not without a look at `moment`.
-            seen.inside.load(Ordering::SeqCst) && seen.quiet.load(Ordering::SeqCst) < moment.0
+            seen.ways.load(Ordering::SeqCst) & 1 != 0
+                && seen.quiet.load(Ordering::SeqCst) < moment.0
         })
     }
 
@@ -318,6 +328,7 @@ impl Recent {
 mod tests {
     extern crate std;
 
+    use core::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use super::*;

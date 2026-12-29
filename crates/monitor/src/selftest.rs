@@ -24,7 +24,9 @@ use crate::percpu::{self, me, taken};
 use crate::rest::Cpu;
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
-use crate::{apart, apic, heap, hearing, hot, idle, log, patience, start, store, system, x86};
+use crate::{
+    apart, apic, heap, hearing, hot, idle, log, patience, stands, start, store, system, x86,
+};
 use cache::Key;
 use core::arch::asm;
 use core::mem::offset_of;
@@ -163,6 +165,8 @@ fn machinery(number: u32) -> ! {
         keeps_rbx();
     }
     meet();
+    waits(number);
+    meet();
     throws_out(number);
     meet();
     crumbs(number);
@@ -171,6 +175,47 @@ fn machinery(number: u32) -> ! {
     meet();
     from_the_vmm(number);
     end(number)
+}
+
+/// One vCPU holds a lock on purpose until the others have seen for 5 ms that nobody runs ARM code. That is what the log is to say of it: how
+/// long they waited, for which place, and that all stood.
+fn waits(number: u32) {
+    static WANTED: crate::lock::Lock<()> = crate::lock::Lock::new(());
+    static IS_HELD: AtomicU32 = AtomicU32::new(0);
+    if start::boot().cpus == 1 {
+        return;
+    }
+    if number != 0 {
+        while IS_HELD.load(Acquire) == 0 {
+            core::hint::spin_loop();
+        }
+        drop(WANTED.lock());
+        meet();
+        return;
+    }
+    // What the tests before had.
+    stands::tell();
+    let held = WANTED.lock();
+    let line = line!() - 1;
+    IS_HELD.store(1, Release);
+    let (began, enough) = (x86::rdtsc(), start::boot().tsc_hz / 200);
+    while stands::longest().2 < enough {
+        core::hint::spin_loop();
+        let took = (x86::rdtsc() - began) / start::boot().tsc_hz;
+        assert!(took < 20, "nobody sees that all stand");
+    }
+    drop(held);
+    meet();
+    let (waited, place, stood) = stands::longest();
+    let holder = place.location();
+    let is_it = holder.is_some_and(|at| at.file() == file!() && at.line() == line);
+    assert!(is_it, "waited for {holder:?}, not line {line}");
+    assert!(
+        waited >= enough && stood >= enough,
+        "{waited} and {stood} of {enough}"
+    );
+    log::log!("a lock was held on purpose");
+    stands::tell();
 }
 
 /// Whoever hears that another vCPU [was out of the guest](patience::is_out) can rely on it, also while others ask for others. As the host then

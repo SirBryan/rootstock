@@ -4570,6 +4570,7 @@ mod tests {
                 PAUSES.fetch_add(holder.into(), Ordering::Relaxed);
                 std::thread::yield_now();
             },
+            ..Waits::SPINNING
         };
         let disk = Disk::default();
         let kept = Kept::open_for(Begins::Anew, &disk, IDENTITY, ROOM, WAITS);

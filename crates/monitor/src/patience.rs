@@ -21,7 +21,9 @@ use crate::rest::{self, Cpu, Word};
 use crate::start::{boot, physical};
 use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
-use crate::{apart, apic, hearing, hot, idle, minute, own};
+use crate::{apart, apic, hearing, hot, idle, minute, own, stands};
+
+pub(crate) use stands::waited;
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
 const TURNS: u32 = 16;
@@ -294,6 +296,7 @@ pub(crate) const WAITS: cache::Waits = cache::Waits {
         0 => pause_for_lock(),
         holder => pause_for_holder(holder),
     },
+    waited,
 };
 
 /// The same where nobody knows who holds it.
@@ -330,6 +333,7 @@ fn turn() -> bool {
     if is_time {
         // Others may wait for that, and this one for them.
         apart::flush();
+        stands::look();
     }
     is_time
 }

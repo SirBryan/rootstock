@@ -193,6 +193,24 @@ fn a_large_unit_throws_out_little_more_than_it_needs() {
     }
     let (held, _) = cache.inner.watch.stop();
     say("hold of the lock for one vCPU", held);
+    // And the log of every minute has it.
+    let (room, tally) = (cache.room(), cache.tally());
+    assert!((80..=100).contains(&room.code[0]), "{room:?}");
+    assert_eq!(room.gone, tally.gone_for_code + tally.gone_for_notes);
+}
+
+// Only there is a clock.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn it_is_told_how_long_somebody_was_at_something_at_the_longest() {
+    let b = bench();
+    let clock = locks::clock();
+    b.cache.took(Took::Room, clock - 1_000_000);
+    b.cache.took(Took::Room, clock);
+    let (longest, until) = b.cache.longest(Took::Room);
+    assert!(longest >= 990_000 && until >= clock, "{longest} {until}");
+    assert_eq!(b.cache.longest(Took::Room).0, 0, "it has begun anew");
+    assert_eq!(b.cache.longest(Took::Code).0, 0);
 }
 
 /// To make room all vCPUs have to let go, and whoever needs it waits for them. What old pages leave is mostly too short for a unit

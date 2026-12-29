@@ -1416,6 +1416,7 @@ fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared
     let waits = cache::Waits {
         name: || 1,
         pause: |_| wait(),
+        ..cache::Waits::SPINNING
     };
     let cache = Cache::new_for(user, kernel, marks.len(), ENTRIES, waits);
     (Shared::new(cache.backed(ENTRIES).marking(sets)), link)

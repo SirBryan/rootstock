@@ -8,7 +8,7 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use regret::locks::{Holder, Wait};
+use regret::locks::{Held, Wait, Waited};
 
 use crate::orders::step;
 
@@ -19,6 +19,8 @@ pub struct Waits {
     pub name: fn() -> u32,
     /// One turn of a wait for the vCPU that has this name. For 0 nobody knows which it is.
     pub pause: fn(u32),
+    /// A wait for a lock is over.
+    pub waited: fn(&Waited),
 }
 
 /// On the bare CPU there is none that one could take without a thought: whoever waits there empties its TLB for others meanwhile, which may wait
@@ -29,18 +31,18 @@ impl Waits {
     pub const SPINNING: Waits = Waits {
         name: || 1,
         pause: |_| core::hint::spin_loop(),
+        waited: |_| (),
     };
 }
 
 pub(crate) struct Lock<T> {
-    /// The name of who has it, or 0. So whoever waits can look whether that one has a CPU, and spins if it has: it will be done
-    /// in a moment, whatever becomes of the others.
-    held: Line<AtomicU32>,
+    /// Who has it. So whoever waits can look whether that one has a CPU, and spins if it has: it will be done in a moment, whatever
+    /// becomes of the others.
+    held: Line<Held>,
     /// How many wait for it, and how often one that waited has had it.
     waiting: Line<AtomicU32>,
     had: AtomicU32,
     waits: Waits,
-    holder: Holder,
     #[cfg(test)]
     pub(crate) watch: watch::Watch,
     value: UnsafeCell<T>,
@@ -133,11 +135,10 @@ pub(crate) struct Guard<'a, T>(&'a Lock<T>);
 impl<T> Lock<T> {
     pub(crate) const fn new(value: T, waits: Waits) -> Lock<T> {
         Lock {
-            held: Line(AtomicU32::new(0)),
+            held: Line(Held::new()),
             waiting: Line(AtomicU32::new(0)),
             had: AtomicU32::new(0),
             waits,
-            holder: Holder::new(),
             #[cfg(test)]
             watch: watch::Watch::new(),
             value: UnsafeCell::new(value),
@@ -149,30 +150,25 @@ impl<T> Lock<T> {
         self.waits
     }
 
+    #[track_caller]
     fn take(&self) -> bool {
-        let (name, done) = ((self.waits.name)(), Ordering::Acquire);
-        let taken = self
-            .held
-            .0
-            .compare_exchange(0, name, done, Ordering::Relaxed);
-        taken.is_ok()
+        self.held.0.take((self.waits.name)())
     }
 
     /// `None`: somebody has it.
-    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    #[track_caller]
     pub(crate) fn try_lock(&self) -> Option<Guard<'_, T>> {
         step();
-        let free = self.held.0.load(Ordering::Relaxed) == 0;
-        if !free || !self.take() {
+        let is_free = self.held.0.holder().is_none();
+        if !is_free || !self.take() {
             return None;
         }
-        self.holder.takes();
         Some(Guard(self))
     }
 
     /// For a vCPU that has nothing to do: whoever has the lock may stand still for a second, as the host reads a page of the monitor's from
     /// its disk, and that vCPU's own timer is not to wait for that. `None`: it was held for longer than it is by whoever runs.
-    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    #[track_caller]
     pub(crate) fn lock_soon(&self) -> Option<Guard<'_, T>> {
         /// Tens of microseconds, or some naps if the holder has no CPU.
         const PAUSES: usize = 1000;
@@ -180,11 +176,13 @@ impl<T> Lock<T> {
         if first.is_some() {
             return first;
         }
-        let wait = self.holder.waits();
+        let mut wait = Wait::begins();
         self.waiting.0.fetch_add(1, Ordering::Relaxed);
         let mut found = None;
         for _ in 0..PAUSES {
-            (self.waits.pause)(self.held.0.load(Ordering::Relaxed));
+            let holder = self.held.0.holder();
+            holder.iter().for_each(|holder| wait.sees(holder));
+            (self.waits.pause)(holder.map_or(0, |holder| holder.name));
             found = self.try_lock();
             if found.is_some() {
                 self.had.fetch_add(1, Ordering::Relaxed);
@@ -192,23 +190,20 @@ impl<T> Lock<T> {
             }
         }
         self.waiting.0.fetch_sub(1, Ordering::Relaxed);
-        wait.ends();
+        (self.waits.waited)(&wait.ends());
         found
     }
 
-    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    #[track_caller]
     pub(crate) fn lock(&self) -> Guard<'_, T> {
         step();
         if !self.take() {
             #[cfg(test)]
             let since = std::time::Instant::now();
-            let wait = self.holder.waits();
             self.wait();
-            wait.ends();
             #[cfg(test)]
             self.watch.waited(since);
         }
-        self.holder.takes();
         #[cfg(test)]
         self.watch.taken();
         Guard(self)
@@ -227,20 +222,29 @@ impl<T> Lock<T> {
 
     /// A wait until others have had it. By its own place here, not that of whoever [gives way](Guard::give_way).
     fn leaves(&self) -> Wait {
-        self.holder.waits()
+        Wait::begins()
     }
 
+    /// By itself, as [`Lock::lock`] is a part of functions whose frames are large already.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
     fn wait(&self) {
+        let mut wait = Wait::begins();
         self.waiting.0.fetch_add(1, Ordering::Relaxed);
         loop {
-            match self.held.0.load(Ordering::Relaxed) {
-                0 if self.take() => break,
-                0 => core::hint::spin_loop(),
-                holder => (self.waits.pause)(holder),
+            match self.held.0.holder() {
+                None if self.take() => break,
+                None => core::hint::spin_loop(),
+                Some(holder) => {
+                    wait.sees(&holder);
+                    (self.waits.pause)(holder.name);
+                }
             }
         }
         self.waiting.0.fetch_sub(1, Ordering::Relaxed);
         self.had.fetch_add(1, Ordering::Relaxed);
+        (self.waits.waited)(&wait.ends());
     }
 }
 
@@ -257,21 +261,24 @@ impl<'a, T> Guard<'a, T> {
     /// Lets one of those have the lock who wait for it, if any do. Giving it up for a moment would not do that: the
     /// CPU that had it is nearly always the first to have it again, and one that naps between two looks at it
     /// never sees it free.
-    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    #[inline(never)]
+    #[track_caller]
     pub(crate) fn give_way(self) -> Guard<'a, T> {
         let lock = self.0;
         let had = lock.had.load(Ordering::Relaxed);
         drop(self);
-        let wait = lock.leaves();
+        let mut wait = lock.leaves();
         for _ in 0..LEFT {
             if lock.waiting.0.load(Ordering::Relaxed) == 0
                 || lock.had.load(Ordering::Relaxed) != had
             {
                 break;
             }
-            (lock.waits.pause)(lock.held.0.load(Ordering::Relaxed));
+            let holder = lock.held.0.holder();
+            holder.iter().for_each(|holder| wait.sees(holder));
+            (lock.waits.pause)(holder.map_or(0, |holder| holder.name));
         }
-        wait.ends();
+        (lock.waits.waited)(&wait.ends());
         // What others do in between is what the tests are about.
         #[cfg(test)]
         std::thread::yield_now();
@@ -298,7 +305,7 @@ impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         #[cfg(test)]
         self.0.watch.given();
-        self.0.held.0.store(0, Ordering::Release);
+        self.0.held.0.give();
         step();
     }
 }
@@ -340,6 +347,7 @@ mod tests {
                     until(&HAD);
                 }
             },
+            ..Waits::SPINNING
         };
         let lock = Lock::new(0, waits);
         scope(|scope| {
@@ -365,6 +373,7 @@ mod tests {
         let waits = Waits {
             name: || 1,
             pause: |holder| _ = PAUSES.fetch_add(holder, Ordering::Relaxed),
+            ..Waits::SPINNING
         };
         let lock = Lock::new(5, waits);
         let held = lock.lock();
@@ -385,6 +394,7 @@ mod tests {
                 SEEN.store(true, Ordering::Relaxed);
                 yield_now();
             },
+            ..Waits::SPINNING
         };
         let lock = Lock::new((), waits);
         scope(|scope| {
@@ -409,6 +419,7 @@ mod tests {
         let waits = Waits {
             name: || NAME.get(),
             pause: |holder| HOLDER.store(holder, Ordering::Relaxed),
+            ..Waits::SPINNING
         };
         let lock = Lock::new((), waits);
         NAME.set(7);

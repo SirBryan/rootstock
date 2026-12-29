@@ -138,6 +138,7 @@ mod patience {
     pub(crate) fn pause_for_holder(_: u32) {
         crate::orders::wait();
     }
+    pub(crate) fn waited(_: &regret::locks::Waited) {}
 }
 #[cfg(target_os = "none")]
 mod percpu;
@@ -149,6 +150,9 @@ mod quiet;
 mod samples;
 #[cfg(all(target_os = "none", feature = "selftest"))]
 mod selftest;
+#[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, expect(dead_code, reason = "its users are not in the tests"))]
+mod stands;
 #[cfg(target_os = "none")]
 mod start;
 #[cfg(target_os = "none")]

@@ -39,7 +39,7 @@ use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
     aes, alone, apart, apic, better, code, codes, counts, guest, heap, hearing, hot, idle, log,
-    noted, own, patience, percpu, start, store, way, x86,
+    noted, own, patience, percpu, stands, start, store, way, x86,
 };
 
 /// What all vCPUs share.
@@ -168,6 +168,11 @@ pub(crate) fn has_kernels_own() -> bool {
 
 pub(crate) fn cache() -> &'static Cache {
     &shared().cache
+}
+
+/// `None`: it isn't made yet, or never is, as in a self-test.
+pub(crate) fn cache_if_there() -> Option<&'static Cache> {
+    MACHINE.try_get().map(|machine| &machine.codes.cache)
 }
 
 /// Where the machine's units have the ARM registers.
@@ -1424,6 +1429,7 @@ impl Monitor {
         noted::tell();
         better::tell_all();
         hearing::tell_all();
+        stands::tell();
         #[cfg(feature = "selftest")]
         {
             let gone = cache_tally();

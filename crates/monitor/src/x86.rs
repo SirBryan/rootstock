@@ -2,6 +2,9 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
+use crate::lock::Lock;
+use crate::start::physical;
+
 pub(crate) const MSR_APIC_BASE: u32 = 0x1b;
 /// What an Intel CPU says of its own faults.
 const MSR_ARCH_CAPABILITIES: u32 = 0x10a;
@@ -262,11 +265,46 @@ pub(crate) fn calls_as_intel() -> bool {
 /// that nothing is done, as if the host had not listened.
 pub(crate) fn yield_to(cpu: u32, as_intel: bool) {
     const YIELD: u64 = 11;
-    // SAFETY: the call changes RAX alone and reads no memory. RBX is the compiler's, so it is put back.
+    // SAFETY: it reads and writes no memory.
+    unsafe { call_kvm(YIELD, u64::from(cpu), as_intel) };
+}
+
+/// A call of KVM's own with one word and a 0. What it answers.
+///
+/// # Safety
+/// There is KVM, and what the call writes is the caller's.
+unsafe fn call_kvm(number: u64, word: u64, as_intel: bool) -> u64 {
+    let mut answer = number;
+    // SAFETY: the call changes RAX alone, and the memory that the caller knows of. RBX is the compiler's, so it is put back.
     unsafe {
         asm!("xchg rbx, rdx", "test r9d, r9d", "jz 2f", "vmcall", "jmp 3f", "2:", "vmmcall", "3:", "xchg rbx, rdx",
-            inout("rdx") u64::from(cpu) => _, in("rcx") 0_u64, in("r9") u32::from(as_intel), inout("rax") YIELD => _, options(nostack));
+            inout("rdx") word => _, in("rcx") 0_u64, in("r9") u32::from(as_intel), inout("rax") answer, options(nostack));
     }
+    answer
+}
+
+/// The time of day in ns since 1970, and what the time-stamp counter was then: a call that KVM's documentation has. `None`: the host doesn't say
+/// it, as one whose own clock is something else than that counter.
+pub(crate) fn time_of_day() -> Option<(u64, u64)> {
+    const PAIR: u64 = 9;
+    /// Seconds, nanoseconds, the counter, and what is of no use here.
+    #[repr(C, align(64))]
+    struct Pair([u64; 8]);
+    static ANSWER: Lock<Pair> = Lock::new(Pair([0; 8]));
+    if kvm_features() == 0 {
+        return None;
+    }
+    let mut answer = ANSWER.lock();
+    // As in `yield_to`, another one's call may be in the way of this.
+    for _ in 0..4 {
+        let at = physical(&raw mut *answer);
+        // SAFETY: there is KVM, and it writes 64 bytes there, which are this vCPU's as long as it has the lock.
+        if unsafe { call_kvm(PAIR, at, calls_as_intel()) } == 0 {
+            let [seconds, ns, counter, ..] = answer.0;
+            return Some((seconds * 1_000_000_000 + ns, counter));
+        }
+    }
+    None
 }
 
 /// What a call to empty TLBs says, as Hyper-V's specification lays it out: which address space, how, and a bit for each vCPU.

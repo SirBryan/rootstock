@@ -1960,6 +1960,7 @@ fn full_store() {
             Waits {
                 name: || 1,
                 pause: |_| std::thread::yield_now(),
+                ..Waits::SPINNING
             },
         )
         .taking(FIT * 1250),

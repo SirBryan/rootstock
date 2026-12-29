@@ -104,8 +104,54 @@ mod tests {
                 matches!(told[..], [one] if one.contains("the timer is set no more") && one.ends_with("an ARM interrupt waits: true")),
                 "{lines:?}"
             );
+            let held = lines
+                .iter()
+                .position(|line| line == "a lock was held on purpose");
+            assert_eq!(held.is_some(), cpus > 1, "{lines:?}");
+            if let Some(held) = held {
+                says_who_waited(&lines[held + 1]);
+            }
             println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
         }
+    }
+
+    /// The line that a minute has of waits for the monitor's own locks, after one that a self-test held for more than 5 ms.
+    fn says_who_waited(line: &str) {
+        let behind = |mark: &str| line.split_once(mark).unwrap_or_else(|| panic!("{line}")).1;
+        let number = |text: &str| -> u64 {
+            let end = text.find(|c: char| !c.is_ascii_digit()).unwrap();
+            text[..end].parse().unwrap()
+        };
+        assert!(number(behind("own locks for ")) >= 5, "{line}");
+        assert!(number(behind("in all, ")) >= 5000, "{line}");
+        assert!(number(behind("one waited to was ")) >= 5000, "{line}");
+        assert!(
+            behind(" at the longest, for ").contains("selftest.rs:"),
+            "{line}"
+        );
+        for until in line.split("until ").skip(2) {
+            #[cfg(target_os = "linux")]
+            if is_told_the_time() {
+                // As the log's own lines have it, and so of today.
+                let day = std::time::SystemTime::UNIX_EPOCH
+                    .elapsed()
+                    .unwrap()
+                    .as_secs()
+                    / 86400;
+                let year = 1970 + day * 400 / 146_097;
+                assert!(until.starts_with(&format!("{year}-")), "{line}");
+                assert!(until[..24].ends_with('Z'), "{line}");
+                continue;
+            }
+            assert!(until.contains(" ms after the start"), "{line}");
+        }
+    }
+
+    /// Whether KVM tells its guests the time of day: only where the host's own clock is the CPU's counter.
+    #[cfg(target_os = "linux")]
+    fn is_told_the_time() -> bool {
+        let at = "/sys/devices/system/clocksource/clocksource0/current_clocksource";
+        std::fs::read_to_string(at).unwrap().trim() == "tsc"
     }
 
     #[cfg(target_os = "linux")]
