@@ -48,6 +48,11 @@ QEMU, must have the same one.
 - Linux kernels with 48 bits of address start on x86-64, by `run-vm`. Most distributions build their standard arm64 kernel so, and until now you needed another one. In QEMU they
   are still refused, until reims-vgpu's QEMU knows the call that this needs.
 
+### Faster
+
+- A program that asks for memory ahead of its use gets it, where that was left out before. `zstd` compresses at level 9 with 37 MB/s in place of 24 on a Core i9 of
+  the 13th generation, by its own bench.
+
 ## 0.1.0-beta.5 - 2026-12-29
 
 Monitor ABI 8, as in 0.1.0-beta.4. The state of a suspended machine has the same form as in beta.4, so one that was suspended under

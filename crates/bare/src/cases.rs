@@ -7,6 +7,7 @@
 //! only got ready. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod aged;
+mod ahead;
 mod alive;
 mod all;
 mod apps;
@@ -120,6 +121,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "pairs" => pairs::run(),
         "parts" => parts::run(),
         "tiny" => tiny::run(),
+        "prefetch" => ahead::run(),
         "queue" => queue::run(14),
         "queue-of-8" => queue::run(8),
         "range" => range::run(),
