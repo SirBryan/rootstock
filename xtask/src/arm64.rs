@@ -9,6 +9,8 @@ use crate::vm::{GUEST_TARGET, succeeded};
 const HOST_TARGET: &str = "aarch64-unknown-linux-musl";
 /// Where everything goes, below `target` here and in the home directory there.
 const DIRECTORY: &str = "rootstock-arm64";
+/// For `ssh`: without a limit, that of macOS 27 can fail at once for a machine that is there, by a name in `.local`.
+const IN_TIME: &str = "ConnectTimeout=10";
 /// The crates with such tests.
 const TESTED: [&str; 2] = ["run-user", "monitor-arm64"];
 
@@ -45,15 +47,16 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> ExitCode {
     // Kernels that are there already stay.
     let copied = Command::new("sh")
         .arg("-c")
-        .arg("tar -C \"$1\" -cz \"$2\" | ssh \"$3\" 'tar -xz'")
+        .arg("tar -C \"$1\" -cz \"$2\" | ssh -o \"$4\" \"$3\" 'tar -xz'")
         .arg("copy")
         .args([&target, Path::new(DIRECTORY), Path::new(host)])
+        .arg(IN_TIME)
         .status();
     if !succeeded("copying the tests", copied) {
         return ExitCode::FAILURE;
     }
     let ran = Command::new("ssh")
-        .args([host, &format!("{DIRECTORY}/run")[..]])
+        .args(["-o", IN_TIME, host, &format!("{DIRECTORY}/run")[..]])
         .args(tests)
         .status();
     if succeeded("the tests on the arm64 machine", ran) {
