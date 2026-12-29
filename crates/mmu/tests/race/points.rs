@@ -1136,9 +1136,9 @@ fn a_store_is_found_while_a_block_is_made_whole_and_another_begins_to_watch_ther
 }
 
 /// Another vCPU asks at one step after another whether this one is out, with none, one or all of its stores there by then. How often it had
-/// no need to wait, and how often it had.
-fn asked_at_every_point(during: impl Fn(&mut Vcpu<'_>)) -> (usize, usize) {
-    let (mut free, mut waited) = (0, 0);
+/// no need to wait, how often it had, and how often it had sent this one an interrupt.
+fn asked_at_every_point(during: impl Fn(&mut Vcpu<'_>)) -> (usize, usize, usize) {
+    let (mut free, mut waited, mut sent) = (0, 0, 0);
     for out in [0, 1, usize::MAX] {
         for point in 0.. {
             let (machine, shape) = machine_of(1, true, 24, 2);
@@ -1186,9 +1186,10 @@ fn asked_at_every_point(during: impl Fn(&mut Vcpu<'_>)) -> (usize, usize) {
                 break;
             }
             *if gone.get() { &mut free } else { &mut waited } += 1;
+            sent += usize::from(machine.world().cpus[1].interrupt);
         }
     }
-    (free, waited)
+    (free, waited, sent)
 }
 
 /// For a pair of exclusives that something comes between. Who comes in later sees that he is to stay out, and nobody asks him here.
@@ -1200,14 +1201,16 @@ fn whoever_is_to_be_alone_waits_for_code_and_for_what_is_done_by_hand() {
         (v.h.before)(false);
         assert_eq!(before, v.gone.get(), "the other thinks that it is alone");
     };
-    let (free, waited) = asked_at_every_point(|v| {
+    let (free, waited, sent) = asked_at_every_point(|v| {
         v.shadow.wake(&v.h);
         is_there(v);
         v.shadow.sleep(&v.h);
         v.h.fence();
     });
     assert!(free > 0 && waited > 0, "in code: {free} {waited}");
-    let (free, waited) = asked_at_every_point(|v| {
+    // Whoever hears that it is out of the guest goes on without it, and then it has to take an interrupt first.
+    assert_eq!(sent, waited, "it waits for one that it hasn't asked");
+    let (free, waited, _) = asked_at_every_point(|v| {
         let gone = v.gone;
         v.shadow.by_hand(&v.h, |h| {
             let before = gone.get();
