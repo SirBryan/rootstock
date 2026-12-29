@@ -103,7 +103,7 @@ monitor makes it again.
 | Each vCPU's registers, both levels, with timers, debug registers and the keys of signatures | x86 page tables, watches, address spaces | RAM, the firmware's memory, every device |
 | Which vCPUs are on, orders to start, a kick that a vCPU hasn't had | Units, links, return stacks: from the translation file, by digest | The interrupt lines' words, saved as they are |
 | The interrupt controller whole | What a `DSB` still had to finish: a new monitor has nothing older than the guest's memory | The translation file, which may have changed meanwhile |
-| The virtual counter as one count, read after the last vCPU has stopped | The exclusive monitor, open, and the event register, set: ARM allows both at any time | The time of day |
+| The virtual counter as one count, read after the last vCPU has stopped. It goes on when the new monitor is ready, just before the first vCPU | The exclusive monitor, open, and the event register, set: ARM allows both at any time | The time of day |
 | The AES engine's work, without its keys | | |
 
 **What the guest was promised has to hold in the new machine**, or the resume is refused by name: the number of vCPUs and interrupts, the memory map, the width of physical addresses, the counter's frequency, the size of a cache line, and each identity

@@ -22,6 +22,8 @@ QEMU, must have the same one.
 ### Fixed
 
 - When `bin/linux` refuses a kernel, it gives the address of the page that says which start. It named a file that only the source has.
+- A guest that goes on from a suspended state no longer sees the time that the monitor needs to start: its clock went on meanwhile, for half a
+  second with a translation file of macOS's.
 
 ## 0.1.0-beta.2 - 2026-12-29
 

@@ -1341,6 +1341,46 @@ mod tests {
         assert_eq!(second.end, End::Off, "{}\n{}", second.log, second.cpus);
     }
 
+    /// What a new monitor needs until it is ready is no time that the guest sees: a program that waits for a word of another vCPU's would find
+    /// it seconds late on a slow host, and give up. Here the counter's reading is what each state was taken at.
+    /// The monitor with checks takes longest, 5 ms more than the others: `cargo xtask vm --checks` is what would show it.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it doesn't say since when the monitor is ready"]
+    fn a_suspended_machine_sees_nothing_of_the_time_that_the_next_monitor_needs_to_start() {
+        const TICKS: f64 = 24e6;
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let machine = |from| {
+            let mut machine = Machine::new(monitor.clone());
+            machine.arm_entry = machine.ram.at + 0x8000;
+            let forever = 0x1400_0000_u32; // b .
+            machine
+                .load
+                .push((machine.arm_entry, forever.to_le_bytes().to_vec()));
+            machine.suspend = Some(Duration::from_millis(20));
+            machine.from = from;
+            machine.run().unwrap()
+        };
+        let counter = |outcome: &Outcome| {
+            let (_, at) = outcome.log.split_once("from a state, at 0x").unwrap();
+            let digits = at.split(' ').next().unwrap();
+            u64::from_str_radix(digits, 16).unwrap()
+        };
+        let mut before = machine(machine(None).saved);
+        let mut least = f64::MAX;
+        // One may lose its CPU between the counter's start and the word that it is ready, but not each.
+        for _ in 0..10 {
+            let next = machine(before.saved.take());
+            let seen = (counter(&next) - counter(&before)) as f64 / TICKS;
+            println!(
+                "the guest saw {seen:.4} s, and the monitor was ready for {:?}",
+                before.ran
+            );
+            least = least.min(seen - before.ran.as_secs_f64());
+            before = next;
+        }
+        assert!(least < 0.001, "{least} s more");
+    }
+
     /// Nothing wakes this one. In the machine that goes on it starts anew, as PSCI lets it at any time, and not behind its call. Before that call
     /// is made there is nothing to go on from: the next machine would make it, and sleep for good.
     #[test]

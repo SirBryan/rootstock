@@ -107,8 +107,7 @@ pub(crate) fn make() {
     tables::make(cpus);
     let saved = suspend::state();
     let begins = saved.map_or(Begins::Anew, |_| Begins::FromAState);
-    let counter = saved.map_or(0, |saved| saved.counter());
-    system::make(counter, saved.map(|saved| saved.shown()));
+    system::make(saved.map(|saved| saved.shown()));
     let firmware = start::boot().firmware;
     let plan = if firmware.len != 0 && firmware.at == APPLES_FIRMWARE {
         Plan::for_macos(percpu::features())
@@ -133,6 +132,9 @@ pub(crate) fn make() {
         plan,
     });
     suspend::make();
+    #[cfg(feature = "checks")]
+    apart::crumble();
+    system::count_from(saved.map_or(0, |saved| saved.counter()));
     match saved {
         Some(saved) => suspend::resume(&saved),
         None => {

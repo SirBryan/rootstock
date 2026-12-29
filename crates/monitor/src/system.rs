@@ -28,11 +28,11 @@ use crate::{late, quiet};
 struct Shared {
     gic: Gic<'static>,
     identity: Identity,
-    /// `cntvct_mul` and `cntvct_offset`: the counter starts at 0 with the machine, or goes on from where it was saved.
-    counter: state::Shown,
 }
 
 static SHARED: Once<Shared> = Once::new();
+/// `cntvct_mul` and `cntvct_offset`: the counter starts at 0 with the machine, or goes on from where it was saved.
+static COUNTER: Once<state::Shown> = Once::new();
 static CPUS: [gic::Cpu; MAX_CPUS] = [const { gic::Cpu::new() }; MAX_CPUS];
 static SPIS: [Spi; MAX_SPIS] = [const { Spi::new() }; MAX_SPIS];
 /// Each waits for its orders at the start, the first one too.
@@ -62,34 +62,39 @@ pub(crate) fn identity() -> &'static Identity {
     &SHARED.get().identity
 }
 
-/// Makes the shared part, with a counter that goes on from this, and CPUs that go on as those that have shown these registers. The first vCPU calls it once.
-pub(crate) fn make(counter: u64, before: Option<&'static Shown>) {
+/// Makes the shared part, with CPUs that go on as those that have shown these registers. The first vCPU calls it once.
+pub(crate) fn make(before: Option<&'static Shown>) {
     let boot = start::boot();
     let gic = Gic::new(&CPUS[..boot.cpus as usize], &SPIS[..spis()])
         .unwrap_or_else(|bad| log::crash(format_args!("{bad}")));
-    let rate = timer::scale(boot.counter_hz, boot.tsc_hz);
-    let mut shown = state::Shown {
-        cntvct_mul: rate,
-        ..state::Shown::default()
-    };
-    shown.cntvct_offset = counter.wrapping_sub(timer::count(&shown, x86::rdtsc()));
     SHARED.set(Shared {
         gic,
         identity: Identity {
             before,
             ..own_identity()
         },
-        counter: shown,
     });
+}
+
+/// The virtual counter goes on from this. The first vCPU calls it once, as the last thing that takes any time before the vCPUs go on: what the
+/// monitor needs to start is no time that a machine which was suspended is to see.
+pub(crate) fn count_from(counter: u64) {
+    let boot = start::boot();
+    let mut shown = state::Shown {
+        cntvct_mul: timer::scale(boot.counter_hz, boot.tsc_hz),
+        ..state::Shown::default()
+    };
+    shown.cntvct_offset = counter.wrapping_sub(timer::count(&shown, x86::rdtsc()));
+    COUNTER.set(shown);
 }
 
 /// The virtual counter when the time-stamp counter is `tsc`.
 pub(crate) fn counter(tsc: u64) -> u64 {
-    timer::count(&SHARED.get().counter, tsc)
+    timer::count(COUNTER.get(), tsc)
 }
 
 fn show_counter(vcpu: &mut Vcpu) {
-    let counter = &SHARED.get().counter;
+    let counter = COUNTER.get();
     vcpu.shown.cntvct_mul = counter.cntvct_mul;
     vcpu.shown.cntvct_offset = counter.cntvct_offset;
 }
