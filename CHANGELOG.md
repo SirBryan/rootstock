@@ -15,6 +15,8 @@ QEMU, must have the same one.
   file is not in it.
 - Once the room for translated code was full, as it is after some minutes with many programs or an iOS simulator, one virtual processor at a time heard nothing for 5 to
   19 ms while it made room for more. Now it stops for whatever calls it.
+- Under Windows the monitor starts on AMD's CPUs too, where it ended with "the CPU has no the TSC deadline timer". The program that starts it passes on how fast the other timer counts, `apic_hz`, and `MONITOR_COUNTS` in the
+  monitor's header says that it can go by that. What has run there so far is in [windows.md](docs/windows.md#amds-cpus). The accelerator for QEMU isn't public yet.
 
 ### Faster
 
@@ -25,6 +27,10 @@ QEMU, must have the same one.
 - Pictures and video that a program decodes by itself, as there is no video hardware in the machine, take less time: the arithmetic that saturates,
   which such code is made of, no longer waits for itself. An inverse transform of 16 by 8 numbers takes 70 % less on a Ryzen 7 7840HS, and 42 to 49 % less on a Core i9-13900H.
 - SHA-512 takes about half the time on CPUs with instructions for it, which are Intel's Arrow Lake, Lunar Lake and Panther Lake. That was measured on an Arrow Lake laptop.
+
+### Added
+
+- The header `monitor_abi.h` lists what the monitor asks of a CPU, `MONITOR_NEEDS`, for a program that says beforehand whether a PC can run it.
 
 ## 0.1.0-beta.5 - 2026-12-29
 
