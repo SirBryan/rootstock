@@ -20,7 +20,7 @@ first programs. `Machine::listen` hears each line of the serial port, and `Contr
 ## Linux from a distribution
 
 `examples/linux.rs` starts an arm64 Linux on an x86-64 Linux host with `/dev/kvm`, with its serial port on your terminal. It builds the
-monitor first, and ends when Linux switches itself off, or at once by Ctrl-]. Alpine's kernel and first programs, as they come:
+monitor first, but as `bin/linux` of a release it takes the one of the same archive. It ends when Linux switches itself off, or at once by Ctrl-]. Alpine's kernel and first programs, as they come:
 
 ```sh
 curl -O https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/vmlinuz-rpi
