@@ -134,6 +134,32 @@ fn all_that_leads_to_a_word_leads_to_the_region_that_begins_there() {
     assert_eq!([0, 8].map(has), [true, false]);
 }
 
+#[test]
+fn a_vcpu_that_goes_in_takes_in_every_kind_of_code_that_another_has_written() {
+    let two = two();
+    let b = &two.b;
+    let takes_in = || b.cache.fresh.take_in(2);
+    assert!(takes_in() && !takes_in());
+
+    let mut unit = piece(0, 0);
+    unit.entries.push(EntryPoint { word: 1, host: 3 });
+    let (its, now) = (key(4, 2 * FAR), b.cache.now());
+    let placed = b.cache.place(its, now, None, &image(&unit), &b.at);
+    assert!(placed.is_ok() && takes_in(), "a unit");
+    let ways = [0, 1].map(|word| b.find(&its, word).unwrap());
+    takes_in();
+    // One in front of it, and one elsewhere.
+    for way in ways {
+        assert!(b.cache.enter(b.table(), way) && takes_in(), "a gate");
+        assert!(b.cache.enter(b.table(), way) && !takes_in(), "no other one");
+    }
+    two.place_region(b.cache.now()).unwrap();
+    assert!(takes_in(), "a region");
+
+    b.cache.drop_frame(4);
+    assert!(!takes_in(), "nothing was written");
+}
+
 #[cfg(feature = "checks")]
 #[test]
 fn a_flaw_of_a_regions_gate_is_seen() {

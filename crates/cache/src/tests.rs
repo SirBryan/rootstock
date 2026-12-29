@@ -2957,8 +2957,10 @@ fn a_page_that_moves_gets_gates_anew_and_a_run_gives_its_number_back_last() {
     // The number of its run is another's only once no vCPU can be on its way to it.
     let early = b.place(key(4, A), &piece(0, 0)).unwrap();
     b.cache.quiet(0);
+    b.cache.go_in(2);
     let there = b.find(&new, 0).unwrap();
     assert_eq!((there.host, there.pc), (to.host, FAR + PAGE));
+    assert!(b.cache.fresh.take_in(2), "its addresses were written anew");
     let late = b.place(key(5, 2 * FAR), &piece(0, 0)).unwrap();
     assert_eq!(b.cache.look_up(b.table(), B), None);
     assert!(b.cache.enter(b.table(), there));

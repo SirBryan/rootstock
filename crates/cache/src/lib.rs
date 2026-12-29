@@ -11,7 +11,8 @@
 //! 3. When asked, leave translated code, empty the return stacks and call [`Cache::quiet`]. From
 //!    then on it uses nothing it had from the cache before: no address, [`Found`] or [`ExitId`], and a
 //!    [`Table`] only if [`Cache::tables_dropped`] says that none was dropped.
-//!    Before it runs translated code again, it runs a serializing instruction, as `iret` is.
+//! 4. Each time it goes into translated code and knows where, [`Cache::go_in`]: that also has the CPU forget what it had fetched
+//!    of code that another one has written since (`fresh`).
 //!
 //! The locks inside are held with interrupts off in the monitor: its caller sees to that.
 //! Hot paths are [`Cache::look_up`], [`Cache::origin`] and [`Cache::behind`], which take no lock, [`Cache::find`],
@@ -29,6 +30,7 @@ mod checks;
 mod chunks;
 mod extents;
 mod frames;
+mod fresh;
 mod guesses;
 mod leads;
 mod lines;
@@ -74,6 +76,7 @@ use area::{Entries, Room, Space};
 pub use checks::{Flaw, Marked, Other, Place};
 use chunks::Chunks;
 use frames::{Absent, Frames};
+use fresh::Fresh;
 pub use guesses::SiteId;
 use guesses::Sites;
 pub use image::maps::Homes;
@@ -382,6 +385,8 @@ pub struct Cache {
     spaces: [Space; 2],
     /// Those of all units, which `inner` has as well.
     stops: Arc<Stops>,
+    /// Who has yet to take in what code was written. `inner` says so when it has.
+    fresh: Arc<Fresh>,
     /// On the heap, so that who makes a cache moves only a pointer about.
     inner: Box<Lock<Inner>>,
 }
@@ -446,6 +451,7 @@ struct Inner {
     /// For each level, memory for the next lookup table: where it is, and how many of its bytes are empty entries already.
     making: [Option<(u32, u32)>; 2],
     stops: Arc<Stops>,
+    fresh: Arc<Fresh>,
     /// The units, and what changes about them, at the same places.
     placed: Units,
     slots: Chunks<Slot>,
@@ -1001,6 +1007,7 @@ impl Cache {
         let codes = [user.code.entries(), kernel.code.entries()];
         let code = [user.code, kernel.code].map(|area| Pool::new(area, Waits::SPINNING));
         let stops = Arc::new(Stops::new(Waits::SPINNING));
+        let fresh = Arc::new(Fresh::new(cpus));
         let entries_of = [user.tables.entries(), kernel.tables.entries()];
         Cache {
             moments: Moments::new(cpus),
@@ -1008,6 +1015,7 @@ impl Cache {
             codes,
             spaces: [code[0].space.clone(), code[1].space.clone()],
             stops: stops.clone(),
+            fresh: fresh.clone(),
             records: records.clone(),
             left: placed.left(),
             tables_dropped: Line(AtomicU64::new(0)),
@@ -1030,6 +1038,7 @@ impl Cache {
                 second_len: 0,
                 making: [None; 2],
                 stops,
+                fresh,
                 placed,
                 slots: Chunks::new(),
                 gates: [None; 2],
@@ -2688,10 +2697,11 @@ impl Cache {
         self.moments.passed(moment)
     }
 
-    /// This vCPU is about to go into translated code. It has a full barrier next, and then asks
+    /// This vCPU is about to go into translated code, and has found where. It has a full barrier next, and then asks
     /// [`Cache::missed`].
     pub fn go_in(&self, cpu: usize) {
         self.moments.go_in(cpu);
+        self.fresh.take_in(cpu);
     }
 
     /// The latest moment that somebody waits for, or has, if this vCPU was not quiet since. Nobody waits for this one, so
@@ -2867,6 +2877,7 @@ impl Inner {
             self.move_guesses(key.ctx, slot, further);
             self.placed.give(slot, *key);
         }
+        self.fresh.wrote();
         // What it leads to is right only from the same address. With runs it was cut as the page fell asleep.
         for slot in slots_of(&page.starts) {
             if self.runs.is_none() {
@@ -3045,6 +3056,7 @@ impl Inner {
             None => self.records.enter(&key)?.0,
         };
         let at = room.keep();
+        self.fresh.wrote();
         assert!(
             gates.is_none_or(|gates| gates.can_change()),
             "marks are too far from each other"
@@ -3680,6 +3692,7 @@ impl Inner {
             // Others may be in the unit, but nobody has come here yet.
             area.copy(shut, &end);
             area.copy(at - FRONT_GATE_LEN, &front);
+            self.fresh.wrote();
             (unit.front, unit.first) = (Front::Way, word as u16);
             start.set_way(Err(Gate(at - FRONT_GATE_LEN)));
             return Some(area.run(at - FRONT_GATE_LEN));
@@ -3706,6 +3719,7 @@ impl Inner {
         );
         // Nothing leads there yet.
         area.copy(at, &code);
+        self.fresh.wrote();
         area.store(block + Block::HEAD, Block::head(before, n + 1));
         *last = block;
         start.set_way(Err(Gate(at)));

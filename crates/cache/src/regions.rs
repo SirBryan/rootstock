@@ -260,6 +260,7 @@ impl Inner {
         let code = region_gate(area.run(at), &numbers, shut);
         let gate = at - code.len() as u32;
         area.copy(gate, &code);
+        self.fresh.wrote();
         self.gates[level] = gates;
         self.units += 1;
         self.notes += kept;

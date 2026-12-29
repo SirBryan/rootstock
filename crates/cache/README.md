@@ -30,6 +30,7 @@ It works on two areas of memory for each exception level that its user maps, and
 - `src/lib.rs`: `Cache` and all its calls. `src/moments.rs`: who has let go of what.
 - `src/area.rs`, `src/extents.rs`, `src/chunks.rs`, `src/queue.rs`: memory for code, tables and records. `src/lock.rs`: the lock.
 - `src/placed.rs`: what a vCPU reads without the lock, of the unit that it leaves and of the one it goes to.
+- `src/fresh.rs`: what a vCPU does before it runs code that another one has written.
 - `src/runs.rs`: which vCPU may enter which page, by `src/marks.rs`.
 - `src/regions.rs`: units with words of several pages, for whoever has the marks of all of them.
 - `src/x86.rs`: the few x86 bytes the cache writes itself. `src/guesses.rs`: what branches to an address in a register remember. A unit as
