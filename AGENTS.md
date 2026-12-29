@@ -2,9 +2,10 @@
 
 Rules for whoever changes this repository, people and AI agents alike. The maintainer's word overrides them.
 
-Rootstock runs arm64 and arm64e software, unmodified, where the CPU can't run it by itself: on x86-64 PCs, through an arm64 to
-x86-64 translator of its own, and arm64e on plain arm64 hosts, whose CPUs lack what Apple's have. Linux and macOS (26, 27 and
-later), Apple's kernel and libraries included, are the systems it is tested with.
+Rootstock is a general-purpose way to run arm64 and arm64e software, unmodified, on CPUs that can't run it by themselves: on x86-64,
+through an arm64 to x86-64 translator of its own, and arm64e on plain arm64 hosts, whose CPUs lack what Apple's have. It takes single
+programs and whole systems. Linux and macOS (26, 27 and later), Apple's kernel and libraries included, are what it is tested with;
+nothing in it may be right for one system only.
 
 For a whole system a small program, the monitor, is the only program in a KVM virtual machine: on x86-64 it runs in ring 0, holds the
 translator, and fills the CPU's real page tables from the guest's own. QEMU stays outside, for the devices. The target is
@@ -15,7 +16,11 @@ Read these before you change code:
 - [docs/interfaces.md](docs/interfaces.md): the contract between the crates, and the rules that keep
   the translation correct.
 - [docs/arm64-host.md](docs/arm64-host.md): how the same code runs on an arm64 host, if you work on that.
-- [docs/plan.md](docs/plan.md): the pieces, the stages with their pass marks, and the risks.
+- [docs/plan.md](docs/plan.md): what is proven and where, what is decided and why, what is open, and how Rootstock knowingly
+  differs from an ARM CPU.
+- [docs/measurements.md](docs/measurements.md): where the time goes, and what was tried and gained nothing. Look there before you
+  try to make something faster.
+- The `README.md` of each crate that you change: how to test and measure it.
 
 ## Priorities
 
@@ -31,19 +36,27 @@ Read these before you change code:
 cargo xtask check
 ```
 
-It runs, side by side and each in a target directory of its own under `target/`: rustfmt; clippy for
-the host, for Linux on x86-64 and on arm64, for a Mac, and, for every `#![no_std]` crate, for the bare CPU; the
-tests; the docs; and the manifest checks. Machines can share it: `--part 1/3` to `3/3` are the whole check together. Every commit passes it. Never loosen a check to get past it:
-fix the code, or change the rule in a commit that says why.
+It needs [cargo-nextest](https://nexte.st) and runs, side by side and each in a target directory of its own under `target/`: rustfmt;
+clippy for the host, for Linux on x86-64 and on arm64, for a Mac, and, for every `#![no_std]` crate, for the bare CPU; the tests; the
+docs; and the manifest checks. Several machines can share it: `--part 1/3`, `2/3` and `3/3` are the whole check together. Every commit
+that changes code passes it. Never loosen a check to get past it: fix the code, or change the rule in a commit that says why.
+
+A change to text alone, `.md` files without a Rust example in them, waits for none of this: check its links and what it claims, and land it.
 
 While working, `cargo nextest run -p <crate>` is quicker, and `cargo xtask check --lints` is every step that only
 compiles or reads.
 
-A change that reaches the monitor also passes `cargo xtask vm`, on a Linux host with `/dev/kvm`: it
-builds the monitor and runs its tests in virtual machines. The check can't, as few hosts allow it.
-One to how second versions of code are made or placed passes `cargo xtask vm --better` too: crates/monitor/README.md.
-A change to what runs on arm64 hosts (`inplace`, `monitor-arm64`, the arm64 half of `run-user`) passes
-`cargo xtask arm64 HOST`, where `ssh HOST` reaches an arm64 Linux with `/dev/kvm` and QEMU.
+The check starts no virtual machine, as few hosts allow it. Some changes need more than it:
+
+| a change to | also passes |
+|---|---|
+| the monitor, or a crate that is built into it | `cargo xtask vm` and `cargo xtask vm --checks`, on x86-64 Linux with `/dev/kvm`. The second has the monitor compare what it holds with the guest's own page tables and code as it runs |
+| what [`second-versions.paths`](crates/monitor/second-versions.paths) names: code that is translated again, better. Off for users so far | `cargo xtask vm --better` |
+| what [`order-tests.paths`](crates/monitor/order-tests.paths) names: when a vCPU may run which code | the check with 3,000 random orders of each history, as is the default. Where nothing of it changed, `ORDERS=2000` will do |
+| what runs on arm64 hosts: `inplace`, `monitor-arm64`, the arm64 half of `run-user` | `cargo xtask arm64 HOST`, where `ssh HOST` reaches an arm64 Linux with `/dev/kvm` and QEMU |
+
+The tests that start Linux need `ROOTSTOCK_LINUX`, a directory with kernels, and are left out without it:
+[crates/run-vm](crates/run-vm/README.md#tests). If you have no such host, say in the pull request which of these didn't run.
 
 The ARM programs in `crates/bare` say what a machine must do, each with a recording of what an Apple chip
 did. After changing one, run `cargo xtask referee --record NAME` on an ARM Mac and commit both.
@@ -56,6 +69,10 @@ did. After changing one, run `cargo xtask referee --record NAME` on an ARM Mac a
 | `cargo xtask` | `xtask/`, which takes no dependencies |
 | lints, profiles and every external dependency's version | `Cargo.toml` |
 | compiler flags and the build cache | `.cargo/config.toml`, `scripts/rustc-wrapper` |
+| time limits of tests, and which run alone | `.config/nextest.toml` |
+| real programs that are run and timed on ARM and here | `scripts/programs/` |
+| Arm's instruction table, which the decoder is tested against | `spec/` |
+| what GitHub runs | `.github/workflows/` |
 
 To add a crate, make `crates/<name>` with a package of the same name, inherit the
 `[workspace.package]` fields, and add `[lints] workspace = true`. Give it a `README.md`: what it is for,
@@ -86,14 +103,17 @@ how to use and test it, and where things are. The workspace takes every director
 - No Apple code, dumps, or anything translated or recorded from it, in the repository or its tests.
 - No code copied from GPL or unlicensed projects. From a permissively licensed one only with its
   notice, named in the commit.
-- No names of machines, people or paths in any text.
+- No names of machines or people, no paths and addresses of anyone's own, no passwords or keys, in any text. Nor what a user's log says.
 
 ## Performance claims
 
 - Measure the `dist` profile (`cargo build --profile dist`), which is what users get. `release` is
   for quick rebuilds and profiling.
+- `cargo xtask case` times the slow cases of real systems, each as a small program, in turns with another monitor's file
+  (`--before MONITOR`). `cargo xtask speed` compares translated programs with the CPU's own. Take the case that shows the slowness,
+  or add one, before you start whole systems to measure.
 - Record the command, the machine, the date, and the numbers before and after, in the commit.
-- An optimization that shows no gain is not merged.
+- An optimization that shows no gain is not merged. What it was and what it gave goes into docs/measurements.md.
 
 ## Working in parallel
 
@@ -106,8 +126,10 @@ how to use and test it, and where things are. The workspace takes every director
 
 ## Git
 
-- Branch off `development`. Never commit to, merge into or push `master` unless the maintainer asks.
-- Land by rebasing onto `development` and fast-forwarding it: no merge commits.
+- Branch off `development`, the default branch. Never make, move or push a `master` unless the maintainer asks.
+- From outside, fork and open a pull request against `development`.
+- Land by rebasing onto `development` and fast-forwarding it: no merge commits. Land each change as soon as what it needs has
+  passed. It doesn't wait for unrelated ones.
 - Stage explicit paths. The repository is public: what lands is read by strangers, messages included.
 - A subject is an emoji code and an imperative line of at most 72 characters (`:new:` a feature,
   `:bug:` a fix, `:racehorse:` speed, `:memo:` docs, `:white_check_mark:` tests, `:art:` structure,
