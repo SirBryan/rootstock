@@ -8,6 +8,17 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+### New
+
+- A program that starts the monitor can first ask whether a suspended machine can go on, before anything of it has changed: `looks_only` in
+  [monitor_abi.h](crates/abi/include/monitor_abi.h). The ABI stays 8, and a flag in the monitor's file says that it knows this.
+
+### Faster
+
+- With many programs open in macOS the monitor keeps 8 % more translated code in the same memory, so less of it has to be read again from the
+  translation file.
+- `run-user` on Zen 4 CPUs: a small interpreter whose loop is one `switch` takes a third fewer cycles in our test. Lua and Python take as many as before.
+
 ### Fixed
 
 - When `bin/linux` refuses a kernel, it gives the address of the page that says which start. It named a file that only the source has.
