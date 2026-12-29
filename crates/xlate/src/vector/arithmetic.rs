@@ -322,7 +322,53 @@ impl Emitter<'_> {
                 }
             }
         }
+        self.finish_mask(d, lanes, esz, to);
+    }
+
+    /// The end of a comparison, and of what asks behind it whether any of its lanes has ones, or all have: UMAXV or UMINV, which for
+    /// other numbers is six instructions. So hash tables look for a free place, and strings for their end.
+    fn finish_mask(&mut self, d: V, lanes: Lanes, esz: Size, to: Xmm) {
         self.vector_finish(d, lanes, esz, to);
+        let Some(Inst::VAcross {
+            op: op @ (VAcrossOp::Umaxv | VAcrossOp::Uminv),
+            esz: of,
+            q,
+            vd,
+            vn,
+        }) = self.next()
+        else {
+            return;
+        };
+        // For the smallest of 16 bytes there may be something better: `search`.
+        let is_search = op == VAcrossOp::Uminv && q && of == Size::B;
+        if vn != d || q != (lanes == Lanes::Full) || lanes == Lanes::One || of > esz || is_search {
+            return;
+        }
+        self.fuse();
+        let any = op == VAcrossOp::Umaxv;
+        let [t0, ..] = self.vector_scratch();
+        let from = if q {
+            let from = self.vector_operand(d);
+            let op = if any { VPOR } else { VPAND };
+            self.fold(op, from, t0, Size::D);
+            t0
+        } else {
+            let from = self.vector_read(d, t0);
+            if from.0 < 16 {
+                from
+            } else {
+                // Of these a comparison goes by a mask, and since `d` is written, whoever is interrupted here may lose that.
+                self.asm.vector_copy(t0, from);
+                t0
+            }
+        };
+        let none = self.asm.constant(if any { 0 } else { !0 });
+        self.vector_compare(PCMPEQ, Size::D, t0, from, none);
+        let result = self.asm.constant(ones(of).into());
+        let to = self.vector_dest(vd, t0);
+        self.asm
+            .vector(if any { VPANDN } else { VPAND }, to, t0, result);
+        self.vector_write_low(vd, of, to);
     }
 
     /// With zero.
@@ -354,7 +400,7 @@ impl Emitter<'_> {
                 self.vector_compare(PCMPGT, esz, to, t0, a);
             }
         }
-        self.vector_finish(d, lanes, esz, to);
+        self.finish_mask(d, lanes, esz, to);
     }
 
     // ------------------------------------------------------------------ half of a sum

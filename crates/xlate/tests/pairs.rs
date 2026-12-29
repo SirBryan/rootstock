@@ -151,6 +151,64 @@ fn rounds(random: &mut Random) -> Vec<u32> {
     program
 }
 
+/// A comparison, and what tells whether any of its lanes has ones or all have, mostly with the right registers and sizes; often of
+/// registers that are known to be zero above the lanes.
+fn any_lane(random: &mut Random) -> Vec<u32> {
+    let mut program = Vec::new();
+    let full = random.below(2) * UPPER;
+    let [n, m, mask, found] = [0; 4].map(|_| random.register());
+    for register in [n, m] {
+        if random.below(2) == 0 {
+            // MOV of 8 bytes to itself
+            program.push(0x0ea0_1c00 | register << 16 | register << 5 | register);
+        }
+    }
+    let size = random.below(if full == 0 { 3 } else { 4 });
+    program.push(match random.below(12) as usize {
+        // CMEQ, CMGT, CMGE, CMHI, CMHS, CMTST
+        op @ 0..7 => {
+            let op = [
+                0x2e20_8c00,
+                0x2e20_8c00,
+                0x0e20_3400,
+                0x0e20_3c00,
+                0x2e20_3400,
+                0x2e20_3c00,
+                0x0e20_8c00,
+            ][op];
+            op | full | size << 22 | m << 16 | n << 5 | mask
+        }
+        // CMEQ, CMLT, CMGT, CMGE and CMLE with 0
+        op => {
+            let op = [
+                0x0e20_9800,
+                0x0e20_a800,
+                0x0e20_8800,
+                0x2e20_8800,
+                0x2e20_9800,
+            ][op - 7];
+            op | full | size << 22 | n << 5 | mask
+        }
+    });
+    // UMAXV or UMINV, which has lanes of S in 16 bytes alone.
+    let of = match random.below(6) {
+        0 => random.below(3),
+        _ => size.min(2),
+    };
+    let of = if full == 0 { of.min(1) } else { of };
+    let from = if random.below(12) == 0 { n } else { mask };
+    let across = [0x2e30_a800, 0x2e30_a800, 0x2e31_a800][random.below(3) as usize];
+    program.push(across | full | of << 22 | from << 5 | found);
+    // FMOV W3, S; TBNZ W3, #0 or TBZ over one instruction, which is CMEQ again
+    let branch = [0x3700_0043, 0x3600_0043][random.below(2) as usize];
+    program.extend([
+        0x1e26_0003 | found << 5,
+        branch,
+        0x2e20_8c00 | m << 16 | n << 5 | mask,
+    ]);
+    program
+}
+
 /// Instructions of SHA-1 and SHA-256 between loads and stores of two registers each. On an x86 CPU those are of
 /// 256 bits, and what clears the upper halves for the CPU's own instructions comes between.
 fn hashes_between_pairs(random: &mut Random) -> Vec<u32> {
@@ -499,6 +557,11 @@ fn rounds_of_sha256_do_together_what_they_do_alone() {
     if is_x86_feature_detected!("sha") {
         together_as_alone(rounds, 750, Features::SHA).unwrap();
     }
+}
+
+#[test]
+fn a_comparison_and_whether_any_lane_has_it_do_together_what_they_do_alone() {
+    together_as_alone(any_lane, 6_000, Features::default()).unwrap();
 }
 
 #[test]
