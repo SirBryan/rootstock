@@ -20,7 +20,8 @@ Monitor ABI 8, as in 0.1.0-beta.1. A machine that was suspended under that one c
 ### Fixed
 
 - A guest's program could, very seldom, run code of a page that its page tables no longer led to. It took two pages at one address, of which one had left and
-  come back. We found it by reading the code. No guest is known to have met it.
+  come back. A test with a fault planted in it showed it. No guest is known
+  to have met it.
 - A kernel with 48 bits of address is refused with a sentence that says so, where the log had a crash before.
 - `run-user` gives a program the name of its thread. Static busybox programs of some distributions began with "unsupported: system call 167".
 
