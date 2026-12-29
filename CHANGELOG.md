@@ -17,6 +17,8 @@ QEMU, must have the same one.
 
 ### Faster
 
+- Programs that count an object's users with a pair of exclusives and look at a flag in between no longer stop all vCPUs for each count, as they did
+  in all 0.1.0 betas. The libraries of an iOS simulator do that, macOS's own don't.
 - A vCPU that is busy some seconds after a start no longer loses a whole picture's time at once. The monitor asked all known code in one go which
   ways its branches take, which cost up to 16.5 ms. Now it asks in small parts, and that is lost in the noise of our test.
 

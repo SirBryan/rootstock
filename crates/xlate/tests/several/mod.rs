@@ -32,6 +32,10 @@ pub(crate) struct Machine {
     pub(crate) meanwhile: Meanwhile,
     /// How many stops vCPUs have come to.
     pub(crate) passed: AtomicUsize,
+    /// How often vCPUs went into units.
+    pub(crate) entered: AtomicUsize,
+    /// How many atomic accesses were done by hand.
+    pub(crate) by_hand: AtomicUsize,
 }
 
 /// What another vCPU has done to the unit when the interrupt of one comes.
@@ -79,6 +83,8 @@ impl Machine {
             plan: Plan::new(Features::default()),
             meanwhile: Meanwhile::Nothing,
             passed: AtomicUsize::new(0),
+            entered: AtomicUsize::new(0),
+            by_hand: AtomicUsize::new(0),
         }
     }
 
@@ -139,6 +145,7 @@ impl Machine {
 impl Host for Vm<'_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         let ctx = vcpu.private.ctx;
+        self.machine.entered.fetch_add(1, SeqCst);
         // SAFETY: the caller's word, here and below. The programs reach nothing but a `Shared`.
         let mut enter = |frame: &mut Frame| unsafe { self.thread.enter(vcpu, frame) };
         let asked = frame.eflags & Frame::TRAP != 0;
@@ -288,6 +295,7 @@ impl Memory for Vm<'_> {
         old: u128,
         new: u128,
     ) -> Result<u128, Undone> {
+        self.machine.by_hand.fetch_add(1, SeqCst);
         // SAFETY: the programs reach nothing but a `Shared`, whose size is a multiple of 16 bytes, as its place is.
         Ok(unsafe { runtime::exchange(va as *mut u8, bytes, old, new) })
     }

@@ -6,10 +6,11 @@
 //! tell that from a load right before the store, behind all that the others did. ARM's own would fail and be tried again.
 //!
 //! It does tell if there was another access: whoever takes the first node off a list loads that node's `next` in between, which is
-//! out of date once others have taken two nodes and put the first one back. So the first access behind a load-exclusive notes in
-//! `excl_addr` that it [came between](Cpu::BETWEEN), and so does whatever leaves the unit there, as no other unit knows
-//! of the load. Then the address is no longer the store's, and the store is done by hand: docs/interfaces.md, "Exclusives". The
-//! others keep their code.
+//! out of date once others have taken two nodes and put the first one back. So where [anything is left](crate::region) of such a load as
+//! the store comes, or a store or a call comes between, the unit notes in `excl_addr` that something [came between](Cpu::BETWEEN), and so
+//! does whatever leaves the unit there, as no other unit knows of the load. Then the address is no longer the store's, and the store is
+//! done by hand: docs/interfaces.md, "Exclusives". The others keep their code, those among them that load something only to decide whether
+//! to store.
 //!
 //! An x86 instruction with `lock`, and `xchg`, is one step that no access before or after it passes. So
 //! acquire and release ask for nothing more, and the forms without them get it too.
@@ -403,6 +404,7 @@ mod tests {
     const LDXR: u32 = 0xc85f_7c02; // ldxr x2, [x0]
     const STXR: u32 = 0xc803_7c02; // stxr w3, x2, [x0]
     const LDR: u32 = 0xf940_0044; // ldr x4, [x2]
+    const STR: u32 = 0xf900_0023; // str x3, [x1]
     const RET: u32 = 0xd65f_03c0;
 
     /// How often the unit notes that something came between, before its first store-exclusive and in all.
@@ -447,11 +449,248 @@ mod tests {
         const CMP: u32 = 0xeb01_005f; // cmp x2, x1
         const OUT: u32 = 0x5400_0801; // b.ne +64
         assert_eq!(notes(&[LDXR, CMP, STXR, LDR, RET]), [0; 2]);
-        assert_eq!(notes(&[LDXR, LDR, STXR, RET]), [1; 2]);
+        assert_eq!(notes(&[LDXR, STR, STXR, RET]), [1; 2]);
         // On the way out alone.
         assert_eq!(notes(&[LDXR, CMP, OUT, STXR, RET]), [0, 1]);
         // At the end of the words.
         assert_eq!(notes(&[LDXR, CMP]), [0, 1]);
         assert_eq!(notes(&[LDXR]), [0, 1]);
+    }
+
+    type Pairs = &'static [(&'static str, &'static [u32])];
+
+    /// Nothing is left of what was loaded between the two as they store.
+    #[rustfmt::skip]
+    const BY_VALUE: Pairs = &[
+        ("one up, unless a flag behind a pointer in the word says no", &[
+            0xc85f_7c10, // 2: ldxr x16,[x0]
+            0x927d_b202, // and x2,x16,#0xfffffffffff8
+            0xf940_1051, // ldr x17,[x2,#32]
+            0x3610_0131, // tbz w17,#2,8f
+            0x3600_0110, // tbz w16,#0,8f
+            0xd378_fe11, // lsr x17,x16,#56
+            0xf103_fe3f, // cmp x17,#255
+            0x5400_00a0, // b.eq 8f
+            0x8b03_0211, // add x17,x16,x3
+            0xc810_7c11, // stxr w16,x17,[x0]
+            0x35ff_fed0, // cbnz w16,2b
+            0xd65f_03c0, // ret
+            0xd503_3f5f, // 8: clrex
+            0xd65f_03c0, // ret
+        ]),
+        ("one down, or another value where the count is 0", &[
+            0xc85f_7c10, // 2: ldxr x16,[x0]
+            0x927d_b211, // and x17,x16,#0xfffffffffff8
+            0xf940_1231, // ldr x17,[x17,#32]
+            0x3610_0191, // tbz w17,#2,8f
+            0x3600_0170, // tbz w16,#0,8f
+            0xd378_fe11, // lsr x17,x16,#56
+            0xb400_00b1, // cbz x17,7f
+            0xcb03_0211, // sub x17,x16,x3
+            0xc810_fc11, // stlxr w16,x17,[x0]
+            0x35ff_fef0, // cbnz w16,2b
+            0xd65f_03c0, // ret
+            0xaa04_03f1, // 7: mov x17,x4
+            0xc810_fc11, // stlxr w16,x17,[x0]
+            0x35ff_fe70, // cbnz w16,2b
+            0xd65f_03c0, // ret
+            0xd503_3f5f, // 8: clrex
+            0xd65f_03c0, // ret
+        ]),
+        ("a register that had what was loaded, and has something else by then", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xaa03_03e4, // mov x4,x3
+            0xc806_7c04, // stxr w6,x4,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("loads in a loop, for nothing", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xaa02_03e5, // mov x5,x2
+            0xf863_7824, // 1: ldr x4,[x1,x3,lsl #3]
+            0xf100_0463, // subs x3,x3,#1
+            0x54ff_ffc1, // b.ne 1b
+            0xaa05_03e4, // mov x4,x5
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a branch on it back to the load-exclusive", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xb4ff_ffc4, // cbz x4,_new
+            0x9100_0444, // add x4,x2,#1
+            0xc806_7c04, // stxr w6,x4,[x0]
+            0xd65f_03c0, // ret
+        ]),
+    ];
+
+    /// Something is, or it can't be told, or something else than a load comes between.
+    #[rustfmt::skip]
+    const STRICT: Pairs = &[
+        ("a number taken out of a ring, for behind the store", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf862_7824, // ldr x4,[x1,x2,lsl #3]
+            0x9100_0445, // add x5,x2,#1
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xaa04_03e0, // mov x0,x4
+            0xd65f_03c0, // ret
+        ]),
+        ("flags, for behind the store", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xf100_009f, // cmp x4,#0
+            0xaa03_03e4, // mov x4,x3
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0x9a9f_17e0, // cset x0,eq
+            0xd65f_03c0, // ret
+        ]),
+        ("a vector register that has it", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0x3dc0_0044, // ldr q4,[x2]
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a register that has it, though nobody reads it", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xaa03_03e4, // mov x4,x3
+            0xd65f_03c0, // ret
+        ]),
+        ("a register that has a part of it", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xf280_0024, // movk x4,#1
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("an address that moves on with the load, which is not looked at closer", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf840_8424, // ldr x4,[x1],#8
+            0xaa03_03e4, // mov x4,x3
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a value picked by flags", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xf100_009f, // cmp x4,#0
+            0x9a83_0045, // csel x5,x2,x3,eq
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("one more, by flags", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xf100_009f, // cmp x4,#0
+            0x9a82_0445, // csinc x5,x2,x2,eq
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a carry", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xab03_0084, // adds x4,x4,x3
+            0x9a1f_0045, // adc x5,x2,xzr
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("the address", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0x8b04_0005, // add x5,x0,x4
+            0xc806_7ca3, // stxr w6,x3,[x5]
+            0xd65f_03c0, // ret
+        ]),
+        ("by a vector register", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xfd40_0044, // ldr d4,[x2]
+            0x9e66_0085, // fmov x5,d4
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("into a part of one", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0x9e67_0041, // fmov d1,x2
+            0x0d40_9021, // ld1 {v1.s}[1],[x1]
+            0x9e66_0025, // fmov x5,d1
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("stored and loaded again", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xf900_03e4, // str x4,[sp]
+            0xf940_03e5, // ldr x5,[sp]
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a store", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf900_0023, // str x3,[x1]
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a call", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0x9400_0001, // bl 1f
+            0xc806_7c05, // 1: stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("two stores, one for each way of a branch on it", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xb400_0064, // cbz x4,1f
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+            0xc806_7c03, // 1: stxr w6,x3,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("two values, one for each way", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xaa03_03e5, // mov x5,x3
+            0xb400_0044, // cbz x4,1f
+            0xaa02_03e5, // mov x5,x2
+            0xc806_7c05, // 1: stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a value that the next round of a loop stores", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xaa02_03e5, // mov x5,x2
+            0xaa05_03e7, // 1: mov x7,x5
+            0xf940_0025, // ldr x5,[x1]
+            0xf100_0463, // subs x3,x3,#1
+            0x54ff_ffa1, // b.ne 1b
+            0xc806_7c07, // stxr w6,x7,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("by FPCR", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_0044, // ldr x4,[x2]
+            0xd51b_4404, // msr fpcr,x4
+            0xd53b_4405, // mrs x5,fpcr
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+    ];
+
+    #[test]
+    fn a_pair_goes_by_its_value_unless_something_is_left_of_a_load_in_between() {
+        for (what, words) in BY_VALUE {
+            assert_eq!(notes(words)[1], 0, "{what}");
+        }
+        for (what, words) in STRICT {
+            assert_eq!(notes(words)[1], 1, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_way_out_behind_a_load_in_between_says_so() {
+        // The branch on what was loaded leaves the unit, and the store behind it goes by the value.
+        const AWAY: u32 = 0xb400_0804; // cbz x4, +64
+        const MOV: u32 = 0xaa03_03e4; // mov x4, x3
+        assert_eq!(notes(&[LDXR, LDR, AWAY, MOV, STXR, RET]), [0, 1]);
+        assert_eq!(notes(&[LDXR, LDR]), [0, 1]);
     }
 }

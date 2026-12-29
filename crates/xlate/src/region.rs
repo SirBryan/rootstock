@@ -201,10 +201,10 @@ pub(crate) enum Pair {
     /// Behind it there is none, on no way to here, or it is known that something came between.
     #[default]
     No,
-    /// There may be one, and nothing has come between.
+    /// There may be one, and nothing has come between but loads of which the store can do without the [strict way](pairs).
     Open,
-    /// There may be one, and this is the first that comes between: another access, or a way out of the region. Behind it that is
-    /// known.
+    /// There may be one, and from here on its store is not to go by the value alone: something else comes between, or the way out of the
+    /// region, or this is the store and something is left of what was loaded. Behind it that is known.
     ComesBetween,
 }
 
@@ -902,53 +902,149 @@ pub(crate) fn begins_pair(inst: &Inst) -> bool {
     matches!(inst, Inst::LoadEx { .. } | Inst::LoadExPair { .. })
 }
 
+/// Whether it is a store-exclusive.
+fn stores_pair(inst: &Inst) -> bool {
+    matches!(inst, Inst::StoreEx { .. } | Inst::StoreExPair { .. })
+}
+
 /// Whether it is what ends one's hold: the store, or CLREX.
 fn ends_pair(inst: &Inst) -> bool {
-    matches!(
+    let clears = matches!(
         inst,
-        Inst::StoreEx { .. }
-            | Inst::StoreExPair { .. }
-            | Inst::Barrier {
-                op: a64::BarrierOp::Clrex,
-                ..
-            }
-    )
+        Inst::Barrier {
+            op: a64::BarrierOp::Clrex,
+            ..
+        }
+    );
+    clears || stores_pair(inst)
 }
 
 /// Fills in [`Step::pair`].
+///
+/// A store-exclusive goes by the value alone, and so may succeed though others have written there and put the old value back. Then what was
+/// loaded since its load-exclusive can be out of date. So it goes the strict way if anything of that is left as it stores: if a register or a
+/// flag hangs on such a load, whether anybody reads it or not, or if there was a branch on one from which both ways lead to a store. Whoever
+/// takes the first node off a list stores that node's `next`, and whoever takes a number out of a ring has it in a register. What goes by the
+/// value has only looked whether to go on to the store at all, and has forgotten it: an object's count goes up unless a flag of its class
+/// says no. Compilers make that of an atomic load, a look at the flag and a compare-and-exchange, which on a CPU with LSE goes by the value
+/// too. All else that comes between is strict, and so is what can't be followed here.
 fn pairs(steps: &mut [Step]) {
-    let mut before = alloc::vec![false; steps.len()];
+    // For each step that a load-exclusive's hold may reach: what then hangs on loads behind that.
+    let mut before: Vec<Option<Mask>> = alloc::vec![None; steps.len()];
     loop {
         let mut changed = false;
         for at in 0..steps.len() {
             let step = &steps[at];
-            let stays = match step.kind {
-                Kind::Next => step.next && step.inst.access().is_none(),
-                Kind::Cond => true,
-                Kind::Jump => step.to().is_some(),
-                Kind::Call | Kind::JumpReg | Kind::Ret | Kind::Exception => false,
-            };
-            let pair = if begins_pair(&step.inst) || before[at] && stays && !ends_pair(&step.inst) {
-                Pair::Open
-            } else if before[at] && !ends_pair(&step.inst) {
-                Pair::ComesBetween
+            let after = if begins_pair(&step.inst) {
+                Some(Mask::default())
             } else {
-                Pair::No
+                before[at].and_then(|loaded| behind(steps, at, loaded))
             };
-            let (word, next, to) = (step.word, step.next, step.to());
-            steps[at].pair = pair;
-            if pair == Pair::Open {
-                let next = steps.get(at + 1).filter(|on| next && on.word == word + 1);
-                for to in next.map(|_| at + 1).into_iter().chain(to) {
-                    changed |= !before[to];
-                    before[to] = true;
+            let pair = match (after, before[at]) {
+                (Some(_), _) => Pair::Open,
+                (None, Some(loaded))
+                    if !ends_pair(&step.inst)
+                        || stores_pair(&step.inst) && loaded != Mask::default() =>
+                {
+                    Pair::ComesBetween
                 }
+                (None, _) => Pair::No,
+            };
+            let ways = [straight_on(steps, at), step.to()];
+            steps[at].pair = pair;
+            let Some(loaded) = after else {
+                continue;
+            };
+            for to in ways.into_iter().flatten() {
+                let all = before[to].map_or(loaded, |known| known | loaded);
+                changed |= before[to] != Some(all);
+                before[to] = Some(all);
             }
         }
         if !changed {
             return;
         }
     }
+}
+
+/// What hangs on loads behind the step at `at`, if that is so of what is `loaded` before it, or `None` if the hold ends there or its
+/// store has to go the strict way.
+fn behind(steps: &[Step], at: usize, loaded: Mask) -> Option<Mask> {
+    let step = &steps[at];
+    if ends_pair(&step.inst) {
+        return None;
+    }
+    let hangs = meet(step.uses, loaded);
+    let goes_on = match step.kind {
+        Kind::Next => step.next,
+        Kind::Jump => step.to().is_some(),
+        Kind::Cond => {
+            let leads = |to: Option<usize>| to.is_some_and(|to| leads_to_store(steps, to));
+            !(hangs && leads(straight_on(steps, at)) && leads(step.to()))
+        }
+        Kind::Call | Kind::JumpReg | Kind::Ret | Kind::Exception => false,
+    };
+    let is_load = match step.inst.access() {
+        None => false,
+        Some(access) if access.load && !access.store && !access.user => true,
+        Some(_) => return None,
+    };
+    // What these read and write is not all in a mask.
+    let is_unknown = match step.inst {
+        Inst::Undefined(_) | Inst::Sve(_) | Inst::Sme(_) | Inst::Amx(_) => true,
+        Inst::Sys { .. } | Inst::Load64 { .. } | Inst::TagBulk { .. } => is_load,
+        Inst::Msr { .. }
+        | Inst::MsrImm { .. }
+        | Inst::Mrs { .. }
+        | Inst::Sysl { .. }
+        | Inst::Exc { .. } => loaded != Mask::default(),
+        // It may set a flag of FPSR.
+        _ => hangs && (step.uses.v | step.defs.v) != 0,
+    };
+    if !goes_on || is_unknown {
+        return None;
+    }
+    let kept = Mask {
+        x: loaded.x & !step.defs.x,
+        v: loaded.v & !step.defs.v,
+        nzcv: loaded.nzcv & !step.defs.nzcv,
+    };
+    Some(if hangs || is_load {
+        kept | step.defs
+    } else {
+        kept
+    })
+}
+
+fn meet(a: Mask, b: Mask) -> bool {
+    a.x & b.x != 0 || a.v & b.v != 0 || a.nzcv & b.nzcv != 0
+}
+
+/// The step that comes next if this one doesn't jump, if the region has it.
+fn straight_on(steps: &[Step], at: usize) -> Option<usize> {
+    let on = steps.get(at + 1)?;
+    (steps[at].next && on.word == steps[at].word + 1).then_some(at + 1)
+}
+
+/// Whether some way from this step comes to a store-exclusive before another load-exclusive or a CLREX.
+fn leads_to_store(steps: &[Step], from: usize) -> bool {
+    let mut seen = alloc::vec![false; steps.len()];
+    let mut left = Vec::from([from]);
+    while let Some(at) = left.pop() {
+        let step = &steps[at];
+        if core::mem::replace(&mut seen[at], true) || begins_pair(&step.inst) {
+            continue;
+        }
+        if stores_pair(&step.inst) {
+            return true;
+        }
+        if ends_pair(&step.inst) {
+            continue;
+        }
+        left.extend(straight_on(steps, at));
+        left.extend(step.to());
+    }
+    false
 }
 
 /// Fills in [`Step::live`] and [`Step::needs`], and says whether a branch goes back. Whoever comes after the region may read every flag.
@@ -1299,10 +1395,10 @@ mod tests {
 
     const LDXR: u32 = 0xc85f_7c02;
     const STXR: u32 = 0xc803_7c02;
-    const LDR: u32 = 0xf940_0044;
+    const STR: u32 = 0xf900_0023; // str x3, [x1]
 
     #[test]
-    fn the_first_access_between_a_pair_of_exclusives_comes_between() {
+    fn the_first_store_between_a_pair_of_exclusives_comes_between() {
         use Pair::{ComesBetween, No, Open};
         let pairs = |words: &[u32]| -> Vec<Pair> {
             let steps = reach(words, 0, 100);
@@ -1311,16 +1407,16 @@ mod tests {
         };
         let clrex = 0xd503_3f5f;
         assert_eq!(
-            pairs(&[LDR, LDXR, NOP, STXR, LDR, RET]),
+            pairs(&[STR, LDXR, NOP, STXR, STR, RET]),
             [No, Open, Open, No, No, No]
         );
         assert_eq!(
-            pairs(&[LDXR, LDR, LDR, STXR, RET]),
+            pairs(&[LDXR, STR, STR, STXR, RET]),
             [Open, ComesBetween, No, No, No]
         );
-        assert_eq!(pairs(&[LDXR, clrex, LDR, RET]), [Open, No, No, No]);
+        assert_eq!(pairs(&[LDXR, clrex, STR, RET]), [Open, No, No, No]);
         assert_eq!(
-            pairs(&[LDXR, LDXR, LDR, RET]),
+            pairs(&[LDXR, LDXR, STR, RET]),
             [Open, Open, ComesBetween, No]
         );
         // The ways out: a call, a return, and an instruction that the runtime goes on after.
@@ -1329,20 +1425,32 @@ mod tests {
             [Open, ComesBetween, No, No]
         );
         assert_eq!(pairs(&[LDXR, RET]), [Open, ComesBetween]);
-        // One of two ways to the store has an access, and one of two to the access has none before it.
+        // One of two ways to the exclusive has a store, and one of two ways to a store has none before it.
         assert_eq!(
-            pairs(&[LDXR, b_eq(2), LDR, STXR, RET]),
+            pairs(&[LDXR, b_eq(2), STR, STXR, RET]),
             [Open, Open, ComesBetween, No, No]
         );
         assert_eq!(
-            pairs(&[LDXR, b_eq(2), LDR, LDR, RET]),
+            pairs(&[LDXR, b_eq(2), STR, STR, RET]),
             [Open, Open, ComesBetween, ComesBetween, No]
         );
         // By a jump back.
         assert_eq!(
-            pairs(&[b(3), LDR, RET, LDXR, b(-3)]),
+            pairs(&[b(3), STR, RET, LDXR, b(-3)]),
             [No, ComesBetween, No, Open, Open]
         );
+        // A load is one only where the store comes and something is left of it.
+        const LDR: u32 = 0xf940_0044; // ldr x4, [x2]
+        const MOV: u32 = 0xaa03_03e4; // mov x4, x3
+        assert_eq!(
+            pairs(&[LDXR, LDR, LDR, STXR, RET]),
+            [Open, Open, Open, ComesBetween, No]
+        );
+        assert_eq!(
+            pairs(&[LDXR, LDR, MOV, STXR, RET]),
+            [Open, Open, Open, No, No]
+        );
+        assert_eq!(pairs(&[LDXR, LDR, clrex, RET]), [Open, Open, No, No]);
     }
 
     #[test]
@@ -1371,7 +1479,7 @@ mod tests {
             raw = raw.wrapping_mul(0x9e37_79b1).wrapping_add(0x7f4a_7c15);
             let raw = raw & 0xc0ff_ffff | 0x0800_0000;
             let inst = decode(raw);
-            let is_store = matches!(inst, Inst::StoreEx { .. } | Inst::StoreExPair { .. });
+            let is_store = stores_pair(&inst);
             if begins_pair(&inst) || is_store {
                 assert!(
                     is_exclusive(raw) && (raw >> 22 & 1 != 0) != is_store,

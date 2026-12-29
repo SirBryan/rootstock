@@ -333,6 +333,49 @@ const EXCLUSIVE_COUNTERS: &[u32] = &[
     0x54ff_fdc1, // b.ne -18
 ];
 
+/// Counts up in each round and down in every second, as programs count who uses an object: the count is the upper byte of the word at X0,
+/// and what goes over it is counted at X7. In between, a flag is read of what the word points to, and nothing is counted without that.
+/// X3 is one in the upper byte, X4 is 1 and X5 is -1.
+#[rustfmt::skip]
+const COUNTS_OF_USES: &[u32] = &[
+    0xc85f_7c10, // 1: ldxr x16,[x0]
+    0x927d_b202, // and x2,x16,#0xfffffffffff8
+    0xf940_1051, // ldr x17,[x2,#32]
+    0x3610_0411, // tbz w17,#2,9f
+    0x3600_03f0, // tbz w16,#0,9f
+    0xd378_fe11, // lsr x17,x16,#56
+    0xf103_fe3f, // cmp x17,#255
+    0x5400_00a0, // b.eq 2f
+    0x8b03_0211, // add x17,x16,x3
+    0xc810_7c11, // stxr w16,x17,[x0]
+    0x35ff_fed0, // cbnz w16,1b
+    0x1400_0005, // b 3f
+    0x9240_de11, // 2: and x17,x16,#0xffffffffffffff
+    0xc810_7c11, // stxr w16,x17,[x0]
+    0x35ff_fe50, // cbnz w16,1b
+    0xf824_00e6, // ldadd x4,x6,[x7]
+    0x3600_0161, // 3: tbz w1,#0,5f
+    0xc85f_7c10, // 4: ldxr x16,[x0]
+    0x927d_b211, // and x17,x16,#0xfffffffffff8
+    0xf940_1231, // ldr x17,[x17,#32]
+    0x3610_01f1, // tbz w17,#2,9f
+    0x3600_01d0, // tbz w16,#0,9f
+    0xd378_fe11, // lsr x17,x16,#56
+    0xb400_00f1, // cbz x17,6f
+    0xcb03_0211, // sub x17,x16,x3
+    0xc810_fc11, // stlxr w16,x17,[x0]
+    0x35ff_fef0, // cbnz w16,4b
+    0xf100_0421, // 5: subs x1,x1,#1
+    0x54ff_fc81, // b.ne 1b
+    0x1400_0006, // b 9f
+    0xb248_1e11, // 6: orr x17,x16,#0xff00000000000000
+    0xc810_fc11, // stlxr w16,x17,[x0]
+    0x35ff_fe30, // cbnz w16,4b
+    0xf825_00e6, // ldadd x5,x6,[x7]
+    0x17ff_fff9, // b 5b
+    0xd503_3f5f, // 9: clrex
+];
+
 /// Each form of an exclusive, with addresses in registers of all kinds; some of the stores must fail.
 const EXCLUSIVES: &[u32] = &[
     0xc85f_7ce2, // ldxr x2, [x7]
@@ -410,6 +453,46 @@ fn no_addition_with_exclusives_is_lost() {
     let memory = Shared::new();
     together(EXCLUSIVE_COUNTERS, VCPUS, |_| [memory.at(0), ROUNDS]);
     assert_eq!(memory.all()[..6], [TOTAL, 0, TOTAL % 256, 0, TOTAL, TOTAL]);
+}
+
+/// So many vCPUs count the uses of one object. Whoever else runs is stopped for each such pair that a unit doesn't do by itself, so none may
+/// be done by hand, and nobody may leave the unit on the usual way.
+fn count_uses(vcpus: usize) {
+    let memory = Shared::new();
+    let machine = Machine::new(COUNTS_OF_USES);
+    let flags = memory.at(16);
+    memory.0[16 + 4].store(1 << 2, SeqCst);
+    // Few are left up to where it goes over.
+    memory.0[0].store(250 << 56 | flags | 1, SeqCst);
+    thread::scope(|scope| {
+        for number in 0..vcpus {
+            let (machine, memory) = (&machine, &memory);
+            scope.spawn(move || {
+                let mut vcpu = starting_at(0);
+                let x = &mut vcpu.cpu.x;
+                (x[0], x[1], x[7]) = (memory.at(0), ROUNDS, memory.at(32));
+                (x[3], x[4], x[5]) = (1 << 56, 1, u64::MAX);
+                machine.run(number, &mut vcpu, None, &|_| ());
+                assert_eq!(vcpu.cpu.x[1], 0, "vCPU {number} found no flag");
+            });
+        }
+    });
+    let count = memory.get(32) * 256 + (memory.get(0) >> 56);
+    assert_eq!(count, 250 + vcpus as u64 * ROUNDS / 2);
+    assert_eq!(memory.get(0) << 8, (flags | 1) << 8);
+    assert_eq!(machine.by_hand.load(SeqCst), 0, "stores done by hand");
+    let entered = machine.entered.load(SeqCst);
+    assert!(entered < 100 * vcpus, "{entered} times into units");
+}
+
+#[test]
+fn uses_are_counted_without_leaving_the_unit() {
+    count_uses(1);
+}
+
+#[test]
+fn no_use_is_lost_whichever_way_the_count_goes() {
+    count_uses(VCPUS);
 }
 
 #[test]

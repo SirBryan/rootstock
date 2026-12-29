@@ -1042,3 +1042,35 @@ fn an_address_keeps_its_tag_where_arm_does_not_take_it_out() {
     assert_ne!(make(Ctx::TBI, &[1]), make(Ctx::TBI, &[]));
     assert_eq!(make(Ctx(0), &[1]), make(Ctx(0), &[]));
 }
+
+/// A pair of exclusives in a loop, with a load in between: what a second version of it would have to say of that load, the quick one says
+/// or need not. Whoever has regions take such pairs in has to hold them to the tests of `atomics.rs` as well.
+#[test]
+fn a_loop_with_a_pair_of_exclusives_keeps_its_quick_version() {
+    #[rustfmt::skip]
+    let words = [
+        0xc85f_7c10, // ldxr x16, [x0]
+        0xf940_1051, // ldr x17, [x2, #32]
+        0x3610_00b1, // tbz w17, #2, +5
+        0x8b03_0211, // add x17, x16, x3
+        0xc810_7c11, // stxr w16, x17, [x0]
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ff41, // b.ne -6
+        RET,
+    ];
+    for plan in plans() {
+        let asked = Improve {
+            words: &words,
+            pages: &[0],
+            entry: 0,
+            ctx: Ctx::default(),
+            tagged: &[],
+            plan: &plan,
+            path: &[0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0],
+            loops: true,
+            must_pay: false,
+            breathe: &|| (),
+        };
+        assert!(improve(&asked, &mut Unit::default()).is_err());
+    }
+}
