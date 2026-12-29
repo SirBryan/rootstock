@@ -1067,6 +1067,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 
 1. **Exact state.** At every host instruction that can fault, all ARM registers hold their values from before the ARM instruction, in the places the side table names. So inside one ARM
    instruction: first all memory accesses, then destination, write-back and flags. A fault means "not executed"; of a faulting store pair, one half may have been written, as ARM allows.
+   Of a faulting load of two registers, either may have changed that its address isn't made of. An Apple CPU may well leave them alone, but nothing we know of reads them then: the load is
+   done again, for which the address's registers stay as they were, or the program is told of the fault, and what the load was to overwrite is of no use to it.
 2. **Interrupts** may arrive at any host byte. `Row.commit` is the first host byte after which the instruction must not be started again: behind its first store, atomic or register
    change. Before it: the state is the instruction's start. After it: single-step to the next row. A fused group counts as one instruction.
    The jump to a stub that is not called is past it too: the call in front of it has left a word on the return stack that only the stub takes off. `Unit::check` refuses a unit that has it otherwise.
@@ -1159,7 +1161,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    X29, which use two 8-byte moves: no other CPU reads a stack slot pair it was not given by an ordered store. An LDP of two 8-byte registers also uses two where bit 3 of its address is
    set, as ARM promises no more there, and the one access waits some 20 cycles if a half of it was just stored. Out of a vector
    register a value comes 5 cycles later than by a load of 8 bytes. So an LDP may have such loads beside its one access, to go on with sooner, if (1) that one alone decides: both are compared, and where they differ its value
-   counts; (2) nothing that uses the value stands before the compare; (3) no register of ARM's has changed until all loads are done, and a fault of any is a fault of the whole instruction, which starts again or is done by hand;
+   counts; (2) nothing that uses the value stands before the compare; (3) no register of ARM's that the address is made of has changed until all loads are done, and a fault of any is a fault of the whole instruction, which starts again or is done by hand;
    (4) the first load of all is at the lower address, as that is the one ARM tells. This is for memory only: a device's page is never in the tables, so it hears of none of them. CASP and 16-byte exclusives are `lock cmpxchg16b`. LSE2 also makes smaller unaligned
    accesses inside 16 bytes atomic. Intel promises that within a cache line. On AMD it is measured on
    Zen 4, not promised: AMD promises it within 8 bytes only. `LITMUS_VARIANTS=200 LITMUS_ROUNDS=3000 cargo nextest run --release -p xlate --test litmus` shows it ("8 bytes at once"), so run that on another CPU before it is trusted.
