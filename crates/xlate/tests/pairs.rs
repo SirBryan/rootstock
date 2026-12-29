@@ -462,6 +462,52 @@ fn narrows(random: &mut Random) -> Vec<u32> {
     vec![0xd51b_443f, first, second, 0xd53b_4421]
 }
 
+/// A division, of the numbers too that x86 has no answer for, and mostly the MSUB that makes its remainder.
+fn divisions(random: &mut Random) -> Vec<u32> {
+    let mut program: Vec<u32> = [0, 1, 2, 3, 17, 30]
+        .map(|register| {
+            // MOVZ of 0 to 7, MOVN of the same, which begins at -1, the smallest number of 64 bits, that of 32, MOVN of any
+            let small = random.below(8) << 5;
+            let any = random.below(0x1_0000) << 5 | random.below(4) << 21;
+            let all = [
+                0xd280_0000 | small,
+                0x9280_0000 | small,
+                0xd2f0_0000,
+                0xd2b0_0000,
+                0x9280_0000 | any,
+            ];
+            all[random.below(5) as usize] | register
+        })
+        .to_vec();
+    for _ in 0..2 {
+        let wide = random.below(2) << 31;
+        let [quotient, n, m] = [0; 3].map(|_| random.register());
+        // UDIV or SDIV
+        program.push(0x1ac0_0800 | wide | random.below(2) << 10 | m << 16 | n << 5 | quotient);
+        if random.below(8) == 0 {
+            program.push(0x9100_0400 | random.register() << 5 | random.register());
+        }
+        let mut register = |usual: u32| match random.below(16) {
+            0 => random.register(),
+            _ => usual,
+        };
+        let [mut a, mut b, from] = [quotient, m, n].map(&mut register);
+        if random.below(2) == 0 {
+            (a, b) = (b, a);
+        }
+        let wide = wide ^ u32::from(random.below(16) == 0) << 31;
+        // MSUB, and seldom MADD
+        let op = 0x1b00_8000 ^ u32::from(random.below(16) == 0) << 15;
+        program.push(op | wide | b << 16 | from << 10 | a << 5 | random.register());
+    }
+    program
+}
+
+#[test]
+fn a_division_makes_its_remainder_as_a_multiplication_does() {
+    together_as_alone(divisions, 6_000, Features::default()).unwrap();
+}
+
 /// The smallest of 16 bytes, its move to a general register and a branch over one instruction if it is zero
 /// or if it isn't, mostly with the right registers, and something between.
 fn searches(random: &mut Random) -> Vec<u32> {

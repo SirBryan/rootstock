@@ -1213,9 +1213,42 @@ impl Emitter<'_> {
         let done = self.asm.skip();
         self.asm.land(special);
         // Multiplying does the same for all of them.
+        let remainder = self.remainder(w, rd, rn, rm);
+        if remainder.is_some() {
+            self.asm.mov(w, RDX, RAX);
+        }
         self.asm.imul(w, RAX, RCX);
+        if remainder.is_some() {
+            self.asm.imul(w, RCX, RAX);
+            self.asm.alu(w, Alu::Sub, RDX, RCX);
+        }
         self.asm.land(done);
         self.write(rd, RAX);
+        if let Some(to) = remainder {
+            self.write(to, RDX);
+        }
+    }
+
+    /// Where the MSUB that comes next has the remainder of this division, which x86 has made with the quotient.
+    fn remainder(&mut self, w: Width, quotient: Reg, rn: Reg, rm: Reg) -> Option<Reg> {
+        match self.next()? {
+            Inst::MulAdd {
+                sf,
+                sub: true,
+                rd,
+                rn: a,
+                rm: b,
+                ra,
+            } if width(sf) == w
+                && ra == rn
+                && ((a, b) == (quotient, rm) || (a, b) == (rm, quotient))
+                && ![rn, rm, Reg::ZR].contains(&quotient) =>
+            {
+                self.fuse();
+                Some(rd)
+            }
+            _ => None,
+        }
     }
 
     // ------------------------------------------------------------------ one operand

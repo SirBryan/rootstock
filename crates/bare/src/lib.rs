@@ -217,6 +217,7 @@ pub const CASES: &[Case] = cases! {
     "switch" 1
     "range" 2
     "relay" 2 x86 18
+    "remainder" 1
     "page" 4
     "parts" 1
     "fill" 4

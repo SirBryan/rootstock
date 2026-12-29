@@ -51,6 +51,7 @@ mod parts;
 mod queue;
 mod range;
 mod relay;
+mod remainder;
 mod retain;
 mod send;
 mod slept;
@@ -126,6 +127,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "queue-of-8" => queue::run(8),
         "range" => range::run(),
         "relay" => relay::run(),
+        "remainder" => remainder::run(),
         "retain" => retain::run(8),
         "retain-on-14" => retain::run(14),
         "take" => retain::takes(8),
