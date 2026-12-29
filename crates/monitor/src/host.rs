@@ -1196,6 +1196,10 @@ impl Monitor {
     /// So the sleep goes on, as Apple's hypervisor has it. There it has no end but the kick, here it has one, whatever the kernel does.
     ///
     /// Not where the host has CPUs enough: there a waiter that looks again and again has the lock 3 us after it was let go, and one that is woken 10.
+    ///
+    /// Only together with [`patience::run_next`], which has the host run who was kicked: one that sleeps on and then waits for a CPU holds up all behind
+    /// it. In one login beside 26 busy threads on 20 CPUs, 280 short programs took 10.6 to 16.4 s with this alone and 8 vCPUs, 10.6 to 11.0 with both,
+    /// and 10.5 to 12.1 with neither; with 14 vCPUs 36 to 52 s with this alone and 7 to 9 with both.
     fn await_kick(&mut self, vcpu: &mut Vcpu) {
         let kick = &KICKS[self.here.number];
         // Tests have it always, as their host may never be full.
