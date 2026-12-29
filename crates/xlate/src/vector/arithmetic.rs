@@ -259,7 +259,8 @@ impl Emitter<'_> {
     fn compare_lanes(&mut self, op: V3Op, esz: Size, lanes: Lanes, [d, n, m]: [V; 3]) {
         use V3Op::*;
         let [t0, t1, _] = self.vector_scratch();
-        let to = self.vector_target(d, lanes, t0);
+        let clear = matches!(op, Cmgt | Cmhi | Cmtst) && self.is_clear_above(lanes, [n, m]);
+        let to = self.place_of_mask(d, lanes, clear);
         let table = [VPTESTMB, VPTESTMW, VPTESTMD, VPTESTMQ];
         match op {
             Cmeq => {
@@ -325,13 +326,32 @@ impl Emitter<'_> {
                 }
             }
         }
-        self.finish_mask(d, lanes, esz, to);
+        self.finish_mask(d, lanes, esz, to, clear);
+    }
+
+    /// Whether what is above these lanes is zero in both, which are then neither larger nor smaller there, nor have a bit in common.
+    fn is_clear_above(&self, lanes: Lanes, from: [V; 2]) -> bool {
+        lanes == Lanes::Low && from.iter().all(|&v| self.vector_is_low(v, Size::D))
+    }
+
+    /// Where a comparison puts its result. `clear`: it is zero above its lanes by itself.
+    fn place_of_mask(&self, d: V, lanes: Lanes, clear: bool) -> Xmm {
+        let [t0, ..] = self.vector_scratch();
+        if clear {
+            self.vector_dest(d, t0)
+        } else {
+            self.vector_target(d, lanes, t0)
+        }
     }
 
     /// The end of a comparison, and of what asks behind it whether any of its lanes has ones, or all have: UMAXV or UMINV, which for
     /// other numbers is six instructions. So hash tables look for a free place, and strings for their end.
-    fn finish_mask(&mut self, d: V, lanes: Lanes, esz: Size, to: Xmm) {
-        self.vector_finish(d, lanes, esz, to);
+    fn finish_mask(&mut self, d: V, lanes: Lanes, esz: Size, to: Xmm, clear: bool) {
+        if clear {
+            self.vector_write_low(d, Size::D, to);
+        } else {
+            self.vector_finish(d, lanes, esz, to);
+        }
         let Some(Inst::VAcross {
             op: op @ (VAcrossOp::Umaxv | VAcrossOp::Uminv),
             esz: of,
@@ -377,7 +397,8 @@ impl Emitter<'_> {
     /// With zero.
     fn compare_zero(&mut self, op: V2Op, esz: Size, lanes: Lanes, d: V, n: V) {
         let [t0, ..] = self.vector_scratch();
-        let to = self.vector_target(d, lanes, t0);
+        let clear = matches!(op, V2Op::Cmgt | V2Op::Cmlt) && self.is_clear_above(lanes, [n, n]);
+        let to = self.place_of_mask(d, lanes, clear);
         match op {
             V2Op::Cmeq | V2Op::Cmgt => {
                 let table = if op == V2Op::Cmeq { PCMPEQ } else { PCMPGT };
@@ -403,7 +424,7 @@ impl Emitter<'_> {
                 self.vector_compare(PCMPGT, esz, to, t0, a);
             }
         }
-        self.finish_mask(d, lanes, esz, to);
+        self.finish_mask(d, lanes, esz, to, clear);
     }
 
     // ------------------------------------------------------------------ half of a sum
