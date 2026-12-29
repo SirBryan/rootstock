@@ -1,2 +1,88 @@
 # CASE | PART | the best middle time that it ever took on GitHub's machines, whose /dev/kvm is itself in a virtual machine: speed.yml, "SPEED took".
+# They are of several kinds, up to 1.6 times apart: this is the slowest kind's best.
 # Whoever makes a part faster lowers its time here in the same commit. Whoever raises one, or takes it out, gives the reason in the commit.
+begin | all these | 416667 ns
+begin | the end | 57880 ns
+begin | a call of the kernel | 91.3 ns
+begin | a copy of a page | 2231 ns
+begin | a page of zeros | 1275 ns
+begin | a page of a file | 682 ns
+begin | a function of a library for the first time | 43.2 ns
+begin | a new space | 4615 ns
+begin | as it goes | 945409 ns
+begin | 20 functions again after a TLBI for all libraries | 4675 ns
+begin | 4 at once: all these | 1321500 ns
+begin | 4 at once: the end | 497625 ns
+begin | 4 at once: a call of the kernel | 145 ns
+begin | 4 at once: a copy of a page | 4277 ns
+begin | 4 at once: a page of zeros | 2281 ns
+begin | 4 at once: a page of a file | 1062 ns
+begin | 4 at once: a function of a library for the first time | 72.9 ns
+begin | 4 at once: a new space | 8938 ns
+begin | 4 at once: as it goes | 2735936 ns
+click | twice to other libraries | 27411708 ns
+click | never | 26021655 ns
+click | once | 26270500 ns
+click | 4 times | 26770750 ns
+click | 8 times | 27616000 ns
+click | never, but 4 times beside the chain | 26283542 ns
+click | never, warm | 24658208 ns
+click | never, no page of code goes | 24740092 ns
+click | never, no page of data goes | 24227042 ns
+click | never, one program | 29114625 ns
+click | never, nothing beside | 20428196 ns
+click | calls alone | 17755817 ns
+events | a call and back | 86.1 ns
+events | a program's fault and back | 265 ns
+events | the kernel's fault and back | 264 ns
+events | nothing, cold | 41.6 ns
+events | a program's load and call, cold | 208 ns
+events | a program's fault and call, cold | 875 ns
+events | a program's fault from a new place and call | 784 ns
+events | a program's fault from a new place and call, cold | 1542 ns
+events | the kernel's fault and back, cold | 708 ns
+events | an interrupt to itself, taken and ended | 469 ns
+events | an interrupt to itself, cold | 875 ns
+events | a read of a device | 11077 ns
+events | other tables, and a load by them | 331 ns
+events | a page's TLBI and a load there, nobody else at it | 2586 ns
+events | the same, 1 other at it | 13672 ns
+events | an interrupt to another vCPU, until taken | 10338 ns
+events | the same, 3 others at it | 21756 ns
+kernel-calls | the 20 instructions in the loop | 7.5 ns
+kernel-calls | 1 place, by name | 7.5 ns
+kernel-calls | 1 place, through a register | 7.5 ns
+kernel-calls | 64 places, by name | 7.5 ns
+kernel-calls | 64 places, through a register | 7.5 ns
+kernel-calls | 64 places, two in turn | 7.5 ns
+kernel-calls | 64 places, one of 4 | 7.5 ns
+kernel-calls | 1024 places, by name | 7.5 ns
+kernel-calls | 1024 places, through a register | 7.5 ns
+kernel-calls | 1024 places, two in turn | 9.0 ns
+kernel-calls | 1 place, any of 16 | 10.0 ns
+kernel-calls | 1 place, any of 4096 | 26.9 ns
+kernel-calls | a jump at the end of each of 16 | 10.0 ns
+kernel-calls | a jump at the end of each of 4096 | 24.1 ns
+range | a run that the vCPU may enter | 20.9 ns
+range | a TLBI for the range | 1500 ns
+range | a run after such a TLBI | 110 ns
+range | a run after a TLBI for the ASID and one for the range | 110 ns
+range | a run after such a TLBI and 8 MiB of other data | 120 ns
+range | of it the first call, by the number of runs | 86.4 ns
+range | a run after a program with others at these addresses | 152 ns
+range | a program's own run of 200 pages | 1917 ns
+range | the same, that was away at a TLBI for everything | 4417 ns
+range | 400 runs of all programs that another vCPU has found | 1260 ns
+range | again | 72.5 ns
+range | a run of 200 pages of a program that another vCPU has run | 56690 ns
+range | the second time there | 3042 ns
+range | a run after such a TLBI, beside nine that nobody uses any more | 111 ns
+range | the same and 8 MiB of other data | 159 ns
+retain | 0 of 8 have objects, a stretch of the others' code | 6773 ns
+retain | 1 of 8 have objects, a holder counted | 25.8 ns
+retain | 1 of 8 have objects, a stretch of the others' code | 5893 ns
+retain | 2 of 8 have objects, a holder counted | 25.7 ns
+retain | 2 of 8 have objects, a stretch of the others' code | 5555 ns
+retain | 4 of 8 have objects, a holder counted | 27.7 ns
+retain | 4 of 8 have objects, a stretch of the others' code | 4973 ns
+retain | 7 of 8 have objects, a holder counted | 30.1 ns
