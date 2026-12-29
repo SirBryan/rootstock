@@ -49,6 +49,8 @@ pub const STATE_LEN: u64 = 256 << 10;
 /// In [`ImageHeader::own_cpus`]: the monitor finds KVM's leaves of CPUID at 0x40000100 as well as at 0x40000000, so the VMM may put Hyper-V's
 /// at the first place. Every VMM asks of that word only whether it is 0.
 pub const FINDS_KVM: u32 = 1 << 8;
+/// In [`ImageHeader::own_cpus`]: the monitor knows [`Boot::looks_only`]. One without this would start the machine.
+pub const LOOKS: u32 = 1 << 9;
 
 /// The image's first 32 bytes.
 #[repr(C)]
@@ -58,7 +60,8 @@ pub struct ImageHeader {
     pub jump: [u8; 8],
     pub magic: u64,
     pub version: u32,
-    /// How many vCPUs of its own it has work for, 0 or 1. A monitor from before there were any says 0. And [`FINDS_KVM`].
+    /// How many vCPUs of its own it has work for, 0 or 1. A monitor from before there were any says 0. And [`FINDS_KVM`] and
+    /// [`LOOKS`].
     pub own_cpus: u32,
     /// Bytes of memory the image takes, its zeroed data included: a multiple of 4096.
     pub memory: u64,
@@ -139,7 +142,11 @@ pub struct Boot {
     /// How long the translation file is: a multiple of 4096 that never changes while the machine runs. 0 where the VMM keeps no file:
     /// then no [`Item`] is asked for. Where nothing was written, or what was is given back, it reads as zeros.
     pub store_len: u64,
-    pub reserved: u64,
+    /// Not 0: the monitor only looks whether the machine can go on from `state`, as it would before a start, and makes the call [`Call::Fits`] or
+    /// [`Call::NoState`]. No ARM instruction runs, and nothing of the guest's changes. `store_len` is 0 meanwhile, as the translation file is the
+    /// machine's own too. For a machine that starts behind it all is set up anew, as after a reset.
+    pub looks_only: u32,
+    pub reserved: u32,
     /// More of the guest's memory, for its firmware: in ARM physical addresses below 4 GiB, apart from `ram`, and whole pages of any
     /// size that ARM has, so both numbers are multiples of 64 KiB.
     /// Its length is 0 where there is none.
@@ -384,6 +391,8 @@ pub enum Call {
     /// hold who does. So it asks the host first what that has in its memory, without what is still on its way there (`mincore` or
     /// `RWF_NOWAIT` on Linux, not `cachestat`).
     Read = 10,
+    /// The machine can go on from [`Boot::state`], for which [`Boot::looks_only`] has asked. It does not return.
+    Fits = 11,
 }
 
 const _: () = {
@@ -411,7 +420,8 @@ const _: () = {
             && offset_of!(Boot, spis) == 140
     );
     assert!(offset_of!(Boot, gicd) == 144 && offset_of!(Boot, gicr) == 152);
-    assert!(offset_of!(Boot, store_len) == 160 && offset_of!(Boot, firmware) == 176);
+    assert!(offset_of!(Boot, store_len) == 160 && offset_of!(Boot, looks_only) == 168);
+    assert!(offset_of!(Boot, firmware) == 176);
     assert!(offset_of!(Boot, engine) == 192 && offset_of!(Engine, key) == 16);
     assert!(offset_of!(Boot, state) == 368 && offset_of!(Boot, own_cpus) == 384);
     assert!(offset_of!(Boot, mwait_leaves) == 388);

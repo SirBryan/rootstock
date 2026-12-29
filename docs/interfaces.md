@@ -1019,7 +1019,7 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
   order, while x86 lets a load go before an earlier store elsewhere: two vCPUs that signal to each other through such memory alone could see that. We accept it, as nobody uses a screen like that. The VMM changes the table while it holds all vCPUs, counts `Shared.plain_changes` up and leaves
   each an interrupt. So whoever still has the old place mapped gives that up before it runs ARM code again: none runs while the VMM writes, units run with interrupts on, and one that sleeps in `hlt` wakes by it.
   **What ARM forbids of a device's memory works there**: an unaligned access and `DC ZVA` are no faults, and exclusives are those of memory. We accept that, so only memory that the VMM itself has for a device is given, as for a screen, and never that of a real device behind it.
-- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, save, no state, refused, and read.
+- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, save, no state, refused, read, and fits.
 - **What an ARM system asks for and this machine doesn't have** ends the machine by the call refused, with one sentence in the log, a line that begins with `monitor: this kernel`: its own addresses have 48 bits, for one. Other vCPUs may write lines behind it. It is no crash, so the VMM shows that sentence and no registers.
 - **No vCPU ever touches memory that a file stands behind, to read or to write.** The host takes the pages of a file back when its memory runs short, and then the touch waits for the disk, the whole vCPU with it: a macOS start has had its vCPUs
   asleep for 15 to 85 % of the time that way. A write may sleep too: while the page is on its way to the disk, or because too much waits to be written. So no file is mapped into the virtual machine: not the
@@ -1065,6 +1065,10 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
     So a newer monitor or CPU goes on with an old state, and one that has lost a feature doesn't.
   - The bytes' form has a number. A monitor with a new one reads the one before it too, and refuses all others by their number.
   - **If the bytes are not for this machine**, the monitor makes the call no state, before anything of the guest's has changed, with the reason in its log. The VMM may then start anew.
+  - **To look before anything is given up.** A state that doesn't fit is to be refused while it is loaded, before the VMM marks it as used and before anything on a disk has changed. So the VMM starts the vCPUs once with `Boot.looks_only` not 0,
+    `Boot.state` as it is to be and `store_len` 0: without the translation file, which this may not change. The monitor does all that it does before a start, puts the state in place, and then makes the call fits instead of letting a vCPU go on. Or it makes
+    the call no state, with the reason as the last line of its log. The RAM may still be missing: it reads none of it, and writes none. For the start behind it the VMM sets everything up as after a reset. It asks only a monitor whose
+    `ImageHeader.own_cpus` has the bit `LOOKS`, as an older one would start the machine. The monitor's own vCPU isn't needed for it: `own_cpus` may be 0.
   - **The AES engine's keys are never in the state.** They come in `Boot.engine` again.
   - The monitor copies a state before it checks it, and uses nothing but the copy. It comes from the user's own disk, but a wrong one must not take the monitor along: each register is written as the ARM system would write it, and has to read
     as it was, or the state is refused. So nothing is dropped without a word, and no state can have what ARM code could not have made.
