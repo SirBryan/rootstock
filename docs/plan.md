@@ -228,12 +228,17 @@ In the order in which it counts:
 7. **Intel programs in macOS, by Rosetta.** The kernel uses a register of Apple's, S3_6_C15_C8_3, for each thread of such a program and doesn't ask whether it is there, so the first one stops the kernel. By measurement it holds two of Intel's flags that ARM has no place for.
    How arithmetic sets them has to be found out first.
 8. **A host that sleeps** (2.6).
-9. **Guest kernels with 48 bits of address on x86-64.** Many distributions' standard arm64 kernels are such, and are refused (section 1). Four ways, whose sizes are our judgement and not measured:
+9. **Guest kernels with 48 bits of address on x86-64.** Many distributions' standard arm64 kernels are such, and are refused (section 1). Five ways, whose sizes are our judgement and not measured:
    - *Name kernels that fit*: 39 bits with 4 KiB pages, 47 with 16 KiB. Nothing to build. README.md does it now.
    - *x86's tables of five levels*, with 57 bits: medium, in `mmu` and the monitor. None of the four x86-64 hosts asked has them, so it helps few PCs.
    - *Do by hand what lies beyond 47 bits*: small. Linux has its map of all memory there, so nearly every access of its kernel would be done by hand, far too slowly to use.
    - *Move the guest's addresses*: a constant added to each brings a half of 48 bits to where x86 has addresses. Large: `xlate`, `mmu`, `runtime`, the monitor and their contract, with x86 tables of their own for EL0 and EL1. It
-     costs something on each access of such a guest, and nothing for one with 47 bits. That cost is to be measured before anything is built.
+     costs something on each access of such a guest, and nothing for one with 47 bits. A trial on 29 December 2026, in a process without a virtual machine, on programs of `crates/speed` built as `dist`, the least cycles of 14 or 15 runs:
+     +0.3 % in the mean and +6.5 % at worst on a Ryzen 7 8745H, +0.9 % and +6.9 % on an i9-13900H. That leaves out `interp`, whose time depends on where its code lies: about a third less on the first, 3 to 9 % more on the second.
+     The constant would be in `rbp` and part of each address, so only an access with an index register needs an instruction more; in the trial another register stood in for `rbp`. A segment's base can't carry it: Zen 4 faults on the address before it adds the base.
+     Two more changes of tables at each system call add some 120 to 146 ns to today's 121 to 140.
+   - *Move both halves onto the same addresses, in one set of tables*: the user bit says whose a page is, and where a program and the kernel both have a page at one address, the monitor swaps the entry at the fault. That spares the changes of tables, and
+     the kernel's copies to and from programs need a few instructions more. Large, though less than the way before. Not tried: how often pages clash has to be counted first.
 
 ### Windows
 
