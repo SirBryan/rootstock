@@ -601,7 +601,7 @@ pub fn paging(vcpu: &Vcpu, identity: &Identity) -> Registers {
         ttbr0: Place::Ttbr0.get(vcpu),
         ttbr1: Place::Ttbr1.get(vcpu),
         mair: Place::Mair.get(vcpu),
-        pa_bits: identity.pa_bits,
+        pa_bits: identity.told_bits(),
         wide: false,
     }
 }

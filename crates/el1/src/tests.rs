@@ -21,6 +21,7 @@ use crate::*;
 
 const IDENTITY: Identity = Identity {
     pa_bits: 40,
+    wide: false,
     counter_hz: 24_000_000,
     midr: identity::MIDR,
     code_line: 64,

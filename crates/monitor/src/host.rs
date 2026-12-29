@@ -488,7 +488,7 @@ impl Site {
 /// The registers that say how addresses are translated, as an ARM CPU starts: the MMU is off.
 pub(crate) fn reset() -> Registers {
     Registers {
-        pa_bits: start::boot().pa_bits,
+        pa_bits: system::own_identity().told_bits(),
         wide: start::boot().is_wide(),
         ..Registers::default()
     }

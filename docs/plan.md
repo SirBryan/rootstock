@@ -232,8 +232,8 @@ In the order in which it counts:
 7. **Intel programs in macOS, by Rosetta.** For each thread of such a program the kernel reads and writes a register of Apple's, S3_6_C15_C8_3, and doesn't ask whether it is there. It keeps what is written (`el1::INTEL_FLAGS`), so the kernel should no longer stop at the first one; that has not been tried with Rosetta. The programs can still go wrong: by measurement the register holds two of Intel's flags, PF and AF, that ARM has no place for, and nothing sets them here. How arithmetic sets them has to be found out first. A guest under Apple's hypervisor can't tell: on an M3 (29 December 2026) this register is undefined there, and of the two bits of ACTLR_EL1 that are known for Intel programs a guest can set the one for x86's order of memory (1), but not the one for the flags (4). Ours keeps neither.
 8. **A host that sleeps** (2.6).
 9. **Kernels with 48 bits of address in QEMU on x86-64.** `run-vm` has them (interfaces.md, section 8, "A wide machine"). Our QEMU has to answer the call wider: park, and go on from the state in a new monitor.
-10. **KASLR in a kernel with 48 bits of address.** With a seed for it Debian 13's kernel (6.12, pages of 4 KiB) runs programs some 20 times slower than with `nokaslr`, and nobody knows why yet. `run-vm` gives no seed, so its tests don't
-    see it. QEMU's `virt` always gives one.
+10. **KASLR in a kernel with 48 bits of address.** Where Linux puts its text at 0xffffa900_00000000 to 0xffffa9ff_ffffffff, it has the part of x86's addresses in which the ARM system's programs begin (0xaaaa_aaaa_a000), and each of their accesses there is done
+    by hand. By Linux 6.12's way to choose that is one start in 63, by calculation. Two values of `SHIFT` half a TiB apart from today's on either side would leave no place that is bad for both, but the monitor would have to choose between them once the kernel lies, when the machine is wide already.
 
 ### Windows
 

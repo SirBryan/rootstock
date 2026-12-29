@@ -57,6 +57,7 @@ pub(crate) fn own_identity() -> Identity {
     let boot = start::boot();
     Identity {
         pa_bits: boot.pa_bits,
+        wide: boot.is_wide(),
         counter_hz: boot.counter_hz,
         midr: identity::MIDR,
         code_line: 64,

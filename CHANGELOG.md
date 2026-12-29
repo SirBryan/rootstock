@@ -59,8 +59,8 @@ Monitor ABI 8, as before.
 
 - The header `monitor_abi.h` lists what the monitor asks of a CPU, `MONITOR_NEEDS`, for a program that says beforehand whether a PC can run it.
 - Linux kernels with 48 bits of address start on x86-64, by `run-vm`. Most distributions build their standard arm64 kernel so, and until now you needed another one. In QEMU they
-  are still refused, until reims-vgpu's QEMU knows the call that this needs. This holds for a kernel that lies at its fixed place: with a seed for a random one (KASLR), which `run-vm` doesn't
-  give, Debian 13's kernel runs programs some 20 times slower. The cause isn't known yet.
+  are still refused, until reims-vgpu's QEMU knows the call that this needs. With a random place for the kernel (KASLR), which `run-vm` gives now too,
+  Debian 13 takes as long as without, but for about one start in 63: where the kernel comes to lie on the same x86 addresses as programs, they run more than 6 times slower.
 - The boot block says how the guest numbers its vCPUs: `cpu_numbers`, until now `reserved`. 0 is as before, by 16, so that vCPU 16 is 0x100. 1 is all in a row, so that vCPU 16 is 0x10, as in macOS's
   own description of a virtual Mac. With up to 16 vCPUs the two are the same. A monitor that knows the field says so with `MONITOR_NUMBERS_CPUS` in its header, and one from before numbers by 16 without a word. So a program
   that starts macOS with more than 16 vCPUs has to look for that first. macOS 27.3 comes up with 18, 20 and 24 numbered in a row.

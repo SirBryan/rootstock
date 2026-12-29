@@ -65,11 +65,18 @@ use state::Vcpu;
 use crate::place::Place;
 use crate::shown::Shown;
 
+/// PARange for 48 bits.
+pub(crate) const PA_RANGE_WIDE: u64 = 5;
+
 /// The parts of the identity that the machine decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     /// The width of physical addresses, 32 to 48.
     pub pa_bits: u32,
+    /// The machine is a wide one, and says 48 bits of physical address, whatever there is: Linux before 6.16 moves its map of all memory by a random
+    /// part of what its half has beyond that width. It would lie anywhere, and with it the kernel's list of pages could come to the last TiB, where
+    /// each access is done by hand.
+    pub wide: bool,
     /// What CNTFRQ_EL0 reads.
     pub counter_hz: u64,
     /// MIDR_EL1: who made the CPU, and which it is.
@@ -272,24 +279,31 @@ impl Identity {
         })
     }
 
+    /// The width of physical addresses that the guest is told.
+    #[must_use]
+    pub const fn told_bits(&self) -> u32 {
+        if self.wide { 48 } else { self.pa_bits }
+    }
+
+    /// The same as ID_AA64MMFR0_EL1.PARange has it, rounded up to one that there is a number for.
+    pub(crate) const fn pa_range(&self) -> u64 {
+        match self.told_bits() {
+            ..=32 => 0,
+            33..=36 => 1,
+            37..=40 => 2,
+            41..=42 => 3,
+            43..=44 => 4,
+            _ => PA_RANGE_WIDE,
+        }
+    }
+
     /// The fields that are no feature, or that say other than by 0 that there is none.
     fn basis(&self, register: SysReg) -> u64 {
         match register {
             // EL0 and EL1 with AArch64 alone.
             PFR0 => 0x11,
-            // The width of physical addresses, rounded up to one that there is a number for; no
-            // pages of 64 KiB.
-            MMFR0 => {
-                let range = match self.pa_bits {
-                    ..=32 => 0,
-                    33..=36 => 1,
-                    37..=40 => 2,
-                    41..=42 => 3,
-                    43..=44 => 4,
-                    _ => 5,
-                };
-                0xf << 24 | range
-            }
+            // No pages of 64 KiB.
+            MMFR0 => 0xf << 24 | self.pa_range(),
             // Armv8's debug registers, two breakpoints and two watchpoints, the fewest there can be; no
             // OS double lock.
             DFR0 => 0xf << 36 | 1 << 20 | 1 << 12 | 6,
@@ -318,6 +332,7 @@ mod tests {
 
     const IDENTITY: Identity = Identity {
         pa_bits: 40,
+        wide: false,
         counter_hz: 24_000_000,
         midr: MIDR,
         code_line: 64,

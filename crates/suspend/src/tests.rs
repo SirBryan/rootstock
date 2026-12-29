@@ -49,6 +49,7 @@ impl Random {
 fn identity() -> Identity {
     Identity {
         pa_bits: 40,
+        wide: false,
         counter_hz: 24_000_000,
         midr: identity::MIDR,
         code_line: 64,
@@ -489,6 +490,17 @@ fn a_guest_goes_on_beside_new_features_and_never_hears_of_them() {
         assert_eq!(machine.save(), words);
         machine = Whole::load(&words).unwrap();
     }
+}
+
+#[test]
+fn a_wide_machine_begins_as_any_other_again_and_its_guest_hears_nothing_new() {
+    let mut old = Whole::random(&mut Random(9));
+    old.identity.wide = true;
+    let words = old.save();
+    let machine = Whole::load(&words).unwrap();
+    assert!(!machine.identity.wide);
+    assert_eq!(machine.identity.shown(), old.identity.shown());
+    assert_eq!(machine.save(), words);
 }
 
 #[test]

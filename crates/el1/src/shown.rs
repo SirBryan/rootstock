@@ -6,7 +6,7 @@
 //! another kind has to be the same. So a new feature here ends no saved session, and taking one away ends those that were told of it.
 use a64::SysReg;
 
-use crate::Identity;
+use crate::{Identity, identity::PA_RANGE_WIDE};
 
 /// The registers outside of the range that Arm keeps for identification, and those in it: S3_0_C0_C1_0 to S3_0_C0_C7_7.
 const APART: [SysReg; 5] = [
@@ -55,6 +55,7 @@ fn place(register: SysReg) -> Option<usize> {
 /// - `u`: a higher value has all that a lower one has. `s`: so too, but the values are signed, and 0xf is none;
 /// - `n`: 0 is none, and other values are apart;
 /// - `b`: each bit is an ease of its own, and a guest that wasn't told does more than it has to;
+/// - `p`: the width of physical addresses, which is the machine's own, or what a wide one says;
 /// - `.`: a name and no promise;
 /// - `=`: anything else. A count that says which of several are the special ones, a form of another register, a part of a version whose
 ///   other part is elsewhere, or not looked at yet.
@@ -68,7 +69,7 @@ fn fields(register: SysReg) -> &'static [u8; 16] {
         SysReg::ID_AA64ISAR0_EL1 => b"uuuuuuuuuuuuuuu=",
         SysReg::ID_AA64ISAR1_EL1 => b"uuuuuuuunnuuunnu",
         SysReg::ID_AA64ISAR2_EL1 => b"uuuu=uuuu=uunnuu",
-        SysReg::ID_AA64MMFR0_EL1 => b"uu==u===ssuuuuuu",
+        SysReg::ID_AA64MMFR0_EL1 => b"uu==u===ssuuuuup",
         SysReg::ID_AA64MMFR1_EL1 => b"uuuuuuuuu=uuuuuu",
         // IDST changes which exception a program's read of these registers is.
         SysReg::ID_AA64MMFR2_EL1 => b"uuuu=u=uuu=uuuuu",
@@ -85,6 +86,7 @@ fn has(rule: u8, was: u8, is: u8) -> bool {
         b's' => signed(was) <= signed(is),
         b'n' => was == 0 || was == is,
         b'b' => was & !is == 0,
+        b'p' => was == is || u64::from(was) == PA_RANGE_WIDE,
         b'.' => true,
         _ => was == is,
     }
@@ -104,6 +106,7 @@ impl Identity {
     pub fn covers(&self, before: &Shown) -> Result<(), Lacks> {
         let own = Identity {
             before: None,
+            wide: false,
             ..*self
         };
         for (at, (&was, is)) in before.iter().zip(own.shown()).enumerate() {
@@ -123,19 +126,32 @@ impl Identity {
         Ok(())
     }
 
-    /// What the guest knows of a register from before.
+    /// What the guest knows of a register from before. But one whose machine becomes a wide one is told that from then on ([`Identity::wide`]),
+    /// and hears nothing less if it is saved then and begins as another once more.
     pub(crate) fn known(&self, register: SysReg) -> Option<u64> {
-        Some(self.before?[place(register)?])
+        const PA_RANGE: u64 = 0xf;
+        let before = self.before?[place(register)?];
+        Some(match register {
+            SysReg::ID_AA64MMFR0_EL1 => {
+                before & !PA_RANGE | (before & PA_RANGE).max(self.pa_range())
+            }
+            _ => before,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::sync::LazyLock;
+
     use super::*;
     use crate::{Absent, identity::MIDR};
 
     const HERE: Identity = Identity {
         pa_bits: 40,
+        wide: false,
         counter_hz: 24_000_000,
         midr: MIDR,
         code_line: 64,
@@ -213,6 +229,7 @@ mod tests {
             let mut shown = [0; SHOWN];
             shown[0] = 0x610f_0000;
             shown[SHOWN - 1] = 7;
+            shown[APART.len() + 6 * 8] = 2;
             shown
         };
         let on = Identity {
@@ -227,5 +244,28 @@ mod tests {
         }
         // It is measured by what it can do, not by what it shows.
         assert_eq!(on.covers(&HERE.shown()), Ok(()));
+    }
+
+    #[test]
+    fn a_machine_that_becomes_a_wide_one_says_48_bits_of_physical_address_from_then_on() {
+        static NARROW: LazyLock<Shown> = LazyLock::new(|| HERE.shown());
+        static WIDE: LazyLock<Shown> = LazyLock::new(|| Identity { wide: true, ..HERE }.shown());
+        let told = HERE.read(SysReg::ID_AA64MMFR0_EL1, 0).unwrap();
+        assert_eq!(told & 0xf, 2);
+        for (before, wide) in [(&NARROW, true), (&WIDE, true), (&WIDE, false)] {
+            let on = Identity {
+                wide,
+                before: Some(&**before),
+                ..HERE
+            };
+            assert_eq!(on.covers(before), Ok(()));
+            assert_eq!(on.shown(), *WIDE);
+            assert_eq!(on.read(SysReg::ID_AA64MMFR0_EL1, 0), Some(told & !0xf | 5));
+        }
+        // No machine of this width has said anything else.
+        for other in [0, 1, 3, 4] {
+            let lacks = lacks(&with(SysReg::ID_AA64MMFR0_EL1, 0, other));
+            assert_eq!(lacks, Some((SysReg::ID_AA64MMFR0_EL1, 0)));
+        }
     }
 }

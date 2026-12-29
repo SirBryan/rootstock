@@ -121,6 +121,7 @@ pub(crate) fn make() {
         },
         identity: Identity {
             pa_bits: PA_BITS,
+            wide: false,
             counter_hz: if same { machine_hz } else { hz },
             midr: identity::MIDR,
             // A page of a copy goes as a whole.
