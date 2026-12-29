@@ -36,8 +36,14 @@ pub(crate) fn take(engine: &mut abi::Engine) {
         spi: engine.spi,
         engine: Lock::new(Engine::new(keys)),
     }));
-    // SAFETY: a reference. Volatile, as nobody reads it again, and so the compiler might leave the keys there.
-    unsafe { core::ptr::write_volatile(engine, abi::Engine::default()) };
+    // Where it is stays, as a machine that is saved has to go on in one with the same.
+    let place = abi::Engine {
+        at: engine.at,
+        spi: engine.spi,
+        ..Default::default()
+    };
+    // SAFETY: a reference. Volatile, as nobody reads the keys again, and so the compiler might leave them there.
+    unsafe { core::ptr::write_volatile(engine, place) };
 }
 
 /// The engine as it is, for a machine that is saved. `None`: a command has left something to do.

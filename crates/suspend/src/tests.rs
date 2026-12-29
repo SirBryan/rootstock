@@ -428,6 +428,19 @@ fn what_is_cut_short_or_of_another_machine_is_refused_by_name() {
         refusal(&other, &identity()),
         "the RAM's size was 0x40000000 there and is 0x80000000 here"
     );
+    // One from an older monitor says 0 for where the engine is. What says something else has to be right.
+    let mut with_engine = boot();
+    (with_engine.engine.at, with_engine.engine.spi) = (0x1200_0000, 18);
+    let here = Promises::new(&with_engine, SPIS_HERE, &identity());
+    assert!(Saved::check(&words, &here).is_ok());
+    let mut elsewhere = words.clone();
+    elsewhere[HEAD + 10] = 0x1300_0000;
+    assert_eq!(
+        Saved::check(&sealed(elsewhere), &here)
+            .unwrap_err()
+            .to_string(),
+        "the address of the AES engine was 0x13000000 there and is 0x12000000 here"
+    );
     let absent = Absent {
         cryptography: true,
         ..Absent::default()

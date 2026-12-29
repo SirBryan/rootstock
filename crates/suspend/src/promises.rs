@@ -1,5 +1,7 @@
 //! What the guest was told about its machine. It looks once and never again, so the machine that goes on has to
 //! be the same: in its numbers here, and in its CPU's registers as `el1` says, which shows the guest the old ones again.
+use core::ops::Range;
+
 use a64::SysReg;
 use abi::Boot;
 use el1::{Identity, SHOWN, identity};
@@ -24,6 +26,9 @@ const NUMBERS: [&str; 16] = [
     "the last vCPU in MPIDR_EL1",
     "the sizes of the caches",
 ];
+/// The two of the AES engine. Older monitors wrote 0 for both, wherever it was. A machine that had none has 0 as well, and
+/// its engine's own state then tells that from one with an engine.
+const WERE_LEFT_OUT: Range<usize> = 10..12;
 /// A signed pointer is the pointer itself, as nothing is signed. The guest's memory is full of them.
 const UNSIGNED: u64 = 0;
 pub const PROMISES: usize = NUMBERS.len() + SHOWN;
@@ -83,8 +88,9 @@ impl Promises {
     /// Whether this machine keeps what these say. The numbers have to be the same, and of the CPU all that was told has to be here.
     pub(crate) fn hold(&self, words: &[u64]) -> Result<(), Refusal> {
         let (numbers, shown) = words.split_at(NUMBERS.len());
-        for ((what, is), &was) in NUMBERS.into_iter().zip(self.numbers).zip(numbers) {
-            if is != was {
+        for (at, (is, &was)) in self.numbers.into_iter().zip(numbers).enumerate() {
+            let what = NUMBERS[at];
+            if is != was && !(was == 0 && WERE_LEFT_OUT.contains(&at)) {
                 return Err(Refusal::Promise { what, was, is });
             }
         }

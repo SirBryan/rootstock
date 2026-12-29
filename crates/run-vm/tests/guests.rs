@@ -1235,7 +1235,11 @@ mod tests {
             .zip(PROGRAMS)
             .find(|(_, program)| program.name == "exclusives")
             .unwrap();
-        let machine = || of_program(&monitor, &programs, number, program);
+        let machine = || {
+            let mut machine = of_program(&monitor, &programs, number, program);
+            machine.engine.at = 0x1200_0000;
+            machine
+        };
         let mut first = machine();
         first.suspend = Some(Duration::ZERO);
         let saved = first.run().unwrap().saved.expect("it was over at once");
@@ -1261,8 +1265,8 @@ mod tests {
         let middle = saved.state.len() / 2;
         let reasons: [(&str, Change<'_>); 5] = [
             ("the number of vCPUs was", &|machine| machine.cpus += 1),
-            ("the AES engine can't be like that", &|machine| {
-                machine.engine.at = 0x1200_0000;
+            ("the address of the AES engine was 0x12000000", &|machine| {
+                machine.engine.at += 0x1_0000;
             }),
             ("it has form", &|machine| state(machine)[8] ^= 0x80),
             ("not as it was written", &|machine| {
