@@ -373,6 +373,7 @@ pub struct Cache {
     not_tagged: Absent,
     not_split: Absent,
     none_made_room: Absent,
+    not_written: Absent,
     not_changed: Absent,
     /// The pages, for whoever has no lock.
     records: Arc<Pages>,
@@ -487,6 +488,8 @@ struct Inner {
     trials: [Trial; 2],
     /// What is known of the pages that `make_room` or `met` dropped, until their frames change.
     made_room: Frames<Gone>,
+    /// The frames in which programs write code themselves: see [`Cache::is_written`].
+    written: Frames<()>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
     tagged: Frames<Vec<u16>>,
     /// The words of a frame that its units are to end in front of, in order: with true those of [`Cache::split_at`], that no unit goes past
@@ -993,7 +996,7 @@ impl Cache {
         let places = Places::default();
         let (tagged, changed, made_room) = (Frames::new(), Frames::new(), Frames::new());
         // Few frames are in either.
-        let splits = changed.beside();
+        let (splits, written) = (changed.beside(), made_room.beside());
         let records = Arc::new(Pages::new(user.code.len() + kernel.code.len()));
         let codes = [user.code.entries(), kernel.code.entries()];
         let code = [user.code, kernel.code].map(|area| Pool::new(area, Waits::SPINNING));
@@ -1015,6 +1018,7 @@ impl Cache {
             not_tagged: tagged.absent(),
             not_split: splits.absent(),
             none_made_room: made_room.absent(),
+            not_written: written.absent(),
             not_changed: changed.absent(),
             returns: [const { AtomicU64::new(0) }; 3],
             runs: None,
@@ -1048,6 +1052,7 @@ impl Cache {
                 ages: 1,
                 trials: Default::default(),
                 made_room,
+                written,
                 runs: None,
                 tagged,
                 splits,
@@ -1667,6 +1672,15 @@ impl Cache {
             }
             inner = inner.give_way();
         }
+    }
+
+    /// Whether a program has written code to this frame itself since the kernel last said that its bytes are others: it told by an `ic ivau` of its
+    /// own. Such code has other addresses and constants in each start, so nobody finds it again in the translation file.
+    #[must_use]
+    pub fn is_written(&self, frame: u64) -> bool {
+        let first = frame & !(PAGE - 1);
+        // Nearly always.
+        !self.not_written.has(first) && self.inner.lock().written.contains_key(&first)
     }
 
     /// The digest of a page's words that came with its units, here or at another address, as long as it has some,
@@ -2378,6 +2392,10 @@ impl Cache {
         let moment = self.moments.next();
         if let Dropped::Frames(frames) = dropped {
             inner.forget(frames);
+            let first = frames.start() & !(PAGE - 1);
+            while let Some((&frame, ())) = inner.written.range(first..=*frames.end()).next() {
+                inner.written.remove(frame);
+            }
         }
         // First: a unit placed from here on was translated after the change this drop is for.
         inner.recent.note(moment, dropped.clone());
@@ -3490,6 +3508,17 @@ impl Inner {
         });
         let wanted = (awake + asleep) / LAST * filled / last;
         wanted.saturating_sub(asleep)
+    }
+
+    /// Notes that a program writes code to these 16 KiB.
+    fn note_written(&mut self, frame: u64) {
+        if self.written.contains_key(&frame) {
+            return;
+        }
+        if self.written.len() >= self.most_remembered() {
+            self.written.clear();
+        }
+        self.written.get_or_insert_with(frame, || ());
     }
 
     fn most_remembered(&self) -> usize {

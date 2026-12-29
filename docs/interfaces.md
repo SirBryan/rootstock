@@ -606,6 +606,7 @@ impl Cache {
     /// The same of some lines of 64 bytes in 16 KiB of memory, by who has come to the `dsb` behind its `ic ivau`s: drops each unit made from words in one of them, if any word that it was made from is another now, and
     /// nothing else. No page goes to sleep. `read` copies words from a physical address on, or says that it can't.
     pub fn drop_lines(&self, lines: &Lines, read: impl FnMut(u64, &mut [u32]) -> bool) -> Moment;   // Lines::of(pa), Lines::add(pa) -> bool
+    pub fn is_written(&self, frame: u64) -> bool;                            // `drop_lines` was asked for the 16 KiB with the frame since they were last dropped by frame: a program writes code there itself
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
     /// memory, a few at each taking of the lock.
     pub fn drop_changed(&self, read: impl FnMut(&Key, u32, &mut [u32]) -> bool) -> Moment;
@@ -725,6 +726,7 @@ blocks of 4096 bytes have a head each, written in turns. Then come a table that 
 | Records | One after the other: units made from a page in a context, each as an `Image` without its words, or what is known of the page |
 
 - **A page is looked up by its hash** (`PageDigest`) when it is first run, and only then are its records read and their sums checked: those alone that may have a unit for the word that is asked for, one of them mostly, though other starts may have made many of the page. A sum finds what disks and machines that stop do: zeros, an end that is missing, bytes of an earlier file or of another record. It is no help against somebody who writes to the file on purpose, who can write to the machine's disk as well.
+- **What a program writes itself isn't kept**, nor looked for (`Cache::is_written`): an engine's code has other addresses and constants in each start. Of 25,634 units that Bun's own code needed in a second start, the file and what was at hand had 88.
 - **A unit has one form, the `Image`, in the file, at hand and on its way into the cache**: a run of bytes with what the cache keeps about it (the digest of its words, its rows in some 1.5 bytes each, their register maps, the places of its page's address), its entries,
   its ways out, its relocations and its code. It is little-endian, has no pointers, and nothing in it depends on a space or an address. So a unit is packed once, when it is made, and placing it copies its code and its notes, and goes once through its ways out and its relocations.
 - **A record is of one of five kinds**, and a kind that the monitor doesn't know is passed over. *Quick*: the units that were made when somebody needed them. *Optimized*: one unit made with more care (`Kept::add_optimized`). At each of its entries it is found before any quick one, whichever is newer, until

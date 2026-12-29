@@ -68,6 +68,7 @@ impl Cache {
         let mut words = Vec::new();
         let mut inner = self.inner.lock();
         inner.forget(&frames);
+        inner.note_written(lines.at);
         // First: a unit placed from here on is made of a copy taken from here on.
         inner.recent.note(self.moments.next(), dropped.clone());
         self.reclaim(&mut inner);

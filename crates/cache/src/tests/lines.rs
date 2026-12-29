@@ -81,6 +81,30 @@ fn a_unit_goes_whichever_of_its_parts_a_line_has() {
 }
 
 #[test]
+fn a_frame_is_a_programs_own_from_its_line_until_the_kernel_says_that_it_has_other_bytes() {
+    let b = bench();
+    // The four small pages of the frame, and the ones beside it.
+    let has = || [0, 1, 3, 4].map(|n| b.cache.is_written(FRAME + n * 0x1000));
+    let write = || _ = b.cache.drop_lines(&line_of(20), |_, _| false);
+    assert_eq!(has(), [false; 4]);
+    type Drop = fn(&Cache) -> Moment;
+    let drops: [(Drop, bool); 5] = [
+        (|cache| cache.drop_frame(FRAME), false),
+        (|cache| cache.drop_frame(FRAME + 0x3000), false),
+        (|cache| cache.drop_frames(0..=u64::MAX), false),
+        (|cache| cache.drop_frames(FRAME + PAGE..=u64::MAX), true),
+        (|cache| cache.drop_frame(FRAME - PAGE), true),
+    ];
+    for (n, (drop, stays)) in drops.into_iter().enumerate() {
+        write();
+        write();
+        assert_eq!(has(), [true, true, true, false], "{n}");
+        drop(&b.cache);
+        assert_eq!(has(), [stays, stays, stays, false], "{n}");
+    }
+}
+
+#[test]
 fn lines_are_of_one_page_and_each_by_itself() {
     let mut lines = Lines::of(FRAME + PAGE - 1);
     assert!([FRAME - 1, FRAME + PAGE].iter().all(|&at| !lines.add(at)));

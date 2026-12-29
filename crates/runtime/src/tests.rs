@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 
 use cache::store::{Act, File, Identity, InMemory, Profile, Room, Sink};
-use cache::{Area, Asked, Gates, Level, Mapping, MarkSet};
+use cache::{Area, Asked, Gates, Level, Lines, Mapping, MarkSet};
 use state::{Cpu, Features, Flags, to_arm};
 use unit::notes::Ways;
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
@@ -2153,6 +2153,42 @@ fn units_of_another_translator_are_made_with_what_is_known_of_the_page_at_once()
     for (its, ways) in ways {
         assert_eq!(ways, (its == ctx).then(|| known.clone()));
     }
+}
+
+/// What a program writes has other addresses and constants in each start.
+#[test]
+fn code_that_a_program_has_written_is_neither_kept_nor_looked_for() {
+    const PROGRAM: [u32; 4] = [
+        word(ADD, 8, 0),
+        word(SVC, 1, 0),
+        word(ADD, 3, 1),
+        word(SVC, 2, 0),
+    ];
+    let setup = Setup {
+        program: &PROGRAM,
+        limit: 1,
+        device: false,
+        ..DEVICE
+    };
+    // Of two starts, the units that each made and that it kept.
+    let starts = |is_written: bool| {
+        let disk = Disk::default();
+        [(); 2].map(|()| {
+            let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+            disk.reads.store(0, Ordering::Relaxed);
+            let made = ready(setup, Some(&kept), |machine, vcpu, runtime, translator| {
+                if is_written {
+                    let _: Moment = (machine.cache).drop_lines(&Lines::of(FRAME), |_, _| false);
+                }
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                translator.made
+            });
+            assert!(kept.save());
+            (made, kept.tally().made)
+        })
+    };
+    assert_eq!(starts(false), [(4, 4), (0, 0)]);
+    assert_eq!(starts(true), [(4, 0); 2]);
 }
 
 #[test]

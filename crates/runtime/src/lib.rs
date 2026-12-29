@@ -587,8 +587,10 @@ impl<'a> Runtime<'a> {
                 Ok(unit.entry(word).is_some())
             };
             let is_new = kept.is_some() && self.cache.is_new(&key);
+            // What a program writes itself is other code in each start, so a look in the file finds nothing, and nobody would find what is added.
+            let is_written = self.cache.is_written(frame);
             // Those of the file are larger than what is translated now, and there may be too little room for one.
-            let served = kept.filter(|_| tries < TRIES);
+            let served = kept.filter(|_| tries < TRIES && !is_written);
             let ends = &mut self.ends;
             *ends = Words::NONE;
             let again = made_late
@@ -620,8 +622,10 @@ impl<'a> Runtime<'a> {
                     let before = word.checked_sub(1).map(|before| words[before as usize]);
                     match kept {
                         Some(_) if has_ends => {}
-                        Some((kept, digest)) => kept.known(digest, key.ctx, &mut self.ends),
-                        None => self.cache.known(&key, &mut self.ends),
+                        Some((kept, digest)) if !is_written => {
+                            kept.known(digest, key.ctx, &mut self.ends);
+                        }
+                        _ => self.cache.known(&key, &mut self.ends),
                     }
                     self.splits = Words::NONE;
                     self.cache.splits(frame, &mut self.splits);
