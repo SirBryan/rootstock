@@ -50,6 +50,30 @@ What a unit costs from the file, and what to translate it:
 cargo timed -p run-user --bench store
 ```
 
+## A program whose pointers are all signed
+
+[`examples/signed.c`](examples/signed.c) is a small program as arm64e has them: its calls, returns, pointers to functions and
+tables of them are signed. It needs no library. clang and lld build it on any CPU, by their version 21 in Ubuntu 26.04 or 23 in Alpine 3.25;
+Debian 13's version 19 is too old:
+
+```sh
+clang --target=aarch64-linux-pauthtest -mcpu=apple-m1 -fptrauth-calls -fptrauth-returns -fptrauth-intrinsics \
+  -O2 -ffreestanding -fno-stack-protector -nostdlib -static-pie -fPIE -fuse-ld=lld -Wl,-z,norelro \
+  -Wl,--defsym=signed_data='ADDR(.rela.dyn)' -Wl,--defsym=signed_data_end='ADDR(.rela.dyn)+SIZEOF(.rela.dyn)' \
+  crates/run-user/examples/signed.c -o signed
+cargo run --release -p run-user -- ./signed
+```
+
+It writes the same on an x86-64 PC and on a Raspberry Pi 4, whose CPU ends it with "Illegal instruction" if it runs without `run-user`:
+
+```
+fib(25) by signed returns: 75025
+a million calls by signed pointers: 10418216247439280
+bits of a pointer that its signature changed: 0
+```
+
+With signatures the last line would not be 0: here signing leaves a pointer as it is ([why](../../docs/plan.md#6-known-differences-from-an-arm-cpu)).
+
 ## Where things are
 
 - `src/code.rs`: memory for units, and their stubs.
