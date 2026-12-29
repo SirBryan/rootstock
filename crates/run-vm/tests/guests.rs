@@ -261,7 +261,7 @@ mod tests {
     /// Cycles, instructions and mispredicted branches of a program, from one of its lines to the next. Where the host's
     /// KVM gives a guest no counters, there is nothing to look at.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it counts no events"]
     fn a_vcpu_tells_at_each_line_what_it_has_counted() {
         let (number, program) = (0..)
             .zip(PROGRAMS)
@@ -291,7 +291,7 @@ mod tests {
 
     /// While four vCPUs work for the same words, one of them has the others' counts read, and what they are to count next set.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it counts no events"]
     fn a_vcpu_hears_at_a_line_what_the_others_have_counted_since_the_last() {
         const EVENTS: [u64; 2] = [0x76, 0xc0];
         let (number, program) = (0..)
@@ -339,7 +339,7 @@ mod tests {
 
     /// Translations are kept in a file, and any part of one is as good as a whole one.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn a_second_start_takes_its_code_from_the_translation_file() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let (_file, path) = in_memory();
@@ -372,7 +372,7 @@ mod tests {
     /// what it has is good for both. What another translator made, or this one for a CPU with other instructions or for macOS's
     /// machine and its register plan, is not taken, and is still there for those.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn a_translation_file_serves_each_translator_cpu_and_machine_with_its_own_code_alone() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let with = |from: &[u8], to: &[u8]| {
@@ -446,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn a_translation_file_is_the_users_alone_and_stays_as_long_as_it_is() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let path = new_path("limit");
@@ -496,7 +496,7 @@ mod tests {
     /// the next start, and all units of its page would go with it: a second start of macOS made 100,000 units instead of 20,000. Two libraries
     /// are as far from each other as before, so their stubs do go straight on.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn a_second_start_makes_next_to_no_unit_though_its_libraries_moved() {
         let (_file, path) = in_memory();
         let number = CASES.iter().position(|of| of.name == "imports").unwrap();
@@ -618,7 +618,7 @@ mod tests {
     /// be: the pages get stops 2 seconds after the start or as the first rest begins, the code runs again behind it, and somebody looks 4 seconds
     /// after the stops, in the second rest.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn the_ways_that_branches_take_are_known_at_the_next_start() {
         // The last start had next to nothing to add.
         ways(3, |starts, all_new| starts > 1 && all_new < 64);
@@ -627,14 +627,14 @@ mod tests {
     /// Somebody looks some 4 and 12 seconds after the first time that there was time for it. With these rests that is once before the code runs again
     /// and once behind it. An early look knows few ways, which may change nothing: 77 of 125 pages kept their units.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn the_ways_that_branches_take_are_new_once_to_who_looks_twice() {
         ways(8, |_, _| true);
     }
 
     /// What was hot in one start has its turn in the next before it is hot there, and what was made then is there with the units.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn what_was_hot_in_one_start_is_known_at_the_next() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
@@ -824,7 +824,7 @@ mod tests {
     /// of registers, a translation file, first empty and then full, and no vCPU of the monitor's own. `cargo xtask vm` runs this on the
     /// very file that users get as well.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn a_program_has_all_that_macos_has() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
@@ -901,7 +901,7 @@ mod tests {
         ran_in_regions(least);
     }
 
-    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" as_on_a_real_chip:
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too" as_on_a_real_chip:
         bare_programs_see_what_they_see_on_a_real_chip_1_of_17 1
         bare_programs_see_what_they_see_on_a_real_chip_2_of_17 2
         bare_programs_see_what_they_see_on_a_real_chip_3_of_17 3
@@ -968,7 +968,7 @@ mod tests {
         }
     }
 
-    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" late:
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too" late:
         the_checks_tell_of_an_ic_for_all_that_is_worked_off_late 0
         the_checks_tell_of_a_tlbi_that_is_worked_off_late 1
         the_checks_tell_of_an_ic_for_a_page_that_is_worked_off_late 2
@@ -995,7 +995,7 @@ mod tests {
         assert_eq!(outcome.end, End::Off, "{log}\n{cpus}");
     }
 
-    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" finds_page_tables:
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too" finds_page_tables:
         a_program_finds_page_tables_beside_more_blocks_than_there_are 0
         a_program_finds_page_tables_beside_a_block_that_comes_and_goes 1
     }
@@ -1125,7 +1125,7 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm" suspended:
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself" suspended:
         a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_17 1
         a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_17 2
         a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_17 3
@@ -1148,13 +1148,13 @@ mod tests {
     /// A `dsb` waits for every vCPU that may still be in dropped code. One that stopped as if it were would never answer, and the one at the
     /// `dsb` never come to its own stop. Mostly KVM's mark for a vCPU without a CPU ends such a wait: not here.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_vcpu_that_waits_for_one_that_has_stopped_gets_on_and_stops_too_in_remap() {
         stops("remap");
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_vcpu_that_waits_for_one_that_has_stopped_gets_on_and_stops_too_in_regions() {
         stops("regions");
     }
@@ -1185,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_suspended_machine_goes_on_from_its_state_twice_and_no_other_machine_does() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
@@ -1227,7 +1227,7 @@ mod tests {
     /// What no start would take is refused by the look before it, for the same reason, and a look changes nothing: the machine goes on from the same
     /// state behind it, and the translation file isn't touched. One on another CPU is told of no difference.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_look_at_a_suspended_machine_tells_whether_it_could_go_on() {
         type Change<'a> = &'a dyn Fn(&mut Machine<'_>);
         fn state<'a>(machine: &'a mut Machine<'_>) -> &'a mut Vec<u8> {
@@ -1341,7 +1341,7 @@ mod tests {
     /// Nothing wakes this one. In the machine that goes on it starts anew, as PSCI lets it at any time, and not behind its call. Before that call
     /// is made there is nothing to go on from: the next machine would make it, and sleep for good.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_suspended_machine_that_slept_by_system_suspend_starts_at_its_orders() {
         let program = [
             0xd2b8_8000_u32, // mov x0, #0xc4000000
@@ -1364,7 +1364,7 @@ mod tests {
 
     /// A vCPU that is kicked before it waits doesn't wait. With the kick lost it would sleep for good.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_kick_from_before_the_machine_was_suspended_ends_a_wait_behind_that() {
         let program = [
             0xd2b8_6000_u32, // mov x0, #0xc3000000
@@ -1393,7 +1393,7 @@ mod tests {
     /// The vCPU remembers where an interrupt stopped it in the middle of a unit, with where the registers were there. The machine that goes on
     /// has only what ARM knows of that, and nothing of this: the handler, in which it was suspended, goes back by the registers all the same.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_machine_suspended_in_an_interrupt_goes_back_to_the_middle_of_what_that_stopped() {
         let program = [
             0x1000_4001_u32, // adr x1, #0x800
@@ -1461,7 +1461,7 @@ mod tests {
     /// The VMM tells one vCPU of the devices' lines, whether it is on or off: the first. In the machine that goes on that one is off from the
     /// beginning, and the other one sleeps until something is typed, which the host does when it hears a line.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_suspended_machine_whose_first_vcpu_was_off_hears_its_devices() {
         let program = [
             0xd2b8_8000_u32, // mov x0, #0xc4000000
@@ -1529,7 +1529,7 @@ mod tests {
     /// middle of that the host sleeps, and its own counter runs on by three minutes, or goes back by as many. The guest starts the machine
     /// anew if it sees time go back or jump by a minute, or if its timer is early or a minute late.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: the host's clock doesn't jump there"]
     fn a_guest_sees_nothing_of_the_hosts_sleep() {
         let program = [
             0x1000_08f4_u32, // adr x20, 8f
@@ -1626,7 +1626,7 @@ mod tests {
     /// 49 ms eight times in a row, and it did a hundred `dsb`s in each of them. If they wait for the second, that is one or two, however little CPU
     /// the host has for either. But nobody waits for one that is out while it is in the monitor, so once says nothing.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: nothing keeps a vCPU out there"]
     fn nobody_waits_for_a_vcpu_that_the_host_keeps_out_of_the_guest() {
         const SECOND: u64 = 24_000_000;
         let program = [
@@ -1706,7 +1706,7 @@ mod tests {
     /// case has a device that takes 200 ms each time, five times in each part, and one vCPU with a `TLBI` and its `dsb` each millisecond. If
     /// they wait for the device, there are ten of those in a part.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: its `virt` has no such device"]
     fn nobody_waits_for_a_device_that_answers_late() {
         let number = CASES.iter().position(|of| of.name == "late").unwrap();
         let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
@@ -1734,7 +1734,8 @@ mod tests {
     /// Runs a program given by its words, each part at its place behind the first instruction.
     fn runs_to_its_end(parts: &[(u64, &[u32])]) {
         let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
-        machine.arm_entry = machine.ram.at + 0x8000;
+        // QEMU has its device tree in the first MiB.
+        machine.arm_entry = machine.ram.at + (2 << 20);
         for (at, words) in parts {
             let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             machine.load.push((machine.arm_entry + at, bytes));
@@ -1833,13 +1834,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it decides how much memory the monitor has"]
     fn code_that_does_not_fit_in_the_monitors_heap_runs_all_the_same_on_one_vcpu() {
         does_not_fit(1, 10_240, 32, 1..=2);
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it decides how much memory the monitor has"]
     fn code_that_does_not_fit_in_the_monitors_heap_runs_all_the_same_on_four_vcpus() {
         does_not_fit(4, 10_240, 32, 1..=2);
     }
@@ -1847,7 +1848,7 @@ mod tests {
     /// With twice the heap and code for more than twice as long a line, less of the heap was left at the least than in the test above: 0.6 to
     /// 2.7 MiB of 64 where that had 2.5 to 5.1 of 32.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it decides how much memory the monitor has"]
     fn code_that_does_not_fit_in_the_monitors_heap_leaves_enough_of_a_larger_one() {
         does_not_fit(4, 16_384, 64, 1..=1);
     }
@@ -1855,7 +1856,7 @@ mod tests {
     /// After a system call that the monitor did without leaving translated code, an exception whose handler
     /// returns straight into EL0 finds the CPU as it was: here the one of a full return stack.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_program_that_calls_deeper_than_its_return_stack_goes_on_after_a_system_call() {
         // To EL0, with a vector table at 0x800.
         let entry = [
@@ -1891,7 +1892,7 @@ mod tests {
     /// The handler of a system call sends its own vCPU an interrupt, which is masked there. It comes before
     /// the first instruction behind the system call, although 99 returns before it took none.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn an_interrupt_masked_in_a_system_call_is_taken_at_its_return() {
         // To EL0, with a vector table at 0x800 and the interrupt controller on.
         let entry = [
@@ -1978,7 +1979,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: its `virt` has no AES engine"]
     fn the_monitor_is_the_aes_engine_and_another_vcpu_sees_the_data_at_the_interrupt() {
         let outcome = with_engine(0).run().unwrap();
         assert_eq!(outcome.end, End::Off, "{}{}", outcome.log, outcome.cpus);
@@ -2001,7 +2002,7 @@ mod tests {
 
     /// Most of its time the program is between two words of a command. The state has all that the engine was told, but not the machine's key.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn a_machine_that_is_suspended_in_a_command_of_the_aes_engine_ends_it_in_another_monitor() {
         // 11 has keys that come with the command, too.
         for which in [0, 11] {
@@ -2027,7 +2028,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: its `virt` has no AES engine"]
     fn a_command_that_the_monitor_does_not_know_goes_to_the_vmm_behind_the_key() {
         let outcome = with_engine(2).run().unwrap();
         let End::Broken(why) = outcome.end else {
@@ -2040,7 +2041,7 @@ mod tests {
     /// old one. If they kept the CPU meanwhile for as long as the host lets a thread run, that took 20 to 40 seconds of it.
     /// The time on the wall also says how much else the host has to do.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn vcpus_that_share_one_cpu_make_way_for_each_other() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
@@ -2171,7 +2172,7 @@ mod tests {
 
     /// Waits for the line that the first programs of the initramfs end with.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; in QEMU too"]
     fn linux_runs_its_tests_and_switches_itself_off() {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
@@ -2241,7 +2242,7 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm" linux_suspended:
+    in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: it suspends its machines by itself" linux_suspended:
         linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_1_of_4 0
         linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_2_of_4 1
         linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_3_of_4 2
@@ -2251,7 +2252,7 @@ mod tests {
     /// Kernels of one source that were built in other ways have many functions in common, and other words around them. So have
     /// one's pages before and after it has fitted itself to its vCPUs.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; in QEMU too"]
     fn linux_takes_its_code_from_the_translation_file_that_other_kernels_have_filled() {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
@@ -2297,7 +2298,7 @@ mod tests {
 
     /// The devices come to rest after the vCPUs, so a line may still move when nobody takes that any more. The machine that goes on begins with it.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
     fn linux_answers_what_was_typed_while_the_machine_stood_still() {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
@@ -2363,7 +2364,7 @@ mod tests {
         }
     }
 
-    in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm" little_memory:
+    in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: it decides how much memory the monitor has" little_memory:
         linux_runs_with_little_memory_for_the_monitor_1_of_4 0
         linux_runs_with_little_memory_for_the_monitor_2_of_4 1
         linux_runs_with_little_memory_for_the_monitor_3_of_4 2
@@ -2380,7 +2381,7 @@ mod tests {
     /// `examples/linux.rs` with a pipe in place of the terminal: what is typed arrives, a prompt is shown before its line has an end, and
     /// it ends with the machine.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; in QEMU too"]
     fn linux_in_the_example_has_the_terminal_as_its_console() {
         let (kernels, _) = linux();
         let directory = kernels[0].parent().unwrap();
@@ -2422,7 +2423,7 @@ mod tests {
     /// The second answer says how often the serial port's interrupt was taken. Its line is high until the driver has
     /// read what came, so a machine that misses the fall takes it for ever: a handful is right, not thousands.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; in QEMU too"]
     fn linux_starts_to_a_shell_that_answers() {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();

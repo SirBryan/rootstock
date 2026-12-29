@@ -13,6 +13,7 @@ The repository's own commands, run as `cargo xtask COMMAND`:
 
 `src/check.rs` lists the steps of `check`; each builds in a directory of its own under `target/`, so that none waits for
 another. `src/manifests.rs` checks what Cargo lets a manifest, the lock file or a crate's directory get wrong,
-`src/vectors.rs` that inline assembly has vector instructions with a VEX prefix only.
+`src/vectors.rs` that inline assembly has vector instructions with a VEX prefix only, and `src/vm.rs` that each test of `vm` says
+whether it runs in QEMU too.
 
 It has no dependencies, so that it starts fast.

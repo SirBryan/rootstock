@@ -25,24 +25,29 @@ mod tests {
     /// other tests have theirs below.
     const ABOVE: u64 = 4 << 30;
 
+    /// Whether the machine is made in QEMU, which has the memory of its `virt` where that board has it, and decides itself how a vCPU waits.
+    fn is_in_qemu() -> bool {
+        std::env::var_os("ROOTSTOCK_QEMU").is_some()
+    }
+
     fn ends(outcome: &Outcome, end: &End) {
         assert_eq!(&outcome.end, end, "{}\n{}", outcome.log, outcome.cpus);
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn vcpus_say_hello_take_faults_and_interrupts_and_end() {
         say_hello([1, 2, 4]);
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn many_vcpus_say_hello_take_faults_and_interrupts_and_end() {
         say_hello([16]);
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn more_vcpus_than_most_hosts_have_say_hello_take_faults_and_interrupts_and_end() {
         say_hello([20]);
     }
@@ -104,11 +109,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn the_cpu_waits_for_work_inside_the_machine_or_not_at_all() {
         let flags = std::fs::read_to_string("/proc/cpuinfo").unwrap();
         let has = |flag: &str| flags.split_whitespace().any(|word| word == flag);
         for inside in [true, false] {
+            if !inside && is_in_qemu() {
+                continue;
+            }
             let mut machine = selftest(1, 2);
             machine.waits_inside = inside;
             let outcome = machine
@@ -133,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_stack_that_runs_over_ends_the_machine_with_a_message() {
         let outcome = selftest(2, 1).run().unwrap();
         ends(&outcome, &End::Crash);
@@ -145,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_fault_while_a_fault_is_handled_is_named() {
         let outcome = selftest(3, 1).run().unwrap();
         ends(&outcome, &End::Crash);
@@ -157,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn an_interrupt_in_the_handler_of_another_ends_the_machine_with_a_message() {
         let outcome = selftest(15, 1).run().unwrap();
         ends(&outcome, &End::Crash);
@@ -171,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn the_first_crash_is_told_whole_when_all_vcpus_crash_at_once() {
         for _ in 0..20 {
             let outcome = selftest(5, 4).run().unwrap();
@@ -186,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_vcpu_of_the_monitors_own_works_beside_busy_ones_and_crashes_with_a_message() {
         for cpus in [1, 4] {
             let outcome = selftest(17, cpus).run().unwrap();
@@ -213,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn each_ring_reaches_its_own_part_of_a_vcpu_and_no_more() {
         for cpus in [1, 2, 4, 16] {
             ends(&selftest(6, cpus).run().unwrap(), &End::Off);
@@ -221,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn code_of_both_rings_is_entered_and_left_with_exact_state() {
         for cpus in [1, 2, 4, 16] {
             let machine = selftest(7, cpus);
@@ -232,11 +240,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn small_arm_programs_run_and_see_code_changed_under_them() {
         for cpus in [1, 2, 4, 16] {
             let mut machine = selftest(9, cpus);
-            if [2, 16].contains(&cpus) {
+            if [2, 16].contains(&cpus) && !is_in_qemu() {
                 machine.ram.at = ABOVE;
             }
             let outcome = machine.run().unwrap();
@@ -247,11 +255,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn arm_page_tables_say_what_programs_reach_while_others_change_them() {
         for cpus in [1, 2, 4, 16] {
             let mut machine = selftest(10, cpus);
-            if [2, 16].contains(&cpus) {
+            if [2, 16].contains(&cpus) && !is_in_qemu() {
                 machine.ram.at = ABOVE;
             }
             machine.ram.len = 512 << 20;
@@ -262,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn old_code_ends_at_a_dsb_even_on_vcpus_that_have_no_cpu() {
         let each_has_one = [(2, false), (4, false)].into_iter();
         // The platform on Windows doesn't say that a vCPU has none.
@@ -297,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn an_arm_system_starts_where_it_is_loaded_and_switches_itself_off() {
         // add x0, x0, #8; hvc #0: SYSTEM_OFF, if X0 is what the machine was given. Then a word that
         // is no instruction: no vector is set, so what follows never ends, and the log says so.
@@ -322,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn firmware_runs_in_memory_of_its_own() {
         let words = [
             0x5800_00c0u32, // ldr x0, 6f
@@ -345,7 +353,7 @@ mod tests {
 
     /// The first vCPU counts in a loop, the second one sleeps, and nobody switches the third one on.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: its own debugger looks at registers"]
     fn a_debugger_sees_the_registers_of_vcpus_that_run_sleep_and_are_off() {
         let words = [
             0xd2b0_8000u32, // movz x0, #0x8400, lsl #16
@@ -414,7 +422,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn the_log_begins_with_the_monitors_version_and_the_cpu() {
         let outcome = selftest(6, 1).run().unwrap();
         ends(&outcome, &End::Off);
@@ -431,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_wild_pointer_of_the_arm_kernel_ends_the_machine_with_a_message() {
         let outcome = selftest(8, 1).run().unwrap();
         ends(&outcome, &End::Crash);
@@ -443,9 +451,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_kernel_with_more_bits_of_address_than_there_are_is_refused_in_one_sentence() {
         let mut machine = Machine::new(monitor());
+        // QEMU has its device tree in the first MiB.
+        machine.arm_entry = machine.ram.at + (2 << 20);
         let code = bare::TOO_WIDE.iter().flat_map(|word| word.to_le_bytes());
         machine.load.push((machine.arm_entry, code.collect()));
         let outcome = machine.run().unwrap();
@@ -458,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_machine_that_never_ends_is_stopped() {
         let mut machine = selftest(4, 2);
         machine.limit = Duration::from_millis(300);

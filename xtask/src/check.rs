@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::manifests::{self, Library};
 use crate::vectors;
+use crate::vm;
 
 /// One Cargo command. Cargo locks its target directory while it builds, so each step that builds
 /// has a directory of its own and none waits for another.
@@ -372,9 +373,10 @@ const STEPS: &[Step] = &[
 ];
 
 /// Our own checks, which only read the sources and take a tenth of a second.
-const OWN: [(&str, Problems); 2] = [
+const OWN: [(&str, Problems); 3] = [
     ("manifests", manifests::problems),
     ("vectors", vectors::problems),
+    ("in QEMU", vm::problems),
 ];
 
 const DENY_WARNINGS: &[&str] = &["--", "-Dwarnings"];

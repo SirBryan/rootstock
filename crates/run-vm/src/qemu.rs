@@ -135,6 +135,20 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     if machine.without_sha || machine.without_avx512 || machine.without_pcid {
         return Err(Error::new("QEMU shows all that the host's CPU has"));
     }
+    if machine.without_steal_time || machine.without_hyperv || !machine.waits_inside {
+        return Err(Error::new("QEMU uses all that the host's KVM has"));
+    }
+    if machine.engine.at != 0 {
+        return Err(Error::new("QEMU's `virt` has no AES engine"));
+    }
+    if machine.keeps_out.is_some() || machine.host_sleeps.is_some() {
+        return Err(Error::new("nothing holds a machine up in QEMU"));
+    }
+    if machine.forgets.is_some() || machine.small_pages || !machine.count.is_empty() {
+        return Err(Error::new(
+            "QEMU says nothing of its memory, nor of events of the CPU",
+        ));
+    }
     let directory = Directory::new()?;
     let bind = |name: &str| {
         let path = directory.0.join(name);

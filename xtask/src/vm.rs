@@ -1,5 +1,7 @@
 //! `cargo xtask vm`: the tests that need KVM.
 
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -18,6 +20,11 @@ const ON_USERS: &str = "test(a_program_has_all_that_macos_has)";
 
 /// What the names of those begin with that start Linux.
 const LINUX: &str = "linux_";
+
+/// What the reason of an ignored test in run-vm ends with, one or the other: whether it also runs where `ROOTSTOCK_QEMU` has the machines made
+/// in QEMU. Behind the second comes why not, and it is left out there.
+const IN_QEMU: &str = "; in QEMU too";
+const NOT_IN_QEMU: &str = "; not in QEMU: ";
 
 /// Builds the monitor with its self-tests and the ARM programs of `bare`, and runs the ignored tests of run-vm on them.
 /// `tests` go to nextest as they are: a filter, or its options. But for a first `--counts`: then the monitor counts what
@@ -58,13 +65,30 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         }
         tests.extend(["--skip", LINUX]);
     }
+    let mut left_out = Vec::new();
+    if std::env::var_os("ROOTSTOCK_QEMU").is_some() {
+        match of_run_vm(root) {
+            Ok(tests) => left_out.extend(tests.into_iter().filter(|test| !test.is_in_qemu())),
+            Err(error) => {
+                eprintln!("xtask: reading run-vm's tests: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let programs = target.join(GUEST_TARGET).join("release/bare");
     let test = |monitor: &Path, tests: &[&str]| {
         let mut nextest = Command::new("cargo");
         nextest
             .args(["nextest", "run", "--locked", "--package=run-vm"])
             .arg("--run-ignored=only")
-            .args(tests)
+            .args(tests);
+        if !left_out.is_empty() && !tests.contains(&"--") {
+            nextest.arg("--");
+        }
+        for test in &left_out {
+            nextest.args(["--skip", &test.name]);
+        }
+        nextest
             .env("CARGO_TARGET_DIR", &target)
             .env("ROOTSTOCK_MONITOR", monitor)
             .env("ROOTSTOCK_BARE", &programs)
@@ -134,6 +158,12 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     } else {
         of_release()
     };
+    if !left_out.is_empty() {
+        eprintln!(
+            "NOT RUN: {} tests that say that they don't run in QEMU",
+            left_out.len()
+        );
+    }
     match linux {
         None => eprintln!("NOT RUN: Linux, as ROOTSTOCK_LINUX isn't set"),
         Some(from) => eprintln!(
@@ -149,6 +179,93 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     }
 }
 
+/// An ignored test of run-vm.
+#[derive(Debug, PartialEq, Eq)]
+struct Test {
+    /// The file and line of its reason.
+    at: String,
+    name: String,
+    reason: String,
+}
+
+impl Test {
+    fn is_in_qemu(&self) -> bool {
+        self.reason.ends_with(IN_QEMU)
+    }
+
+    fn says_whether(&self) -> bool {
+        let why = self.reason.split_once(NOT_IN_QEMU);
+        self.is_in_qemu() || why.is_some_and(|(_, why)| !why.is_empty())
+    }
+}
+
+/// Every test that `cargo xtask vm` runs and that doesn't say whether it runs in QEMU, a line each.
+pub(crate) fn problems(root: &Path) -> io::Result<Vec<String>> {
+    let silent = of_run_vm(root)?
+        .into_iter()
+        .filter(|test| !test.says_whether());
+    let told = silent.map(|test| {
+        format!(
+            "{}: {} is to end its reason with `{IN_QEMU}` or `{NOT_IN_QEMU}` and why: crates/run-vm/README.md",
+            test.at, test.name
+        )
+    });
+    Ok(told.collect())
+}
+
+/// Those in the files that are not for Windows alone.
+fn of_run_vm(root: &Path) -> io::Result<Vec<Test>> {
+    let mut tests = Vec::new();
+    for entry in fs::read_dir(root.join("crates/run-vm/tests"))? {
+        let path = entry?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let source = fs::read_to_string(&path)?;
+        if !source.contains("#![cfg(all(windows,") {
+            let shown = path.strip_prefix(root).unwrap_or(&path).display();
+            tests.extend(ignored(&shown.to_string(), &source));
+        }
+    }
+    tests.sort_by(|a, b| a.at.cmp(&b.at));
+    Ok(tests)
+}
+
+/// Those of one file, by themselves or as the parts of an `in_parts!`.
+fn ignored(file: &str, source: &str) -> Vec<Test> {
+    let mut tests = Vec::new();
+    // The reason that the next function has, or all names up to the closing brace.
+    let (mut of_next, mut of_all) = (None, None);
+    for (line, number) in source.lines().map(str::trim).zip(1..) {
+        let quoted = || line.split('"').nth(1).unwrap_or_default();
+        let test = |name: &str, (at, reason): (usize, &str)| Test {
+            at: format!("{file}:{at}"),
+            name: name.to_owned(),
+            reason: reason.to_owned(),
+        };
+        if line.starts_with("#[ignore") {
+            of_next = Some((number, quoted()));
+        } else if line.starts_with("in_parts! {") {
+            of_all = Some((number, quoted()));
+        } else if line == "}" {
+            of_all = None;
+        } else if let Some(reason) = of_all {
+            tests.extend(
+                line.split_whitespace()
+                    .next()
+                    .map(|name| test(name, reason)),
+            );
+        } else if let Some(function) = line.strip_prefix("fn ")
+            && let Some(reason) = of_next.take()
+            && let Some((name, _)) = function.split_once('(')
+            && !name.starts_with('$')
+        {
+            tests.push(test(name, reason));
+        }
+    }
+    tests
+}
+
 /// Which programs Linux ran decides what the times of two runs say of each other.
 fn checksum(file: &Path) -> String {
     let output = Command::new("sha256sum").arg(file).output();
@@ -157,11 +274,59 @@ fn checksum(file: &Path) -> String {
     sum.unwrap_or_else(|| "without a checksum".into())
 }
 
-pub(crate) fn succeeded(what: &str, status: std::io::Result<std::process::ExitStatus>) -> bool {
+pub(crate) fn succeeded(what: &str, status: io::Result<std::process::ExitStatus>) -> bool {
     match status {
         Ok(status) if status.success() => return true,
         Ok(status) => eprintln!("xtask: {what}: {status}"),
         Err(error) => eprintln!("xtask: {what}: did not start: {error}"),
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_says_whether_it_runs_in_qemu_and_one_that_does_not_is_told() {
+        let source = r#"
+            macro_rules! in_parts {
+                #[ignore = $needs]
+                fn $name() {
+            }
+            #[test]
+            #[ignore = "needs it; in QEMU too"]
+            fn a() {
+            }
+            fn no_test() {
+            #[ignore = "needs it; not in QEMU: it has none"]
+            #[cfg(unix)]
+            fn b() {
+            }
+            #[ignore = "needs it; not in QEMU: "]
+            fn c() {
+            }
+            #[ignore]
+            fn d() {
+            }
+            in_parts! { "needs it" these:
+                e_1_of_2 0
+                e_2_of_2 1
+            }
+            fn no_test_either() {
+        "#;
+        let tests = ignored("f", source);
+        let names: Vec<_> = tests.iter().map(|test| &*test.name).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e_1_of_2", "e_2_of_2"]);
+        let of = |is: fn(&Test) -> bool| tests.iter().map(is).collect::<Vec<_>>();
+        assert_eq!(
+            of(Test::is_in_qemu),
+            [true, false, false, false, false, false]
+        );
+        assert_eq!(
+            of(Test::says_whether),
+            [true, true, false, false, false, false]
+        );
+        assert_eq!(tests[0].at, "f:7");
+    }
 }
