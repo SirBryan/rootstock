@@ -461,7 +461,7 @@ mod tests {
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn a_second_start_takes_its_code_from_the_translation_file() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
-        let path = new_path("kept");
+        let (_file, path) = in_memory();
         // A vCPU of the monitor's own makes regions here, and those are entered and left at places for which other units are made.
         let start = || kept(&monitor, &path, |machine| machine.own_cpu = false);
         let first = start();
@@ -485,7 +485,6 @@ mod tests {
         damaged.iter_mut().step_by(1009).for_each(|byte| *byte ^= 1);
         put(&path, &damaged);
         start();
-        std::fs::remove_file(path).unwrap();
     }
 
     /// A file goes by what makes its units, and by nothing else of the monitor: its text and its addresses are others here, and
@@ -505,7 +504,7 @@ mod tests {
             }
             other
         };
-        let path = new_path("others");
+        let (_file, path) = in_memory();
         // What this counts is what each start writes as it runs, and a vCPU of the monitor's own would add to that by the clock.
         let told = |monitor: &[u8], path: &Path, set: fn(&mut Machine<'_>)| {
             kept_told(monitor, path, |machine| {
@@ -525,7 +524,12 @@ mod tests {
         let mut added = |monitor: &[u8], set: fn(&mut Machine<'_>), says: &str| {
             let (now, log) = told(monitor, &path, set);
             assert!(log.contains(says), "{says}: {log}");
-            now.len() - std::mem::replace(&mut len, now.len())
+            let added = now.len() - std::mem::replace(&mut len, now.len());
+            let of_the_file = log
+                .lines()
+                .find(|line| line.contains("of the translation file: "));
+            println!("{added} bytes added to {first}, {says:?}: {of_the_file:?}");
+            added
         };
         let without_sha = |machine: &mut Machine<'_>| machine.without_sha = true;
         let of_macos = |machine: &mut Machine<'_>| machine.firmware = (1 << 20, vec![0; 1 << 16]);
@@ -541,9 +545,8 @@ mod tests {
         assert!(added(&another, |_| (), sources) > all);
         if has_other_machines() {
             // Its code has another size, so what it would write by itself is the measure.
-            let alone = new_path("macos");
+            let (_file, alone) = in_memory();
             let whole = told(&monitor, &alone, of_macos).0.len();
-            std::fs::remove_file(alone).unwrap();
             let settings = "the translator's settings";
             assert!(added(&monitor, of_macos, settings) > whole * 9 / 10);
             assert!(added(&monitor, |_| (), settings) < few);
@@ -559,7 +562,6 @@ mod tests {
             added(&monitor, with_uefi, "") < few,
             "Linux behind firmware"
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -662,10 +664,10 @@ mod tests {
     ///
     /// Starts the case with rests of `rest` seconds until `ends` says so of how many starts there were, and of how many pages more was known in
     /// the last one.
-    fn ways(name: &str, rest: u64, ends: impl Fn(u32, u64) -> bool) {
+    fn ways(rest: u64, ends: impl Fn(u32, u64) -> bool) {
         // The case has some 920 pages. An early look knows something of 126: where that is forgotten the next one has 995 for the first time.
         const PAGES: u64 = 950;
-        let path = new_path(name);
+        let (_file, path) = in_memory();
         let number = CASES.iter().position(|of| of.name == "sides").unwrap();
         let (mut firsts, mut none, mut starts) = (0, 0, 0);
         let mut makes_regions = false;
@@ -722,7 +724,6 @@ mod tests {
         );
         // Each start makes the quick units once more by whose places it entered and left its regions.
         assert!(makes_regions || written_twice(&path) == 0);
-        std::fs::remove_file(path).unwrap();
     }
 
     /// Only what goes another way than in the starts before adds to what is known, so they come to an end. The rests are as short as they can
@@ -732,7 +733,7 @@ mod tests {
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn the_ways_that_branches_take_are_known_at_the_next_start() {
         // The last start had next to nothing to add.
-        ways("ways", 3, |starts, all_new| starts > 1 && all_new < 64);
+        ways(3, |starts, all_new| starts > 1 && all_new < 64);
     }
 
     /// Somebody looks some 4 and 12 seconds after the first time that there was time for it. With these rests that is once before the code runs again
@@ -740,7 +741,7 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn the_ways_that_branches_take_are_new_once_to_who_looks_twice() {
-        ways("ways-twice", 8, |_, _| true);
+        ways(8, |_, _| true);
     }
 
     /// What was hot in one start has its turn in the next before it is hot there, and what was made then is there with the units.
@@ -749,7 +750,7 @@ mod tests {
     fn what_was_hot_in_one_start_is_known_at_the_next() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
-        let path = new_path("hot");
+        let (_file, path) = in_memory();
         let is_hot = |program: &Program| program.name == "hot";
         let number = PROGRAMS.iter().position(is_hot).unwrap();
         for start in 0..2 {
@@ -782,7 +783,6 @@ mod tests {
                 "{told}"
             );
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     /// What only a monitor of `--better` says, at its end.
@@ -2130,8 +2130,8 @@ mod tests {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let mut state = seed();
         let mut failed = Vec::new();
-        let path = new_path(&format!("suspended-{first}"));
         for guest in quarter(&kernels, first) {
+            let (_file, path) = in_memory();
             let machine = || {
                 let mut machine = start(&monitor, &guest, &initramfs, "");
                 machine.store = Some(path.clone());
@@ -2162,7 +2162,6 @@ mod tests {
                 println!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
                 failed.push(guest);
             }
-            std::fs::remove_file(&path).unwrap();
         }
         assert!(failed.is_empty(), "{failed:?}");
     }
@@ -2181,7 +2180,7 @@ mod tests {
     fn linux_takes_its_code_from_the_translation_file_that_other_kernels_have_filled() {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
-        let path = new_path("common");
+        let (_file, path) = in_memory();
         let mut file = Translated::default();
         let run = |file: &mut Translated, guest: (PathBuf, u32)| {
             let mut machine = start(&monitor, &guest, &initramfs, "");
@@ -2219,7 +2218,6 @@ mod tests {
             run(&mut file, (kernel.clone(), 1));
         }
         run(&mut file, (kernels[0].clone(), 4));
-        std::fs::remove_file(path).unwrap();
     }
 
     /// The devices come to rest after the vCPUs, so a line may still move when nobody takes that any more. The machine that goes on begins with it.
