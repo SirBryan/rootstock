@@ -64,6 +64,7 @@ and vCPUs, in which order, but nothing of that system itself. Nobody compares wh
 cargo xtask case                              # all, on this tree's monitor
 cargo xtask case calls --before MONITOR       # one, by turns with another monitor: a file of `cargo build`, or a flat one
 cargo xtask case calls --rounds 20 --before MONITOR --before MONITOR   # only times, each round against MONITOR's, which is given twice as a control
+cargo xtask case turned --rounds 7 --file --before MONITOR   # the same, each on a translation file that a start of its own has filled
 cargo xtask case calls --counts               # what each vCPU and the monitor did with the time
 cargo xtask case opening --code               # what the CPU counted in ARM's code, without the monitor
 cargo xtask case far --small-pages            # by turns with a host that has only pages of 4 KiB for the ARM memory

@@ -1,4 +1,4 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case [--wide] PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N]
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case [--wide] PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N [--file]]
 //! MONITOR... -- [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
 //! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`. With `--rest` each monitor starts with an empty translation
 //! file, once with some seconds of rest in the case and behind it and once with none, and then once more with what is in that file. With `--own`
@@ -118,12 +118,13 @@ mod on_kvm {
         let names = names.get(1..).unwrap_or_default();
         let (programs, how, monitors) = match files {
             [programs, "--x86", _, monitors @ ..] => (programs, "--x86", monitors),
+            [programs, "--rounds", _, "--file", monitors @ ..] => (programs, "--rounds", monitors),
             [programs, "--rounds", _, monitors @ ..] => (programs, "--rounds", monitors),
             [programs, how, monitors @ ..] if how.starts_with("--") => (programs, *how, monitors),
             [programs, monitors @ ..] => (programs, "", monitors),
             [] => {
                 return Err(
-                    "usage: case [--wide] PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N] MONITOR... -- [NAME...]"
+                    "usage: case [--wide] PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N [--file]] MONITOR... -- [NAME...]"
                         .into(),
                 );
             }
@@ -140,6 +141,7 @@ mod on_kvm {
             [_, "--rounds", rounds, ..] => Some(rounds.parse()?),
             _ => None,
         };
+        let rounds_with_file = matches!(files, [_, "--rounds", _, "--file", ..]);
         let programs = Programs {
             file: std::fs::read(programs)?,
             is_wide,
@@ -168,17 +170,29 @@ mod on_kvm {
             {
                 println!("{}", case.name);
                 if let Some(rounds) = rounds {
-                    over += by_rounds(monitors, &loaded, rounds, case.name, |monitor| {
-                        let place = Place {
-                            monitor,
-                            small_pages: false,
-                            is_x86: false,
-                            store: None,
-                            has_own: false,
-                            forgotten: false,
-                        };
-                        run(place, &programs, number, case, Look::Times, rings)
-                    })?;
+                    let stores: Vec<_> = (0..monitors.len()).map(store).collect();
+                    let place = |which: usize| Place {
+                        monitor: &loaded[which],
+                        small_pages: false,
+                        is_x86: false,
+                        store: rounds_with_file.then(|| (stores[which].as_path(), None)),
+                        has_own: false,
+                        forgotten: false,
+                    };
+                    let start =
+                        |which| run(place(which), &programs, number, case, Look::Times, rings);
+                    let its = by_rounds(
+                        monitors,
+                        &loaded,
+                        rounds,
+                        case.name,
+                        rounds_with_file,
+                        start,
+                    );
+                    for store in stores.iter().filter(|store| store.exists()) {
+                        std::fs::remove_file(store)?;
+                    }
+                    over += its?;
                 } else if counts {
                     for (file, monitor) in monitors.iter().zip(&loaded) {
                         let place = Place {
@@ -603,12 +617,14 @@ mod on_kvm {
     /// Each monitor is started once a round, without counting, and each round begins with another one. A host with other work has another speed each
     /// minute, so a time is compared with the first monitor's in the same round. That one may be given several times, as a control: a part is only
     /// called slower or faster than it if it is so against each of them. One of the others that falls is said and left out from there on.
+    /// With `fills` a round goes before them that counts for nothing: it fills each one's translation file.
     fn by_rounds(
         files: &[&str],
         monitors: &[Vec<u8>],
         rounds: usize,
         case: &str,
-        start: impl Fn(&[u8]) -> Result<Told, Error>,
+        fills: bool,
+        start: impl Fn(usize) -> Result<Told, Error>,
     ) -> Result<usize, Error> {
         if rounds == 0 || monitors.len() < 2 {
             return Err("rounds are of two monitors or more".into());
@@ -621,13 +637,13 @@ mod on_kvm {
         let mut times: BTreeMap<(String, usize), Vec<f64>> = BTreeMap::new();
         let last = monitors.len() - 1;
         let mut gone: Vec<&Vec<u8>> = Vec::new();
-        for round in 0..rounds {
+        for round in 0..rounds + usize::from(fills) {
             for which in (0..monitors.len()).map(|place| (round + place) % monitors.len()) {
                 let monitor = &monitors[which];
                 if gone.contains(&monitor) {
                     continue;
                 }
-                let told = match start(monitor) {
+                let told = match start(which) {
                     Ok(told) => told,
                     Err(error) => {
                         // An old one may have a fault that is mended by now, and then says nothing of this tree's.
@@ -647,6 +663,10 @@ mod on_kvm {
                         continue;
                     }
                 };
+                if fills && round == 0 {
+                    // What it left in its translation file is what the others begin with.
+                    continue;
+                }
                 for (name, time) in told.console.lines().filter_map(timed) {
                     if !names.iter().any(|known| known == name) {
                         names.push(name.to_owned());

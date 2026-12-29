@@ -10,7 +10,7 @@ use crate::vm::{GUEST_TARGET, TARGET, succeeded};
 /// with a translation file that an earlier start has filled; `--forgotten` for the same beside turns in which the host has to read that
 /// from the disk again 20 times a second, as one with little memory does; `--rest` to start each case on an empty one, with some seconds of rest in it
 /// and without, and then on what each left there; `--own` to start each with a vCPU of the monitor's own for work that can wait, and without; `--rounds N` to compare the others' times with the first `--before` one's round by round,
-/// which holds on a host with other work too; `--wide` for wide machines, whose kernels have
+/// which holds on a host with other work too, and with `--file` beside it each on the file that a start of its own filled; `--wide` for wide machines, whose kernels have
 /// 48 bits of address, as well as any of these; `--x86` for an x86-64 kernel that does the same beside them; `--before FILE` for another monitor to take turns with this tree's, as often as wanted; and the
 /// names of cases, or none for all.
 pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
@@ -102,7 +102,7 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
         cases.arg("--small-pages");
     } else if code {
         cases.arg("--code");
-    } else if stored {
+    } else if stored && rounds.is_none() {
         cases.arg("--file");
     } else if forgotten {
         cases.arg("--forgotten");
@@ -112,6 +112,9 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
         cases.arg("--own");
     } else if let Some(rounds) = rounds {
         cases.args(["--rounds", rounds]);
+        if stored {
+            cases.arg("--file");
+        }
     } else if x86 {
         let kernel: PathBuf = [TARGET, "dist", "monitor"].iter().collect();
         cases.arg("--x86").arg(target_x86.join(kernel));

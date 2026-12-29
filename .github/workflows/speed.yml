@@ -32,7 +32,8 @@ concurrency:
 jobs:
   speed:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    # Three starts of each case and round take some 25 minutes, and each commit more by hand a third of that.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,14 +77,25 @@ jobs:
       - name: The cases
         shell: bash
         env:
-          CASES: ${{ inputs.cases || 'begin starts click range events kernel-calls retain' }}
+          CASES: ${{ inputs.cases || 'begin starts click range events kernel-calls retain turned' }}
           ROUNDS: ${{ inputs.rounds || 15 }}
         run: |
           read -r first < others.list
           before=(--before "others/$first")
           while read -r other; do before+=(--before "others/$other"); done < others.list
           read -ra cases <<< "$CASES"
-          cargo xtask case --rounds "$ROUNDS" "${before[@]}" "${cases[@]}"
+          # What this one asks about needs a translation file that a start before has filled. A start takes 15 s, and its times differ little.
+          plain=() filed=() fell=0
+          for case in "${cases[@]}"; do
+            if [ "$case" = turned ]; then filed+=("$case"); else plain+=("$case"); fi
+          done
+          if [ ${#filed[@]} != 0 ]; then
+            cargo xtask case --rounds "$((ROUNDS < 7 ? ROUNDS : 7))" --file "${before[@]}" "${filed[@]}" || fell=1
+          fi
+          if [ ${#plain[@]} != 0 ]; then
+            cargo xtask case --rounds "$ROUNDS" "${before[@]}" "${plain[@]}" || fell=1
+          fi
+          exit $fell
 
   # Other people's programs, built from their makers' source for both CPUs. They stay in the cache, which only the workflows here read.
   programs:
