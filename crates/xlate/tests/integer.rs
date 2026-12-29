@@ -694,6 +694,30 @@ fn a_constant_that_an_earlier_instruction_began_is_not_entered_at_its_second_par
     assert!(!may_enter(2));
 }
 
+/// Whether an address is a multiple of 16 is known where the code makes it, but only to who comes from there.
+#[test]
+fn a_pair_at_a_constant_address_is_loaded_without_a_test() {
+    let load = |at: u32| 0xa940_0d42 | at << 15; // ldp x2, x3, [x10, #8 * at]
+    let jumps = |unit: &Unit| {
+        let pairs = unit.code.windows(2);
+        pairs.filter(|&bytes| bytes == [0x0f, 0x85]).count() // jne
+    };
+    let tested = jumps(&unit(&[load(2), RET]));
+    for low in [0x7280_u32, 0x7288] {
+        for at in [2, 3] {
+            let words = [
+                0xd280_000a | low << 5, // movz x10, #low
+                0xf2a2_468a,            // movk x10, #0x1234, lsl #16
+                load(at),
+                RET,
+            ];
+            let known = unit(&words);
+            assert_eq!(jumps(&known) + 1, tested);
+            assert!(known.side.iter().all(|row| row.word != 2 || !row.enter));
+        }
+    }
+}
+
 /// Who signs in earnest has to take the instruction out of `unread_modifier`, which the test above is about.
 #[test]
 fn what_a_pointer_is_signed_with_is_not_read() {

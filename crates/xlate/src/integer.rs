@@ -788,7 +788,7 @@ impl Emitter<'_> {
     }
 
     /// The constant that the last few instructions have made in a register of 64 bits, if they have, and the word of the first of them.
-    fn constant_before(&self, register: Reg) -> Option<(u64, u32)> {
+    pub(crate) fn constant_before(&self, register: Reg) -> Option<(u64, u32)> {
         const LAST: usize = 12;
         let bit = 1_u32.checked_shl(register.0.into())?;
         let (steps, here) = (self.steps(), self.here());

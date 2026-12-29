@@ -49,7 +49,8 @@ impl Emitter<'_> {
                 ..
             } => {
                 let place = self.place(Addr::Imm { rn, wb, off });
-                let whole = size == Size::D && self.loads_whole(rn, place.at);
+                let off = if wb == Wb::Post { 0 } else { off };
+                let whole = size == Size::D && self.loads_whole(rn, off, place.at);
                 self.load_vector_pair(size, whole, vt, vt2, place.at)?;
                 self.write_back(place);
             }

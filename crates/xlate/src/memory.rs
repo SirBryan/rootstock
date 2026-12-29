@@ -186,8 +186,10 @@ impl Emitter<'_> {
                 match size {
                     Size::S => self.load_words(fill, rt, rt2, place.at),
                     Size::D => {
-                        let whole = self.loads_whole(rn, place.at);
-                        self.load_pair(whole, rt, rt2, place);
+                        let off = if wb == Wb::Post { 0 } else { off };
+                        let whole = self.loads_whole(rn, off, place.at);
+                        let stored = self.half_stored_soon(rn, off, [rt, rt2]);
+                        self.load_pair(whole, stored, rt, rt2, place);
                     }
                     _ => return Err(Uncovered),
                 }
@@ -379,10 +381,16 @@ impl Emitter<'_> {
     /// So it is two at the other addresses, and on the stack, as the stores it reads were.
     ///
     /// Bases are mostly multiples of 16: then the offset says which it is, and the other way is a jump
-    /// away. Overwrites EFLAGS.
-    pub(crate) fn loads_whole(&mut self, base: Reg, at: Mem) -> bool {
+    /// away. Code that is made as the program runs has its addresses in its instructions, half of them no
+    /// such multiples, and there is nothing to test. Overwrites EFLAGS.
+    pub(crate) fn loads_whole(&mut self, base: Reg, off: i32, at: Mem) -> bool {
         if is_stack(base) {
             return false;
+        }
+        if let Some((value, since)) = self.constant_before(base) {
+            // As for a MOVK: whoever comes in here may have another base.
+            self.count_on_since(since);
+            return value.wrapping_add_signed(off.into()) & 8 == 0;
         }
         let whole = at.disp & 8 == 0;
         if self.is_again() {
@@ -394,7 +402,7 @@ impl Emitter<'_> {
     }
 
     /// Two registers of 64 bits.
-    fn load_pair(&mut self, whole: bool, rt: Reg, rt2: Reg, place: Place) {
+    fn load_pair(&mut self, whole: bool, stored: [bool; 2], rt: Reg, rt2: Reg, place: Place) {
         let at = place.at;
         // Nothing is written before both halves are there, as the second access may fault.
         let second = self.dest(rt2, RDX);
@@ -407,7 +415,8 @@ impl Emitter<'_> {
         let [both, ..] = self.plan.vector_scratch().map(Xmm);
         // The new base is made of what `rcx` holds.
         let has_room = place.back.is_none() || at.base != RCX;
-        let soon = [rt, rt2].map(|register| has_room && self.leads_on(register));
+        let soon = [(rt, stored[0]), (rt2, stored[1])]
+            .map(|(register, stored)| has_room && (stored || self.leads_on(register)));
         if soon != [false; 2] {
             // The one access says what the halves are (docs/interfaces.md, rule 9). But out of a vector register they come some 5
             // cycles later than by a load of their own.
@@ -443,6 +452,39 @@ impl Emitter<'_> {
         self.write(rt, first);
         self.asm.high_half(second, both);
         self.write(rt2, second);
+    }
+
+    /// Which half of a pair one of the next instructions stores, from the same base. Memory is given out so:
+    /// where the free part begins and where it ends are loaded, and a new beginning is stored. The next to
+    /// ask loads the pair before that store is in the cache, and only a load of the half alone gets it.
+    fn half_stored_soon(&self, base: Reg, off: i32, loaded: [Reg; 2]) -> [bool; 2] {
+        const NEXT: usize = 12;
+        let none = [false; 2];
+        if loaded.contains(&base) {
+            return none;
+        }
+        let (steps, here) = (self.steps(), self.here());
+        for (step, before) in steps[here + 1..].iter().zip(&steps[here..]).take(NEXT) {
+            if !before.next || step.word != before.word + 1 {
+                return none;
+            }
+            if let Inst::Store {
+                size: Size::D,
+                addr: Addr::Imm { rn, wb, off: at },
+                ..
+            } = step.inst
+                && rn == base
+            {
+                let at = if wb == Wb::Post { 0 } else { at };
+                if [off, off + 8].contains(&at) {
+                    return [at == off, at != off];
+                }
+            }
+            if step.defs.x >> base.0 & 1 != 0 {
+                return none;
+            }
+        }
+        none
     }
 
     /// Whether an address of one of the next instructions, or where a branch goes, is made of what is loaded into this register here.

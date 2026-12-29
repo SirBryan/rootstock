@@ -154,6 +154,33 @@ const PAIR_FOR_ADDRESSES_AT_8: &[u32] = &[
     0x54ff_fec1, // b.ne -10
 ];
 
+/// The same with X10 for the base, which the program makes of a constant if `base` is one, and with a store of one half behind the load, as
+/// where memory is given out. Nobody comes to it, as X12 is 0.
+fn half_stored_soon(base: Option<u64>, off: u32, half: u32) -> &'static [u32] {
+    let mut words = base.map_or_else(|| vec![0xaa00_03ea], |base| constant(10, base).to_vec()); // mov x10, x0
+    words.extend([
+        0xa940_0d42 | (off / 8) << 15,        // ldp x2, x3, [x10, #off]
+        0xeb03_005f,                          // cmp x2, x3
+        0x5400_00e1,                          // b.ne +7
+        0xb400_004c,                          // cbz x12, +2
+        0xf900_0142 | (off / 8 + half) << 10, // str x2, [x10, #off + 8 * half]
+        0x8b09_0028,                          // add x8, x1, x9
+        0xa900_2148 | (off / 8) << 15,        // stp x8, x8, [x10, #off]
+        0xf100_0421,                          // subs x1, x1, #1
+    ]);
+    words.push(0x5400_0001 | (words.len() as u32).wrapping_neg() << 13 >> 8); // b.ne to the first
+    words.leak()
+}
+
+/// MOVZ and three MOVK: the register = this.
+fn constant(register: u32, value: u64) -> [u32; 4] {
+    std::array::from_fn(|at| {
+        let part = (value >> (16 * at)) as u32 & 0xffff;
+        let op = if at == 0 { 0xd280_0000 } else { 0xf280_0000 };
+        op | (at as u32) << 21 | part << 5 | register
+    })
+}
+
 /// Sets and clears the bit in X2, which no other vCPU touches, and flips it twice. The greatest and the
 /// least X1 go to X0 + 8 and X0 + 16.
 const BITS: &[u32] = &[
@@ -414,6 +441,24 @@ fn nobody_sees_half_of_an_aligned_pair() {
     }
 }
 
+/// A half that is loaded by itself as well must be the one access's, whoever stores between the two.
+#[test]
+fn nobody_sees_half_of_an_aligned_pair_whose_half_is_stored_soon() {
+    for (index, off) in [(0, 16), (1, 8)] {
+        for (half, known) in [(0, false), (1, false), (0, true), (1, true)] {
+            let memory = Shared::new();
+            let base = known.then(|| memory.at(index));
+            together(half_stored_soon(base, off, half), VCPUS, |number| {
+                let mut registers = [0; 13];
+                (registers[0], registers[1]) = (memory.at(index), 100 * ROUNDS);
+                registers[9] = number << 32;
+                registers
+            });
+            assert_eq!(memory.get(2), memory.get(3));
+        }
+    }
+}
+
 #[test]
 fn a_node_is_taken_by_one_vcpu_alone() {
     const NODES: usize = 6;
@@ -472,7 +517,10 @@ impl After {
 /// Runs a program without a branch, and again for each of its host instructions, with an interrupt
 /// before that one. Wherever it is taken, the state is the one between two of the program's words.
 fn interrupt_everywhere(words: &'static [u32]) {
-    let memory = Shared::new();
+    interrupt_everywhere_in(&Shared::new(), words);
+}
+
+fn interrupt_everywhere_in(memory: &Shared, words: &'static [u32]) {
     let start = || {
         for (index, cell) in (0..).zip(&memory.0) {
             cell.store(0x8182_8384_8586_8788 + index * 0x0101_0101, SeqCst);
@@ -493,14 +541,14 @@ fn interrupt_everywhere(words: &'static [u32]) {
             if count > 0 {
                 Machine::new(&words[..count]).run(0, &mut vcpu, None, &|_| ());
             }
-            After::new(&vcpu.cpu, &memory)
+            After::new(&vcpu.cpu, memory)
         })
         .collect();
     for plan in [Plan::new, Plan::for_macos] {
         for meanwhile in [Meanwhile::Nothing, Meanwhile::Drops] {
             let mut machine = Machine::new(words);
             (machine.plan, machine.meanwhile) = (plan(Features::default()), meanwhile);
-            everywhere(&machine, &memory, &start, &expected);
+            everywhere(&machine, memory, &start, &expected);
         }
     }
 }
@@ -557,6 +605,26 @@ fn an_interrupt_finds_one_that_is_not_aligned_done_or_not_begun() {
 #[test]
 fn an_interrupt_finds_each_access_of_a_threads_own_list_done_or_not_begun() {
     interrupt_everywhere(LIST_OF_A_THREAD);
+}
+
+/// Such a pair has up to three loads, and a fault of any is found at the same place as an interrupt.
+#[test]
+fn an_interrupt_finds_a_pair_whose_half_is_stored_soon_loaded_or_not_begun() {
+    let memory = Shared::new();
+    let mut words = Vec::new();
+    for index in [32, 33] {
+        words.extend(constant(10, memory.at(index)));
+        for base in [7, 10] {
+            for (at, half) in [(2, 0), (3, 1), (4, 1), (5, 0)] {
+                words.extend([
+                    0xa940_0c02 | at << 15 | base << 5, // ldp x2, x3, [base, #8 * at]
+                    0x9100_0444,                        // add x4, x2, #1
+                    0xf900_0004 | (at + half) << 10 | base << 5, // str x4, [base, #8 * (at + half)]
+                ]);
+            }
+        }
+    }
+    interrupt_everywhere_in(&memory, words.leak());
 }
 
 #[test]
