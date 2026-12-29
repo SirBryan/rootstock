@@ -1,5 +1,8 @@
 //! Which ARM instructions a unit is made of, and which of the flags each one's successors read.
 
+#[cfg(feature = "better")]
+mod some;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::take;
@@ -259,49 +262,6 @@ impl Region {
             if words.contains(&step.word) {
                 (step.uses, step.defs) = Default::default();
             }
-        }
-    }
-
-    /// Some instructions one after the other by themselves, none of them a branch. `live`: the flags that are read behind them.
-    pub(crate) fn of_some(word: u32, some: &[Inst], mut live: u8) -> Region {
-        let mut places = Box::<Places>::default();
-        let steps = (word..).zip(some).map(|(at, &inst)| {
-            places.words.add(at);
-            Step {
-                word: at,
-                inst,
-                leader: at == word,
-                live: ALL,
-                needs: ALL,
-                uses: inst.uses(),
-                defs: inst.defs(),
-                next: at != word + some.len() as u32 - 1,
-                kind: Kind::Next,
-                jump: Jump::Never,
-                switch: None,
-                open: false,
-                aside: false,
-                went: 0,
-                follows: false,
-                pair: Pair::No,
-            }
-        });
-        let mut steps: Vec<Step> = steps.collect();
-        places.number();
-        for step in steps.iter_mut().rev() {
-            step.live = live;
-            live = step.uses.nzcv | live & !step.defs.nzcv;
-            step.needs = live;
-        }
-        Region {
-            entry: 0,
-            goes_back: false,
-            leaves: false,
-            steps,
-            switches: Vec::new(),
-            pointers: Vec::new(),
-            rounds: None,
-            places,
         }
     }
 

@@ -264,6 +264,7 @@ dependencies = [
  "runtime",
  "state",
  "unit",
+ "xlate",
 ]
 
 [[package]]

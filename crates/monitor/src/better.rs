@@ -6,8 +6,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use cache::{Image, Key};
 use runtime::PAGE_WORDS;
-
+#[cfg(feature = "better")]
 use unit::Unit;
+#[cfg(feature = "better")]
 use xlate::better::{Improve, No};
 
 use crate::hot::{self, Fate};
@@ -41,7 +42,8 @@ pub(crate) fn has_room() -> bool {
 }
 
 /// The same for the optimizer, for a path of so many steps. The one that took the most in the tests of Linux had 1,700, and took 3.3 MiB for a
-/// moment. This asks for twice as much for each. Others may take of it meanwhile: then it [gives up](idle::or_give_up).
+/// moment. This asks for twice as much for each. Others may take of it meanwhile: then it gives up, by `idle::or_give_up`.
+#[cfg(feature = "better")]
 fn has_room_for(steps: usize) -> bool {
     const A_STEP: u64 = 4 << 10;
     store::leaves(A_STEP * steps as u64)
@@ -508,7 +510,14 @@ fn copy(pages: &[Key], to: &mut Vec<u32>) {
     }
 }
 
+/// A monitor as users have it is built without the optimizer. It never comes here, as none [is on](IS_ON).
+#[cfg(not(feature = "better"))]
+fn improve(_: &[u32], _: &[Key], _: &[u16], _: bool) -> Result<Image, Fate> {
+    Err(Fate::OtherNo)
+}
+
 /// Makes the region that goes that way through the pages, whose words these are.
+#[cfg(feature = "better")]
 fn improve(words: &[u32], pages: &[Key], path: &[u16], loops: bool) -> Result<Image, Fate> {
     let &[entry, ..] = path else {
         return Err(Fate::NoLoop);

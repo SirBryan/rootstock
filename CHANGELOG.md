@@ -19,6 +19,11 @@ QEMU, must have the same one.
   translation file.
 - `run-user` on Zen 4 CPUs: a small interpreter whose loop is one `switch` takes a third fewer cycles in our test. Lua and Python take as many as before.
 
+### Changed
+
+- From the next version on, an update that doesn't change how code is translated keeps what was translated before. Until now, one that changed only a test
+  of the translator, or a part of it that is switched off, had everything translated anew. This version still does that once.
+
 ### Fixed
 
 - When `bin/linux` refuses a kernel, it gives the address of the page that says which start. It named a file that only the source has.

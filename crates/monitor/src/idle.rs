@@ -318,6 +318,7 @@ pub(crate) fn breathe() {
 ///
 /// It asks for memory at some hundred places, in ways that can't be refused. How much it takes hangs on what programs do, and others take from the
 /// heap meanwhile. So whether there is enough can be asked before, but not be promised.
+#[cfg(any(feature = "better", feature = "selftest"))]
 pub(crate) fn or_give_up<T>(run: impl FnOnce() -> T) -> T {
     IDLE.may_end.set(true);
     let result = run();
@@ -325,7 +326,7 @@ pub(crate) fn or_give_up<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Whether whoever calls is [such a part](or_give_up).
+/// Whether whoever calls is such a part, which `or_give_up` runs.
 pub(crate) fn may_give_up() -> bool {
     let here = 0u8;
     let at = &raw const here as usize;
@@ -333,7 +334,7 @@ pub(crate) fn may_give_up() -> bool {
     (stack..stack + size_of::<Stack>()).contains(&at) && IDLE.may_end.get()
 }
 
-/// The heap had nothing for whoever asked just now. If that is [such a part](or_give_up), this does not come back: the vCPU goes on with its own,
+/// The heap had nothing for whoever asked just now. If that is such a part, which `or_give_up` runs, this does not come back: the vCPU goes on with its own,
 /// and the next one that has nothing to do begins the work anew. What the part had in memory stays taken, once and never again.
 pub(crate) fn give_up() {
     if !may_give_up() {
