@@ -560,7 +560,7 @@ mod tests {
         const PAGES: u64 = 950;
         let (_file, path) = in_memory();
         let number = CASES.iter().position(|of| of.name == "sides").unwrap();
-        let (mut firsts, mut none, mut starts) = (0, 0, 0);
+        let (mut firsts, mut none, mut full, mut starts) = (0, 0, 0, 0);
         let mut makes_regions = false;
         loop {
             let begin = Instant::now();
@@ -590,12 +590,14 @@ mod tests {
                 println!("{told}");
                 let numbers = told.split(|c: char| !c.is_ascii_digit());
                 let numbers = numbers.filter_map(|number| number.parse::<u64>().ok());
-                let [new, _, first, _, without, ..] = numbers.collect::<Vec<_>>()[..] else {
+                let [new, _, first, _, without, no_room, ..] = numbers.collect::<Vec<_>>()[..]
+                else {
                     panic!("{told}")
                 };
                 all_new += new;
                 firsts += first;
                 none += without;
+                full += no_room;
             }
             starts += 1;
             println!(
@@ -608,10 +610,12 @@ mod tests {
             assert!(starts < 16, "{firsts} pages: {}", outcome.log);
         }
         assert!(firsts < PAGES, "{firsts} pages");
-        // Units of each of them had stops, and are kept. Some are not, where a full disk takes no more.
+        // Units of each of them had stops, and are kept. Some are not while the file is behind with what waits for it: then new units aren't kept, and
+        // none are made anew for want of room either. On a full host 55 of 833 had none, with no room for 80.
+        // The two needn't be the same pages, and the log doesn't tell them apart, so this is a loose bound then.
         assert!(
-            none <= firsts / 20,
-            "{none} of {firsts} pages have no units"
+            none <= firsts / 20 + full,
+            "{none} of {firsts} pages have no units, no room for {full}"
         );
         // Each start makes the quick units once more by whose places it entered and left its regions.
         assert!(makes_regions || written_twice(&path) == 0);
