@@ -191,7 +191,10 @@ impl Emitter<'_> {
         let to = self.vector_target(d, lanes, t0);
         if self.avx512() {
             let (a, b) = (self.vector_read(n, t0), self.vector_operand(m));
-            // a | !b, whatever `to` was.
+            // a | !b, whatever `to` was. It is one of them, as the CPU waits for it.
+            if Vm::Reg(to) != b {
+                self.asm.vector_copy(to, a);
+            }
             self.asm.vector_imm(VPTERNLOGQ, to, a, b, 0b1101_1101);
         } else {
             let b = self.vector_operand(m);
@@ -724,11 +727,8 @@ impl Emitter<'_> {
             }
             Not => {
                 let from = self.vector_operand(n);
-                if self.avx512() {
-                    self.asm.vector_imm(VPTERNLOGQ, to, to, from, 0b0101_0101);
-                } else {
-                    self.vector_flip(to, from, !0);
-                }
+                // VPTERNLOG would do it alone, but waits for what was in the register before.
+                self.vector_flip(to, from, !0);
             }
             Neg => {
                 self.vector_set(t0, 0);
