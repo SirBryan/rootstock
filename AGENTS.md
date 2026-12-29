@@ -126,8 +126,9 @@ how to use and test it, and where things are. The workspace takes every director
 
 ## Git
 
-- Branch off `development`, the default branch. Never make, move or push a `master` unless the maintainer asks.
-- From outside, fork and open a pull request against `development`.
+- `master` is the default branch, and what is published. Work lands on `development`, and each landing is pushed to both, so they
+  are the same commit. Nothing is committed to `master` alone.
+- From outside, fork and open a pull request against `master`.
 - Land by rebasing onto `development` and fast-forwarding it: no merge commits. Land each change as soon as what it needs has
   passed. It doesn't wait for unrelated ones.
 - Stage explicit paths. The repository is public: what lands is read by strangers, messages included.
