@@ -5,6 +5,9 @@
 //! the build with it: a dependency from outside of the workspace, one that has features of its own, as only cargo knows which of them are
 //! on, a source that takes in a file by its name or a variable, and any form of a `Cargo.toml` that isn't read here.
 //!
+//! Left out is what the compiler doesn't read either: the file and the directory of a module that is there for tests, or for a feature that
+//! is off, as `left_out` tells them.
+//!
 //! ```no_run
 //! // build.rs
 //! fn main() -> std::io::Result<()> {
@@ -48,7 +51,9 @@ pub fn tell() -> io::Result<()> {
     for (name, dir) in &crates {
         println!("cargo::rerun-if-changed={}", dir.display());
         name.hash(&mut hash);
-        sources(dir, &mut hash)?;
+        // The others have no features.
+        let has = |feature: &str| var(variable(feature)).is_ok();
+        sources(dir, &has, &mut hash)?;
     }
     println!("cargo::rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     for (name, value) in settings(vars()) {
@@ -167,12 +172,13 @@ fn from_outside(source: &str) -> Option<&str> {
     // In pieces, as this file is looked at as well.
     let words = [
         concat!("#[", "path"),
+        concat!("path", " = \""),
         concat!("include", "!("),
         concat!("include_str", "!("),
         concat!("include_bytes", "!("),
         concat!("env", "!("),
     ];
-    let code = source.split("#[cfg(test)]\nmod tests").next()?;
+    let code = source.split("#[cfg(test)]\nmod tests {").next()?;
     code.lines().map(str::trim).find(|line| {
         let is_known = ["\"OUT_DIR\"", "\"../README.md\""]
             .iter()
@@ -244,8 +250,39 @@ fn dependencies(manifest: &str) -> io::Result<Vec<String>> {
     names.collect()
 }
 
-/// All files of a crate's directory, by their names, but for those that others don't get.
-fn sources(dir: &Path, hash: &mut DefaultHasher) -> io::Result<()> {
+/// The variable that cargo sets for a feature that is on.
+fn variable(feature: &str) -> String {
+    let name = feature.to_uppercase().replace('-', "_");
+    format!("CARGO_FEATURE_{name}")
+}
+
+/// The modules that a source names and that the compiler doesn't look for: those with `#[cfg(test)]` or `#[cfg(feature = "...")]`, for one
+/// that is off, in the line before their own, where nothing else in the file is like that line. In any other form they count, which is
+/// always right. No other file can have them: `#[path]` is refused, and a module is looked for beside the one that names it.
+fn left_out<'a>(source: &'a str, has: &'a impl Fn(&str) -> bool) -> impl Iterator<Item = &'a str> {
+    let module = |line: &'a str| {
+        let line = line.trim().strip_suffix(';')?;
+        let name = line.rsplit_once("mod ")?.1;
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        name.chars().all(is_plain).then_some(name)
+    };
+    let is_off = move |line: &str| {
+        let line = line.trim();
+        let feature = line.strip_prefix("#[cfg(feature = \"");
+        let feature = feature.and_then(|rest| rest.strip_suffix("\")]"));
+        line == "#[cfg(test)]" || feature.is_some_and(|name| !name.contains('"') && !has(name))
+    };
+    let is_once = move |name: &&str| {
+        let all = source.lines().filter_map(module);
+        all.filter(|other| other == name).count() == 1
+    };
+    let both = source.lines().zip(source.lines().skip(1));
+    both.filter_map(move |(before, line)| is_off(before).then(|| module(line)).flatten())
+        .filter(is_once)
+}
+
+/// All files of a crate's directory, by their names, but for those that others don't get. `has` says whether a feature is on.
+fn sources(dir: &Path, has: &impl Fn(&str) -> bool, hash: &mut DefaultHasher) -> io::Result<()> {
     let mut files = Vec::new();
     let mut next = vec![dir.to_path_buf()];
     while let Some(from) = next.pop() {
@@ -264,15 +301,37 @@ fn sources(dir: &Path, hash: &mut DefaultHasher) -> io::Result<()> {
         }
     }
     files.sort();
-    for file in files {
+    let mut out = Vec::new();
+    for file in files.iter().filter(|file| is_rust(file)) {
+        let source = fs::read_to_string(file)?;
+        // Where the modules of this one are.
+        let of_its_own = ["lib.rs", "mod.rs", "main.rs"]
+            .iter()
+            .any(|name| file.ends_with(name));
+        let beside = file.with_extension("");
+        let beside = if of_its_own {
+            file.parent()
+        } else {
+            Some(&*beside)
+        };
+        for name in left_out(&source, has) {
+            out.extend(beside.map(|beside| beside.join(name)));
+        }
+    }
+    // Both `name.rs` and `name/`.
+    let is_out = |file: &Path| {
+        let of = |out: &PathBuf| file.starts_with(out) || file == out.with_extension("rs");
+        out.iter().any(of)
+    };
+    for file in files.iter().filter(|file| !is_out(file)) {
         let name = file.strip_prefix(dir).map_err(Error::other)?;
         // As it is called on any system.
         let parts = name
             .components()
             .map(|part| part.as_os_str().to_string_lossy());
         parts.collect::<Vec<_>>().join("/").hash(hash);
-        let bytes = fs::read(&file)?;
-        if name.extension().is_some_and(|name| name == "rs")
+        let bytes = fs::read(file)?;
+        if is_rust(file)
             && let Some(line) = from_outside(&String::from_utf8_lossy(&bytes))
         {
             return Err(refused(format!(
@@ -282,6 +341,10 @@ fn sources(dir: &Path, hash: &mut DefaultHasher) -> io::Result<()> {
         bytes.hash(hash);
     }
     Ok(())
+}
+
+fn is_rust(file: &Path) -> bool {
+    file.extension().is_some_and(|name| name == "rs")
 }
 
 #[cfg(test)]
@@ -326,10 +389,14 @@ mod tests {
         }
 
         fn top(&self) -> io::Result<(Vec<String>, u64)> {
+            self.top_with(&|_| false)
+        }
+
+        fn top_with(&self, has: &impl Fn(&str) -> bool) -> io::Result<(Vec<String>, u64)> {
             let crates = crates(&self.0.join("crates/top"))?;
             let mut hash = DefaultHasher::new();
             for dir in crates.values() {
-                sources(dir, &mut hash)?;
+                sources(dir, has, &mut hash)?;
             }
             Ok((crates.into_keys().collect(), hash.finish()))
         }
@@ -363,6 +430,56 @@ mod tests {
             }
             assert_eq!(all.top().unwrap().1, number);
         }
+    }
+
+    #[test]
+    fn a_module_counts_only_if_the_compiler_may_read_it() {
+        let all = Workspace::new("modules");
+        let is_on = |feature: &str| feature == "on-too";
+        let number = || all.top_with(&is_on).unwrap().1;
+        for (named, counts) in [
+            ("mod other;", true),
+            ("#[cfg(feature = \"off\")]\nmod other;", false),
+            ("#[cfg(feature = \"off\")]\npub mod other;", false),
+            ("#[cfg(feature = \"off\")]\npub(crate) mod other;", false),
+            ("#[cfg(test)]\nmod other;", false),
+            ("#[cfg(feature = \"on-too\")]\nmod other;", true),
+            // Read in one of two ways.
+            (
+                "#[cfg(feature = \"off\")]\nmod other;\n#[cfg(not(feature = \"off\"))]\nmod other;",
+                true,
+            ),
+            (
+                "#[cfg(feature = \"off\")]\nmod other;\n    pub(crate) mod other;",
+                true,
+            ),
+            // What nobody has to know the meaning of.
+            ("#[cfg(not(feature = \"off\"))]\nmod other;", true),
+            ("#[cfg(any(test, feature = \"off\"))]\nmod other;", true),
+            ("#[cfg(feature = \"off\")]\n#[macro_use]\nmod other;", true),
+            ("#[cfg(feature = \"off\")]\nmod one;\nmod other;", true),
+        ] {
+            for (names, file, all_of_it) in [
+                ("src/lib.rs", "src/other.rs", "src/other/deep/more.rs"),
+                ("src/one.rs", "src/one/other.rs", "src/one/other/more.rs"),
+                ("src/two/mod.rs", "src/two/other.rs", "src/two/other/mod.rs"),
+            ] {
+                all.put(&format!("crates/top/{names}"), &format!("{named}\n"));
+                for file in [file, all_of_it] {
+                    let file = format!("crates/top/{file}");
+                    all.put(&file, "// One.\n");
+                    let before = number();
+                    all.put(&file, "// Another.\n");
+                    assert_eq!(number() != before, counts, "{names}: {named}, {file}");
+                }
+                // One of that name elsewhere is another module.
+                let before = number();
+                all.put("crates/top/src/three/other.rs", "// One.\n");
+                assert_ne!(number(), before);
+                fs::remove_dir_all(all.0.join("crates/top/src")).unwrap();
+            }
+        }
+        assert_eq!(variable("on-too"), "CARGO_FEATURE_ON_TOO");
     }
 
     #[test]
@@ -411,6 +528,11 @@ mod tests {
                 "const TEXT: &str = include_str!(\"../../beside/src/lib.rs\");",
                 false,
             ),
+            (
+                "#[cfg_attr(unix, path = \"../../beside/src/lib.rs\")]\nmod other;",
+                false,
+            ),
+            ("#[cfg(test)]\nmod tests;\ninclude!(\"table.rs\");", false),
             ("include!(\"table.rs\");", false),
             ("const NAME: Option<&str> = option_env!(\"NAME\");", false),
             (
