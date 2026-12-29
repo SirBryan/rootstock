@@ -2517,6 +2517,7 @@ mod tests {
             kernel: std::fs::read(kernel).unwrap(),
             initramfs: initramfs.to_vec(),
             command_line: format!("console=ttyAMA0 earlycon panic=-1{more}"),
+            place: 0,
         };
         machine.boot(linux)
     }

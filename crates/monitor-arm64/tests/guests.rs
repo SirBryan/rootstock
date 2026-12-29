@@ -230,6 +230,7 @@ mod tests {
                     kernel: std::fs::read(kernel).unwrap(),
                     initramfs: std::fs::read(directory.join("initramfs.cpio")).unwrap(),
                     command_line: "console=ttyAMA0 earlycon panic=-1".to_owned(),
+                    place: 0,
                 };
                 let ram = Span {
                     at: RAM.at + QEMUS,

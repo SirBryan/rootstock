@@ -124,7 +124,7 @@ pub(crate) fn of_machine(
     ram: Span,
     command_line: &str,
     files: Option<Span>,
-    seed: &[u8],
+    (seed, place): (&[u8], u64),
 ) -> Vec<u8> {
     let mut tree = Writer::default();
     tree.node("", |root| {
@@ -138,6 +138,9 @@ pub(crate) fn of_machine(
             chosen.text("stdout-path", &[&format!("/pl011@{SERIAL:x}")]);
             if !seed.is_empty() {
                 chosen.property("rng-seed", seed);
+            }
+            if place != 0 {
+                chosen.words("kaslr-seed", &[(place >> 32) as u32, place as u32]);
             }
             if let Some(Span { at, len }) = files {
                 let end = at + len;
@@ -277,12 +280,13 @@ mod tests {
             ram,
             "quiet",
             Some(files),
-            &[1, 2, 3, 4, 5],
+            (&[1, 2, 3, 4, 5], 0x1234_5678_9abc_def0),
         ));
         for line in [
             "/chosen:bootargs=717569657400",
             "/chosen:linux,initrd-end=0000000108001234",
             "/chosen:rng-seed=0102030405",
+            "/chosen:kaslr-seed=123456789abcdef0",
             "/memory@100000000:reg=00000001000000000000000010000000",
             "/cpus/cpu@f:reg=0000000f",
             // The affinity has 16 values in its lowest part.
@@ -299,7 +303,13 @@ mod tests {
             lines.iter().filter(|l| l.contains("enable-method")).count(),
             20
         );
-        let row = read(&of_machine((20, abi::CPUS_IN_A_ROW), ram, "", None, &[]));
+        let row = read(&of_machine(
+            (20, abi::CPUS_IN_A_ROW),
+            ram,
+            "",
+            None,
+            (&[], 0),
+        ));
         assert!(row.iter().any(|l| l == "/cpus/cpu@10:reg=00000010"));
     }
 

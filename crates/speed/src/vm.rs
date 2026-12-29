@@ -893,6 +893,7 @@ impl Files {
             kernel: self.kernel.clone(),
             initramfs: self.archive.clone(),
             command_line: format!("console=ttyAMA0 quiet panic=-1 -- {}", names.join(" ")),
+            place: 0,
         };
         let outcome = machine
             .boot(linux)

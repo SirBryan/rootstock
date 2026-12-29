@@ -1,9 +1,9 @@
-//! `linux KERNEL [INITRAMFS] [--cpus N] [--memory MIB] [--append WORDS] [--store FILE]`: starts an arm64 Linux in a virtual machine
-//! on this PC, with its serial port on this terminal. It ends with the machine, or by Ctrl-].
+//! `linux KERNEL [INITRAMFS] [--cpus N] [--memory MIB] [--append WORDS] [--store FILE] [--place NUMBER]`: starts an arm64 Linux in a
+//! virtual machine on this PC, with its serial port on this terminal. It ends with the machine, or by Ctrl-].
 //!
 //! KERNEL is a flat `Image`: [the README](../README.md) says which kernels can start and how to get one from what a
 //! distribution has. INITRAMFS is a cpio archive, compressed or not, as the kernel can read it. FILE keeps the translated code
-//! for the next start. The monitor is the one that `ROOTSTOCK_MONITOR` names, or lies beside this program as in a release, and
+//! for the next start. By NUMBER the kernel chooses where it lies (KASLR), 0 for its fixed place; a random one if there is none, which is said. The monitor is the one that `ROOTSTOCK_MONITOR` names, or lies beside this program as in a release, and
 //! `cargo run` builds it from this directory.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod on_kvm {
@@ -17,8 +17,7 @@ mod on_kvm {
 
     use run_vm::{End, Linux, Machine, flat};
 
-    const USAGE: &str =
-        "usage: linux KERNEL [INITRAMFS] [--cpus N] [--memory MIB] [--append WORDS] [--store FILE]";
+    const USAGE: &str = "usage: linux KERNEL [INITRAMFS] [--cpus N] [--memory MIB] [--append WORDS] [--store FILE] [--place NUMBER]";
     const MIB: u64 = 1 << 20;
     /// Who has this from a release has none of the source's files.
     const KERNELS: &str = "https://github.com/steelbrain/rootstock/tree/master/crates/run-vm#linux-from-a-distribution";
@@ -31,6 +30,7 @@ mod on_kvm {
         memory: u32,
         append: String,
         store: Option<PathBuf>,
+        place: Option<u64>,
     }
 
     fn options() -> Result<Options, Box<dyn Error>> {
@@ -40,6 +40,7 @@ mod on_kvm {
             memory: 1024,
             append: String::new(),
             store: None,
+            place: None,
         };
         let mut words = std::env::args().skip(1);
         while let Some(word) = words.next() {
@@ -54,6 +55,7 @@ mod on_kvm {
                 "--memory" => options.memory = value.parse().map_err(wrong)?,
                 "--append" => options.append = value,
                 "--store" => options.store = Some(value.into()),
+                "--place" => options.place = Some(value.parse().map_err(wrong)?),
                 _ => return Err(USAGE.into()),
             }
         }
@@ -109,6 +111,15 @@ mod on_kvm {
         std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
     }
 
+    /// As a real machine's firmware gives one, so that each start has the kernel elsewhere.
+    fn random() -> Result<u64, String> {
+        let mut number = [0; 8];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut number))
+            .map_err(|error| format!("/dev/urandom: {error}"))?;
+        Ok(u64::from_le_bytes(number))
+    }
+
     /// The terminal as it was, for when this goes.
     struct Raw(libc::termios);
 
@@ -149,11 +160,13 @@ mod on_kvm {
         (machine.heap, machine.cache) = (256 * MIB + of_pages, 256 * MIB);
         machine.store = options.store;
         machine.limit = Duration::MAX;
+        let place = options.place.map_or_else(random, Ok)?;
         let initramfs = options.files.get(1).map(|path| read(path)).transpose()?;
         let machine = machine.boot(Linux {
             kernel: read(&options.files[0])?,
             initramfs: initramfs.unwrap_or_default(),
             command_line: format!("console=ttyAMA0 earlycon {}", options.append),
+            place,
         });
 
         let (types, typed) = channel();
@@ -162,7 +175,7 @@ mod on_kvm {
             // Whoever closed the screen has seen enough, and the machine goes on.
             let _ = screen.write_all(bytes).and_then(|()| screen.flush());
         });
-        eprintln!("linux: starting; Ctrl-] ends it at once");
+        eprintln!("linux: starting, with --place {place}; Ctrl-] ends it at once");
         let raw = Raw::new();
         let was = raw.as_ref().map(|raw| Raw(raw.0));
         // Not waited for at the end, as it waits for a key.

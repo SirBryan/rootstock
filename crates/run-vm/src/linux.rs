@@ -20,6 +20,8 @@ pub struct Linux {
     /// A cpio archive with its first programs; none if empty.
     pub initramfs: Vec<u8>,
     pub command_line: String,
+    /// By this it chooses at which address it lies, and where its map of all memory does (KASLR); 0 for the ones it was built for.
+    pub place: u64,
 }
 
 /// Where everything goes: what to load, the first instruction, and x0 there.
@@ -70,7 +72,7 @@ impl Linux {
         std::fs::File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(&mut seed))
             .map_err(|e| Error::new(format!("reading 32 random bytes for the kernel: {e}")))?;
-        let tree = tree::of_machine(cpus, ram, &self.command_line, shown, &seed);
+        let tree = tree::of_machine(cpus, ram, &self.command_line, shown, (&seed, self.place));
         if tree.len() as u64 > TREE {
             return Err(Error::new("the device tree is too large"));
         }
@@ -108,6 +110,7 @@ mod tests {
             kernel,
             initramfs: vec![7; initramfs],
             command_line: "quiet".to_owned(),
+            place: 0,
         }
     }
 

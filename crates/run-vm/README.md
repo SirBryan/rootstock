@@ -35,7 +35,7 @@ disk and no network.
 
 After the kernel and the archive with its first programs come `--cpus N` (2), `--memory MIB` (1024), `--append WORDS` for the
 kernel's command line, and `--store FILE`, in which translated code is kept for the next start. That file holds the system's code in
-another form.
+another form. `--place NUMBER` is what the kernel chooses by where it lies (KASLR), and 0 has it at the place it was built for. Without it the number is random, and the program says which.
 
 **Which kernels start.** A kernel's own addresses may have 48 bits, as those of most distributions' standard kernels have. With 47 or fewer programs run
 faster (README.md of the repository, "Known limits"). One with 16 KiB pages that is built for 52 bits uses 47. It is `CONFIG_ARM64_VA_BITS` in a kernel's configuration:
