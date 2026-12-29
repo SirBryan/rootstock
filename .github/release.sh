@@ -30,6 +30,7 @@ version_re='[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9a-f]{7}'
 programs='
 x86_64 monitor/monitor             monitor       --bin monitor        x86_64-unknown-none
 x86_64 bin/run-user                run-user      --bin run-user       x86_64-unknown-linux-musl
+x86_64 bin/linux                   run-vm        --example linux      x86_64-unknown-linux-musl
 arm64  monitor/monitor-arm64       monitor-arm64 --bin monitor-arm64  aarch64-unknown-none-softfloat
 arm64  bin/run-user                run-user      --bin run-user       aarch64-unknown-linux-musl
 '
@@ -173,6 +174,11 @@ bin/run-user PROGRAM [ARGS...]
 EOF
   if [[ $1 == x86_64 ]]; then
     cat <<EOF
+bin/linux KERNEL [INITRAMFS] [--cpus N] [--memory MIB] [--append WORDS] [--store FILE]
+  Starts an arm64 Linux in a virtual machine, with its console on your terminal. Ctrl-] ends it at once. You need the right to use /dev/kvm. A kernel
+  may use 47 bits of address: https://github.com/steelbrain/rootstock/tree/master/crates/run-vm#linux-from-a-distribution says which
+  do, and where to get one.
+
 monitor/monitor.bin
   Runs a whole arm64 system in a KVM virtual machine. It is the file that a virtual machine monitor loads, by the rules in
   include/monitor_abi.h. $loaded_by
@@ -437,7 +443,7 @@ notes() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
 
 | File | What it is | What it needs |
 |---|---|---|
-| \`rootstock-$2-x86_64.tar.gz\` | \`run-user\`, which runs static arm64 Linux programs as commands, and the monitor, which runs whole arm64 systems in a virtual machine | Linux on x86-64. The monitor needs KVM and a program that loads it |
+| \`rootstock-$2-x86_64.tar.gz\` | \`run-user\`, which runs static arm64 Linux programs as commands, \`linux\`, which starts an arm64 Linux in a virtual machine, and the monitor for whole systems, macOS among them | Linux on x86-64. Virtual machines need KVM |
 | \`rootstock-$2-arm64.tar.gz\` | The same for arm64e software on plain arm64 | Linux on arm64. The monitor needs KVM and QEMU |
 | \`rootstock-$2-source.tar.gz\` | The complete source of both, dependencies included, and how to build them | |
 | \`SHA256SUMS\` | The sums of these | |
