@@ -1,8 +1,8 @@
 //! What the cache costs with as much code in it as a start of macOS translates: `cargo timed -p cache
 //! --bench cache`, some ten seconds. `-- full`: only with a store that stays full, `-- kept`: only the units on
 //! their way to the file, `-- ranges`: only a program's end,
-//! `-- libraries`: only a program's start beside others, `-- ahead`: only room that is made ahead of need, `-- moves`: only a
-//! program that begins again at another address.
+//! `-- libraries`: only a program's start beside others, `-- begins`: only a large program's start on eight vCPUs,
+//! `-- ahead`: only room that is made ahead of need, `-- moves`: only a program that begins again at another address.
 //!
 //! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
 //! shared region, both global, and a third in 100 programs' spaces, which use the same addresses. Each vCPU has to find
@@ -458,6 +458,9 @@ fn main() {
     if std::env::args().any(|arg| arg == "libraries") {
         return libraries();
     }
+    if std::env::args().any(|arg| arg == "begins") {
+        return begins();
+    }
     if std::env::args().any(|arg| arg == "turns") {
         return by_turns();
     }
@@ -513,6 +516,7 @@ fn main() {
     back_one_by_one();
     libraries();
     by_turns();
+    begins();
     ahead();
     full_store();
     kept();
@@ -1506,6 +1510,197 @@ fn libraries() {
         waits.iter().sum::<f64>() / 1e3,
         b.cache.tally().split,
     );
+}
+
+/// A large program begins: eight vCPUs run its processes at once, which share a file of 200 MB of code. Some others have run half of what
+/// they need, on all vCPUs. Each has tables of its own, and a page is in them from the first time that it goes there, so that what is one
+/// run for the first is none for the others. A vCPU goes from one process to another after some pages, as threads do. Between two pages
+/// each has some guest code to run, and what counts is the longest time in which none of the eight had any: the machine stands still then.
+fn begins() {
+    println!(
+        "a large program begins on 8 vCPUs, 3 rounds: us at most without guest code on any, all such times over 200 us, all \
+         together; runs parted, pages moved"
+    );
+    for (what, processes, is_mapped) in [
+        ("3 processes behind one", (1, 3), false),
+        ("3 processes behind 10", (10, 3), false),
+        ("10 processes behind 10", (10, 10), false),
+        ("3 behind 10, all mapped before", (10, 3), true),
+    ] {
+        print!("{what:<32}");
+        for _ in 0..3 {
+            let [longest, stood, took, runs, pages] = begins_once(processes, is_mapped);
+            print!(" {longest:>7.0} {stood:>7.0} {took:>7.0} {runs:>5.0} {pages:>5.0} |");
+        }
+        println!();
+    }
+}
+
+fn begins_once((older, processes): (usize, usize), is_mapped: bool) -> [f64; 5] {
+    const CPUS: usize = 8;
+    /// Code is in two of three pages of the file.
+    const PAGES: usize = 8_000;
+    const UNITS: usize = 20;
+    const PAGES_IN_TURN: usize = 16;
+    /// A fault maps the pages beside its own as well.
+    const MAPPED_AT_ONCE: usize = 4;
+    const FILE: u64 = 0x1_4000_0000;
+    /// What a fault of the guest's and the code of a page take.
+    const GUEST: Duration = Duration::from_micros(30);
+    let at = |page: usize| {
+        let at = (page * 3 / 2) as u64 * PAGE;
+        Key {
+            frame: 0x8_0000_0000 + at,
+            va_page: FILE + at,
+            ctx: Ctx(0),
+        }
+    };
+    let (stubs, [user, kernel, user_tables, kernel_tables]) = areas([128, 1, 16, 1]);
+    let level = |code, tables| Level { code, tables };
+    let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
+    let b = Bench {
+        cache: Cache::new(user, kernel, CPUS, TABLE_ENTRIES).marking(marks(CPUS)),
+        at: At(stubs),
+    };
+    let mapped: Vec<Vec<AtomicBool>> = (0..processes + older)
+        .map(|_| (0..PAGES).map(|_| AtomicBool::new(is_mapped)).collect())
+        .collect();
+    // One in four is needed by one process and not by another. The older ones have run every second page of those that one needs.
+    let needs = |process: usize, page: usize| {
+        !mix(page * 16 + process.min(processes)).is_multiple_of(4)
+            && (process < processes || mix(page).is_multiple_of(2))
+    };
+    let find = |cpu: usize, process: usize, page: usize, unit: usize| {
+        let look = |pages: &mut [Asked]| {
+            for page in pages {
+                let n = (page.key.va_page - FILE) / PAGE;
+                let n = (n as usize * 2).div_ceil(3);
+                let has = mapped[process][n].load(Ordering::Acquire);
+                page.found = has.then_some(Mapping::PAGE);
+            }
+        };
+        let (_, word) = position(unit);
+        b.cache.find(cpu, &at(page), word, b.cache.now(), look)
+    };
+    // Where a page's unit goes on: most go to few.
+    let target = |page: usize, unit: usize| {
+        let random = (mix(page * UNITS + unit) % 1000) as f64 / 1000.0;
+        (random.powi(3) * page as f64) as usize
+    };
+    // Goes to a page, whose units are made if nobody has, and from each of them on.
+    let comes = |cpu: usize, process: usize, page: usize, template: &mut Unit| {
+        let key = at(page);
+        let near = page / MAPPED_AT_ONCE * MAPPED_AT_ONCE;
+        for near in &mapped[process][near..PAGES.min(near + MAPPED_AT_ONCE)] {
+            near.store(true, Ordering::Release);
+        }
+        loop {
+            if find(cpu, process, page, 0).is_some() {
+                for unit in 0..UNITS {
+                    let to = target(page, unit);
+                    if b.cache.is_new(&at(to)) {
+                        continue;
+                    }
+                    mapped[process][to].store(true, Ordering::Release);
+                    if let Some(from) = find(cpu, process, page, unit)
+                        && let Some(to) = find(cpu, process, to, unit)
+                    {
+                        b.cache.link(exit(from, 1), to);
+                    }
+                }
+                return;
+            }
+            if !b.cache.is_new(&key) {
+                continue;
+            }
+            for unit in 0..UNITS {
+                become_unit(template, unit);
+                let (_, word) = position(unit);
+                let to = at(target(page, unit)).va_page + u64::from(word) * 4;
+                template.exits[1].target = to.wrapping_sub(key.va_page).cast_signed();
+                let Ok(image) = Image::new(template, &COPY) else {
+                    fail("the template is no unit");
+                };
+                if let Err(error) = b.cache.place(key, b.cache.now(), None, &image, &b.at) {
+                    fail(&format!("page {page}: {error:?}"));
+                }
+            }
+        }
+    };
+    let mut first = template();
+    for (process, its) in mapped.iter().enumerate().skip(processes) {
+        for page in (0..PAGES).filter(|&page| needs(process, page)) {
+            its[page].store(true, Ordering::Release);
+        }
+        for cpu in 0..CPUS {
+            b.cache.go_to(cpu, SpaceId(process as u32));
+            for page in (0..PAGES).filter(|&page| needs(process, page)) {
+                comes(cpu, process, page, &mut first);
+                b.cache.quiet(cpu);
+            }
+        }
+    }
+    let before = b.cache.tally().split;
+    let ready = AtomicUsize::new(0);
+    let ways: Vec<AtomicUsize> = (0..processes).map(|_| AtomicUsize::new(0)).collect();
+    let begin = Instant::now();
+    let mut ran: Vec<(Duration, Duration)> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..CPUS)
+            .map(|cpu| {
+                let (b, ready, ways, needs, comes) = (&b, &ready, &ways, &needs, &comes);
+                scope.spawn(move || {
+                    let mut template = template();
+                    let (mut ran, mut its) = (Vec::with_capacity(PAGES), 0);
+                    b.cache.quiet(cpu);
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    while ready.load(Ordering::SeqCst) < CPUS {
+                        core::hint::spin_loop();
+                    }
+                    for turn in 0.. {
+                        let process = if turn % PAGES_IN_TURN == 0 {
+                            let process = mix(turn * CPUS + cpu) % processes;
+                            b.cache.go_to(cpu, SpaceId(process as u32));
+                            its = process;
+                            process
+                        } else {
+                            its
+                        };
+                        // The next that this process needs, or none if it is through, as the others soon are.
+                        let next = || ways[process].fetch_add(1, Ordering::Relaxed);
+                        let page = core::iter::from_fn(|| Some(next()))
+                            .find(|&page| page >= PAGES || needs(process, page));
+                        let Some(page) = page.filter(|&page| page < PAGES) else {
+                            break;
+                        };
+                        comes(cpu, process, page, &mut template);
+                        let from = begin.elapsed();
+                        while begin.elapsed() < from + GUEST {
+                            core::hint::spin_loop();
+                        }
+                        ran.push((from, begin.elapsed()));
+                        b.cache.quiet(cpu);
+                    }
+                    b.cache.away(cpu);
+                    ran
+                })
+            })
+            .collect();
+        let all = all.into_iter().map(|one| one.join().unwrap_or_default());
+        all.flatten().collect()
+    });
+    ran.sort_unstable();
+    let us = |time: Duration| time.as_secs_f64() * 1e6;
+    let start = ran.first().map_or(Duration::ZERO, |&(from, _)| from);
+    let (mut until, mut longest, mut stood) = (start, 0.0, 0.0);
+    for (from, to) in ran {
+        let gap = us(from.saturating_sub(until));
+        longest = gap.max(longest);
+        stood += if gap > 200.0 { gap } else { 0.0 };
+        until = until.max(to);
+    }
+    let [runs, pages] = b.cache.tally().split;
+    let split = [runs - before[0], pages - before[1]].map(|count| count as f64);
+    [longest, stood, us(until - start), split[0], split[1]]
 }
 
 /// Programs with other libraries at the same addresses take turns on each vCPU, and the kernel does a TLBI of all in between, as macOS does
