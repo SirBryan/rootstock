@@ -12,9 +12,9 @@
 //! The vCPUs go in pairs, first one pair and then all at once. The odd one waits, and the even one kicks it or sends an interrupt, and says
 //! so if the wait never ends.
 //!
-//! **Choices.** No duration is told, as a machine may be late, but none may be later than 3 seconds. While only a masked interrupt waits,
-//! a wait lasts until the kick, or for half a millisecond at least. A few may be shorter, as the call may end at any time. A machine
-//! that doesn't have the call looks at the lock all the time, and so may one that has it.
+//! **Choices.** No duration is told, as a machine may be late, but none may be later than 3 seconds, and most waits end at once for their
+//! kick. While only a masked interrupt waits, a wait lasts until the kick, or for half a millisecond at least. A few may be shorter, as
+//! the call may end at any time. A machine that doesn't have the call looks at the lock all the time, and so may one that has it.
 use core::arch::asm;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -184,7 +184,11 @@ extern "C" fn main() {
                 say!("#   the vCPU sleeps in the call: {sleeps}");
             }
             // An SGI may come right between the waiter's last look and its call, and then only the second kick ends that.
-            let is_right = (short <= all / 10 || !sleeps) && missed == 0 && lost <= all / 50;
+            // A machine that is late has late waits, but not most of them.
+            let is_right = (short <= all / 10 || !sleeps)
+                && missed == 0
+                && late <= all / 2
+                && lost <= all / 50;
             say!(
                 "{name}, {what}: {}",
                 if is_right { "right" } else { "WRONG" }
