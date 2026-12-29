@@ -127,12 +127,15 @@ impl Places {
         self.is_new = true;
     }
 
-    /// An entry comes for `va` from another table than those beside it.
-    pub(super) fn doubt(&mut self, va: u64) {
+    /// What is there for `va`, or comes, is made from ARM's table `of`, packed, and not all beside it was until now. If the place names another one, that
+    /// one's page says nothing of it, even if the place is right again later.
+    pub(super) fn doubt(&mut self, va: u64, of: u64) {
         let Some(half) = self.half else {
             return;
         };
-        if let Ok(at) = self.find(va >> bits(&half) << bits(&half)) {
+        if let Ok(at) = self.find(va >> bits(&half) << bits(&half))
+            && self.last[at].of != of
+        {
             self.last[at].state = 0;
         }
     }
@@ -162,9 +165,10 @@ impl Shadow {
             // Before anything of the piece is read.
             let state = self.watch.state(h, place.page);
             let part = (place.va, place.va + last);
-            self.compare(h, regime, None, part, (true, What::All));
-            // All that is still there says what the piece did after that.
+            // All that is still there afterwards says what the piece did after that. Before the comparison, as that doubts it again if there is another
+            // table by now.
             self.places.last[n].state = state;
+            self.compare(h, regime, None, part, (true, What::All));
         }
     }
 

@@ -3252,3 +3252,52 @@ fn libraries_change_while_programs_come_and_go() {
         assert!(brought > 5000 && told > 500, "{brought} {told}");
     }
 }
+
+/// An address goes by one table, by another one for a while, and by the first again, in which nobody has written meanwhile. What came by the other one is
+/// no word of the first.
+fn by_another_table_for_a_while(va: u64, rest: u64) {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    let link = machine.world().guest.table_above(0, va) + (va >> 25 & 0x7ff) * 8;
+    let first = machine.world().guest.entry_of(0, va) & !(PAGE - 1);
+    let place = va >> 14 & 0x7ff;
+    let other = MEMORY + 50 * PAGE;
+    {
+        let mut w = machine.world();
+        w.tables.insert(first + place * 8, MEMORY | rest);
+        w.tables.insert(SPARE_TABLE + place * 8, other | rest);
+    }
+    let whole = Op::Range {
+        asid: None,
+        va: va & !((1 << 25) - 1),
+        len: 1 << 25,
+    };
+    // Both tables are kept.
+    for table in [SPARE_TABLE, first] {
+        one.write_at(None, link, table | 3);
+        one.look();
+        one.touch(va);
+        one.settle();
+    }
+    assert_eq!(one.reach(va), Some(MEMORY));
+    one.write_at(None, link, SPARE_TABLE | 3);
+    // The first one finds that all has changed, and the second one that all is right, as nothing is left.
+    one.invalidate_here(whole);
+    assert_eq!(one.reach(va), None);
+    one.invalidate_here(whole);
+    one.touch(va);
+    assert_eq!(one.reach(va), Some(other));
+    one.write_at(None, link, first | 3);
+    one.look();
+    assert_ne!(one.reach(va), Some(other), "{va:#x}");
+}
+
+#[test]
+fn a_kernels_table_that_comes_back_does_not_bring_what_another_said() {
+    by_another_table_for_a_while(KERNEL, OPEN);
+}
+
+#[test]
+fn a_programs_table_that_comes_back_does_not_bring_what_another_said() {
+    by_another_table_for_a_while(NEAR, OPEN | NOT_GLOBAL);
+}

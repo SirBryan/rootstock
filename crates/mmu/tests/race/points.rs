@@ -119,6 +119,14 @@ impl Vcpu<'_> {
         self.shadow.invalidate_here(&self.h, &regime, Op::All);
     }
 
+    /// The same for some addresses.
+    fn look_at(&mut self, va: u64, len: u64) {
+        let regime = self.h.on.machine.world().guest.spaces[0].regime;
+        let asid = None;
+        let op = Op::Range { asid, va, len };
+        self.shadow.invalidate_here(&self.h, &regime, op);
+    }
+
     fn reach(&self, va: u64) -> Option<u64> {
         let pa = self
             .h
@@ -1240,40 +1248,51 @@ fn with_a_moment(
             if to > steps {
                 break;
             }
-            let (machine, shape) = machine_of(1, true, 40, 1);
-            let entry = machine.world().guest.entry_of(0, NEAR);
-            let step = Cell::new(None);
-            let at_a_step = |_| {
-                if let Some(now) = step.get() {
-                    step.set(Some(now + 1));
-                    if now == from || now == to {
-                        then(&machine, entry, now == from);
-                    }
-                }
-            };
-            let h = Watched {
-                on: On {
-                    machine: &machine,
-                    cpu: 0,
-                },
-                before: &at_a_step,
-            };
-            let shadow = Shadow::new(&h, shape, 0, Some(RESERVED));
-            let gone = Cell::new(false);
-            let mut v = Vcpu {
-                h,
-                shadow,
-                gone: &gone,
-            };
-            v.enter(0);
-            before(&mut v, entry);
-            step.set(Some(0));
-            v.look();
-            steps = steps.min(step.take().unwrap_or_default());
-            after(&mut v, entry, (from, to));
+            steps = steps.min(look_with((from, to), &before, &then, &after));
         }
     }
     assert!(steps > 10);
+}
+
+/// One of these looks. How many steps it had.
+fn look_with(
+    (from, to): (usize, usize),
+    before: impl Fn(&mut Vcpu<'_>, u64),
+    then: impl Fn(&Machine, u64, bool),
+    after: impl Fn(&mut Vcpu<'_>, u64, (usize, usize)),
+) -> usize {
+    let (machine, shape) = machine_of(1, true, 40, 1);
+    let entry = machine.world().guest.entry_of(0, NEAR);
+    let step = Cell::new(None);
+    let at_a_step = |_| {
+        if let Some(now) = step.get() {
+            step.set(Some(now + 1));
+            if now == from || now == to {
+                then(&machine, entry, now == from);
+            }
+        }
+    };
+    let h = Watched {
+        on: On {
+            machine: &machine,
+            cpu: 0,
+        },
+        before: &at_a_step,
+    };
+    let shadow = Shadow::new(&h, shape, 0, Some(RESERVED));
+    let gone = Cell::new(false);
+    let mut v = Vcpu {
+        h,
+        shadow,
+        gone: &gone,
+    };
+    v.enter(0);
+    before(&mut v, entry);
+    step.set(Some(0));
+    v.look();
+    let steps = step.take().unwrap_or_default();
+    after(&mut v, entry, (from, to));
+    steps
 }
 
 /// Writes one of ARM's entries by hand.
@@ -1306,4 +1325,69 @@ fn what_a_table_said_for_a_moment_does_not_speak_for_a_page_beside() {
             assert_eq!(written, None, "{steps:?}");
         },
     );
+}
+
+/// The kernel has another table for the same pages while it is compared, and one that nobody has written to. What comes from that one goes again as the
+/// first is back.
+#[test]
+fn a_table_that_came_as_another_was_to_be_compared_is_not_taken_for_that() {
+    let steps = (0..).take_while(|&step| step < another_table_from(step, false));
+    assert!(steps.count() > 10);
+}
+
+/// The same where what is mapped has been made from that one before, so that it is found to be right without a comparison.
+#[test]
+fn a_table_that_came_back_as_another_was_to_be_compared_is_not_taken_for_that() {
+    let steps = (0..).take_while(|&step| step < another_table_from(step, true));
+    assert!(steps.count() > 10);
+}
+
+/// The other table is there from this step of a look on, and, if it `was_there`, up to the last `TLBI` before. How many steps the look had.
+fn another_table_from(step: usize, was_there: bool) -> usize {
+    let link_of = |machine: &Machine| {
+        machine.world().guest.table_above(0, KERNEL) + (KERNEL >> 25 & 0x7ff) * 8
+    };
+    let (place, page) = ((KERNEL >> 14 & 0x7ff) * 8, KERNEL + 5 * PAGE);
+    let first = Cell::new(0);
+    look_with(
+        (step, usize::MAX),
+        |v, _| {
+            let machine = v.h.on.machine;
+            map(machine, 0, KERNEL, MEMORY | OPEN);
+            let entry = machine.world().guest.entry_of(0, KERNEL);
+            first.set(entry - place);
+            machine.world().tables.extend([
+                (SPARE_TABLE + place, MEMORY | OPEN),
+                (SPARE_TABLE + place + 5 * 8, (MEMORY + 5 * PAGE) | OPEN),
+            ]);
+            // Both are kept.
+            for table in [SPARE_TABLE, first.get()] {
+                write_by_hand(v, link_of(machine), table | 3);
+                v.look();
+                assert!(v.fill(0, KERNEL));
+                for _ in 0..8 {
+                    v.look();
+                }
+            }
+            write_by_hand(v, entry, MEMORY | OPEN);
+            if was_there {
+                write_by_hand(v, link_of(machine), SPARE_TABLE | 3);
+                for _ in 0..2 {
+                    v.look_at(KERNEL, 1 << 25);
+                }
+                assert!(v.fill(0, page));
+            }
+            write_by_hand(v, link_of(machine), first.get() | 3);
+        },
+        |machine, _, _| {
+            let link = link_of(machine);
+            machine.world().tables.insert(link, SPARE_TABLE | 3);
+        },
+        |v, _, _| {
+            v.fill(0, page);
+            write_by_hand(v, link_of(v.h.on.machine), first.get() | 3);
+            v.look();
+            assert_eq!(v.reach(page), None, "{step}");
+        },
+    )
 }

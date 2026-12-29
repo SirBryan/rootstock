@@ -1187,6 +1187,13 @@ impl Shadow {
             if last.is_none_or(|last| at < last.va || at > last.end()) {
                 last = walker.last_table(at, false);
             }
+            // Another one may be there than the high half's list says, and be known to this table of ours. What comes from there
+            // later is then no news to anybody.
+            if let Some(of) = &last
+                && whose.is_none()
+            {
+                self.places.doubt(at, of.packed());
+            }
             let compared = match &last {
                 Some(of) => match Compared::begin(h, &self.watch, &view, (table, at), of) {
                     Some(begun) => Some(begun),
@@ -1823,7 +1830,7 @@ impl Shadow {
             if h.load(seen) != of {
                 h.store(seen, 0);
                 if high {
-                    self.places.doubt(leaf.va);
+                    self.places.doubt(leaf.va, of);
                 }
             }
         } else if high && old & PRESENT == 0 {
