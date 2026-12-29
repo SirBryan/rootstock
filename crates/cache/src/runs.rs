@@ -1743,6 +1743,12 @@ impl Runs {
                 step();
                 walks.compare(&mut looks);
                 step();
+                #[cfg(all(feature = "checks", not(test)))]
+                for (&(its, end, _), look) in lost.iter().zip(&looks) {
+                    if look.is_same == Some(true) {
+                        self.look_over(its.1, end, &look.says, walks);
+                    }
+                }
                 let (mut back, mut others) = (0, 0);
                 for (&(its, end, left), look) in lost.iter().zip(&looks) {
                     let Some(is_same) = look.is_same else {
@@ -1838,6 +1844,9 @@ impl Runs {
             look[0].is_same == Some(true)
         });
         step();
+        #[cfg(all(feature = "checks", not(test)))]
+        it.into_iter()
+            .for_each(|says| self.look_over(number, end, says, walks));
         let (Some(says), Some(run)) = (it, self.run(number)) else {
             return false;
         };
@@ -1848,6 +1857,40 @@ impl Runs {
             (run, end),
             says,
         )
+    }
+
+    /// Whoever's tables say this finds every page of the run, up to this end of its log: each by a walk. If the tables have changed since
+    /// they were compared, it says nothing. Not in the tests here, which count the looks.
+    #[cfg(all(feature = "checks", not(test)))]
+    fn look_over(&self, number: u32, end: u64, says: &Arc<Says>, walks: &mut dyn Walks) {
+        /// Of a larger run no more, as this comes at each way back.
+        const WALKED: usize = 256;
+        /// An entry may be another one for the walk alone, and be back for the comparison after it. One that is lost stays so.
+        const AGAIN: usize = 8;
+        let pages = |run: Guard<'_, Run>| -> Vec<Asked> {
+            let all = run.pages.iter().filter(|_| run.end() == end);
+            all.take(WALKED).map(|(key, _)| Asked::new(key)).collect()
+        };
+        let mut lost = None;
+        for _ in 0..AGAIN {
+            let mut found = self.run(number).map_or_else(Vec::new, pages);
+            walks.look(&mut found);
+            let mut again = [Look::new(says)];
+            walks.compare(&mut again);
+            let still = self.run(number).map_or_else(Vec::new, pages);
+            let is_there = |key: Key| still.iter().any(|page| page.key == key);
+            let its = found
+                .iter()
+                .find(|page| page.found.is_none() && is_there(page.key));
+            lost = its.map(|page| page.key);
+            if lost.is_none() || again[0].is_same != Some(true) {
+                return;
+            }
+        }
+        assert!(
+            lost.is_none(),
+            "the tables say what they said of run {number}, and don't lead to {lost:x?}"
+        );
     }
 
     /// Gives the vCPU the mark if it was made to forget nothing since the [time](Vcpu::times) that is given, with what [had begun](Runs::begun) then, and the

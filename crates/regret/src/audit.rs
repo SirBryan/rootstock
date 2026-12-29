@@ -321,8 +321,12 @@ const OTHERS: &[(&str, &[&str])] = &[
         &["cache/runs.rs PARTS_OF_TABLE"],
     ),
     (
-        "Of the feature `checks` alone, which counts what it can't tell for want of it",
-        &["cache/runs.rs MOST"],
+        "Of the feature `checks` alone, which sees less for want of it",
+        &[
+            "cache/runs.rs AGAIN",
+            "cache/runs.rs MOST",
+            "cache/runs.rs WALKED",
+        ],
     ),
     (
         "From so much on something is worth its work, or is due. Until then it waits or stays as it is, and nothing goes",
