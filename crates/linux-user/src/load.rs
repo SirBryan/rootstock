@@ -99,6 +99,8 @@ impl From<ElfError> for LoadError {
 pub struct Process {
     pub(crate) page: PageSize,
     pub(crate) path: Vec<u8>,
+    /// The thread's, with zeros behind it.
+    pub(crate) name: [u8; NAME],
     pub(crate) space: Space,
     /// Where the heap that `brk` moves begins and ends. It begins with a page.
     pub(crate) heap: Range<u64>,
@@ -113,6 +115,19 @@ pub struct Process {
     pub(crate) listings: BTreeMap<i32, VecDeque<Entry>>,
     /// What the last calls that moved bytes left. It stays, as new memory for each such call costs more than the copy.
     pub(crate) bytes: Vec<u8>,
+}
+
+/// How long the name of a thread is, with the zero behind it.
+pub(crate) const NAME: usize = 16;
+
+/// What the kernel calls a program that it starts: its file's name, as much as fits.
+fn name(path: &[u8]) -> [u8; NAME] {
+    let file = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+    let mut name = [0; NAME];
+    for (to, from) in name[..NAME - 1].iter_mut().zip(file) {
+        *to = *from;
+    }
+    name
 }
 
 impl Process {
@@ -156,6 +171,7 @@ impl Process {
         let mut process = Process {
             page,
             path: program.path.to_vec(),
+            name: name(program.path),
             space: Space::default(),
             heap: heap..heap,
             mappings_end: stack - page.bytes(),

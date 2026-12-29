@@ -6,7 +6,7 @@ use std::io::SeekFrom;
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::load::{Process, STACK_SIZE, USER};
+use crate::load::{NAME, Process, STACK_SIZE, USER};
 use crate::memory::{ADDRESS_LIMIT, Fault, Memory, Refused, Rights};
 use crate::os::{Clock, Errno, Os, Status};
 use crate::signals::{self, SIGALRM, SIGKILL, SIGPIPE, SIGSTOP};
@@ -31,6 +31,9 @@ const MOST_PATH: u64 = 4096;
 const AT_FDCWD: i32 = -100;
 /// To close a descriptor when the program starts another, in arm64's numbers.
 const O_CLOEXEC: u32 = 0o2_000_000;
+/// What a program asks of PRCTL: the name of its thread.
+const SET_NAME: u32 = 15;
+const GET_NAME: u32 = 16;
 /// The link by which a program finds its own file.
 const ITSELF: &[u8] = b"/proc/self/exe";
 
@@ -91,6 +94,7 @@ mod number {
     pub(super) const SETGID: u32 = 144;
     pub(super) const SETUID: u32 = 146;
     pub(super) const UNAME: u32 = 160;
+    pub(super) const PRCTL: u32 = 167;
     pub(super) const GETPID: u32 = 172;
     pub(super) const GETPPID: u32 = 173;
     pub(super) const GETUID: u32 = 174;
@@ -221,6 +225,8 @@ impl Process {
             number::RT_SIGACTION => self.rt_sigaction(memory, os, a as u32, b, c, d),
             number::RT_SIGPROCMASK => self.rt_sigprocmask(memory, a as i32, b, c, d),
             number::UNAME => Ok(memory.write(a, &uname()).map(|()| 0)?),
+            number::PRCTL if a as u32 == SET_NAME => self.set_name(memory, b),
+            number::PRCTL if a as u32 == GET_NAME => Ok(memory.write(b, &self.name).map(|()| 0)?),
             number::GETPID | number::GETTID => Ok(PID),
             number::GETPPID => Ok(PARENT),
             number::GETUID | number::GETEUID | number::GETGID | number::GETEGID => Ok(USER),
@@ -379,6 +385,20 @@ impl Process {
             )?;
         }
         Ok(path)
+    }
+
+    fn set_name(&mut self, memory: &mut impl Memory, address: u64) -> Result<u64, Errno> {
+        let mut name = [0; NAME];
+        // The kernel doesn't look at the last byte, which is always a zero.
+        let length = self.space.usable(address, NAME as u64 - 1, |r| r.read) as usize;
+        memory.read(address, &mut name[..length])?;
+        let end = name.iter().position(|&byte| byte == 0).unwrap_or(NAME);
+        if end == length && length < NAME - 1 {
+            return Err(Errno::EFAULT);
+        }
+        name[end..].fill(0);
+        self.name = name;
+        Ok(0)
     }
 
     /// The host's path for one of the guest's.

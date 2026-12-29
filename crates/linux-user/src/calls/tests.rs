@@ -845,6 +845,27 @@ fn the_system_names_itself_in_fields_of_65_bytes() {
 }
 
 #[test]
+fn a_program_is_called_as_its_file_until_it_gives_itself_a_name_of_15_bytes() {
+    let mut guest = Guest::new();
+    let name = |guest: &mut Guest| {
+        guest.put(0, &[0xff; 17]);
+        assert_eq!(guest.call(number::PRCTL, &[16, guest.page]), 0);
+        assert_eq!(guest.ram.peek(guest.page + 15), [0, 0xff]);
+        guest.ram.string(guest.page)
+    };
+    assert_eq!(name(&mut guest), b"program");
+    let long = guest.put(0x100, b"longer than it may be\0");
+    assert_eq!(guest.call(number::PRCTL, &[15, long]), 0);
+    assert_eq!(name(&mut guest), b"longer than it ");
+    let short = guest.put(0x100, b"new\0behind it");
+    assert_eq!(guest.call(number::PRCTL, &[15, short]), 0);
+    assert_eq!(name(&mut guest), b"new");
+    assert_eq!(guest.call(number::PRCTL, &[15, NOWHERE]), EFAULT);
+    assert_eq!(guest.call(number::PRCTL, &[16, NOWHERE]), EFAULT);
+    assert_eq!(name(&mut guest), b"new");
+}
+
+#[test]
 fn limits_are_told_but_not_set() {
     let mut guest = Guest::new();
     let to = guest.page;
