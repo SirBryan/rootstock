@@ -251,7 +251,7 @@ pub trait Peek {                                                      // guest m
 pub fn translate(r: &Request, peek: &mut dyn Peek, out: &mut Unit);   // an unknown word becomes Stub::Undefined
 
 /// What a translation depends on beyond the bytes. A new dependency is a new bit here, never an assumption.
-#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi (TCR_EL1.TBI0: data addresses of the low half have a tag), single_step, three of FPCR, wxn (SCTLR_EL1.WXN: which code may run), page size, the guest's feature set number
+#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi (TCR_EL1.TBI0: data addresses of the low half have a tag), single_step, three of FPCR, wxn (SCTLR_EL1.WXN: which code may run), intel_flags (ACTLR_EL1 bit 4, for EL0 alone: section 9, rule 14), page size, the guest's feature set number
 
 pub struct Unit {
     pub code: Vec<u8>,
@@ -1293,6 +1293,13 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     stacks lie between unmapped pages in the random slot, and a fault with an address in the slot stops the VM with a message. Test builds also check a sum of the monitor's text and a mark
     at both ends of each data block at every exit.
 13. **What we do not know is an error, loudly.** An unknown word, system register or context bit ends in `Undefined` with a log line. Never a guess.
+14. **Intel's flags.** Where a kernel sets bit 4 of ACTLR_EL1 for a program, as macOS does for Rosetta's, that program has PF and AF beside NZCV, in bits 26 and 27 of what `MRS` and `MSR` of NZCV move. This is by published measurements on an M2 Pro, as nobody documents it.
+   - ADDS, SUBS, ADCS, SBCS and a CCMP or CCMN whose condition holds set PF, which says that the lowest byte of the result has an even number of ones, and AF, the carry or borrow out of its lowest four bits. ANDS and BICS set PF, and clear AF.
+   - A CCMP or CCMN whose condition doesn't hold, RMIF and CFINV leave both. FCMP, AXFLAG and XAFLAG clear both.
+   - Of SETF8, SETF16, FJCVTZS and an FCCMP whose condition doesn't hold nothing is published. Here the first two leave both, and the others clear both.
+   - An exception puts them into S3_6_C15_C8_3, bits 1 and 2, and an `ERET` to such a program takes them from there. SPSR_EL1 never has them.
+   In the units they are where x86 has them: in EFLAGS, and in bits 10 and 12 of `Cpu.flags`. Without the bit in `Ctx` those two mean nothing. Code with it is made by the quick translator alone.
+   Two instructions are done otherwise there: an addition of a constant is no subtraction of its negative, which has the inverse of AF, and behind an AND comes a comparison with 0, as x86 leaves AF undefined after AND.
 
 ## 10. How a change is checked
 
