@@ -2980,11 +2980,14 @@ fn a_program_that_begins_again_finds_its_units_though_a_vcpu_never_leaves_its_co
     b.cache.quiet(2);
     b.cache.go_to(2, SpaceId(6));
     b.cache.go_in(2);
-    let (mut made, mut asked) = (0, Vec::new());
+    let (mut made, mut asked, mut takes) = (0, Vec::new(), 0);
     for round in 0..40 {
         let new = key(2, A + round * PAGE);
         b.cache.quiet(0);
-        if b.find(&new, 0).is_none() {
+        let before = b.cache.inner.watch.times();
+        let found = b.find(&new, 0);
+        takes = b.cache.inner.watch.times() - before;
+        if found.is_none() {
             b.place(new, &piece(0, 0)).unwrap();
             made += 1;
         }
@@ -3003,6 +3006,8 @@ fn a_program_that_begins_again_finds_its_units_though_a_vcpu_never_leaves_its_co
     assert!(!asked[0], "nobody could have used anything again");
     assert!(made <= 5, "{made} times");
     assert_eq!(b.cache.tally().taken_over, 40 - made);
+    // One page came from the last address but one, and the last one's fell asleep. Others can have the lock in between.
+    assert!(takes >= 3, "the lock was taken {takes} times");
 }
 
 #[test]

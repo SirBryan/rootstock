@@ -319,11 +319,22 @@ impl Inner {
     pub(crate) fn cut_own(&mut self, slot: u32, key: &Key) {
         let level = level(key.ctx);
         for exit in self.exits_of(slot) {
-            let link = self.link_of(level, exit);
-            if link.is_some_and(|link| self.placed.of(link.to()).key() != *key) {
+            if self.is_out(level, exit, key) {
                 self.ask_again(level, exit, Bound::LinkAsleep);
             }
         }
+    }
+
+    /// Whether an exit is linked to another page than this.
+    fn is_out(&self, level: usize, exit: u32, key: &Key) -> bool {
+        let link = self.link_of(level, exit);
+        link.is_some_and(|link| self.placed.of(link.to()).key() != *key)
+    }
+
+    /// Whether some exit of a page's unit is linked to another page.
+    pub(crate) fn leads_out(&self, slot: u32, key: &Key) -> bool {
+        self.exits_of(slot)
+            .any(|exit| self.is_out(level(key.ctx), exit, key))
     }
 
     /// Cuts links from other pages to one, as when it falls asleep, or, if it `parts` with its run, has the straight ones [go to

@@ -1,7 +1,8 @@
 //! What the cache costs with as much code in it as a start of macOS translates: `cargo timed -p cache
 //! --bench cache`, some ten seconds. `-- full`: only with a store that stays full, `-- kept`: only the units on
 //! their way to the file, `-- ranges`: only a program's end,
-//! `-- libraries`: only a program's start beside others, `-- ahead`: only room that is made ahead of need.
+//! `-- libraries`: only a program's start beside others, `-- ahead`: only room that is made ahead of need, `-- moves`: only a
+//! program that begins again at another address.
 //!
 //! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
 //! shared region, both global, and a third in 100 programs' spaces, which use the same addresses. Each vCPU has to find
@@ -494,6 +495,14 @@ fn main() {
         },
     );
     let found: Vec<Found> = (0..UNITS).map(|unit| b.found(unit)).collect();
+    if std::env::args().any(|arg| arg == "moves") {
+        for (unit, from) in found.iter().enumerate() {
+            for (index, to) in targets(unit).into_iter().enumerate() {
+                b.cache.link(exit(*from, index), found[to]);
+            }
+        }
+        return moves(&b);
+    }
     find_and_link(&b, &found);
     nothing_to_drop(&b);
     drops(&b);
@@ -724,6 +733,48 @@ fn find_and_link(b: &Bench, found: &[Found]) {
         || {},
         |thread, _| b.cache.quiet(thread),
     );
+}
+
+/// Programs end, and begin again at other addresses. The first look for a page has the units at the last address fall asleep, and the next
+/// one gets them. Each unit has two links.
+fn moves(b: &Bench) {
+    const FURTHER: u64 = 0x40_0000;
+    let mut times = [Vec::new(), Vec::new()];
+    for space in 10..90 {
+        let _: Moment = b.cache.forget(None, only(space as u32), 0..=u64::MAX);
+        b.quiet();
+        b.cache.go_to(0, SpaceId(1000 + space as u32));
+        for n in 0..SPACE_PAGES {
+            let old = key(GLOBAL_PAGES + space * SPACE_PAGES + n);
+            let new = Key {
+                va_page: old.va_page + FURTHER,
+                ..old
+            };
+            for (turn, times) in times.iter_mut().enumerate() {
+                let start = Instant::now();
+                let found = b.cache.find(0, &new, 0, b.cache.now(), |pages| {
+                    for page in pages {
+                        let is_there = page.key.va_page >= PROGRAM + FURTHER;
+                        page.found = is_there.then_some(Mapping::PAGE);
+                    }
+                });
+                times.push(start.elapsed().as_secs_f64() * 1e6);
+                if found.is_some() != (turn == 1) {
+                    fail("a page is there too early, or never");
+                }
+                b.quiet();
+            }
+        }
+    }
+    println!("us for a page of {UNITS_IN_PAGE} units: least, middle, and most but for a tenth");
+    for (what, mut times) in ["falls asleep", "comes to another address"]
+        .iter()
+        .zip(times)
+    {
+        times.sort_by(f64::total_cmp);
+        let [least, middle, most] = [0, times.len() / 2, times.len() * 9 / 10].map(|n| times[n]);
+        println!("{what:<44} {least:>8.1} {middle:>8.1} {most:>8.1}");
+    }
 }
 
 fn only(space: u32) -> RangeInclusive<SpaceId> {

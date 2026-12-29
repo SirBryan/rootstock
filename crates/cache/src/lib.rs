@@ -1326,6 +1326,8 @@ impl Cache {
             let mut inner = self.inner.lock();
             if turns == 0 && !inner.pages.contains_key(key) {
                 inner.take_over(key, &self.moments);
+                // To write all of a page's addresses anew takes some microseconds, and to put one to sleep does.
+                inner = inner.give_way();
                 // For the next that need it at other addresses, as nobody can take over one that is awake. So there are few more
                 // copies than programs that run.
                 for unused in inner.unused(key, &self.moments) {
@@ -1335,6 +1337,7 @@ impl Cache {
                     }
                     if inner.is_unused(&unused, &self.moments) {
                         self.put_to_sleep(&mut inner, unused);
+                        inner = inner.give_way();
                     }
                 }
             }
@@ -2839,9 +2842,15 @@ impl Inner {
             self.move_guesses(key.ctx, slot, further);
             self.placed.give(slot, *key);
         }
+        // What it leads to is right only from the same address. With runs it was cut as the page fell asleep.
         for slot in slots_of(&page.starts) {
-            // What it leads to is right only from the same address.
-            self.cut_own(slot, key);
+            if self.runs.is_none() {
+                self.cut_own(slot, key);
+            }
+            debug_assert!(
+                !self.leads_out(slot, key),
+                "a page that slept leads to another"
+            );
         }
         self.by_age[1][level(key.ctx)].insert(page.age, *key);
         self.places.parts.add(key.va_page);
