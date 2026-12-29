@@ -142,7 +142,8 @@ impl Emitter<'_> {
                 // and so does a DSB that has waited for dropped code, on every vCPU that may be in it. Only
                 // a reading of the counter before it is to come before a load behind it.
                 BarrierOp::Isb => self.order_the_counter(),
-                BarrierOp::Sb => {}
+                // No load behind it may run ahead of it, by which another program could tell what was loaded.
+                BarrierOp::Sb => self.asm.wait_for_all(),
                 BarrierOp::Clrex => {
                     let address = Mem::state(offset_of!(Cpu, excl_addr));
                     self.asm.store_imm(Width::B64, address, -1);
@@ -441,6 +442,17 @@ mod tests {
         };
         translate(&request, &mut NoPeek, &mut unit);
         unit
+    }
+
+    #[test]
+    fn nothing_runs_ahead_of_a_barrier_against_speculation() {
+        const LFENCE: [u8; 3] = [0x0f, 0xae, 0xe8];
+        // b.hs +8; sb; ldr x0, [x1]
+        let words = [0x5400_0042, 0xd503_30ff, 0xf940_0020];
+        for ctx in [Ctx::default(), Ctx::default().with(Ctx::EL1)] {
+            let unit = unit(ctx, &words);
+            assert!(unit.code.windows(3).any(|bytes| bytes == LFENCE), "{ctx:?}");
+        }
     }
 
     #[test]

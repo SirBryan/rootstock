@@ -17,6 +17,8 @@ QEMU, must have the same one.
   19 ms while it made room for more. Now it stops for whatever calls it.
 - Under Windows the monitor starts on AMD's CPUs too, where it ended with "the CPU has no the TSC deadline timer". The program that starts it passes on how fast the other timer counts, `apic_hz`, and `MONITOR_COUNTS` in the
   monitor's header says that it can go by that. What has run there so far is in [windows.md](docs/windows.md#amds-cpus). The accelerator for QEMU isn't public yet.
+- SB, which a kernel puts where the CPU must not run ahead, by a guess, into what a program may not see, did nothing, though the guest was told that it is there. Now it
+  holds the CPU back. Linux has it in the programs that others give it to run in the kernel (BPF).
 
 ### Faster
 
