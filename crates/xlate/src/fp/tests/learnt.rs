@@ -11,6 +11,7 @@
 //!
 //! `LEARNT=20000 LEARNT_FIRST=3000` takes the 3001st to the 23000th program.
 use core::cell::Cell;
+use std::sync::{Mutex, PoisonError};
 
 use a64_tests::{Disturbance, Disturbed};
 
@@ -34,6 +35,8 @@ const SUMS: u32 = 31;
 const AREA: usize = 0x500;
 const AREAS: [Size; 4] = [Size::H, Size::S, Size::D, Size::B];
 const NOP: u32 = 0xd503_201f;
+/// Each test here has a tester's place in memory for itself, where one process runs them all, as `cargo test` does.
+static ALONE: Mutex<()> = Mutex::new(());
 
 struct Loop {
     words: Vec<u32>,
@@ -391,11 +394,19 @@ impl Loop {
         let any = |random: &mut Random| u128::from(random.bits()) << 64 | u128::from(random.bits());
         let modes = [(); 3].map(|()| {
             // Half of the time as programs mostly have it.
-            if random.below(2) == 0 {
+            let modes = if random.below(2) == 0 {
                 0
             } else {
                 fpcr(random)
-            }
+            };
+            // Or with numbers as x86 has them, and now and then by any other mixture of those bits.
+            modes
+                | match random.below(16) {
+                    0 | 1 => 6,
+                    2 => 7,
+                    3 => random.below(8) as u32,
+                    _ => 0,
+                }
         });
         let mut before = State {
             x: core::array::from_fn(|_| random.bits()),
@@ -762,8 +773,68 @@ fn from_environment(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
 }
 
+/// The random programs come by one of these once in thousands: a number that FRINT32X rounds out of reach though it is below the limit.
+#[test]
+fn a_number_next_to_the_limit_is_rounded_to_it_whatever_was_learnt() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let forms = forms();
+    let words = forms
+        .iter()
+        .filter(|(name, _)| name.starts_with("frint32"))
+        .flat_map(|(_, words)| words)
+        .filter(|&&word| matches!(decode(word), Inst::Fp1 { size: Size::D, .. }));
+    let plan = Plan::new(Features::default());
+    let pupil = Pupil {
+        translator: Translator::new(plan.clone()),
+        is_told: Cell::new(false),
+    };
+    let mut tester = Tester::new(pupil, plan).unwrap();
+    let mut tried = 0;
+    for &word in words {
+        // Not every place is told.
+        for (is_told, place) in [false, true]
+            .map(|told| [0, 1, 2, 3].map(|at| (told, at)))
+            .as_flattened()
+        {
+            tester.translator().is_told.set(*is_told);
+            let mut its = Loop {
+                words: vec![NOP; *place],
+                before: State {
+                    x: [0; 31],
+                    sp: 0,
+                    pc: CODE_AT,
+                    nzcv: 0,
+                    v: [0; 32],
+                    fpcr: 0,
+                    fpsr: 0,
+                },
+                memory: Box::new([0; WINDOW_BYTES]),
+            };
+            its.words.push(word | 1 << 5 | 2);
+            for (rounding, behind) in (0..4).flat_map(|by| [0.25, 0.5, 0.75].map(|it| (by, it))) {
+                for sign in [1.0, -1.0] {
+                    let number = sign * (f64::from(i32::MAX) + behind);
+                    its.before.fpcr = rounding << 22;
+                    its.before.v[1] = number.to_bits().into();
+                    let wrong = its.run(&mut tester, None);
+                    assert!(
+                        wrong.is_none(),
+                        "{number}, {}{}",
+                        its.tell(),
+                        wrong.unwrap()
+                    );
+                    tried += 1;
+                }
+            }
+        }
+    }
+    // FRINT32X and FRINT32Z.
+    assert_eq!(tried, 2 * 8 * 24);
+}
+
 #[test]
 fn loops_over_numbers_that_ask_for_help_give_what_arm_arithmetic_gives() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let (scalar, vector) = (forms(), vector_forms());
     let of = |test: fn(&str) -> bool| -> Vec<&Vec<u32>> {
         let forms = scalar.iter().chain(&vector);

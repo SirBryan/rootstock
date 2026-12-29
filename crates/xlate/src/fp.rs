@@ -26,6 +26,7 @@
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
 
+mod alternate;
 mod estimates;
 mod halves;
 mod lanes;
@@ -924,7 +925,7 @@ impl Emitter<'_> {
             | 1 << Cond::Pl as u16
             | 1 << Cond::Hi as u16
             | 1 << Cond::Ls as u16;
-        if !signal && self.compare_and_choose(size, vn, vm) {
+        if !signal && !self.is_alternate() && self.compare_and_choose(size, vn, vm) {
             return;
         }
         let read = self.next().map_or(0, |next| next.conditions());

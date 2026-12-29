@@ -425,7 +425,12 @@ impl<'a> Emitter<'a> {
             flags: Flags::SAVED,
             open: false,
             zeros: Zeros::default(),
-            lows: lone::lows(region),
+            // With FPCR.NEP a result keeps what is above it.
+            lows: if ctx.is_alternate() {
+                Vec::new()
+            } else {
+                lone::lows(region)
+            },
             low: Cell::new([0; 2]),
             cleared: core::array::from_fn(|_| Cleared::default()),
             next_qc: 0,
