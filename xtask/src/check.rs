@@ -61,6 +61,8 @@ impl Wanted {
 /// other steps. All N together are the check. The long tests stand side by side in that list, so each part has as many of them.
 ///
 /// The tests are most of the work, so no part is without some: the slowest one says when a commit can land.
+///
+/// `cargo xtask vm` shares its tests in the same way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Part {
     number: usize,
@@ -78,6 +80,10 @@ impl Part {
         (1..=part.of).contains(&part.number).then_some(part)
     }
 
+    pub(crate) fn is_first(self) -> bool {
+        self.number == 1
+    }
+
     /// Whether `step` is in this part. Those with one target directory stay together, as they share what they build.
     fn has(self, step: &Step) -> bool {
         let mut before: Vec<&str> = Vec::new();
@@ -93,7 +99,7 @@ impl Part {
     }
 
     /// nextest's share of the tests. By `hash`, one of eight parts had five of the longest tests and took twice as long as others.
-    fn share(self) -> String {
+    pub(crate) fn share(self) -> String {
         format!("--partition=slice:{}/{}", self.number, self.of)
     }
 }

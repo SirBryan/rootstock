@@ -1,5 +1,5 @@
 # `cargo xtask vm` on /dev/kvm, on whichever x86-64 CPU GitHub gives. It decides nothing: each job says at its end what passed on which CPU, so that
-# these add up to an answer whether the tests hold on that one. So a test that falls makes no job red; only what isn't ours to test does.
+# these add up to an answer whether the tests hold on that one. A suite is shared by several machines, and has passed if all its parts have. So a test that falls makes no job red; only what isn't ours to test does.
 name: Virtual machines
 
 on:
@@ -47,7 +47,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: ${{ fromJSON(inputs.suite && format('["{0}"]', inputs.suite) || '["plain", "checks", "better"]') }}
+        # One machine takes 19 minutes for the checks and 10 to 13 for each of the others. A part builds what it runs, in 90 seconds.
+        what: >-
+          ${{ fromJSON(inputs.suite == 'plain' && '["plain:1/2", "plain:2/2"]'
+          || inputs.suite == 'checks' && '["checks:1/4", "checks:2/4", "checks:3/4", "checks:4/4"]'
+          || inputs.suite == 'better' && '["better:1/2", "better:2/2"]'
+          || '["plain:1/2", "plain:2/2", "checks:1/4", "checks:2/4", "checks:3/4", "checks:4/4", "better:1/2", "better:2/2"]') }}
     name: ${{ matrix.what }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
@@ -74,9 +79,10 @@ jobs:
         env:
           ROOTSTOCK_LINUX: ${{ github.workspace }}/linux
         run: |
-          case $WHAT in plain) with= ;; *) with=--$WHAT ;; esac
+          with=("--${WHAT%:*}" --part "${WHAT#*:}")
+          [ "${WHAT%:*}" != plain ] || with=("${with[@]:1}")
           began=$(date +%s)
-          if timeout 50m cargo xtask vm ${with:+"$with"} 2>&1 | tee vm.log; then
+          if timeout 50m cargo xtask vm "${with[@]}" 2>&1 | tee vm.log; then
             verdict=passed fell=-
           else
             verdict=FAILED

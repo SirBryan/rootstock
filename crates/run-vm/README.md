@@ -69,6 +69,7 @@ They need Linux on x86-64 with `/dev/kvm`, and a monitor built with its self-tes
 ```sh
 cargo xtask vm                  # all of them
 cargo xtask vm code_of_both     # those with this in their names
+cargo xtask vm --part 1/4       # the first of four shares of all, for as many machines side by side
 ```
 
 All of them also run the machinery's tests and the ARM programs on a second monitor beside the first, built as users get it: each

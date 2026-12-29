@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+use crate::check::Part;
 use crate::frames;
 
 const SELFTEST: &str = "--features=selftest";
@@ -32,6 +33,9 @@ const NOT_IN_QEMU: &str = "; not in QEMU: ";
 /// ARM's tables instead, and the ARM programs fail where it finds something wrong. With `--better` it does that too, and makes second
 /// versions of all code that runs, which no other monitor makes yet. With `--work` units count the ARM instructions they do.
 ///
+/// `--part 1/4`, behind that and alone, is the first of four shares of all this, for machines side by side: of each monitor's tests a fourth.
+/// Every share builds all of them, as nothing but tests takes long.
+///
 /// The tests that start Linux are left out if `ROOTSTOCK_LINUX` names no kernels to start. The last line says so.
 ///
 /// Without `tests` there is a second monitor beside the first, of the profile that users get: more is inlined there, so
@@ -55,6 +59,20 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         ["--better", rest @ ..] => ("--features=selftest,better", rest),
         ["--work", rest @ ..] => ("--features=selftest,work", rest),
         _ => (SELFTEST, tests),
+    };
+    let (part, tests) = match tests {
+        ["--part", part] => match Part::parse(part) {
+            Some(part) => (Some(part), &[][..]),
+            None => {
+                eprintln!("xtask: --part takes a part and how many there are: 1/4");
+                return ExitCode::FAILURE;
+            }
+        },
+        ["--part", ..] => {
+            eprintln!("xtask: --part is a share of all tests, and takes none by name");
+            return ExitCode::FAILURE;
+        }
+        _ => (None, tests),
     };
     // An empty one names none either: for whoever wants to be without them where it is set.
     let linux = std::env::var_os("ROOTSTOCK_LINUX").filter(|from| !from.is_empty());
@@ -114,9 +132,11 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         nextest
     };
     let monitor = ["--package=monitor", features, &format!("--target={TARGET}")];
-    let run_beside = |what: &str, file: &Path, tests: &str| {
+    let share = part.map(Part::share);
+    let share: Vec<&str> = share.iter().map(String::as_str).collect();
+    let run_beside = |what: &str, file: &Path, tests: &[&str]| {
         // Told at the end, or it would stand between the lines of the others.
-        let output = test(file, &["-E", tests]).output();
+        let output = test(file, tests).output();
         let (status, told) = match output {
             Ok(output) => (Ok(output.status), [output.stdout, output.stderr].concat()),
             Err(error) => (Err(error), Vec::new()),
@@ -131,7 +151,10 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             || frames::built(root, &[]).is_some_and(|file| {
                 // What tests are built in may have other functions in one.
                 let are_small = frames::are_small(&file);
-                run_beside("the file that users get", &file, ON_USERS) && are_small
+                // One test, so one of the parts has it.
+                let has_it = part.is_none_or(Part::is_first);
+                let tests = ["-E", ON_USERS];
+                (!has_it || run_beside("the file that users get", &file, &tests)) && are_small
             });
         let Some(file) = frames::built(root, &[features]) else {
             return false;
@@ -139,7 +162,7 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         let passed = run_beside(
             "the monitor as users get it, with self-tests",
             &file,
-            ON_DIST,
+            &[&share[..], &["-E", ON_DIST]].concat(),
         );
         frames::are_small(&file) && passed && is_right
     };
@@ -148,6 +171,8 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             return false;
         }
         let file = target.join(TARGET).join("release/monitor");
+        // Before the tests: behind a `--` it would be one's name.
+        let tests = [&share[..], &tests].concat();
         succeeded("the tests on KVM", test(&file, &tests).status())
     };
     let for_both = ["--package=bare", &format!("--target={GUEST_TARGET}")];
