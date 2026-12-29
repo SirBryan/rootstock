@@ -228,6 +228,12 @@ In the order in which it counts:
 7. **Intel programs in macOS, by Rosetta.** The kernel uses a register of Apple's, S3_6_C15_C8_3, for each thread of such a program and doesn't ask whether it is there, so the first one stops the kernel. By measurement it holds two of Intel's flags that ARM has no place for.
    How arithmetic sets them has to be found out first.
 8. **A host that sleeps** (2.6).
+9. **Guest kernels with 48 bits of address on x86-64.** Many distributions' standard arm64 kernels are such, and are refused (section 1). Four ways, whose sizes are our judgement and not measured:
+   - *Name kernels that fit*: 39 bits with 4 KiB pages, 47 with 16 KiB. Nothing to build. README.md does it now.
+   - *x86's tables of five levels*, with 57 bits: medium, in `mmu` and the monitor. None of the four x86-64 hosts asked has them, so it helps few PCs.
+   - *Do by hand what lies beyond 47 bits*: small. Linux has its map of all memory there, so nearly every access of its kernel would be done by hand, far too slowly to use.
+   - *Move the guest's addresses*: a constant added to each brings a half of 48 bits to where x86 has addresses. Large: `xlate`, `mmu`, `runtime`, the monitor and their contract, with x86 tables of their own for EL0 and EL1. It
+     costs something on each access of such a guest, and nothing for one with 47 bits. That cost is to be measured before anything is built.
 
 ### Windows
 
