@@ -36,9 +36,7 @@ const HELD_US: u64 = 200;
 const MEANWHILE_US: u64 = 100;
 /// How long a wait lasts at least that nothing ends.
 const LEAST_US: u64 = 500;
-/// How long the lock is held at the longest. Rootstock's wait ends by itself after 5 ms, and then the vCPU asks again: so this is well over
-/// that, and not over twice that. Where both come at once, the kick may be about to come as the vCPU already sees that it has the lock,
-/// and then it ends the next round's wait at once.
+/// How long the lock is held at the longest. Rootstock's wait ends by itself after 5 ms, and then the vCPU asks again: so this is over that.
 const LONG_US: u64 = 8_000;
 /// How long a wait goes on behind its kick, at most, where the vCPU has a CPU.
 const LATE_US: u64 = 400;
@@ -106,6 +104,9 @@ struct Pair {
     /// When the timer comes, and when the kick came.
     due: Line,
     kicked: Line,
+    /// The wait is over, and the one more kick behind it was made.
+    seen: Line,
+    again: Line,
     /// How many interrupts the waiter's handler has had.
     taken: Line,
 }
@@ -118,6 +119,8 @@ static PAIRS: [Pair; CPUS] = [const {
         over: Line::new(),
         due: Line::new(),
         kicked: Line::new(),
+        seen: Line::new(),
+        again: Line::new(),
         taken: Line::new(),
     }
 }; CPUS];
@@ -301,12 +304,17 @@ fn give(pair: &Pair, step: Step, last: u64, rounds: u64) {
             Step::Wfi => {}
         }
         let from = now();
-        while pair.over.get() < round && now() - from < us(SECOND_US) {
+        while pair.seen.get() < round && now() - from < us(SECOND_US) {
             spin_loop();
         }
-        if pair.over.get() < round && step != Step::Wfi {
+        if pair.seen.get() < round && step != Step::Wfi {
             LOST.add(1);
             kick();
+        }
+        until(&pair.seen, round, what);
+        if has_call && pair.turn.get() >= round {
+            call(KICK, [waiter, 0, 0]);
+            pair.again.set(round);
         }
         until(&pair.over, round, what);
     }
@@ -383,6 +391,13 @@ fn wait(pair: &Pair, step: Step, round: u64) {
             // SAFETY: waits for an interrupt, which is masked and ends it all the same.
             unsafe { asm!("wfi", options(nomem, nostack)) };
         }
+    }
+    pair.seen.set(round);
+    if has_call && pair.turn.get() >= round {
+        // The wait may have ended by itself with the lock just free, and its kick, which comes behind that, would end the next round's wait.
+        // One more, and the wait that this ends leave none behind, whether or not it was so.
+        until(&pair.again, round, "one more kick");
+        call(AWAIT_KICK, [0; 3]);
     }
     if !matches!(step, Step::Alone | Step::Before | Step::LetIn) {
         // What was masked comes now.
