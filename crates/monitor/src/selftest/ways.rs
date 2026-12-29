@@ -983,7 +983,10 @@ fn stops_from_elsewhere(b: &mut Bench) {
     let next = (b.number() + 1) % start::boot().cpus;
     let pages = [b.number(), next].map(|number| PAGES[number as usize].load(Relaxed));
     let (before, mut at) = (cache().stops_passed(), [0; 3]);
-    for time in mine(b, 4000) {
+    let passed = || cache().stops_passed() - before;
+    // Where setting the timer takes a machine longer than it is set ahead, few rounds come to the code at all: then some more.
+    let more = (0..40_000).take_while(|_| passed() <= 100);
+    for time in mine(b, 4000).chain(more) {
         pages.into_iter().for_each(|page| stop(b, page));
         apic::deadline(x86::rdtsc() + time % 40 * 1000);
         assert_eq!(b.enter(&mut frame), Left::Interrupted);
@@ -995,7 +998,7 @@ fn stops_from_elsewhere(b: &mut Bench) {
     }
     meet();
     me().hook.set(None);
-    let passed = cache().stops_passed() - before;
+    let passed = passed();
     assert!(passed > 100, "vCPUs have come to {passed} stops");
     log::log!(
         "vCPU {}: interrupted at {at:?}, {passed} stops passed by all",
