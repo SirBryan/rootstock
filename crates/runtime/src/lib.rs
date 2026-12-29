@@ -81,6 +81,7 @@ pub struct Runtime<'a> {
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
     float_traps: u64,
+    traps: Traps,
     exits: Exits<'a>,
     slots: Slots,
     /// Where the vCPU was stopped or has come back to lately in the middle of units, by [`place_of`] the address. Many are places that it
@@ -226,6 +227,7 @@ impl<'a> Runtime<'a> {
             asks: Asks::Host,
             interrupted: false,
             float_traps: 0,
+            traps: Traps::default(),
             exits: Exits::new(plan),
             slots: Slots::NONE,
             // An array would be made on the stack first, and stay a part of the frame that all else runs on.
@@ -1007,6 +1009,12 @@ impl<'a> Runtime<'a> {
                     };
                     self.take(vcpu, &origin, &self.exits.moves(&origin));
                     self.float_traps += 1;
+                    if self.traps.again(origin.start)
+                        && translator.learns(word)
+                        && !self.has_met(&origin)
+                    {
+                        self.is_outdated(&origin, true);
+                    }
                     translator.operate(0, &mut vcpu.cpu, word);
                     // Not behind it in the same unit: the code there may count on it that this did not trap,
                     // and so that none of its registers was a NaN. A new unit knows nothing of them.
@@ -1108,6 +1116,13 @@ impl<'a> Runtime<'a> {
             kept.outdate(digest, origin.key.ctx, word as u32);
         }
         true
+    }
+
+    /// Whether units of the page are made to do the instruction of `origin` without help already.
+    fn has_met(&mut self, origin: &Origin) -> bool {
+        self.cache.tagged(origin.key.frame, &mut self.tagged);
+        let word = (origin.pc - origin.key.va_page) / 4;
+        self.tagged.contains(&(word as u16))
     }
 
     /// Goes on in the unit behind the instruction at `at`, which was done here and not by its code.
@@ -1347,6 +1362,36 @@ impl<H: Host> Peek for Peeks<'_, H> {
         let is_near = i32::try_from(by.wrapping_sub(at)).is_ok();
         let lasts = is_near || self.host.is_shared(self.vcpu, self.va_page);
         Some(if lasts { by } else { AWAY })
+    }
+}
+
+/// How often some instructions raised an exception that the CPU raises for a number. A loop may have eight of them in each turn.
+#[derive(Default)]
+struct Traps([(u64, u32); 16]);
+
+impl Traps {
+    /// So many cost as much as to make a unit once more.
+    const MANY: u32 = 100;
+
+    /// Counts one more at a host address. True each time that there were many.
+    fn again(&mut self, at: u64) -> bool {
+        let known = self
+            .0
+            .iter()
+            .position(|&(its, times)| its == at && times != 0);
+        let Some(place) = known.or_else(|| self.0.iter().position(|&(_, times)| times == 0)) else {
+            // So that one that is common gets a place, however many others come once.
+            self.0.iter_mut().for_each(|(_, times)| *times -= 1);
+            return false;
+        };
+        let times = if known.is_some() {
+            self.0[place].1 + 1
+        } else {
+            1
+        };
+        let is_many = times == Traps::MANY;
+        self.0[place] = (at, if is_many { 0 } else { times });
+        is_many
     }
 }
 

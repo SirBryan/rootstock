@@ -135,6 +135,11 @@ impl<T: Translate> Tester<T> {
         self.thread.interrupt_after(instructions);
     }
 
+    /// What makes the units, with what it has noted.
+    pub const fn translator(&self) -> &T {
+        &self.translator
+    }
+
     /// What the last run's units have counted, in builds in which they do.
     pub fn work(&self) -> state::Work {
         self.vcpu.cpu.work[0]

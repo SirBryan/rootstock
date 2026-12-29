@@ -4,7 +4,7 @@ use a64::{Addr, Extend, Inst, Reg, Wb, decode};
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
-use xlate::{MadeBy, Maker, base, cleans_address, goes_on};
+use xlate::{MadeBy, Maker, base, cleans_address, goes_on, learns};
 
 use crate::{memory, soft};
 
@@ -41,6 +41,10 @@ impl Translate for Translator {
 
     fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
         goes_on(word, ctx)
+    }
+
+    fn learns(&self, word: u32) -> bool {
+        learns(word)
     }
 
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {

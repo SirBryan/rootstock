@@ -31,7 +31,7 @@ mod halves;
 mod lanes;
 mod products;
 
-use a64::{Cond, Fp1Op, Fp2Op, Fp3Op, Inst, Lanes, Reg, Round, Size, V};
+use a64::{Cond, Fp1Op, Fp2Op, Fp3Op, Inst, Lanes, Reg, Round, Size, V, V3Op, decode};
 use state::Flags;
 use unit::Ctx;
 
@@ -76,6 +76,26 @@ const fn sign(size: Size) -> u128 {
 
 const fn width(sf: bool) -> Width {
     if sf { Width::B64 } else { Width::B32 }
+}
+
+/// Whether a unit does the instruction `word` by itself for all operands once it has met some that it
+/// didn't: a quotient of zeros, or a step to one or to a root, of zero and infinity.
+#[must_use]
+pub fn learns(word: u32) -> bool {
+    let size = match decode(word) {
+        Inst::Fp2 {
+            op: Fp2Op::Div,
+            size,
+            ..
+        }
+        | Inst::V3 {
+            op: V3Op::Frecps | V3Op::Frsqrts,
+            esz: size,
+            ..
+        } => size,
+        _ => return false,
+    };
+    size != Size::H
 }
 
 impl Emitter<'_> {
@@ -441,12 +461,38 @@ impl Emitter<'_> {
         let clean = self.is_clean(vn, size);
         let n = self.vector_read_low(vn, size, t);
         let m = self.vector_operand(vm);
+        if self.is_again() {
+            return self.zero_by_zero(vd, size, clean);
+        }
+        // JavaScriptCore does that some 7,000 times a second in a page that makes functions, always at the same place.
+        let meets_zeros = double == VDIVSD && self.has_met(self.word());
+        if meets_zeros {
+            self.asm.vector(VORPS, u, n, m);
+            self.asm.low_half(RAX, u);
+            if size == Size::S {
+                self.asm.alu(Width::B32, Alu::Add, RAX, RAX);
+            } else {
+                self.asm.alu(Width::B64, Alu::Add, RAX, RAX);
+            }
+            self.again_if(Cc::E);
+        }
         let to = self.result(vd, clean && !self.one_nan());
         self.asm.vector(by(size, single, double), to, n, m);
         self.check_nan(size, to);
         let known = [vn, vm].map(|v| self.vector_has_numbers(v, number_bits(Lanes::One, size)));
         self.write_float(vd, size, to, clean);
-        self.numbers_from_one(known == [true; 2], size, vd);
+        self.numbers_from_one(known == [true; 2] && !meets_zeros, size, vd);
+    }
+
+    /// ARM's NaN for that, and FPSR has it.
+    fn zero_by_zero(&mut self, vd: V, size: Size, clean: bool) {
+        let [t, ..] = self.vector_scratch();
+        self.tell_invalid();
+        // All of the exponent, and the first digit.
+        let digits = if size == Size::S { 22 } else { 51 };
+        let nan = self.asm.constant(sign(size) - (1 << digits));
+        self.vector1(VMOVAPS, t, nan);
+        self.write_float(vd, size, t, clean);
     }
 
     fn multiply(&mut self, negate: bool, size: Size, vd: V, vn: V, vm: V) {

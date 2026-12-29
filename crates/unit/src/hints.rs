@@ -40,6 +40,7 @@ impl Peek for NoPeek {
 pub struct Hints<'a> {
     /// The words, in order, that have met addresses with a tag, which x86 has no pages for. In a context with
     /// [`Ctx::TBI`](crate::Ctx::TBI) the unit is to take the tag out itself there, or the runtime does the instruction each time.
+    /// So is what has often met a zero by zero or by infinity that x86 has another answer to, in any context.
     pub tagged: &'a [u16],
     /// Where units of the page are entered already. This one ends in front of these and leaves what follows to them, in the
     /// middle of a loop too: the unit that is entered there has all of the loop, if nobody was before it.

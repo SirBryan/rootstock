@@ -125,6 +125,10 @@ impl<T: Translate> Translate for Twice<'_, T> {
         self.0.goes_on(word, ctx)
     }
 
+    fn learns(&self, word: u32) -> bool {
+        self.0.learns(word)
+    }
+
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
         self.0.operate(number, cpu, word);
     }

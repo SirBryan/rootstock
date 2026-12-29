@@ -51,6 +51,7 @@ use state::Plan;
 use unit::{Ctx, Home, Peek, Stub, Unit, Words};
 
 use emit::{Done, Emitter, Uncovered};
+pub use fp::learns;
 pub use maker::{MOST_BYTES, MadeBy, Maker, base};
 use region::Start;
 pub use region::goes_on;

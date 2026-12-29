@@ -490,7 +490,7 @@ impl<'a> Emitter<'a> {
             return;
         }
         for step in self.steps {
-            if self.is_tagged(step.word)
+            if self.has_met(step.word)
                 && let Some(base) = base(&step.inst)
             {
                 self.tagged_bases |= 1 << base.0;
@@ -498,14 +498,15 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn is_tagged(&self, word: u32) -> bool {
+    /// Whether this word has met what it did not do by itself: see [`unit::Hints::tagged`].
+    pub(crate) fn has_met(&self, word: u32) -> bool {
         u16::try_from(word).is_ok_and(|word| self.tagged.binary_search(&word).is_ok())
     }
 
     /// Whether this instruction, which has its address from `base`, is to take a tag out of it.
     pub(crate) fn takes_tag_out(&self, base: Reg) -> bool {
         self.ctx.has(Ctx::TBI)
-            && (self.tagged_bases >> base.0 & 1 != 0 || self.is_tagged(self.word()))
+            && (self.tagged_bases >> base.0 & 1 != 0 || self.has_met(self.word()))
     }
 
     // ------------------------------------------------------------------ the unit
@@ -1086,7 +1087,7 @@ impl<'a> Emitter<'a> {
             return;
         }
         let branch = pointer.load + 1;
-        let again = !self.is_tagged(branch);
+        let again = !self.has_met(branch);
         self.passed_by = again.then_some(branch);
         let Some(target) = pointer.target else {
             if again {

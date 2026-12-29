@@ -13,8 +13,9 @@ use a64_tests::random::Random;
 use a64_tests::values::{Pair, float, integer, partner, product};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::{Error, Tester};
-use state::{Cpu, Features, Flags, Plan, to_arm};
-use unit::{Ctx, FlagsAt, NoPeek, Unit};
+use runtime::{Host, Reach, Translate, Undone};
+use state::{Cpu, Features, Flags, Plan, Vcpu, to_arm};
+use unit::{Ctx, FlagsAt, Hints, NoPeek, Peek, Unit};
 
 use by_hand::{Translator, operate};
 
@@ -984,6 +985,171 @@ fn every_form_has_code_for_every_register_and_mode() {
                     assert!(!unit.relocs.iter().any(undefined), "{}", decode(word));
                 }
             }
+        }
+    }
+}
+
+/// Counts what is left to the runtime.
+struct Counting(Translator, u32);
+
+impl Translate for Counting {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        hints: &Hints<'_>,
+        peek: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        self.0.translate(words, entry, ctx, hints, peek, out)
+    }
+
+    fn learns(&self, word: u32) -> bool {
+        self.0.learns(word)
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.1 += 1;
+        self.0.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.0.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.0.reach(vcpu, word)
+    }
+}
+
+/// As it is where a colour is divided by an opacity of zero, in every image with a border that is seen through: once it has met that
+/// often, a step gives the right answer by itself for each pair of them and of a number.
+#[test]
+fn steps_to_a_quotient_and_a_root_learn_of_zero_and_infinity() {
+    let forms = vector_forms();
+    let steps = forms.iter().filter(|(name, _)| {
+        let is_step = name.starts_with("frecps") || name.starts_with("frsqrts");
+        is_step && !name.contains(" H ")
+    });
+    let words: Vec<u32> = steps.flat_map(|(_, words)| words.clone()).collect();
+    assert!(words.len() >= 10, "{words:x?}");
+    let mut window = Box::new([0; WINDOW_BYTES]);
+    for features in [Features::default(), Features::AVX512] {
+        let plan = Plan::new(features);
+        if plan.features.has(Features::AVX512) && !is_x86_feature_detected!("avx512vl") {
+            continue;
+        }
+        for (&word, registers) in words.iter().flat_map(|word| {
+            [[0, 1, 2], [1, 1, 2], [2, 1, 2], [30, 17, 31]].map(|registers| (word, registers))
+        }) {
+            let translator = Counting(Translator::new(plan.clone()), 0);
+            let mut tester = Tester::new(translator, plan.clone()).unwrap();
+            let [d, n, m] = registers;
+            let step = word | m << 16 | n << 5 | d;
+            // mov vn, v20 and mov vm, v21 before it, subs x1, x1, #1 and b.ne to the first behind it.
+            let copy = |from: u32, to: u32| 0x4ea0_1c00 | from << 16 | from << 5 | to;
+            let words = [copy(20, n), copy(21, m), step, 0xf100_0421, 0x54ff_ff81];
+            let size = lanes_of(&decode(word)).0;
+            let infinity = if size == Size::S {
+                0x7f80_0000
+            } else {
+                0x7ff0 << 48
+            };
+            let mut run = |rounds: u64, pair: &dyn Fn(usize) -> [u64; 2]| {
+                let mut before = State {
+                    x: [0; 31],
+                    sp: 0,
+                    pc: CODE_AT,
+                    nzcv: 0,
+                    v: [0; 32],
+                    fpcr: 0,
+                    fpsr: 0,
+                };
+                before.x[1] = rounds;
+                for lane in 0..128 / size.bits() as usize {
+                    for (register, number) in [20, 21].into_iter().zip(pair(lane)) {
+                        let v = &mut before.v[register];
+                        *v = *v << size.bits() | u128::from(number);
+                    }
+                }
+                let mut moved = before;
+                moved.v[n as usize] = before.v[20];
+                moved.v[m as usize] = before.v[21];
+                let (after, _) = expected(&moved, &[step]);
+                let mut now = before;
+                let mut memory = Window {
+                    at: WINDOW_AT,
+                    bytes: &mut window,
+                };
+                let outcome = tester.run(&words, &mut now, &mut memory);
+                let what = decode(step);
+                assert_eq!(
+                    (outcome, now.v, now.fpsr),
+                    (Outcome::Done, after.v, after.fpsr),
+                    "{what}: {before:x?}"
+                );
+                assert_eq!(tester.translator().1, 100, "{what}: {before:x?}");
+            };
+            run(1000, &|_| [0, infinity]);
+            let one = |positive: u64| [positive, positive | 1 << (size.bits() - 1)];
+            let numbers = [0, infinity, power_of_two(size, 1)].map(one).concat();
+            for turn in 0..numbers.len() * numbers.len() {
+                // Another pair in each lane.
+                run(1, &|lane| {
+                    let turn = turn + lane * 7;
+                    [turn, turn / numbers.len()].map(|at| numbers[at % numbers.len()])
+                });
+            }
+        }
+    }
+}
+
+/// Of a loop that divides zero by zero only the first rounds need help.
+#[test]
+fn a_quotient_of_zeros_does_without_help_once_there_were_many() {
+    // fdiv of D or S 0 = 1 / 2, subs x1, x1, #1, b.ne to the first.
+    let quotients = [
+        (0x1e62_1820, 1 << 63, 0x7ff8_0000_0000_0000),
+        (0x1e22_1820, 1 << 31, 0x7fc0_0000),
+    ];
+    for (word, minus_zero, nan) in quotients {
+        // Over zeros of both signs, and over a number.
+        for (n, m, asks, quotient) in [
+            (0, 0, 100, nan),
+            (0, minus_zero, 100, nan),
+            (0, power_of_two(Size::D, 1) | 0x4000_0000, 0, 0),
+        ] {
+            let plan = Plan::new(Features::default());
+            let translator = Counting(Translator::new(plan.clone()), 0);
+            let mut tester = Tester::new(translator, plan).unwrap();
+            let mut now = State {
+                x: [0; 31],
+                sp: 0,
+                pc: CODE_AT,
+                nzcv: 0,
+                v: [0; 32],
+                fpcr: 0,
+                fpsr: 0,
+            };
+            now.x[1] = 1000;
+            (now.v[0], now.v[1], now.v[2]) = (!0, n, u128::from(m));
+            let mut window = Box::new([0; WINDOW_BYTES]);
+            let mut memory = Window {
+                at: WINDOW_AT,
+                bytes: &mut window,
+            };
+            let words = [word, 0xf100_0421, 0x54ff_ffc1];
+            assert_eq!(tester.run(&words, &mut now, &mut memory), Outcome::Done);
+            assert_eq!((now.v[0], now.x[1]), (quotient, 0), "{n:x} / {m:x}");
+            assert_eq!(now.fpsr & 1, u32::from(asks != 0));
+            assert_eq!(tester.translator().1, asks, "{n:x} / {m:x}");
         }
     }
 }

@@ -1191,6 +1191,10 @@ mod on {
             self.0.goes_on(word, ctx)
         }
 
+        fn learns(&self, word: u32) -> bool {
+            self.0.learns(word)
+        }
+
         fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
             let from = x86::rdtsc();
             let met = u64::from(met(cpu, word)) << 32 | u64::from(word);

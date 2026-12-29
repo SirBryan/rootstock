@@ -402,6 +402,11 @@ pub trait Translate {
         false
     }
 
+    /// Whether the units do the instruction `word` by themselves, once it is one of [`Hints::tagged`], for what x86 raises an exception for.
+    fn learns(&self, _word: u32) -> bool {
+        false
+    }
+
     /// [`Stub::Op`]: does the instruction `word` on the registers, or the part of it that `number`
     /// stands for. 0 is all of it, and what the runtime asks for after [`Left::Float`] too.
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32);

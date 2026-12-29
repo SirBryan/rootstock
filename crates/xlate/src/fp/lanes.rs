@@ -745,13 +745,36 @@ impl Emitter<'_> {
         self.asm.constant(all & u128::MAX >> (128 - bits))
     }
 
-    /// FRECPS: 2 - n * m. Zero times infinity is invalid for x86, and then the runtime makes it 0. A NaN
+    /// Two factors that are no NaN. Where the instruction has often met zero and infinity, whose product x86 calls invalid, they come in the
+    /// last two scratch registers, and both are zero in the lanes where one is. Code that divides colours by their opacity meets them at each
+    /// point that nothing is to be seen of. Overwrites the first scratch register.
+    fn zero_together(&mut self, shape: Shape, n: Xmm, m: Xmm) -> [Xmm; 2] {
+        if !self.has_met(self.word()) {
+            return [n, m];
+        }
+        let [t, u, w] = self.vector_scratch();
+        for (other, factor, to) in [(n, m, u), (u, n, w)] {
+            let other = if other.0 < 16 {
+                other
+            } else {
+                self.vector1(VMOVAPS, t, other);
+                t
+            };
+            let zero = self.asm.constant(0);
+            self.compare_into(shape, EQUAL, t, other, zero);
+            self.asm.vector(VPANDN, to, t, factor);
+        }
+        [w, u]
+    }
+
+    /// FRECPS: 2 - n * m. Zero times infinity is invalid for x86, and then the runtime makes it 0, or [this](Emitter::zero_together). A NaN
     /// in `n` changes its sign on ARM.
     fn reciprocal_step(&mut self, shape: Shape, vd: V, vn: V, vm: V) {
         let [t, u, w] = self.vector_scratch();
         let n = self.source(vn, shape, w);
         let m = self.source(vm, shape, u);
         self.trap_nans(shape, t, n, m.into());
+        let [n, m] = self.zero_together(shape, n, m);
         let two = self.lanes_of(shape, power(shape.esz, 1));
         self.vector1(VMOVAPS, t, two);
         self.asm.vector(shape.of(NMADD), t, n, m);
@@ -769,6 +792,7 @@ impl Emitter<'_> {
         self.rare_if_any(shape, t);
         let half = self.lanes_of(shape, power(shape.esz, -1));
         self.asm.vector(shape.of(MUL), w, n, half);
+        let [w, m] = self.zero_together(shape, w, m);
         let from = self.lanes_of(shape, one_and_a_half(shape.esz));
         self.vector1(VMOVAPS, t, from);
         self.asm.vector(shape.of(NMADD), t, w, m);
