@@ -52,7 +52,8 @@ comes out wrong.
 ### Changed
 
 - The state of a suspended machine has a new form. This version still goes on from one that beta.3 saved, but an older version can't go on from one that this
-  version saved, and says so.
+  version saved, and says so. Don't try it: as reims-vgpu's QEMU is on 29 December 2026, the disk counts as changed after such a try, so this version refuses
+  the state as well, and macOS has to be started anew without what was open in it. `reims-ctl` takes the right version by itself.
 - The translation file gives the disk back what older versions left in it, a minute after a start, but for the last version before this one. A copy of
   a real file went from 3.2 GiB to 1.5 with the first update, and to 0.2 with the next. A machine that was suspended under a version older than that goes on,
   and translates again what it needs.
