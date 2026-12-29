@@ -5,6 +5,7 @@
 //! **Choices.** Where nothing comes between, a store-exclusive may fail as well, so one success is enough. SPSR_EL1.SS
 //! is left out: what it does without a debugger is up to nobody. BTYPE is masked, as in `exceptions`.
 use core::arch::{asm, global_asm};
+use core::cell::Cell;
 use core::fmt::Display;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -778,18 +779,24 @@ impl Bench {
             enter(&mut frame);
             frame.vector
         };
-        // A run that the timer has come in, with some of it left.
+        // A run that the timer has come in, with some of it left. Where it takes a machine long to set the timer, as one inside another
+        // one, that is due before the run begins. So it is set by so many ticks later, which grow and fall by what the last runs saw.
+        let later = Cell::new(0);
+        let microsecond = read!("cntfrq_el0") / 1_000_000;
         let stopped = |piece: u64, float: [u64; 2]| {
-            let mut step = 0;
+            let (mut step, mut behind) = (0, 0);
             loop {
                 step += 1;
-                assert!(step < 100_000, "the timer never came in a run");
+                assert!(
+                    step < 100_000,
+                    "the timer came in no run, but behind {behind} and ahead of all others"
+                );
                 let mut vectors: Vectors = [[0; 2]; 32];
                 [vectors[0][0], vectors[1][0]] = float;
                 load(&vectors);
                 let mut frame = at(piece);
                 frame.x[9] = TIMES;
-                set!("cntv_tval_el0", 1 + step * 37 % 200);
+                set!("cntv_tval_el0", 1 + step * 37 % 200 + later.get());
                 set!("cntv_ctl_el0", 1);
                 enter(&mut frame);
                 while waiting() == (0, 0) && frame.vector != calls {
@@ -802,6 +809,13 @@ impl Bench {
                 // Neither ahead of its first instruction nor in the last time through its loop.
                 if frame.vector != calls && frame.elr > piece && frame.x[9] > 1 {
                     return frame;
+                }
+                // By unlike steps, or it might go over the run each time.
+                if frame.vector == calls {
+                    behind += 1;
+                    later.set(later.get().saturating_sub(microsecond));
+                } else {
+                    later.set(later.get() + microsecond * 3 / 8);
                 }
             }
         };
