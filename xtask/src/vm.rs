@@ -66,7 +66,8 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         tests.extend(["--skip", LINUX]);
     }
     let mut left_out = Vec::new();
-    if std::env::var_os("ROOTSTOCK_QEMU").is_some() {
+    let is_in_qemu = std::env::var_os("ROOTSTOCK_QEMU").is_some();
+    if is_in_qemu {
         match of_run_vm(root) {
             Ok(tests) => left_out.extend(tests.into_iter().filter(|test| !test.is_in_qemu())),
             Err(error) => {
@@ -149,7 +150,11 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     if linux.is_some() && !build("building the example that starts Linux", &example) {
         return ExitCode::FAILURE;
     }
-    let passed = if is_all {
+    let passed = if is_all && is_in_qemu {
+        // Each machine there takes a GiB and more for its monitor as it starts, so there are no more of them at once than nextest runs.
+        let passed = of_users();
+        of_release() && passed
+    } else if is_all {
         std::thread::scope(|scope| {
             let beside = scope.spawn(of_users);
             let passed = of_release();
