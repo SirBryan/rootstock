@@ -1410,7 +1410,7 @@ impl Cache {
                         left = if has_more {
                             Some(parting)
                         } else {
-                            self.part_on(&mut inner, parting)
+                            self.part_on(&mut inner, parting, &mut walks)
                         };
                         inner = inner.give_way();
                     }

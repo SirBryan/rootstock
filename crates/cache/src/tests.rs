@@ -1275,7 +1275,7 @@ fn a_tlbi_for_a_page_that_left_its_run_waits_for_who_may_be_there_since_before()
         |cache| cache.forget(None, only(5), EVERYWHERE),
         |cache| cache.unmark(Some(&only(5)), B..=B),
     ];
-    // Somebody has the run's mark, so that a page gets one of its own, or nobody. Then the page that left, and one that stayed.
+    // Somebody has the run's mark, or nobody. Then the page that left, and one that stayed.
     let cases = [(true, A), (true, B), (false, A), (false, B)];
     for (act, (is_held, page)) in acts.iter().flat_map(|act| cases.map(|case| (act, case))) {
         let (b, _) = marking();
@@ -1299,7 +1299,7 @@ fn a_tlbi_for_a_page_that_left_its_run_waits_for_who_may_be_there_since_before()
         };
         let its = b.cache.find(2, &key(2, B), 0, b.cache.now(), one_of_them);
         assert!(its.is_some());
-        assert_eq!(b.cache.tally().split, [u64::from(is_held); 2]);
+        assert_eq!(b.cache.tally().split, [1; 2]);
         let moment = b.cache.unmark(Some(&only(5)), page..=page);
         others();
         (0..3).for_each(|cpu| b.cache.go_in(cpu));
@@ -2464,11 +2464,19 @@ fn pages_that_come_back_one_by_one_leave_the_others_where_they_are() {
                 .is_some()
         );
     }
-    // Each joins those that have come, and the last is what is left of the old run.
-    assert_eq!(b.cache.tally().split, [0; 2]);
+    // Each goes to those that have come, and the last is what is left of the old run.
+    let tally = b.cache.tally();
+    assert_eq!((tally.split, tally.slept), ([1, PAGES - 1], 0));
     let its = marks[1].iter();
     let has = its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count();
     assert_eq!(has, 2);
+    // What its table says of them all was noted as each came, so nobody has to look at them one by one.
+    b.cache
+        .forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, EVERYWHERE);
+    let before = own.looks;
+    let now = b.cache.now();
+    assert!(b.cache.find_by(1, &keys[0], 0, now, &mut own).is_some());
+    assert_eq!(own.looks, before);
 }
 
 /// Tables of a vCPU that something waits for, each time that it is asked.
@@ -2865,6 +2873,219 @@ pub(crate) fn comes(b: &Bench, cpu: usize, keys: &[Key], at: usize) -> Option<Fo
         }
     };
     b.cache.find(cpu, &keys[at], 0, b.cache.now(), there)
+}
+
+/// As those of a program do that begins again. The last one stays where all were.
+#[test]
+fn pages_that_come_back_one_by_one_are_together_again_and_linked_as_they_were() {
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let (keys, units) = ended(&b);
+    for (at, unit) in units.iter().enumerate() {
+        assert_eq!(comes(&b, 0, &keys, at), Some(*unit));
+    }
+    assert_eq!(b.cache.tally().asleep, 0);
+    let number = |at: usize| b.cache.inner.lock().number(&keys[at]);
+    assert!((0..39).all(|at| number(at) == number(0)) && number(39) != number(0));
+    let host = |at: usize| jump(units[at].host + 3);
+    // vCPU 1 may still be in any page as it found them all.
+    let new = b.place(keys[0], &piece(8, PAGE.cast_signed())).unwrap();
+    assert!(b.cache.link(b.asked(new), units[1]));
+    assert_eq!(
+        gate(jump(new.host + 3)).0,
+        units[1].host,
+        "nor here straight"
+    );
+    b.cache.quiet(0);
+    b.cache.reclaim(&mut b.cache.inner.lock());
+    for pair in 0..39 {
+        let (to, pc, run) = gate(host(pair));
+        assert_eq!((to, pc), (units[pair + 1].host, keys[pair + 1].va_page));
+        assert_eq!(run, number(pair + 1), "{pair}");
+    }
+    b.cache.quiet(1);
+    while b.cache.reclaim(&mut b.cache.inner.lock()) {}
+    assert!((0..38).all(|at| host(at) == units[at + 1].host));
+    assert_ne!(host(38), units[39].host, "another run");
+}
+
+#[test]
+fn whoever_finds_a_page_that_comes_back_keeps_the_mark_of_its_run_and_others_lose_it() {
+    let (b, marks) = marking_in(bench_of(1 << 18));
+    let (keys, _) = ended(&b);
+    let asks = || {
+        b.cache
+            .tally()
+            .asks
+            .map(|(times, _)| times)
+            .iter()
+            .sum::<u64>()
+    };
+    let before = asks();
+    assert!(comes(&b, 0, &keys, 0).is_some());
+    assert_eq!(asks() - before, 2, "of the old run, and of its own");
+    for at in 1..5 {
+        assert!(comes(&b, 0, &keys, at).is_some());
+    }
+    assert!(comes(&b, 1, &keys, 4).is_some());
+    let run = b.cache.inner.lock().number(&keys[0]).unwrap() as usize;
+    let has = || [0, 1].map(|cpu| marks[cpu][run].load(Ordering::SeqCst) != 0);
+    // As a gate reads them.
+    let open = has()[0];
+    assert_eq!(has(), [open; 2]);
+    let before = b.cache.tally().asks;
+    assert!(comes(&b, 0, &keys, 5).is_some());
+    assert_eq!(b.cache.inner.lock().number(&keys[5]), Some(run as u32));
+    assert_eq!(has(), [open, !open]);
+    let after = b.cache.tally().asks;
+    let asked: u64 = before
+        .iter()
+        .zip(after)
+        .map(|(before, after)| after.0 - before.0)
+        .sum();
+    assert_eq!(asked, 1, "only of the run that the page was in");
+    // It has one page to look at, and then has it again.
+    assert!(comes(&b, 1, &keys, 5).is_some());
+    assert_eq!(has(), [open; 2]);
+}
+
+#[test]
+fn what_a_range_takes_of_a_program_that_came_back_page_by_page_it_has_again_by_one_look() {
+    let (b, marks) = marking_in(bench_of(1 << 18));
+    let (keys, _) = ended(&b);
+    let mut own = Own {
+        alone: true,
+        ..Own::default()
+    };
+    for key in &keys[..5] {
+        own.pages.insert(key.va_page, (key.frame, key.frame));
+        let found = b.cache.find_by(0, key, 0, b.cache.now(), &mut own);
+        assert!(found.is_some());
+    }
+    let run = b.cache.inner.lock().number(&keys[0]).unwrap() as usize;
+    let mark = || marks[0][run].load(Ordering::SeqCst);
+    let open = mark();
+    let its = keys[0].va_page..=keys[4].va_page;
+    b.cache.forget(Some(0), SpaceId(0)..=SpaceId::GLOBAL, its);
+    assert_ne!(mark(), open);
+    (own.looks, own.same) = (0, 0);
+    b.cache.give_back_taken(0, &mut own);
+    assert_eq!((mark(), own.looks, own.same), (open, 0, 1));
+}
+
+/// A `TLBI` of the program's comes while the vCPU walks to the page that is about to come to its run.
+#[test]
+fn a_vcpu_that_was_made_to_forget_as_it_found_a_page_that_comes_back_looks_at_its_run_again() {
+    let (b, marks) = marking_in(bench_of(1 << 18));
+    let (keys, _) = ended(&b);
+    for at in 0..5 {
+        assert!(comes(&b, 0, &keys, at).is_some());
+    }
+    let run = b.cache.inner.lock().number(&keys[0]).unwrap();
+    let from = b.cache.inner.lock().number(&keys[5]).unwrap();
+    let alone = split(b.cache.runs.as_ref().unwrap(), from, vec![keys[5]]);
+    let parting = alone.unwrap().found_by(0, run);
+    let mark = || marks[0][run as usize].load(Ordering::SeqCst);
+    let open = mark();
+    let mut late = |pages: &mut [Asked]| {
+        b.cache.forget(Some(0), only(5), EVERYWHERE);
+        all(pages);
+    };
+    let mut inner = b.cache.inner.lock();
+    let others = b.cache.part_on(&mut inner, parting, &mut Looks(&mut late));
+    assert!(others.is_none());
+    assert_eq!(inner.number(&keys[5]), Some(run));
+    assert_ne!(mark(), open);
+}
+
+/// Now its tables lead there by 2 MiB in one entry, and a `TLBI` names another address of these.
+#[test]
+fn a_page_that_comes_back_by_a_larger_mapping_is_named_by_every_address_of_that() {
+    let (b, marks) = marking_in(bench_of(1 << 18));
+    let (keys, _) = ended(&b);
+    assert!(comes(&b, 0, &keys, 0).is_some());
+    let by = |pages: &mut [Asked]| {
+        for page in pages {
+            page.found = (page.key <= keys[1]).then_some(Mapping {
+                bits: 21,
+                ..Mapping::PAGE
+            });
+        }
+    };
+    let walk = |b: &Bench| b.cache.find(0, &keys[1], 0, b.cache.now(), by);
+    assert!(walk(&b).is_some());
+    let run = b.cache.inner.lock().number(&keys[1]).unwrap() as usize;
+    let mark = || marks[0][run].load(Ordering::SeqCst);
+    let open = mark();
+    let beside = keys[1].va_page + (1 << 20);
+    b.cache.unmark(Some(&only(5)), beside..=beside);
+    assert_ne!(mark(), open);
+}
+
+/// Another program has begun and ended since, and its vCPU is still in one of the pages that haven't come back.
+#[test]
+fn a_page_that_comes_back_is_led_to_straight_once_whoever_left_its_old_run_last_was_quiet() {
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let (keys, units) = ended(&b);
+    let quiet = |cpu| {
+        b.cache.quiet(cpu);
+        while b.cache.reclaim(&mut b.cache.inner.lock()) {}
+    };
+    for at in 0..3 {
+        assert!(comes(&b, 0, &keys, at).is_some());
+    }
+    (0..2).for_each(quiet);
+    let host = |at: usize| jump(units[at].host + 3);
+    assert_eq!(host(1), units[2].host);
+    b.cache.go_to(1, SpaceId(6));
+    assert!(b.cache.find(1, &keys[3], 0, b.cache.now(), all).is_some());
+    b.cache.forget(None, only(6), EVERYWHERE);
+    assert!(comes(&b, 0, &keys, 3).is_some());
+    quiet(0);
+    assert_eq!(gate(host(2)).0, units[3].host);
+    quiet(1);
+    assert_eq!(host(2), units[3].host);
+}
+
+/// The kernel takes its entry away as the vCPU has found it and is about to have it come to its run.
+#[test]
+fn a_page_that_is_gone_again_before_it_comes_to_the_vcpus_run_stays_where_it_was() {
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let (keys, _) = ended(&b);
+    for at in 0..5 {
+        assert!(comes(&b, 0, &keys, at).is_some());
+    }
+    let number = || b.cache.inner.lock().number(&keys[5]);
+    let (before, mut looks) = (number(), 0);
+    let once = |pages: &mut [Asked]| {
+        looks += 1;
+        for page in pages {
+            page.found = (looks == 1 && page.key == keys[5]).then_some(Mapping::PAGE);
+        }
+    };
+    let found = b.cache.find(0, &keys[5], 0, b.cache.now(), once);
+    assert_eq!((found, number()), (None, before));
+}
+
+/// Programs have the page for themselves, and this one as all have it.
+#[test]
+fn a_page_that_comes_back_by_a_global_mapping_is_with_those_that_all_programs_have() {
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let (keys, units) = ended(&b);
+    let global = |pages: &mut [Asked]| {
+        for page in pages {
+            page.found = (page.key == keys[3]).then_some(Mapping {
+                global: true,
+                ..Mapping::PAGE
+            });
+        }
+    };
+    let found = b.cache.find(0, &keys[3], 0, b.cache.now(), global);
+    assert_eq!(found.map(|found| found.pc), Some(units[3].pc));
+    // Of another program.
+    b.cache.go_to(1, SpaceId(6));
+    let run = b.cache.inner.lock().number(&keys[3]).unwrap();
+    b.cache.go_to(0, SpaceId(6));
+    assert!(b.cache.runs.as_ref().unwrap().has(0, run));
 }
 
 /// A kernel took a page of a library away from one of two programs, and they run by turns. Each finds what it found the last time.
@@ -3388,18 +3609,18 @@ fn parting(b: &Bench) -> (Vec<Key>, [u32; 2], Parting) {
     assert!(keys.iter().all(|key| inner.number(key) == Some(from)));
     let runs = b.cache.runs.as_ref().unwrap();
     let parting = split(runs, from, keys[5..].to_vec()).unwrap();
-    let parting = b.cache.part_on(&mut inner, parting);
+    let parting = b.cache.part_on(&mut inner, parting, &mut Looks(all));
     let to = inner.number(&keys[7]).unwrap();
     assert!(to != from && inner.number(&keys[6]) == Some(from));
     (keys, [from, to], parting.unwrap())
 }
 
 /// As [`Cache::find`] has the others leave, or only the next one.
-fn part_on(b: &Bench, parting: Parting, all: bool) {
+fn part_on(b: &Bench, parting: Parting, has_all: bool) {
     let mut inner = b.cache.inner.lock();
-    let mut parting = b.cache.part_on(&mut inner, parting);
-    while let Some(others) = parting.filter(|_| all) {
-        parting = b.cache.part_on(&mut inner, others);
+    let mut parting = b.cache.part_on(&mut inner, parting, &mut Looks(all));
+    while let Some(others) = parting.filter(|_| has_all) {
+        parting = b.cache.part_on(&mut inner, others, &mut Looks(all));
     }
 }
 
@@ -3484,7 +3705,10 @@ fn pages_that_left_before_the_vcpu_was_called_need_no_gate_between_them_either()
     assert!(b.cache.link(exit, there));
     {
         let mut inner = b.cache.inner.lock();
-        let others = b.cache.part_on(&mut inner, others).unwrap();
+        let others = b
+            .cache
+            .part_on(&mut inner, others, &mut Looks(all))
+            .unwrap();
         b.cache.part_later(&mut inner, others);
         let left = keys.iter().map(|key| inner.number(key) == Some(to));
         assert!(left.eq([false, false, false, false, false, false, true, true]));
