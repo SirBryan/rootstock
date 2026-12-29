@@ -1392,17 +1392,21 @@ fn an_interrupt_is_seen_to_while_pages_part() {
         *vcpu = Vcpu::RESET;
         vcpu.cpu.pc = PAGE + 9 * 4;
         assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
-        assert_eq!((machine.asked, vcpu.cpu.pc), (1, PAGE + 9 * 4));
-        assert!((1..=16).contains(&cache.tally().split[1]));
+        assert_eq!((machine.asked, vcpu.cpu.pc), (4, PAGE + 9 * 4));
+        assert_eq!(
+            cache.tally().split[1],
+            4,
+            "it asks after each, and goes after four"
+        );
         (machine.asked, machine.breaths) = (0, 0);
         machine.breath_to_leave_at = u32::MAX;
         machine.breath_with_interrupt = 2;
         run_last((machine, vcpu), (runtime, translator), of, 0);
         assert_eq!(cache.tally().split[1], OTHERS / 2);
-        // The first time it was over by the time that the vCPU saw to it.
-        assert_eq!((machine.interrupts, machine.breaths), (1, machine.asked));
+        // The first time it was over by the time that the vCPU saw to it. After the last four it has what it looked for.
+        assert_eq!((machine.interrupts, machine.breaths), (1, 14));
         assert_eq!(machine.interrupted, Some(PAGE + 9 * 4));
-        assert_eq!(machine.asked, 3, "each stops it at once");
+        assert_eq!(machine.asked, 60, "after each that was left");
     });
 }
 

@@ -1345,8 +1345,10 @@ impl Cache {
     ) -> Option<T> {
         /// So many turns of its own a vCPU takes at most. Then it does it all with the lock, or two might go on for ever.
         const TURNS: usize = 16;
-        /// So often a vCPU does something for pages that leave a run before it asks whether it is [called](Walks::is_called): some 0.1 ms.
-        const STEPS_AT_ONCE: usize = 16;
+        /// So many steps a vCPU does at least for pages that leave a run, though it is [called](Walks::is_called) meanwhile: it begins with a
+        /// look at all of the run, which was for nothing otherwise. A step takes some 6 us, and 0.1 to 3 ms while all others want the
+        /// cache's lock.
+        const STEPS_AT_LEAST: usize = 4;
         let mut walks = self.counted(cpu, walks);
         let mut tried = Vec::new();
         let mut turns = 0;
@@ -1385,12 +1387,17 @@ impl Cache {
                 // copies than programs that run.
                 for unused in inner.unused(key, &self.moments) {
                     // One that all programs call may have thousands of links, and to cut all takes milliseconds.
-                    while inner.thin(&unused, LINKS_AT_ONCE, false) {
-                        inner = inner.give_way();
+                    let mut is_called = false;
+                    while !is_called && inner.thin(&unused, LINKS_AT_ONCE, false) {
+                        (inner, is_called) = inner.give_way_and(|| walks.is_called());
                     }
-                    if inner.is_unused(&unused, &self.moments) {
+                    if !is_called && inner.is_unused(&unused, &self.moments) {
                         self.put_to_sleep(&mut inner, unused);
-                        inner = inner.give_way();
+                        (inner, is_called) = inner.give_way_and(|| walks.is_called());
+                    }
+                    // The next that comes for the frame goes on.
+                    if is_called {
+                        break;
                     }
                 }
             }
@@ -1407,15 +1414,6 @@ impl Cache {
                     let mut steps = 0;
                     while let Some(mut parting) = left {
                         steps += 1;
-                        if steps % STEPS_AT_ONCE == 0 {
-                            drop(inner);
-                            let is_called = walks.is_called();
-                            inner = self.inner.lock();
-                            if is_called {
-                                self.part_later(&mut inner, parting);
-                                return None;
-                            }
-                        }
                         // As above. What goes to a gate now, or asks again, has to in any case as the page leaves.
                         let next = parting.next(runs);
                         let stays = !parting.sleeps();
@@ -1426,7 +1424,15 @@ impl Cache {
                         } else {
                             self.part_on(&mut inner, parting, &mut walks)
                         };
-                        inner = inner.give_way();
+                        let is_called;
+                        (inner, is_called) = inner.give_way_and(|| walks.is_called());
+                        if is_called
+                            && steps >= STEPS_AT_LEAST
+                            && let Some(parting) = left.take()
+                        {
+                            self.part_later(&mut inner, parting);
+                            return None;
+                        }
                     }
                 }
                 Turn::Look(numbers) => {

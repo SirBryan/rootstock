@@ -1366,7 +1366,7 @@ struct Tables<'a, H> {
 }
 
 impl<'a, H> Tables<'a, H> {
-    /// `is_called` says at the end whether something was given up as the vCPU is called.
+    /// `is_called` says at the end whether the vCPU was called when it was last asked: what found nothing may have been given up for that.
     fn new(host: &'a mut H, is_called: &'a Cell<bool>) -> Tables<'a, H> {
         Tables { host, is_called }
     }

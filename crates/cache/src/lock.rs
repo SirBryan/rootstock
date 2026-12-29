@@ -261,12 +261,19 @@ impl<'a, T> Guard<'a, T> {
     /// Lets one of those have the lock who wait for it, if any do. Giving it up for a moment would not do that: the
     /// CPU that had it is nearly always the first to have it again, and one that naps between two looks at it
     /// never sees it free.
-    #[inline(never)]
     #[track_caller]
     pub(crate) fn give_way(self) -> Guard<'a, T> {
+        self.give_way_and(|| ()).0
+    }
+
+    /// The same, and does something first that the lock isn't to be held for.
+    #[inline(never)]
+    #[track_caller]
+    pub(crate) fn give_way_and<R>(self, act: impl FnOnce() -> R) -> (Guard<'a, T>, R) {
         let lock = self.0;
         let had = lock.had.load(Ordering::Relaxed);
         drop(self);
+        let done = act();
         let mut wait = lock.leaves();
         for _ in 0..LEFT {
             if lock.waiting.0.load(Ordering::Relaxed) == 0
@@ -282,7 +289,7 @@ impl<'a, T> Guard<'a, T> {
         // What others do in between is what the tests are about.
         #[cfg(test)]
         std::thread::yield_now();
-        lock.lock()
+        (lock.lock(), done)
     }
 }
 

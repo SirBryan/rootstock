@@ -2578,6 +2578,43 @@ impl Walks for Called<'_> {
     }
 }
 
+/// A program is gone that had a page at three addresses, and the next has it at a fourth.
+#[test]
+fn a_vcpu_that_is_called_puts_one_unused_copy_of_a_page_to_sleep() {
+    for is_called in [false, true] {
+        let (b, _) = marking();
+        for n in 0..3 {
+            let copy = key(2, B + n * PAGE);
+            b.place(copy, &piece(0, 0)).unwrap();
+            assert!(b.find(&copy, 0).is_some());
+        }
+        b.cache.forget(None, only(5), EVERYWHERE);
+        for cpu in 0..2 {
+            b.cache.quiet(cpu);
+            b.cache.go_to(cpu, SpaceId(6));
+        }
+        let new = key(2, FAR);
+        let mut own = Own {
+            pages: [(new.va_page, (new.frame, new.frame))].into(),
+            ..Own::default()
+        };
+        let mut called = Called {
+            own: &mut own,
+            asked: 0,
+        };
+        let walks: &mut dyn Walks = if is_called {
+            &mut called
+        } else {
+            &mut *called.own
+        };
+        let found = b.cache.find_by(0, &new, 0, b.cache.now(), walks);
+        assert!(found.is_none(), "no copy slept before");
+        let asleep = b.cache.tally().asleep;
+        assert_eq!(asleep, if is_called { 1 } else { 3 });
+        assert_eq!(called.asked, usize::from(is_called));
+    }
+}
+
 /// Something waits for the vCPU at every single look.
 #[test]
 fn a_vcpu_that_is_called_has_what_a_tlbi_took_again_some_at_a_time() {
@@ -2665,14 +2702,11 @@ fn a_vcpu_that_is_called_has_the_pages_of_a_run_part_some_at_a_time() {
     };
     let (mut parted, mut times) = (0, 0);
     // It asks for another of its pages each time.
-    while !find(0, &keys[times * 7], &mut called) {
+    while !find(0, &keys[times * 3], &mut called) {
         times += 1;
-        assert_eq!(called.asked, times, "it stops at once");
+        assert_eq!(called.asked, 4 * times, "it stops soon");
         let before = core::mem::replace(&mut parted, b.cache.tally().split[1]);
-        assert!(
-            (1..=16).contains(&(parted - before)),
-            "{before} to {parted}"
-        );
+        assert!((1..=4).contains(&(parted - before)), "{before} to {parted}");
         // Those that are still to leave are where it may not go, and whoever has found them all stays in all of them.
         let runs: Vec<_> = (LEAVE..2 * LEAVE).map(|n| number(n as usize)).collect();
         assert_eq!(

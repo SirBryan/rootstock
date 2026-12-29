@@ -198,7 +198,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/lib.rs COMPARED_AT_ONCE",
             "cache/lib.rs CHANGED_AT_ONCE",
             "cache/lib.rs LOOKED_AT",
-            "cache/lib.rs STEPS_AT_ONCE",
+            "cache/lib.rs STEPS_AT_LEAST",
             "cache/lib.rs PAGES_AHEAD",
             "cache/lib.rs TIRED",
             "cache/lock.rs LEFT",
