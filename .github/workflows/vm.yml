@@ -8,12 +8,16 @@ on:
       suite:
         description: "One of plain, checks and better. Empty: all three"
         type: string
+  # What a branch puts in the cache only that branch can read, but for the default one. So the kernels are built there once, and not for eight minutes on each.
+  push:
+    branches: [master]
+    paths: ["scripts/linux/**", .github/workflows/vm.yml]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }} ${{ inputs.suite }}
+  group: ${{ github.workflow }} ${{ inputs.suite }} ${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -39,6 +43,7 @@ jobs:
 
   vm:
     needs: linux
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
