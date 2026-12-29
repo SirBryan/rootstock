@@ -656,7 +656,8 @@ impl Shadow {
             waiting_for: 0,
             watch: Watch::new(&shape, cpu),
             places: Places::new(),
-            copies: Copies::new(cpu, shape.sets),
+            // The high half has some as if it were a set.
+            copies: Copies::new(cpu, shape.sets + 1),
             paths: [None; 2],
             devices: many(None),
         };
@@ -1172,6 +1173,7 @@ impl Shadow {
         // ARM's table of the last level that was looked at last: it is for more than one of ours.
         let mut last: Option<LastTable> = None;
         self.copies.begin();
+        let owner = whose.unwrap_or(self.shape.sets);
         // By what the last level's tables and 2 MiB pages are for.
         view.visit(h, (root, TOP), 2, part, &mut |word, entry, at| {
             let end = at | ((1 << LARGE_BITS) - 1);
@@ -1209,10 +1211,8 @@ impl Shadow {
             };
             let is_whole = here == (at, end);
             // A copy is of whole lines of ARM's, which are for more than a few pages may be.
-            let copy = match (&last, whose) {
-                (Some(of), Some(set)) if is_whole => {
-                    self.copies.of(set, of, at).map(|copy| (of, copy))
-                }
+            let copy = match &last {
+                Some(of) if is_whole => self.copies.of(owner, of, at).map(|copy| (of, copy)),
                 _ => None,
             };
             let same = match copy {
@@ -1843,6 +1843,7 @@ impl Shadow {
             self.drop_range(h, self.whose(leaf.va), leaf.va, 1, true, true);
         }
         let mut has_copy = false;
+        let owner = if high { self.shape.sets } else { self.now };
         if own == PAGE_BITS {
             let seen = self.about(table, SEEN);
             if h.load(seen) != of {
@@ -1851,7 +1852,7 @@ impl Shadow {
                     self.places.doubt(leaf.va, of);
                 }
             }
-            has_copy = !high && self.copies.filled(self.now, (leaf.va, leaf.bits));
+            has_copy = self.copies.filled(owner, (leaf.va, leaf.bits));
         } else if high && old & PRESENT == 0 {
             self.places.add_block();
         }
@@ -1876,7 +1877,7 @@ impl Shadow {
                 let beside = first..first + all.len();
                 if self.put_all(h, table, beside, value & !ADDRESS | pa) && has_copy {
                     // By the same piece of ARM's.
-                    self.copies.filled(self.now, (va, leaf.bits));
+                    self.copies.filled(owner, (va, leaf.bits));
                 }
             }
             return Ok(());

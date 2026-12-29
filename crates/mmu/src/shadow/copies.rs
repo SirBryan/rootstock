@@ -13,7 +13,7 @@
 //! 3. Entries of ours that go leave the copy as it is, also where all of a set go: it speaks of nothing then, and what comes there is unknown.
 //! 4. What a word means is said by the tables above it too, so a copy of one table is of no use for another one, even with the same words.
 //!
-//! Only the low half has them. The kernel writes to other tables of its own each time.
+//! The high half has them as well, as one more set. A kernel writes to some of its tables all the time.
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;

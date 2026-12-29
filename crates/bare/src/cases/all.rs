@@ -65,15 +65,20 @@ fn touch(va: u64) {
 fn fill(chance: &mut Chance, of: Tables, va: u64, tables: u64, bits: u64) {
     for part in (0..tables * PART).step_by(PART as usize) {
         for large in (0..PARTS * LARGE).step_by(LARGE as usize) {
-            // Every page once by an odd step, in an order that isn't that of their addresses.
-            let (from, step) = (chance.below(LARGE / PAGE), 2 * chance.below(64) + 1);
-            for n in 0..PAGES {
-                let page = va + part + large + (from + n * step) % (LARGE / PAGE) * PAGE;
-                let frame = bare::RAM + chance.below(bare::RAM_LEN / PAGE) * PAGE;
-                of.map(page, 3, frame, bits);
-                touch(page);
-            }
+            fill_large(chance, of, va + part + large, bits);
         }
+    }
+}
+
+/// The same for what one x86 table is for.
+fn fill_large(chance: &mut Chance, of: Tables, va: u64, bits: u64) {
+    // Every page once by an odd step, in an order that isn't that of their addresses.
+    let (from, step) = (chance.below(LARGE / PAGE), 2 * chance.below(64) + 1);
+    for n in 0..PAGES {
+        let page = va + (from + n * step) % (LARGE / PAGE) * PAGE;
+        let frame = bare::RAM + chance.below(bare::RAM_LEN / PAGE) * PAGE;
+        of.map(page, 3, frame, bits);
+        touch(page);
     }
 }
 
@@ -206,6 +211,7 @@ extern "C" fn main() {
         ],
     );
     before_a_switch(&mut chance);
+    before_a_large_one(&mut chance, kernel);
 }
 
 /// Three programs take turns, and before each comes a `TLBI` of everything: a kernel gives a program an ASID that another one had,
@@ -241,6 +247,56 @@ fn before_a_switch(chance: &mut Chance) {
     let mut samples = [Samples::begin(names[0]), Samples::beside(names[1])];
     (0..60).for_each(|_| round(&mut samples));
     samples.into_iter().for_each(Samples::tell);
+}
+
+/// The same as macOS 27.3 does it while Safari opens (28 December): programs with 220 x86 tables, of whose pieces 13 were written since the last time and 10 of the
+/// kernel's, always the same ones.
+fn before_a_large_one(chance: &mut Chance, kernel: Tables) {
+    const TABLES: u64 = 28;
+    const KERNELS_WRITTEN: u64 = 10;
+    const OWNS_WRITTEN: u64 = 13;
+    let programs = [(); 3].map(|()| Tables::new(Granule::K16));
+    let root = |n: usize| programs[n].root | (n as u64 + 0x200) << 48;
+    // In no order, so that what a machine keeps for each lies in no order either.
+    let all = programs.len() as u64 * TABLES * PARTS;
+    for step in 0..all {
+        let which = step * 271 % all;
+        let n = (which % programs.len() as u64) as usize;
+        let large = which / programs.len() as u64;
+        let at = PROGRAM + large / PARTS * PART + large % PARTS * LARGE;
+        set!("ttbr0_el1", root(n));
+        fill_large(chance, programs[n], at, MEMORY | NOT_GLOBAL);
+    }
+    let round = |samples: &mut Samples, is_cold: bool| {
+        for (n, program) in programs.into_iter().enumerate() {
+            for piece in 0..KERNELS_WRITTEN {
+                write_anew(kernel, KERNEL + piece * 7 * PART);
+            }
+            for piece in 0..OWNS_WRITTEN {
+                write_anew(program, PROGRAM + piece * 2 * PART);
+            }
+            if is_cold {
+                let others = (OTHER..OTHER + OTHER_LEN).step_by(64);
+                others.for_each(|at| touch(reach::<u64>(at) as u64));
+            }
+            let since = now();
+            maintain!("tlbi vmalle1");
+            set!("ttbr0_el1", root(n));
+            samples.add(now() - since, 1);
+        }
+    };
+    for (name, is_cold) in [
+        ("a TLBI of everything and a program of 224 tables", false),
+        (
+            "a TLBI of everything and a program of 224 tables, cold",
+            true,
+        ),
+    ] {
+        (0..100).for_each(|_| round(&mut Samples::beside(name), false));
+        let mut samples = Samples::begin(name);
+        (0..40).for_each(|_| round(&mut samples, is_cold));
+        samples.tell();
+    }
 }
 
 /// Goes through the kernel's code and then the program's, without a `TLBI` before it and with one.
