@@ -24,6 +24,8 @@ const LOG: &str = "rootstock: ";
 const GAVE_UP: &str = "rootstock: the monitor has stopped";
 /// That a vCPU didn't come to a stop in two seconds, as the machine was to be suspended.
 const TOO_LATE: &str = "the monitor did not tell vCPU";
+/// Of a machine whose monitor is still starting, that it can't be suspended yet: as QEMU says it now, and as it did until 29 December 2026.
+const TOO_EARLY: [&str; 2] = ["has only just been started", "has not come to a stop"];
 const REFUSED: &str = "rootstock: this machine can't run that system";
 const RAM: u64 = 1 << 30;
 /// QEMU's name for its side of the interrupt controller.
@@ -530,7 +532,7 @@ fn talk(
             return Ok(None);
         } else if said.contains(r#""event": "STOP""#) && !is_asked {
             return Ok(None);
-        } else if is("failed") && said.contains("has not come to a stop") {
+        } else if is("failed") && TOO_EARLY.iter().any(|early| said.contains(early)) {
             // It asked no vCPU, as the monitor is still starting. Of one that it did ask it says more, and `run` looks for that.
             ask(GO);
             (next, is_asked) = (Some(Instant::now() + NAP), false);
