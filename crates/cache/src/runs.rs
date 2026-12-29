@@ -507,14 +507,15 @@ impl Says {
     /// The same with what was said since of these pages of `run`, if it is by these tables.
     ///
     /// Until a `TLBI` says that an entry leads elsewhere, the run may have the old page and the new one, at one address. No word of
-    /// that entry is for both then, and the pages are to be looked at.
+    /// that entry is for both then, and the pages are to be looked at. And a page may have left while somebody looked at it, and the
+    /// other one stays: its entry says nothing of the run.
     fn with<'a>(
         self: Arc<Says>,
         run: &Pages,
         pages: impl Iterator<Item = &'a Asked>,
     ) -> Option<Arc<Says>> {
         let mut says = self;
-        for page in pages {
+        for page in pages.filter(|page| run.get(&page.key).is_some()) {
             let va = page.key.va_page;
             if page.is_own() && !says.is_own {
                 Arc::make_mut(&mut says).is_own = true;
@@ -3245,6 +3246,34 @@ mod tests {
             }
             assert!(open > 0);
         }
+    }
+
+    /// Two pages are at one address, as the table leads elsewhere now, and the new one leaves while a vCPU looks at it.
+    #[test]
+    fn a_page_that_left_meanwhile_says_nothing_of_the_one_that_stays() {
+        let asked = |frame: u64| {
+            let mut page = Asked::new(key(frame, A));
+            page.found = Some(Mapping::PAGE);
+            page.entry = Some(Said {
+                table: 1,
+                means: 0,
+                at: 0,
+                says: frame,
+            });
+            page
+        };
+        let (old, new) = (asked(1), asked(2));
+        let mut run = Run::new();
+        run.note(&old.key, false);
+        run.pages.put(&old.key, Mapping::PAGE);
+        let says = Says::of([old].iter()).map(Arc::new);
+        says.into_iter().for_each(|says| run.note_says(says));
+        let before = run.end();
+        run.note(&new.key, false);
+        let says = run.says_with(before, [new].iter());
+        let words = says.iter().flat_map(|says| says.tables.iter());
+        let mut words = words.flat_map(|table| table.entries().iter());
+        assert!(words.all(|&(_, says)| says == 1));
     }
 
     /// However many pages a run has, no list of them is longer: the kernel's may have 65,536, which would be 4.5 MiB in one.
