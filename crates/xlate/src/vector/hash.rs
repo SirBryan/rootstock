@@ -6,7 +6,7 @@
 
 use a64::{Crypto2Op, Crypto3Op, Crypto4Op, Inst, Lanes, Size, V, V3LongOp, V3Op};
 
-use crate::asm::{Alu, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Vm, Vop, Width, Xmm};
+use crate::asm::{Alu, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Vm, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
 use crate::memory::above;
 use crate::vop::*;
@@ -203,36 +203,12 @@ impl Emitter<'_> {
         t1
     }
 
-    /// One of x86's rounds with ARM's place for the key, which is before it.
-    fn aes_round(&mut self, op: Vop, d: V, n: V) {
-        let [t0, ..] = self.vector_scratch();
-        let to = self.vector_dest(d, t0);
-        let (a, b) = self.vector_either(d, n, t0);
-        self.asm.vector(VPXOR, t0, a, b);
-        let zero = self.asm.constant(0);
-        // The mixing of columns that follows all rounds but the last is a part of x86's round.
-        let op = match self.next() {
-            Some(Inst::Crypto2 { op: mix, vd, vn }) if vd == d && vn == d => match (op, mix) {
-                (VAESENCLAST, Crypto2Op::Aesmc) => VAESENC,
-                (VAESDECLAST, Crypto2Op::Aesimc) => VAESDEC,
-                _ => op,
-            },
-            _ => op,
-        };
-        if op == VAESENC || op == VAESDEC {
-            self.fuse();
-        }
-        self.asm.vector(op, to, t0, zero);
-        self.vector_write(d, to);
-    }
-
     fn hash_of_two(&mut self, op: Crypto2Op, d: V, n: V) -> Done {
         use Crypto2Op::*;
         let [t0, t1, t2] = self.vector_scratch();
         let to = self.vector_dest(d, t0);
         match op {
-            Aese => self.aes_round(VAESENCLAST, d, n),
-            Aesd => self.aes_round(VAESDECLAST, d, n),
+            Aese | Aesd => return self.rounds_of_aes(&Inst::Crypto2 { op, vd: d, vn: n }),
             Aesmc => {
                 // The last round of decryption undoes all but the mixing of a round of encryption.
                 let from = self.vector_read(n, t0);

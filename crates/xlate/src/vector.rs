@@ -4,6 +4,7 @@
 //! An emitter reads its sources where they are, in a host register or in the vCPU, works in the three
 //! scratch registers, and writes the destination last, since that may be one of the sources.
 
+mod aes;
 mod arithmetic;
 mod hash;
 mod lanes;
