@@ -6,8 +6,9 @@
 //!
 //! The pages have their turn, and only so many get stops [at a time](AT_ONCE): a vCPU that goes round in known code comes to all the new
 //! ones within milliseconds, and each costs it 200 to 400 ns. With all of half a million at once a desktop was late with a whole picture.
-//! Once all have had their turn it begins again, after longer and longer pauses. A machine that is busy, or off soon, never gets to the end of
-//! one, so each [begins at another page](cache::Round).
+//! Once all have had their turn it begins again, after longer and longer pauses, and pages of which nothing was new
+//! [rest](cache::Rests) for some turns. A machine that is busy, or off soon, never gets to the end of one, so each
+//! [begins at another page](cache::Round).
 //!
 //! With what is new of a page its quick units in the file are made [once more](runtime::renew), so that what never runs is out of the way
 //! at the next start. Those of this run stay as they are.
@@ -24,7 +25,7 @@ use by_hand::Translator;
 #[cfg(doc)]
 use cache::Cache;
 use cache::store::{PageDigest, Profile};
-use cache::{Key, Round};
+use cache::{Key, Rests, Round};
 use runtime::renew::{Page, Renewed, is_worth, renew};
 use unit::Words;
 use unit::notes::Notes;
@@ -58,6 +59,7 @@ struct Own {
     /// The pages that have stops, and since when.
     stopped: VecDeque<(Key, u64)>,
     turn: Round,
+    rests: Rests,
     /// In seconds.
     pause: u64,
 }
@@ -70,6 +72,7 @@ static OWN: Place = Place(UnsafeCell::new(Own {
     tagged: Vec::new(),
     stopped: VecDeque::new(),
     turn: Round::new(),
+    rests: Rests::new(),
     pause: FIRST,
 }));
 
@@ -114,6 +117,7 @@ pub(crate) fn go_over() {
     let due = match own.stopped.front() {
         // The last ones keep their stops until the next turn.
         _ if is_over => {
+            own.rests.next_turn();
             own.pause = (2 * own.pause).min(MOST);
             now + own.pause * second
         }
@@ -208,7 +212,9 @@ impl Own {
             let Some(key) = host::cache().next_in_turn(&mut self.turn, x86::rdtsc()) else {
                 return true;
             };
-            self.stop(&key);
+            if self.rests.is_due(&key) {
+                self.stop(&key);
+            }
         }
         false
     }
@@ -239,6 +245,7 @@ impl Own {
         let (digest, mut notes) = known(key, words)?;
         let (cache, kept, before) = (host::cache(), host::kept(), notes.known());
         let is_new = cache.ways(key, words, &mut notes, &mut idle::breathe);
+        self.rests.looked(key, is_new);
         let ways = notes.all_ways(words);
         if !is_new {
             return Some(ways);

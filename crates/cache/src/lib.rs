@@ -103,7 +103,7 @@ use runs::{Asking, Looks, Names, Runs, Turn};
 use stops::Stops;
 use store::PageDigest;
 use trial::Trial;
-pub use ways::Round;
+pub use ways::{Rests, Round};
 pub use x86::GATE_SHUT;
 use x86::{
     EXIT_CALL, EXIT_LEN, EXIT_WORD, FRONT, FRONT_GATE_LEN, GATE_LEN, GATE_OPCODE, REGION_FRONT,

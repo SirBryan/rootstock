@@ -4387,6 +4387,54 @@ fn turns_that_never_end_come_to_all_pages_by_and_by() {
 }
 
 #[test]
+fn a_page_of_which_nothing_is_new_has_its_turn_less_and_less_often() {
+    let page = key(7, A);
+    let mut rests = Rests::new();
+    let mut looks = |is_new: bool, turns: usize| -> Vec<usize> {
+        let mut all = Vec::new();
+        for turn in 0..turns {
+            if rests.is_due(&page) {
+                rests.looked(&page, is_new);
+                all.push(turn);
+            }
+            rests.next_turn();
+        }
+        all
+    };
+    assert_eq!(looks(true, 5), [0, 1, 2, 3, 4]);
+    let quiet = looks(false, 80);
+    let apart: Vec<usize> = quiet.windows(2).map(|two| two[1] - two[0]).collect();
+    assert_eq!((quiet[0], apart[0]), (0, 1), "one time says little");
+    assert!(apart.is_sorted() && apart.last() == Some(&8), "{quiet:?}");
+    // It has news in its next one, and then has each again.
+    assert_eq!(looks(true, 12).windows(2).last(), Some(&[10, 11][..]));
+}
+
+#[test]
+fn pages_rest_each_by_itself() {
+    let pages: Vec<Key> = (0..64).map(|number| key(number, A)).collect();
+    let mut rests = Rests::new();
+    let mut looks = vec![0; pages.len()];
+    for _ in 0..40 {
+        for (n, page) in pages.iter().enumerate() {
+            if rests.is_due(page) {
+                rests.looked(page, n % 4 == 0);
+                looks[n] += 1;
+            }
+        }
+        rests.next_turn();
+    }
+    // Two in a place would be seldom, and there are none among these.
+    for (n, looks) in looks.into_iter().enumerate() {
+        assert_eq!(looks == 40, n % 4 == 0, "page {n} had {looks} of 40 turns");
+        assert!(
+            looks == 40 || looks < 12,
+            "page {n} had {looks} of 40 turns"
+        );
+    }
+}
+
+#[test]
 fn ways_that_are_known_get_no_stop() {
     let two = TwoBranches::new();
     let (b, page, mut known) = (&two.b, key(1, A), Notes::new(&two.words));

@@ -2,6 +2,7 @@
 //! by its exits: each notes when a vCPU comes to it for the first time, and is linked then.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::ops::Bound;
 
 use unit::notes::{Notes, Ways, is_conditional};
@@ -198,6 +199,61 @@ impl Round {
             last: None,
             is_over_the_end: false,
         }
+    }
+}
+
+/// Which pages are passed by in a [turn](Round), as nothing was new of them the last times: every second turn, then three of four, and at
+/// last seven of eight. By a hash of a page's name, so two may share a place, and one gets the turns of the other.
+#[derive(Debug, Default)]
+pub struct Rests {
+    turn: u32,
+    /// How often in a row nothing was new. Empty as long as none is known, or there was no memory for it.
+    quiet: Vec<u8>,
+}
+
+impl Rests {
+    const PLACES: usize = 1 << 16;
+    /// The first time says little: many a page has run once by then.
+    const FIRST: u8 = 1;
+    const MOST: u8 = 3;
+
+    #[must_use]
+    pub const fn new() -> Rests {
+        Rests {
+            turn: 0,
+            quiet: Vec::new(),
+        }
+    }
+
+    fn place(key: &Key) -> usize {
+        let of = [key.frame, key.va_page, key.ctx.0.into()];
+        let mixed = of.into_iter().fold(0, |all: u64, of| {
+            (all ^ of).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        });
+        (mixed >> (u64::BITS - Rests::PLACES.ilog2())) as usize
+    }
+
+    #[must_use]
+    pub fn is_due(&self, key: &Key) -> bool {
+        let place = Rests::place(key);
+        let quiet = self.quiet.get(place).copied().unwrap_or(0);
+        let rests = quiet.saturating_sub(Rests::FIRST).min(Rests::MOST);
+        // Not all in the same turn.
+        (self.turn.wrapping_add(place as u32)).trailing_zeros() >= rests.into()
+    }
+
+    /// Somebody has looked at it.
+    pub fn looked(&mut self, key: &Key, is_new: bool) {
+        if self.quiet.is_empty() && self.quiet.try_reserve_exact(Rests::PLACES).is_ok() {
+            self.quiet.resize(Rests::PLACES, 0);
+        }
+        if let Some(quiet) = self.quiet.get_mut(Rests::place(key)) {
+            *quiet = if is_new { 0 } else { quiet.saturating_add(1) };
+        }
+    }
+
+    pub const fn next_turn(&mut self) {
+        self.turn = self.turn.wrapping_add(1);
     }
 }
 
