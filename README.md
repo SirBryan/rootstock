@@ -36,8 +36,8 @@ It is tested on these CPUs:
 | Intel Core, 13th generation | Every test, Linux, macOS 26 and 27 |
 | Intel Core Ultra 9 | Programs in a process. No virtual machine |
 | ARM Cortex-A72 (Raspberry Pi 4) | The arm64 tests, and Linux with every pointer signed |
-| AMD Zen 2 and Zen 3 | Nothing. ARM promises that 8 bytes anywhere inside 16 aligned ones are read and written at once, and AMD promises that for 8 aligned bytes only. `cargo xtask vm bare` and `WHOLE_MS=5000 cargo nextest run -p xlate --test whole` say whether your CPU does it |
-| Any other | Nothing |
+
+Other CPUs may work or not: nobody has tried.
 
 ## How fast it is
 
