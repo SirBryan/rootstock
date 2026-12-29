@@ -961,7 +961,7 @@ impl Shadow {                                                                   
     pub fn writes(&mut self, h: &H, pa: u64);                                    // before it does
     pub fn look<T>(&mut self, h: &H, look: impl FnMut(&H) -> T) -> T;            // what a walk finds, for no access: no `dsb` waits for it, and it may run again
     pub fn has_device(&self, va: u64) -> bool;                                   // whether `fill` has lately found a device's page there, and
-    pub fn device(&self, h: &H, r: &Regime, va: u64, (write, user, pan): (bool, bool, bool)) -> Option<&Leaf>;    // in `by_hand_with`: it, if all that the walk read is still so
+    pub fn device(&self, h: &H, r: &Regime, va: u64, (write, user, pan): (bool, bool, bool)) -> Option<&Leaf>;    // in `by_hand_with`: it, if all that the walk read is still so. It must be all that is accessed there
     pub fn low_end(&self) -> u64;                                                // for `Private.low_end`
     pub fn close(&mut self, h: &H);                                              // units do `LDTR` and `STTR` here from now on
     pub fn invalidate(&mut self, h: &H, op: Op);                                 // a TLBI for all vCPUs, finished by
@@ -1131,6 +1131,9 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
    the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Memory::read` and `Memory::write` do
    that inside, so `Stub::Mem` goes through them alone.
+   **But not for one at a device whose mapping stands.** The VMM may take seconds to answer. So where `Shadow::device` knows the way, the vCPU says each word of ARM's tables that led it there, with the number of its
+   announcement, and then reads no more of them until it has withdrawn that. A `dsb` reads those words again. If all are what they were, the access is no other than one that begins now, whatever the TLBI names, and nobody waits. If one has
+   changed, or nothing is said yet, it waits as for any other. Who changes a mapping stores before its TLBI, so its own `dsb` sees that. This is for an access within one page. `Shadow::wait_until_alone` waits for all.
    **It does not wait for a look**: a walk of ARM's tables that ends in no access, as before a page of code is let in, or for what an instruction is or what `AT` answers (`Shadow::look`). Two things
    could go wrong without the wait, and each has a cure of its own.
    *The table on its way is another one's by now.* Before a kernel uses the memory of a table for anything else there is a TLBI for the entry that led there, and that adds to the log's end behind the
