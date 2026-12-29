@@ -146,10 +146,26 @@ struct Came {
     flags: FlagsAt,
     /// [`Origin::low`].
     low: [u32; 2],
+    /// How often it has come back, but for the ways back from an interrupt.
+    times: u8,
+    /// An interrupt has stopped it here since.
+    interrupted: bool,
     moves: Moves,
 }
 
 impl Came {
+    /// So often, and the place gets a unit of its own: then the lookup table leads there, without the runtime. A load in a copy that
+    /// the kernel does for programs faults again and again, and behind an instruction that always leaves its unit each way is one here.
+    /// An interrupt says nothing of where the next one comes.
+    const OFTEN: u8 = 16;
+
+    /// Notes that it comes back.
+    fn comes(&mut self) {
+        if !core::mem::take(&mut self.interrupted) {
+            self.times = self.times.saturating_add(1);
+        }
+    }
+
     /// Notes it, for vCPU `number`.
     fn keep(self, places: &mut [Option<Came>], number: usize) {
         let its = (self.pc, self.ctx);
@@ -376,7 +392,7 @@ impl<'a> Runtime<'a> {
         match to {
             To::Entry(host) => registers::enter(frame, cpu, &self.exits.between, host),
             To::Row => {
-                let Some(came) = came(&self.places, pc, ctx) else {
+                let Some(came) = came(&mut self.places, pc, ctx) else {
                     unreachable!("a row that nobody knows");
                 };
                 registers::enter_row(frame, cpu, &came.moves, came.flags, came.place.start);
@@ -503,12 +519,15 @@ impl<'a> Runtime<'a> {
                 found.map(Start::Entry).or_else(not_found)
             };
             let (places, exits) = (&mut self.places, &self.exits);
+            let known = came(places, vcpu.cpu.pc, key.ctx);
+            let (times, interrupted) =
+                known.map_or((0, false), |came| (came.times, came.interrupted));
             let mut find_first = |host: &mut _| {
-                if !returns {
+                if !returns || times >= Came::OFTEN {
                     return find(host);
                 }
-                // However often it comes back here, the place gets no unit of its own: in a loop that would have the loop as well, entered
-                // where it has registers in other places and flags that nobody stores, and the vCPU would stay in it.
+                // However often it comes back from interrupts, the place gets no unit of its own: in a loop that would have the loop as
+                // well, entered where it has registers in other places and flags that nobody stores, and the vCPU would stay in it.
                 let near = match cache.find_back(
                     number,
                     &key,
@@ -523,14 +542,17 @@ impl<'a> Runtime<'a> {
                 // SAFETY: this vCPU asks nobody and waits for nobody in between, so it is not quiet.
                 let (place, row) = unsafe { cache.row_near(&near, word) }?;
                 let (pc, ctx) = (vcpu.cpu.pc, key.ctx);
-                let new = Came {
+                let mut new = Came {
                     pc,
                     ctx,
                     place,
                     flags: row.row.flags,
                     low: row.low,
+                    times,
+                    interrupted,
                     moves: exits.moves(&row),
                 };
+                new.comes();
                 new.keep(places, number);
                 registers::may_go_on(&vcpu.cpu, row.row.flags, row.low).then_some(Start::Row)
             };
@@ -707,26 +729,29 @@ impl<'a> Runtime<'a> {
 
     /// Whether the vCPU may go on at a known place without a walk.
     fn again(&mut self, cpu: &Cpu, ctx: Ctx) -> bool {
-        let Some(came) = came(&self.places, cpu.pc, ctx) else {
+        let Some(came) = came(&mut self.places, cpu.pc, ctx) else {
             regret::needed(Bound::Places, Came::name(self.number, cpu.pc, ctx)).cost(0);
             return false;
         };
         // SAFETY: it goes there now, or not at all.
-        if !unsafe { self.cache.again(self.number, &came.place) } {
+        if came.times >= Came::OFTEN || !unsafe { self.cache.again(self.number, &came.place) } {
             return false;
         }
+        came.comes();
         registers::may_go_on(cpu, came.flags, came.low)
     }
 
     /// Notes where the vCPU was stopped by an interrupt or a fault, as it will mostly come back there.
-    fn stopped(&mut self, origin: &Origin, moves: &Moves) {
+    fn stopped(&mut self, origin: &Origin, moves: &Moves, interrupted: bool) {
         // SAFETY: the vCPU has just left the unit, and is not away.
         let Some(place) = (unsafe { self.cache.left_at(origin) }) else {
             return;
         };
         let (pc, ctx) = (origin.pc, origin.key.ctx);
-        let known = came(&self.places, pc, ctx);
-        if known.is_some_and(|came| came.place == place) {
+        let known = came(&mut self.places, pc, ctx);
+        let times = known.as_ref().map_or(0, |came| came.times);
+        if let Some(known) = known.filter(|came| came.place == place) {
+            known.interrupted = interrupted;
             return;
         }
         let new = Came {
@@ -735,6 +760,8 @@ impl<'a> Runtime<'a> {
             place,
             flags: origin.row.flags,
             low: origin.low,
+            times,
+            interrupted,
             moves: moves.clone(),
         };
         new.keep(&mut self.places, self.number);
@@ -976,7 +1003,7 @@ impl<'a> Runtime<'a> {
                             None
                         }
                         AfterFault::Next(next) => {
-                            self.stopped(origin, &at.moves);
+                            self.stopped(origin, &at.moves, false);
                             onwards(next)
                         }
                         AfterFault::ByHand if is_anothers && self.is_outdated(origin, true) => {
@@ -1016,7 +1043,7 @@ impl<'a> Runtime<'a> {
                         self.interrupted = false;
                         let moves = self.exits.moves(&origin);
                         self.take(vcpu, &origin, &moves);
-                        self.stopped(&origin, &moves);
+                        self.stopped(&origin, &moves, true);
                         Some(after(host.interrupted(vcpu), origin.pc))
                     }
                     // Inside an instruction, or in the stub of an exit: go on step by step.
@@ -1390,8 +1417,8 @@ const fn place_of(pc: u64) -> usize {
 }
 
 /// What is known of an address that the vCPU was stopped at, or has come back to, lately in the middle of a unit.
-fn came(places: &[Option<Came>], pc: u64, ctx: Ctx) -> Option<&Came> {
-    let came = places[place_of(pc)].as_ref();
+fn came(places: &mut [Option<Came>], pc: u64, ctx: Ctx) -> Option<&mut Came> {
+    let came = places[place_of(pc)].as_mut();
     came.filter(|came| (came.pc, came.ctx) == (pc, ctx))
 }
 

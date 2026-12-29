@@ -585,6 +585,8 @@ struct Machine<'a> {
     faults: u32,
     /// How often each does.
     tries: u32,
+    /// They are ARM's, whose system comes back to the instruction.
+    has_handler: bool,
     /// The next unit ends with an `ERET` to this address and level, which the host does.
     eret: Option<(u64, Ctx)>,
     /// And in this space, whose tables the kernel has written before.
@@ -615,6 +617,8 @@ struct Machine<'a> {
     steps: u64,
     interrupt_at: u64,
     interrupts: u32,
+    /// So many more come right behind the next one.
+    more_interrupts: u32,
     outside: Option<Outside>,
     /// Where it goes from there.
     lands_at: u64,
@@ -1101,6 +1105,8 @@ impl Host for Machine<'_> {
         }
         if self.device && self.faults % 2 == 0 {
             AfterFault::ByHand
+        } else if self.has_handler {
+            Next::Goto(vcpu.cpu.pc).into()
         } else {
             Next::Resume.into()
         }
@@ -1142,6 +1148,9 @@ impl Host for Machine<'_> {
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next {
         self.check(vcpu);
         self.interrupts += 1;
+        if let Some(more) = self.more_interrupts.checked_sub(1) {
+            (self.more_interrupts, self.interrupt_at) = (more, self.steps);
+        }
         self.interrupted = Some(vcpu.cpu.pc);
         self.flags = to_arm(FlagsAt::Saved, vcpu.cpu.flags, 0);
         if self.switches {
@@ -1450,6 +1459,7 @@ fn ready<T>(
         mapped: BTreeSet::new(),
         faults: 0,
         tries: 1,
+        has_handler: false,
         eret: None,
         other: None,
         went: false,
@@ -1467,6 +1477,7 @@ fn ready<T>(
         called: 0,
         interrupt_at,
         interrupts: 0,
+        more_interrupts: 0,
         outside: None,
         lands_at: 0,
         x1: 0,
@@ -1855,8 +1866,8 @@ fn where_a_vcpu_was_stopped_is_known_for_its_context_alone() {
         translator.enters = true;
         assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
         let pc = machine.interrupted.unwrap();
-        let is_known = |ctx| came(&runtime.places, pc, ctx).is_some();
-        assert_eq!([Ctx(0), Ctx::EL1].map(is_known), [true, false]);
+        let mut is_known = |ctx| came(&mut runtime.places, pc, ctx).is_some();
+        assert_eq!([Ctx(0), Ctx::EL1].map(&mut is_known), [true, false]);
     });
 }
 
@@ -2400,7 +2411,7 @@ fn a_vcpu_goes_on_in_the_middle_of_a_unit_only_with_the_zeros_that_the_unit_coun
 
 /// A loop is interrupted at the same few places again and again.
 #[test]
-fn a_place_that_a_vcpu_comes_back_to_gets_no_unit_however_often() {
+fn a_place_that_a_vcpu_is_interrupted_at_gets_no_unit_however_often() {
     let setup = Setup {
         device: false,
         ..DEVICE
@@ -2409,15 +2420,15 @@ fn a_place_that_a_vcpu_comes_back_to_gets_no_unit_however_often() {
         translator.enters = true;
         assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
         let (pc, x) = machine.expected[IN_THE_MIDDLE];
+        *vcpu = Vcpu::RESET;
+        (vcpu.cpu.pc, machine.written) = (pc, None);
+        vcpu.cpu.x[..20].copy_from_slice(&x);
+        vcpu.private.ctx = Ctx(0);
         let made = translator.made;
-        for _ in 0..300 {
-            *vcpu = Vcpu::RESET;
-            (vcpu.cpu.pc, machine.written) = (pc, None);
-            vcpu.cpu.x[..20].copy_from_slice(&x);
-            vcpu.private.ctx = Ctx(0);
-            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
-            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-        }
+        (machine.interrupt_at, machine.more_interrupts) = (machine.steps, 299);
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+        assert_eq!((machine.interrupts, machine.interrupted), (300, Some(pc)));
         assert_eq!(translator.made, made);
         let mut places = runtime.places.iter().flatten();
         assert!(places.any(|came| came.pc == pc), "it is in the middle");
@@ -2582,6 +2593,39 @@ fn an_instruction_that_faults_again_and_again_is_translated_once() {
         })
     };
     assert_eq!(made(1), made(100));
+}
+
+/// A load in a copy that the kernel does for programs is one, and what is behind a call of the firmware. By then the runtime need not be asked for the way back.
+#[test]
+fn a_place_that_a_vcpu_often_comes_back_to_from_no_interrupt_gets_a_unit_of_its_own() {
+    const PROGRAM: [u32; 5] = [
+        word(ADD, 8, 0),
+        word(ADD, 3, 1),
+        word(LOAD, 0, 2),
+        word(ADD, 8, 0),
+        word(SVC, 2, 0),
+    ];
+    let went = |tries| {
+        let setup = Setup {
+            program: &PROGRAM,
+            device: false,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            translator.enters = true;
+            (machine.tries, machine.has_handler) = (tries, true);
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+            assert_eq!(machine.faults, tries);
+            let [first, again, none, _] = machine.cache.tally().returns;
+            assert_eq!((first, none), (0, 0));
+            (translator.made, again)
+        })
+    };
+    let often = u32::from(Came::OFTEN);
+    let known = u64::from(often);
+    assert_eq!(went(often), (1, known));
+    assert_eq!([often + 1, 300].map(went), [(2, known); 2]);
 }
 
 #[test]
