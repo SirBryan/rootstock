@@ -776,6 +776,59 @@ impl Space {
         set!("ttbr0_el1", 1 << 48 | spaces[1].root);
         mark(b, 0xd);
         say!("an asid used again: {:x}", read_through(LOW));
+        // What is for all spaces goes with an address that another space names.
+        go(0);
+        read_through(shared);
+        go(1);
+        for space in &spaces {
+            space.set(shared, 3, 0);
+        }
+        maintain!("tlbi vae1is", 2 << 48 | shared >> 12);
+        say!("for all, gone: {:x}", read_through(shared));
+        go(0);
+        say!("  and in space 0: {:x}", read_through(shared));
+        // The same with more blocks than a machine may keep count of, all of one place.
+        let block = self.granule.entry(2);
+        let own = a & !(block - 1);
+        let good = (0..1100).filter(|n| {
+            let at = 0x30_0000_0000 + n * block;
+            let map = || spaces[0].map(at, 2, own, MEMORY | USER | READ_ONLY);
+            go(0);
+            map();
+            let there = read_through(at);
+            go(1);
+            spaces[0].set(at, 2, 0);
+            maintain!("tlbi vae1is", 2 << 48 | at >> 12);
+            go(0);
+            let gone = read_through(at);
+            map();
+            there != u64::MAX && gone == u64::MAX && read_through(at) == there
+        });
+        say!("blocks for all, gone: {} of 1100", good.count());
+        // And as many of one space alone in the high half, which another space has never seen when they go.
+        let good = (0..1100).filter(|n| {
+            let at = HIGH + 0x30_0000_0000 + n * block;
+            go(0);
+            self.high.map(at, 2, own, MEMORY | NOT_GLOBAL | READ_ONLY);
+            let there = read_through(at);
+            self.high.set(at, 2, 0);
+            go(1);
+            there != u64::MAX && read_through(at) == u64::MAX
+        });
+        say!("blocks for one, not seen: {} of 1100", good.count());
+        maintain!("tlbi vmalle1is");
+        // Near the end of the low half.
+        go(0);
+        let far = match self.granule {
+            Granule::K4 => 0x7f_0000_0000,
+            Granule::K16 => 0x7f00_0000_0000,
+        };
+        spaces[0].map(far, 3, a, MEMORY | USER | NOT_GLOBAL);
+        let before = read_through(far);
+        spaces[0].set(far, 3, 0);
+        maintain!("tlbi vae1is", 1 << 48 | far >> 12);
+        spaces[0].map(far, 3, both, MEMORY | USER | NOT_GLOBAL);
+        say!("far up: {before:x}, then {:x}", read_through(far));
         use_low(self.low.root);
     }
 

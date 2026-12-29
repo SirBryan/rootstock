@@ -486,14 +486,7 @@ impl Tables {
     /// Notes a mapping of the guest's that is about to have a part here, and makes room for it.
     fn note(&mut self, leaf: &Leaf) {
         self.make_room();
-        self.low_global |= leaf.allows.global && !is_high(leaf.va);
-        if is_high(leaf.va)
-            && !leaf.allows.global
-            && let Some(set) = &self.sets[self.now]
-            && !set.key.el0
-        {
-            self.private = Some(set.key.asid);
-        }
+        // First, as it may take the set in use away with what is noted of it.
         let mapping = (leaf.va, leaf.bits);
         if 1 << leaf.bits > LEAST && !self.large.contains(&mapping) {
             if self.large.len() == LARGE {
@@ -504,6 +497,14 @@ impl Tables {
                 }
             }
             self.large.push(mapping);
+        }
+        self.low_global |= leaf.allows.global && !is_high(leaf.va);
+        if is_high(leaf.va)
+            && !leaf.allows.global
+            && let Some(set) = &self.sets[self.now]
+            && !set.key.el0
+        {
+            self.private = Some(set.key.asid);
         }
     }
 

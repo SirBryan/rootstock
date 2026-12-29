@@ -366,6 +366,11 @@ space 1 still: b
 space 0: 96000007 c
   another page: b
 an asid used again: d
+for all, gone: ffffffffffffffff
+  and in space 0: ffffffffffffffff
+blocks for all, gone: 1100 of 1100
+blocks for one, not seen: 1100 of 1100
+far up: a, then c
 missing:
   at s1e1r: 000000000000080f, true
   at s1e1w: 000000000000080f, true
