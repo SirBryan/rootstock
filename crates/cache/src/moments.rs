@@ -116,6 +116,10 @@ impl Moments {
         self.seen[cpu].0.quiet.store(AWAY, Ordering::SeqCst);
     }
 
+    pub(crate) fn is_away(&self, cpu: usize) -> bool {
+        self.seen[cpu].0.quiet.load(Ordering::Relaxed) == AWAY
+    }
+
     pub(crate) fn go_in(&self, cpu: usize) {
         step();
         self.seen[cpu].0.inside.store(true, Ordering::Relaxed);

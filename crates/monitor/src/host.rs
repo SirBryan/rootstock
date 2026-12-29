@@ -200,6 +200,14 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     runtime.run(vcpu, host, translator)
 }
 
+/// Nobody waits for vCPU `number` as it does this, and it goes into no translated code and uses nothing that it has of the cache.
+fn away<T>(number: usize, does: impl FnOnce() -> T) -> T {
+    cache().away(number);
+    let done = does();
+    cache().quiet(number);
+    done
+}
+
 /// Whether vCPU `number` has a kick that it hasn't had, for [`Monitor::await_kick`].
 pub(crate) fn is_kicked(number: usize) -> bool {
     KICKS[number].load(SeqCst) == KICKED
@@ -937,6 +945,11 @@ impl Monitor {
     /// From here on others wait for this vCPU where it may use what they drop. It has let go of what they dropped before,
     /// or [`way::enter`] is to come back at once, for the runtime to do that.
     fn go_in(&mut self) {
+        #[cfg(feature = "selftest")]
+        assert!(
+            !cache().is_away(self.here.number),
+            "into code, whose memory may be used again meanwhile"
+        );
         cache().go_in(self.here.number);
         self.shadow.wake(&self.here);
         while alone::is_anothers(self.here.number) {
@@ -1056,18 +1069,17 @@ impl Monitor {
     /// Stops for the VMM, if it asks for that.
     fn park_if_asked(&mut self, vcpu: &Vcpu) {
         if system::park().is_some() {
-            cache().away(self.here.number);
-            park(self.here.number as u32, Parked::At(vcpu, vcpu.cpu.pc));
-            cache().quiet(self.here.number);
+            let number = self.here.number;
+            away(number, || {
+                park(number as u32, Parked::At(vcpu, vcpu.cpu.pc));
+            });
         }
     }
 
     /// After another vCPU's request: if that waits and does not run, this one lets it.
     fn make_way(&mut self) {
         if patience::is_waited_for() {
-            cache().away(self.here.number);
-            patience::nap_until_waiters_run();
-            cache().quiet(self.here.number);
+            away(self.here.number, patience::nap_until_waiters_run);
         }
     }
 
@@ -1081,8 +1093,7 @@ impl Monitor {
         limit: Option<u64>,
         found: impl Fn(&System, &mut Vcpu) -> Option<T>,
     ) -> T {
-        // Whoever wants a dropped unit's memory need not wait for a sleeper.
-        cache().away(self.here.number);
+        let number = self.here.number;
         let mut rest = hearing::Rest::default();
         let look = || {
             rest.ends(|| self.system.waits());
@@ -1090,7 +1101,6 @@ impl Monitor {
             if let Some(found) = found(&self.system, vcpu) {
                 return Ok(found);
             }
-            let number = self.here.number;
             let is_on = !self.is_alone() && system::power()[number].is_on();
             park(
                 number as u32,
@@ -1109,12 +1119,14 @@ impl Monitor {
             rest.begins(due);
             Err(due)
         };
-        let found = patience::rest(look, || {
-            cache().make_room_ahead() || store::rest(MACHINE.get().kept)
+        // Whoever wants a dropped unit's memory need not wait for a sleeper.
+        let found = away(number, || {
+            patience::rest(look, || {
+                cache().make_room_ahead() || store::rest(MACHINE.get().kept)
+            })
         });
         // To sleep it may have put the timer off.
         self.system.tell_units(vcpu);
-        cache().quiet(self.here.number);
         if system::park().is_some() {
             percpu::me().way.note();
         }
@@ -1844,10 +1856,10 @@ impl Host for Monitor {
         self.system.attend(vcpu);
         if !own::is_there() && hot::lends() && !el1::due(vcpu) {
             // As for one that sleeps: nobody has to wait for it. What comes meanwhile is attended to behind it.
-            cache().away(self.here.number);
-            percpu::me().way.take_noted();
-            patience::lend();
-            cache().quiet(self.here.number);
+            away(self.here.number, || {
+                percpu::me().way.take_noted();
+                patience::lend();
+            });
             if percpu::me().marks.get() >> (apic::REQUEST - 0xe0) & 1 != 0 {
                 self.make_way();
             }

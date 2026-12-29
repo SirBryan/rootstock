@@ -2707,6 +2707,12 @@ impl Cache {
         self.moments.away(cpu);
     }
 
+    /// Whether it has said so and not been quiet since. Then nobody waits for it, and it must be in no translated code.
+    #[must_use]
+    pub fn is_away(&self, cpu: usize) -> bool {
+        self.moments.is_away(cpu)
+    }
+
     /// Whether every vCPU has been quiet since `moment`, so that the memory of what was dropped then may be used again.
     ///
     /// Not for what a `TLBI` returns for marks: that is for [`Cache::let_go`].
