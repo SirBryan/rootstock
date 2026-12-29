@@ -89,10 +89,10 @@ pub struct Runtime<'a> {
     places: Box<[Option<Came>]>,
     /// The words of the page that is translated whose units take tags out.
     tagged: Vec<u16>,
-    /// And those that end the unit.
-    ends: Words,
+    /// And those that end the unit. Like the other lists not here itself, as this is a part of the frame that all else of the vCPU stands on.
+    ends: Box<Words>,
     /// And of these, those that end it in the middle of a loop too.
-    splits: Words,
+    splits: Box<Words>,
     known: Box<Known>,
 }
 
@@ -242,8 +242,8 @@ impl<'a> Runtime<'a> {
             // An array would be made on the stack first, and stay a part of the frame that all else runs on.
             places: (0..PLACES).map(|_| None).collect(),
             tagged: Vec::new(),
-            ends: Words::NONE,
-            splits: Words::NONE,
+            ends: Box::new(Words::NONE),
+            splits: Box::new(Words::NONE),
             known: Box::new(Known {
                 page: None,
                 is_any: false,
@@ -607,7 +607,7 @@ impl<'a> Runtime<'a> {
             let is_written = self.cache.is_written(frame);
             // Those of the file are larger than what is translated now, and there may be too little room for one.
             let served = kept.filter(|_| tries < TRIES && !is_written);
-            let ends = &mut self.ends;
+            let ends = &mut *self.ends;
             *ends = Words::NONE;
             let again = made_late
                 .take()
@@ -643,10 +643,10 @@ impl<'a> Runtime<'a> {
                         }
                         _ => self.cache.known(&key, &mut self.ends),
                     }
-                    self.splits = Words::NONE;
+                    *self.splits = Words::NONE;
                     self.cache.splits(frame, &mut self.splits);
                     let is_copy = returns
-                        && self.ends != Words::NONE
+                        && *self.ends != Words::NONE
                         && before.is_some_and(|before| translator.goes_on(before, key.ctx));
                     let known = &mut self.known;
                     let hints = Hints {

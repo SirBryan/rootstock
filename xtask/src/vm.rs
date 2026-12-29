@@ -123,8 +123,11 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     let of_users = || {
         // The next build has the same place for its file, so this comes first.
         let is_right = features != SELFTEST
-            || frames::built(root, &[])
-                .is_some_and(|file| run_beside("the file that users get", &file, ON_USERS));
+            || frames::built(root, &[]).is_some_and(|file| {
+                // What tests are built in may have other functions in one.
+                let are_small = frames::are_small(&file);
+                run_beside("the file that users get", &file, ON_USERS) && are_small
+            });
         let Some(file) = frames::built(root, &[features]) else {
             return false;
         };
