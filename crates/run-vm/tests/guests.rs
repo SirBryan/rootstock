@@ -1664,63 +1664,82 @@ mod tests {
 
     /// The host fetches memory for a vCPU from a slow disk, and KVM keeps it out of the guest for that long, without a word to the others. Then a
     /// `dsb` behind a `TLBI` doesn't wait for it: a user's machine stood still for half a second at a time, as all vCPUs waited for the one that
-    /// did. Here the first does nothing but that for two seconds, and counts those that took over 49 ms, while the second is out every
-    /// other 100 ms.
+    /// did. Here the second vCPU does nothing but count, and is out every other 100 ms. The first is done once that count has stood still for over
+    /// 49 ms eight times in a row, and it did a hundred `dsb`s in each of them. If they wait for the second, that is one or two, however little CPU
+    /// the host has for either. But nobody waits for one that is out while it is in the monitor, so once says nothing.
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn nobody_waits_for_a_vcpu_that_the_host_keeps_out_of_the_guest() {
+        const SECOND: u64 = 24_000_000;
         let program = [
-            0xd2b8_8000_u32, // mov x0, #0xc4000000
+            0xaa00_03ed_u32, // mov x13, x0: for how long
+            0xd2b8_8000,     // mov x0, #0xc4000000
             0x9100_0c00,     // add x0, x0, #3: CPU_ON
             0xd280_0021,     // mov x1, #1
-            0x1000_0302,     // adr x2, 2f
+            0x1000_05a2,     // adr x2, 7f
             0xaa1f_03e3,     // mov x3, xzr
             0xd400_0002,     // hvc #0
-            0xd280_000a,     // mov x10, #0: how many were long
-            0xd2a0_024c,     // mov x12, #0x120000: 49 ms
-            0xd2a0_5c0d,     // mov x13, #0x2e00000: 2 s
+            0x1007_ff2c,     // adr x12, #0x10000 behind the first of these: where the second counts
+            0xf940_0189,     // 0: ldr x9, [x12]
+            0xb4ff_ffe9,     // cbz x9, 0b
             0xd53b_e04e,     // mrs x14, cntvct_el0
-            0xd503_3fdf,     // 1: isb
-            0xd53b_e049,     // mrs x9, cntvct_el0
-            0xd508_831f,     // tlbi vmalle1is
+            0xd280_000f,     // mov x15, #0: in a row
+            0xd2a0_0245,     // mov x5, #0x120000: 49 ms
+            0xf940_018b,     // 1: ldr x11, [x12]
+            0xd53b_e050,     // mrs x16, cntvct_el0
+            0xd280_000a,     // mov x10, #0: how many dsbs since the count stands
+            0xd508_831f,     // 2: tlbi vmalle1is
             0xd503_3b9f,     // dsb ish
+            0x9100_054a,     // add x10, x10, #1
             0xd503_3fdf,     // isb
-            0xd53b_e04b,     // mrs x11, cntvct_el0
-            0xcb09_0169,     // sub x9, x11, x9
-            0xeb0c_013f,     // cmp x9, x12
-            0x9a8a_954a,     // cinc x10, x10, hi
-            0xcb0e_0169,     // sub x9, x11, x14
-            0xeb0d_013f,     // cmp x9, x13
-            0x54ff_fea3,     // b.lo 1b
+            0xd53b_e049,     // mrs x9, cntvct_el0
+            0xcb0e_0131,     // sub x17, x9, x14
+            0xeb0d_023f,     // cmp x17, x13
+            0x5400_02e2,     // b.hs 6f
+            0xf940_0191,     // ldr x17, [x12]
+            0xeb0b_023f,     // cmp x17, x11
+            0x54ff_fec0,     // b.eq 2b
+            0xcb10_0131,     // sub x17, x9, x16
+            0xeb05_023f,     // cmp x17, x5
+            0x5400_00e2,     // b.hs 4f
+            0xd503_3fdf,     // 3: isb
+            0xd53b_e051,     // mrs x17, cntvct_el0
+            0xcb09_0231,     // sub x17, x17, x9
+            0xf107_823f,     // cmp x17, #480: 20 us, for the second to go on
+            0x54ff_ff83,     // b.lo 3b
+            0x17ff_ffea,     // b 1b
+            0xf101_915f,     // 4: cmp x10, #100
+            0x5400_0062,     // b.hs 5f
+            0xd280_000f,     // mov x15, #0
+            0x17ff_ffe6,     // b 1b
+            0x9100_05ef,     // 5: add x15, x15, #1
+            0xf100_21ff,     // cmp x15, #8
+            0x54ff_fc63,     // b.lo 1b
             0xd2b0_8000,     // mov x0, #0x84000000
             0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
-            0xf100_0d5f,     // cmp x10, #3: the host may be late by itself
-            0x9a80_9400,     // cinc x0, x0, hi: SYSTEM_RESET
             0xd400_0002,     // hvc #0
-            0x1400_0000,     // 2: b .
+            0xd2b0_8000,     // 6: mov x0, #0x84000000
+            0x9100_2400,     // add x0, x0, #9: SYSTEM_RESET
+            0xd400_0002,     // hvc #0
+            0x1007_f9ec,     // 7: adr x12, #0x10000 behind the first of these
+            0xf940_0189,     // 8: ldr x9, [x12]
+            0x9100_0529,     // add x9, x9, #1
+            0xf900_0189,     // str x9, [x12]
+            0x17ff_fffd,     // b 8b
         ];
         let bytes: Vec<u8> = program.iter().flat_map(|word| word.to_le_bytes()).collect();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         // With nothing at all to go by, it waits: so the program does see it.
-        for (without_hyperv, end) in [(false, End::Off), (true, End::Reset)] {
-            let run = || {
-                let mut machine = Machine::new(monitor.clone());
-                machine.cpus = 2;
-                machine.arm_entry = machine.ram.at + 0x8000;
-                machine.load.push((machine.arm_entry, bytes.clone()));
-                machine.without_steal_time = true;
-                machine.without_hyperv = without_hyperv;
-                machine.keeps_out = Some((1, Duration::from_millis(100)));
-                machine.run().unwrap()
-            };
-            // A host with much else to do may take the first one's CPU as often as that, but hardly three times.
-            let mut outcome = run();
-            for _ in 0..2 {
-                if outcome.end == end {
-                    break;
-                }
-                outcome = run();
-            }
+        for (without_hyperv, seconds, end) in [(false, 60, End::Off), (true, 5, End::Reset)] {
+            let mut machine = Machine::new(monitor.clone());
+            machine.cpus = 2;
+            machine.arm_entry = machine.ram.at + 0x8000;
+            machine.arm_x0 = seconds * SECOND;
+            machine.load.push((machine.arm_entry, bytes.clone()));
+            machine.without_steal_time = true;
+            machine.without_hyperv = without_hyperv;
+            machine.keeps_out = Some((1, Duration::from_millis(100)));
+            let outcome = machine.run().unwrap();
             assert_eq!(outcome.end, end, "{}\n{}", outcome.log, outcome.cpus);
         }
     }
