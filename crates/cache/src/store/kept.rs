@@ -205,7 +205,10 @@ impl<T> Going<T> {
             return false;
         }
         let mut some = Vec::with_capacity(most);
-        let mut lists = self.lists.lock();
+        // The next one that comes by does it.
+        let Some(mut lists) = self.lists.lock_soon() else {
+            return false;
+        };
         while some.len() < most
             && let Some(half) = lists.last_mut()
         {
@@ -2190,6 +2193,8 @@ impl<'a> Kept<'a> {
     /// For a vCPU that has nothing to do: hands over a little of the pages that got nothing for `age`, so that a machine that
     /// is ended without a word leaves nearly all of them in the file. `now` is a time in the unit of `age`. Whether it did.
     /// It frees a little of what had to go before.
+    ///
+    /// Its timer waits meanwhile, so it doesn't wait for one that has the lock and stands still. If that is so each time, those with work do all this.
     pub fn rest(&self, now: u64, age: u64) -> bool {
         if !self.rested.load(Ordering::Relaxed) {
             self.rested.store(true, Ordering::Relaxed);
@@ -2209,7 +2214,10 @@ impl<'a> Kept<'a> {
         if now < self.next_rest.load(Ordering::Relaxed) {
             return false;
         }
-        let mut new = self.new.lock();
+        let Some(mut new) = self.new.lock_soon() else {
+            self.rested.store(false, Ordering::Relaxed);
+            return false;
+        };
         let settled = new.settle(self.file, self.most_rows);
         if now.saturating_sub(new.mark.0) >= age {
             new.old = new.mark.1;
@@ -4311,6 +4319,24 @@ mod tests {
         disk.busy.store(false, Ordering::Relaxed);
         assert_eq!((0..9).filter(|_| kept.rest(2 * AGE, AGE)).count(), 4);
         assert_eq!(units_of(&disk.restarted()), 7);
+    }
+
+    /// Its timer is not to wait until the host has read a page for whoever has the lock.
+    #[test]
+    fn a_vcpu_that_rests_leaves_it_to_others_where_the_lock_stands_still() {
+        const AGE: u64 = 100;
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        kept.put(PageDigest(0), Ctx(0), 3, &full(0), &WORDS);
+        assert!(!kept.rest(AGE, AGE));
+        let held = kept.new.lock();
+        assert!(!kept.rest(2 * AGE, AGE));
+        // So those with work read what the file needs, too.
+        assert!(!kept.rested.load(Ordering::Relaxed));
+        drop(held);
+        assert!(kept.rest(2 * AGE, AGE));
+        assert!(kept.rested.load(Ordering::Relaxed));
+        assert_eq!(units_of(&disk.restarted()), 1);
     }
 
     /// The page does not go back to the old unit whenever it is read again, and the new one is in the file once.

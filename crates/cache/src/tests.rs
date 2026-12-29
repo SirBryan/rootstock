@@ -4547,26 +4547,20 @@ fn the_pages_that_came_first_make_room() {
 }
 
 #[test]
-fn one_vcpu_without_work_waits_for_the_lock_to_make_room_and_no_other_beside_it() {
+fn one_vcpu_without_work_makes_room_and_waits_for_no_lock_that_stands_still() {
     let b = bench();
     let cache = &b.cache;
     cache.is_short.store(true, Ordering::Relaxed);
     let held = cache.inner.lock();
-    std::thread::scope(|scope| {
-        scope.spawn(|| cache.make_room_ahead());
-        while cache.inner.waiting() == 0 {
-            std::thread::yield_now();
-        }
-        let second = scope.spawn(|| cache.make_room_ahead());
-        while !second.is_finished() && cache.inner.waiting() == 1 {
-            std::thread::yield_now();
-        }
-        let waits = cache.inner.waiting();
-        drop(held);
-        assert_eq!((waits, second.join().unwrap()), (1, false));
-    });
-    // The first one is through, so the next has its turn: it finds that there is enough.
-    cache.is_short.store(true, Ordering::Relaxed);
+    assert!(!cache.make_room_ahead());
+    drop(held);
+    // It is to do still, and somebody else may.
+    assert!(cache.is_short.load(Ordering::Relaxed) && !cache.has_helper.load(Ordering::Relaxed));
+    // No other beside the one that does it.
+    cache.has_helper.store(true, Ordering::Relaxed);
+    assert!(!cache.make_room_ahead() && cache.is_short.load(Ordering::Relaxed));
+    cache.has_helper.store(false, Ordering::Relaxed);
+    // The next has its turn: it finds that there is enough.
     assert!(!cache.make_room_ahead() && !cache.is_short.load(Ordering::Relaxed));
 }
 

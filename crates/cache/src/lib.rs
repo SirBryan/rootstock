@@ -2205,22 +2205,26 @@ impl Cache {
 
     /// Drops some pages if less than a 32nd of the room is left, or frees some of what went. Whether there was any. For a vCPU
     /// without work, so that those that have some find room. While one does, others are told that there is none.
+    ///
+    /// Its own timer waits meanwhile, so it doesn't wait for a lock whose holder stands still, and leaves it to whoever else wants it. If
+    /// nobody finds the time, those that need room make it.
     pub fn make_room_ahead(&self) -> bool {
         if !self.is_short.load(Ordering::Relaxed) || self.has_helper.swap(true, Ordering::Relaxed) {
             return false;
         }
-        let (mut inner, mut did) = (self.inner.lock(), false);
-        for _ in 0..PAGES_AHEAD {
-            if did {
-                inner = inner.give_way();
+        let mut did = false;
+        if let Some(mut inner) = self.inner.lock_soon() {
+            for _ in 0..PAGES_AHEAD {
+                if !self.make_a_little_room(&mut inner) {
+                    self.is_short.store(false, Ordering::Relaxed);
+                    break;
+                }
+                did = true;
+                if inner.is_wanted() {
+                    break;
+                }
             }
-            if !self.make_a_little_room(&mut inner) {
-                self.is_short.store(false, Ordering::Relaxed);
-                break;
-            }
-            did = true;
         }
-        drop(inner);
         self.has_helper.store(false, Ordering::Relaxed);
         did
     }

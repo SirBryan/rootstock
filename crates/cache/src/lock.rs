@@ -172,6 +172,32 @@ impl<T> Lock<T> {
         Some(Guard(self))
     }
 
+    /// For a vCPU that has nothing to do: whoever has the lock may stand still for a second, as the host reads a page of the monitor's from
+    /// its disk, and that vCPU's own timer is not to wait for that. `None`: it was held for longer than it is by whoever runs.
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    pub(crate) fn lock_soon(&self) -> Option<Guard<'_, T>> {
+        /// Tens of microseconds, or some naps if the holder has no CPU.
+        const PAUSES: usize = 1000;
+        let first = self.try_lock();
+        if first.is_some() {
+            return first;
+        }
+        let wait = self.holder.waits();
+        self.waiting.0.fetch_add(1, Ordering::Relaxed);
+        let mut found = None;
+        for _ in 0..PAUSES {
+            (self.waits.pause)(self.held.0.load(Ordering::Relaxed));
+            found = self.try_lock();
+            if found.is_some() {
+                self.had.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        self.waiting.0.fetch_sub(1, Ordering::Relaxed);
+        wait.ends();
+        found
+    }
+
     #[cfg_attr(any(test, feature = "counts"), track_caller)]
     pub(crate) fn lock(&self) -> Guard<'_, T> {
         self.lock_by(self.waits)
@@ -231,6 +257,11 @@ impl<T> Lock<T> {
 const LEFT: usize = 64;
 
 impl<'a, T> Guard<'a, T> {
+    /// Whether somebody waits for it now.
+    pub(crate) fn is_wanted(&self) -> bool {
+        self.0.waiting.0.load(Ordering::Relaxed) != 0
+    }
+
     /// Lets one of those have the lock who wait for it, if any do. Giving it up for a moment would not do that: the
     /// CPU that had it is nearly always the first to have it again, and one that naps between two looks at it
     /// never sees it free.
@@ -334,6 +365,52 @@ mod tests {
             drop(held);
             assert_eq!(had, 1);
         });
+    }
+
+    #[test]
+    fn who_wants_it_soon_goes_on_without_it_where_its_holder_stands_still() {
+        static PAUSES: AtomicU32 = AtomicU32::new(0);
+        let waits = Waits {
+            name: || 1,
+            pause: |holder| _ = PAUSES.fetch_add(holder, Ordering::Relaxed),
+        };
+        let mut lock = Lock::new(5);
+        lock.wait_by(waits);
+        let held = lock.lock();
+        assert!(lock.lock_soon().is_none());
+        assert_eq!(PAUSES.load(Ordering::Relaxed), 1000);
+        // Nobody gives way for it any more.
+        assert!(!held.is_wanted() && lock.waiting() == 0);
+        drop(held);
+        assert_eq!(lock.lock_soon().map(|held| *held), Some(5));
+    }
+
+    #[test]
+    fn who_wants_it_soon_waits_for_one_that_is_about_to_be_done() {
+        static SEEN: AtomicBool = AtomicBool::new(false);
+        let waits = Waits {
+            name: || 1,
+            pause: |_| {
+                SEEN.store(true, Ordering::Relaxed);
+                yield_now();
+            },
+        };
+        let mut lock = Lock::new(());
+        lock.wait_by(waits);
+        scope(|scope| {
+            let held = lock.lock();
+            let waiter = scope.spawn(|| {
+                // How long the other thread is without a CPU is not for the lock to know.
+                while lock.lock_soon().is_none() {}
+            });
+            while !SEEN.load(Ordering::Relaxed) {
+                yield_now();
+            }
+            assert!(held.is_wanted());
+            drop(held);
+            waiter.join().unwrap();
+        });
+        assert_eq!(lock.waiting(), 0);
     }
 
     #[test]

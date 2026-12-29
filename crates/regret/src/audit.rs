@@ -201,6 +201,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/lib.rs PAGES_AHEAD",
             "cache/lib.rs TIRED",
             "cache/lock.rs LEFT",
+            "cache/lock.rs PAUSES",
             "cache/pages/starts.rs OTHERS",
             "cache/runs.rs FEW",
             "cache/runs.rs LOOKED_AT",
