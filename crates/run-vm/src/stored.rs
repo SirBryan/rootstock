@@ -158,6 +158,10 @@ impl Disk {
 
 impl Stored {
     pub(crate) fn new(file: File, len: u64) -> Result<Stored, Error> {
+        // Else what a vCPU copies from the host's memory has the host read on behind it, in the vCPU's thread, which some file systems let
+        // wait for the disk. The store itself says what is to be read ahead. If it fails the reads are as they were.
+        // SAFETY: it touches no memory.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
         Ok(Stored {
             map: Map::of(&file, len)?,
             file,
