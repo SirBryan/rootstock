@@ -658,8 +658,10 @@ fn deaf() {
         }
     };
     apic::deadline(x86::rdtsc() + ms);
-    hearing::during(hearing::What::Spare, || wait(110));
-    hearing::tells_again();
+    hearing::during(hearing::What::Spare, || {
+        wait(110);
+        hearing::tells_again();
+    });
     x86::interrupts_for_a_moment();
     // The first ones were told as what they were in; this is in nothing.
     apic::deadline(x86::rdtsc() + ms);
