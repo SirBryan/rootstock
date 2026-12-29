@@ -529,6 +529,13 @@ mod tests {
             let [made, library, program] = ["made: ", far, own].map(|what| behind(&log, what));
             let told = [made, library, program, behind(why, "late: ")];
             println!("units made, far stubs of libraries and of programs, late: {told:?} {file}");
+            // A second start that lacks the first one's last units lacks what this says.
+            let of_its_end = |line: &&str| {
+                line.contains("NOT ALL units") || line.contains("late with something")
+            };
+            log.lines()
+                .filter(of_its_end)
+                .for_each(|line| println!("{line}"));
             told
         };
         let [first, second] = [start(), start()];
