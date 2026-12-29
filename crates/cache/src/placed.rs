@@ -693,6 +693,19 @@ impl Left {
         self.0.origin(slot, unit, &notes, row)
     }
 
+    /// The same if the row may be anywhere in the unit.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Left::origin`].
+    pub(crate) unsafe fn way_in_any(&self, host: u64, word: u32) -> Option<Origin> {
+        // SAFETY: the caller's word.
+        let (slot, unit, _) = unsafe { self.0.at(host) }?;
+        let notes = unit.notes();
+        let row = notes.mapped(notes.side.way_in_any(word)?)?;
+        self.0.origin(slot, unit, &notes, row)
+    }
+
     /// The row behind that of `origin`.
     ///
     /// # Safety

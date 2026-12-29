@@ -361,7 +361,7 @@ pub struct Cache {
     /// The last of [`Tally::links`].
     busy: AtomicU64,
     /// As [`Tally::returns`].
-    returns: [AtomicU64; 3],
+    returns: [AtomicU64; 4],
     /// What `inner` has names for, for those that don't take its lock.
     runs: Option<Arc<Runs>>,
     /// Where there is code, for a `TLBI`.
@@ -616,8 +616,8 @@ pub struct Tally {
     /// many of these nobody used.
     pub copies: [u64; 3],
     /// How often a vCPU was to go on where no unit begins, after an interrupt or a fault mostly: in the middle of a unit, in one where
-    /// it had come back to before, and where none has the word in a row to enter.
-    pub returns: [u64; 3],
+    /// it had come back to before, where none has the word in a row to enter, and in the middle of one that has it behind a later word.
+    pub returns: [u64; 4],
     /// Units that went to make room for what is kept about others, or for the code of others.
     pub gone_for_notes: u64,
     pub gone_for_code: u64,
@@ -1028,7 +1028,7 @@ impl Cache {
             none_made_room: made_room.absent(),
             not_written: written.absent(),
             not_changed: changed.absent(),
-            returns: [const { AtomicU64::new(0) }; 3],
+            returns: [const { AtomicU64::new(0) }; 4],
             runs: None,
             parts: places.parts.clone(),
             inner: Box::new(Lock::new(Inner {
@@ -1224,9 +1224,7 @@ impl Cache {
             life,
             entries,
         } = near;
-        let found = entries.iter().flatten().find_map(|&entry| {
-            // SAFETY: whoever frees the unit waits for this vCPU.
-            let row = unsafe { self.left.way_in(entry.host, word) }?;
+        let place = |entry: &Found, row: Origin| {
             let place = Middle {
                 number,
                 life,
@@ -1234,9 +1232,31 @@ impl Cache {
                 word: row.row.word - ((row.pc - entry.pc) / 4) as u32,
                 start: row.start,
             };
-            Some((place, row))
+            (place, row)
+        };
+        let near = || entries.iter().flatten();
+        let found = near().find_map(|entry| {
+            // SAFETY: whoever frees the unit waits for this vCPU.
+            let row = unsafe { self.left.way_in(entry.host, word) }?;
+            Some(place(entry, row))
         });
-        self.returns[usize::from(found.is_none()) * 2].fetch_add(1, Ordering::Relaxed);
+        // Then it is worth a look at each row of these units: it takes less than to make one that begins here, and a loop that is entered
+        // in its middle is worse code for as long as the vCPU stays in it.
+        let among_all = || {
+            let is_first = |&(at, entry): &(usize, &Found)| {
+                near().take(at).all(|other| other.unit != entry.unit)
+            };
+            near().enumerate().filter(is_first).find_map(|(_, entry)| {
+                // SAFETY: as before.
+                let row = unsafe { self.left.way_in_any(entry.host, word) }?;
+                Some(place(entry, row))
+            })
+        };
+        let (found, how) = match found {
+            None => among_all().map_or((None, 2), |row| (Some(row), 3)),
+            found => (found, 0),
+        };
+        self.returns[how].fetch_add(1, Ordering::Relaxed);
         found
     }
 
@@ -1254,8 +1274,10 @@ impl Cache {
         let (number, life) = self.records.at_place(&origin.key)?;
         let code = self.records.code(number)?;
         let (_, word) = self.entries((code, life), |entries| {
-            let mut near = entries.before(origin.row.word).into_iter().flatten();
-            let its = near.find(|start| start.slot == origin.unit.slot);
+            let near = entries.before(origin.row.word).into_iter().flatten();
+            // Others may have begun in between.
+            let mut all = near.chain(entries.all());
+            let its = all.find(|start| start.slot == origin.unit.slot);
             its.map(|start| start.word)
         })?;
         Some(Middle {

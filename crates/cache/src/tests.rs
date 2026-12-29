@@ -420,9 +420,43 @@ fn whoever_comes_back_to_a_word_goes_on_in_a_unit_that_has_it() {
     assert_eq!(row(7), None);
     b.place(page, &piece(12, 0)).unwrap();
     assert_eq!(row(13), None);
-    assert_eq!(b.cache.tally().returns, [2, 0, 2]);
+    assert_eq!(b.cache.tally().returns, [2, 0, 2, 0]);
     // Nor does code come there by itself.
     assert_eq!(b.find(&page, 9), None);
+}
+
+/// What never ran stands behind the rest of a unit, so words are out of order.
+#[test]
+fn whoever_comes_back_to_a_word_behind_a_later_one_goes_on_there() {
+    let b = bench();
+    let page = key(1, A);
+    let mut unit = piece(4, 0);
+    let last = unit.side[1];
+    unit.used = core::iter::once(4..8).collect();
+    unit.side = [(0, 4), (1, 7), (2, 5), (3, 6)]
+        .map(|(host, word)| Row {
+            host,
+            word,
+            commit: 5,
+            enter: word != 6,
+            ..last
+        })
+        .to_vec();
+    let far = b.place(page, &unit).unwrap();
+    let (place, row) = way_back(&b, &page, 5).unwrap();
+    assert_eq!((row.start, row.pc), (far.host + 2, A + 20));
+    assert_eq!(b.cache.tally().returns, [0, 0, 0, 1]);
+    assert_eq!(again(&b, &place).as_ref(), Some(&row));
+    // SAFETY: no other thread frees units meanwhile.
+    assert_eq!(unsafe { b.cache.left_at(&row) }, Some(place));
+    // Nobody may go on there.
+    assert_eq!(way_back(&b, &page, 6), None);
+    // Whose unit it is, is known behind many others too.
+    for _ in 0..5 {
+        b.place(page, &piece(4, 0)).unwrap();
+    }
+    // SAFETY: as before.
+    assert_eq!(unsafe { b.cache.left_at(&row) }, Some(place));
 }
 
 #[test]

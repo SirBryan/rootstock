@@ -352,8 +352,8 @@ impl<'a> Side<'a> {
         })
     }
 
-    /// The row in which a vCPU may go on with this word, in the code from `host` on, where a unit is entered at an earlier one. As a
-    /// unit has its words in order, but for what is off its main way, it ends at the first later one.
+    /// The row in which a vCPU may go on with this word, in the code from `host` on, where a unit is entered at an earlier one. It
+    /// ends at the first later word, as a unit has most of its words in order: whom that leaves without one asks [`Side::way_in_any`].
     pub fn way_in(self, host: u32, word: u32) -> Option<Row> {
         /// A unit has fewer. Behind it there may be others: a page's from the file are one.
         const MOST: usize = 2048;
@@ -365,6 +365,30 @@ impl<'a> Side<'a> {
             .filter(|row| row.enter);
         ways.take_while(|row| row.word <= word)
             .find(|row| row.word == word)
+    }
+
+    /// The same among all rows. A unit that was seen to run has its loops together and what never ran behind the rest, so a word can
+    /// be behind a later one. A page of units from the file has thousands of rows, so those of other words are gone over without unpacking
+    /// them.
+    pub fn way_in_any(self, word: u32) -> Option<Row> {
+        let (mut bytes, mut now) = (self.bytes, self.start(0)?);
+        while let Some((&number, rest)) = bytes.split_first() {
+            let step = forms::step(number);
+            // Its word is this one or the one before.
+            let is_other = u32::from(now.word).wrapping_sub(word) > 1;
+            if step.is_plain && is_other {
+                bytes = rest;
+                now.host = now.host.wrapping_add(step.own.into());
+                now.word = now.word.wrapping_add(step.word.into());
+                now.map &= step.map;
+                continue;
+            }
+            let row = unpack(&mut bytes, &mut now)?;
+            if row.word == word && row.enter {
+                return Some(row);
+            }
+        }
+        None
     }
 
     pub fn rows(self) -> impl Iterator<Item = Row> + use<'a> {
@@ -618,6 +642,36 @@ mod tests {
                 assert!(found == Some(row) || before.is_none() && row.host == 0);
             }
             assert_eq!(side.behind(host.unwrap_or(u32::MAX)), None);
+        }
+    }
+
+    #[test]
+    fn a_way_in_behind_a_later_word_is_found_among_all_rows() {
+        let mut rows = rows(300, 0);
+        for (row, word) in rows
+            .iter_mut()
+            .zip([0..100, 200..300, 100..200].into_iter().flatten())
+        {
+            (row.word, row.enter) = (word, word != 150);
+        }
+        let bytes = packed(&rows);
+        let side = Side::read(&mut Reader(&bytes)).unwrap();
+        let first = rows[0].host;
+        assert_eq!(side.way_in(first, 60), Some(rows[60]));
+        assert_eq!(side.way_in(first, 160), None);
+        assert_eq!(side.way_in_any(160), Some(rows[260]));
+        // Nobody may go on there.
+        assert_eq!(side.way_in_any(150), None);
+        assert_eq!(side.way_in_any(300), None);
+        // As to go through all rows.
+        for odd in [0, 9, 100] {
+            let rows = self::rows(3000, odd);
+            let bytes = packed(&rows);
+            let side = Side::read(&mut Reader(&bytes)).unwrap();
+            for word in 0..5000 {
+                let found = rows.iter().find(|row| row.word == word && row.enter);
+                assert_eq!(side.way_in_any(word), found.copied());
+            }
         }
     }
 

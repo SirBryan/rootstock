@@ -2234,7 +2234,7 @@ fn a_vcpu_goes_on_in_the_middle_of_the_unit_that_it_was_interrupted_in() {
             translator.enters = true;
             assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
             assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-            let [searched, known, _] = machine.cache.tally().returns;
+            let [searched, known, ..] = machine.cache.tally().returns;
             (machine.steps, translator.made, [searched, known])
         })
     };

@@ -1057,9 +1057,9 @@ mod on {
         log::log!(
             "counts: exits linked {linked}; not linked: unit gone {gone}, page asleep {asleep}, no room {full}, lock taken {busy}"
         );
-        let [inside, again, none] = cache.returns;
+        let [inside, again, none, behind] = cache.returns;
         log::log!(
-            "counts: returns to where no unit begins: {inside} into the middle of one, {again} to the same place again, {none} to words that none has in a row to enter"
+            "counts: returns to where no unit begins: {inside} into the middle of one, {behind} to a word behind a later one, {again} to the same place again, {none} to words that none has in a row to enter"
         );
         let [asked, one, two, three, four, ended] = cache.guesses;
         log::log!(
