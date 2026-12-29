@@ -5,7 +5,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master]
+    # public/next: what is about to land.
+    branches: [master, public/next]
     # Text alone. A README's Rust example is compiled within a day, or with the next code.
     paths-ignore: ["**.md", LICENSE]
   schedule:
@@ -18,33 +19,37 @@ on:
 permissions:
   contents: read
 
-# Landings come minutes apart. A newer push takes the place of one that waits and lets one that runs end; of a pull request the last state counts.
+# Landings come minutes apart. A newer push takes the place of one that waits and lets one that runs end; of a pull request the last state counts, and what is about to
+# land is run as it is.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/public/next' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Another number each time, so that the runs add up: the first of the random orders that the monitor's tests go through.
+env:
+  ORDERS_FIRST: ${{ github.run_number }}
 
 jobs:
   # Not `cargo xtask vm`: its virtual machines run on /dev/kvm, but these machines have now one CPU and now another, Zen 3 among them, for which README.md promises nothing.
-  check:
+  linux:
+    # What is on master has passed these on public/next.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
     strategy:
       fail-fast: false
       matrix:
-        # By name, as `latest` becomes another system without a commit.
-        os: [ubuntu-26.04, ubuntu-26.04-arm, macos-26]
-        run:
-          - cargo xtask check --part 1/4
-          - cargo xtask check --part 2/4
-          - cargo xtask check --part 3/4
-          - cargo xtask check --part 4/4
+        # By name, as `latest` becomes another system without a commit. In as many parts as it takes for all to end within six minutes.
+        os: [ubuntu-26.04]
+        part: [1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]
         include:
-          # Optimized code has other races and other timing.
-          - os: ubuntu-26.04
-            run: cargo nextest run --workspace --release --locked --partition=hash:1/2
-          - os: ubuntu-26.04
-            run: cargo nextest run --workspace --release --locked --partition=hash:2/2
+          - { os: ubuntu-26.04-arm, part: 1/4 }
+          - { os: ubuntu-26.04-arm, part: 2/4 }
+          - { os: ubuntu-26.04-arm, part: 3/4 }
+          - { os: ubuntu-26.04-arm, part: 4/4 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
+    timeout-minutes: 30
+    env:
+      RUN: cargo xtask check --part ${{ matrix.part }}
+    steps: &steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -54,4 +59,22 @@ jobs:
           tool: cargo-nextest@0.9.151
       # Before `cargo xtask`, which would bring a stale lockfile up to date.
       - run: cargo metadata --locked --format-version 1 > /dev/null
-      - run: ${{ matrix.run }}
+      - run: $RUN
+
+  # Few Macs run at a time, and optimized code, which has other races and other timing, takes long to test: so these don't hold up what is about to land.
+  after:
+    if: github.ref != 'refs/heads/public/next'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26, run: cargo xtask check --part 1/2 }
+          - { os: macos-26, run: cargo xtask check --part 2/2 }
+          - { os: ubuntu-26.04, run: "cargo nextest run --workspace --release --locked --partition=hash:1/3" }
+          - { os: ubuntu-26.04, run: "cargo nextest run --workspace --release --locked --partition=hash:2/3" }
+          - { os: ubuntu-26.04, run: "cargo nextest run --workspace --release --locked --partition=hash:3/3" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUN: ${{ matrix.run }}
+    steps: *steps
