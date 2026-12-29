@@ -22,6 +22,8 @@ QEMU, must have the same one.
 
 ### Changed
 
+- The state of a suspended machine has a new form. This version still goes on from one that beta.3 saved, but an older version can't go on from one that this
+  version saved, and says so.
 - The translation file gives the disk back what older versions left in it, a minute after a start, but for the last version before this one. A copy of
   a real file went from 3.2 GiB to 1.5 with the first update, and to 0.2 with the next. A machine that was suspended under a version older than that goes on,
   and translates again what it needs.

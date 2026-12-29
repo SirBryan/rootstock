@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use a64::SysReg;
 use by_hand::Translator;
 use cache::PAGE as ARM_PAGE;
-use el1::{Absent, psci};
+use el1::{Absent, INTEL_FLAGS, psci};
 use runtime::{Memory, Stopped};
 use state::Vcpu;
 use unit::Ctx;
@@ -292,6 +292,10 @@ fn kernel_registers(b: &mut Bench) {
         mrs(23, SysReg::DIT),
         msr(SysReg::DIT, SP),
         mrs(24, SysReg::DIT),
+        msr(INTEL_FLAGS, 10),
+        mrs(25, INTEL_FLAGS),
+        msr(INTEL_FLAGS, SP),
+        mrs(26, INTEL_FLAGS),
         svc(WELL),
     ];
     load(at, &program);
@@ -303,6 +307,7 @@ fn kernel_registers(b: &mut Bench) {
     assert_eq!([x[18], x[19]], [0x3c0, 0x340]);
     assert_eq!([x[20], x[21], x[22]], [NUMBER & 0x3c0, 0, NUMBER]);
     assert_eq!([x[23], x[24]], [1 << 24, 0]);
+    assert_eq!([x[25], x[26]], [NUMBER, 0]);
     let program = [
         mrs(1, SysReg::SPSEL),
         msr_spsel(0),

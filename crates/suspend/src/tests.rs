@@ -455,6 +455,25 @@ fn what_is_cut_short_or_of_another_machine_is_refused_by_name() {
     );
 }
 
+/// What a monitor wrote that didn't have the register for Intel programs.
+#[test]
+fn a_state_of_the_form_before_goes_on() {
+    let mut before = Whole::random(&mut Random(5));
+    for vcpu in &mut before.vcpus {
+        vcpu.private.regs[Place::IntelFlags as usize] = 0;
+    }
+    let words = before.save();
+    let mut old = words.clone();
+    old.truncate(words.len() - CPUS_HERE);
+    old[1] = u64::from(BEFORE) | (CPUS_HERE as u64) << 32;
+    old[2] = old.len() as u64;
+    let mut old = sealed(old);
+    assert_eq!(Whole::load(&old).unwrap().save(), words);
+    // Each form has its own length.
+    old[1] += 1;
+    assert_eq!(Whole::load(&old).err(), Some(Refusal::NoState));
+}
+
 #[test]
 fn a_guest_goes_on_beside_new_features_and_never_hears_of_them() {
     let mut old = Whole::random(&mut Random(7));

@@ -20,6 +20,7 @@
 //! | 1, 1, 19 | The virtual counter; the groups of `GICD_CTLR`; the AES engine |
 //! | [`CPU`] for each vCPU | Its registers, whether it is kicked, and its part of the interrupt controller |
 //! | 1 for each SPI | As `gic::Own` has an interrupt |
+//! | 1 for each vCPU | [`el1::INTEL_FLAGS`], which form 1 hasn't: it is 0 then, as those monitors had no such register |
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -36,7 +37,7 @@ use a64::SysReg;
 use abi::MAX_CPUS;
 use el1::psci::{Power, Switch};
 use el1::timer;
-use el1::{SHOWN, Shown};
+use el1::{INTEL_FLAGS, Place, SHOWN, Shown};
 use gic::Gic;
 use state::Vcpu;
 
@@ -48,7 +49,9 @@ const _: () = assert!(words(gic::MAX_CPUS, gic::MAX_SPIS) * 8 <= abi::STATE_LEN 
 
 /// "suspend\0"
 pub const MAGIC: u64 = u64::from_le_bytes(*b"suspend\0");
-pub const FORM: u32 = 1;
+pub const FORM: u32 = 2;
+/// The one before it, which is read as well.
+const BEFORE: u32 = 1;
 
 const HEAD: usize = 4;
 const COUNTER: usize = HEAD + PROMISES;
@@ -80,7 +83,7 @@ const ORDERED: u64 = 2;
 /// How many words a machine's state has.
 #[must_use]
 pub const fn words(cpus: usize, spis: usize) -> usize {
-    CPUS + cpus * CPU + spis
+    CPUS + cpus * CPU + spis + cpus
 }
 
 const fn of_cpu(number: usize) -> Range<usize> {
@@ -175,8 +178,8 @@ impl<'a> Image<'a> {
     pub fn vcpu(&self, number: usize, stopped: Parked<'_>) {
         let at = of_cpu(number).start;
         match stopped {
-            Parked::Off => self.start(at, OFF, 0, 0),
-            Parked::Anew { entry, context } => self.start(at, ORDERED, entry, context),
+            Parked::Off => self.start(number, OFF, 0, 0),
+            Parked::Anew { entry, context } => self.start(number, ORDERED, entry, context),
             Parked::At(vcpu, pc) => {
                 let cpu = &vcpu.cpu;
                 let [sp_el0, sp_el1] = el1::stack_pointers(vcpu);
@@ -192,8 +195,14 @@ impl<'a> Image<'a> {
                 ];
                 self.put(at + THREADS, threads);
                 self.put(at + REST, REGISTERS.map(|(_, place)| place.get(vcpu)));
+                self.put(self.last(number), [Place::IntelFlags.get(vcpu)]);
             }
         }
+    }
+
+    /// Where the word is that vCPU `number` has at the end.
+    fn last(&self, number: usize) -> usize {
+        self.words.len() - self.cpus + number
     }
 
     /// There is no state: something has changed while [`Image::machine`] would have been at it.
@@ -201,7 +210,9 @@ impl<'a> Image<'a> {
         self.put(0, [0]);
     }
 
-    fn start(&self, at: usize, on: u64, entry: u64, context: u64) {
+    fn start(&self, number: usize, on: u64, entry: u64, context: u64) {
+        let at = of_cpu(number).start;
+        self.put(self.last(number), [0]);
         self.put(at, core::iter::repeat_n(0, OWN));
         self.put(at, [on, context]);
         self.put(at + PC, [entry]);
@@ -316,7 +327,10 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Refusal::NoState => write!(f, "it is no state of a machine, or not all of one"),
-            Refusal::Form(form) => write!(f, "it has form {form}, and this monitor knows {FORM}"),
+            Refusal::Form(form) => write!(
+                f,
+                "it has form {form}, and this monitor knows {BEFORE} and {FORM}"
+            ),
             Refusal::Sum => write!(f, "some of it is not as it was written"),
             Refusal::Promise { what, was, is } => {
                 write!(f, "{what} was {was:#x} there and is {is:#x} here")
@@ -354,6 +368,8 @@ impl core::error::Error for Refusal {}
 pub struct Saved<'a> {
     words: &'a [u64],
     cpus: usize,
+    /// Those that each vCPU has at the end, or none.
+    last: &'a [u64],
 }
 
 /// A word that is to be shorter than it could be.
@@ -368,8 +384,9 @@ impl<'a> Saved<'a> {
             return Err(Refusal::NoState);
         };
         let cpus = (form >> 32) as usize;
-        if form as u32 != FORM {
-            return Err(Refusal::Form(form as u32));
+        let form = form as u32;
+        if form != FORM && form != BEFORE {
+            return Err(Refusal::Form(form));
         }
         let len: usize = narrow(len, Refusal::NoState)?;
         let words = words.get(..len).ok_or(Refusal::NoState)?;
@@ -382,10 +399,12 @@ impl<'a> Saved<'a> {
         }
         promises.hold(&words[HEAD..][..PROMISES])?;
         // The promises have both numbers, so that these are only wrong in a state that was made to deceive.
-        if len != self::words(promises.cpus(), promises.spis()) || cpus != promises.cpus() {
+        let at_end = if form == BEFORE { 0 } else { cpus };
+        if cpus != promises.cpus() || len + cpus - at_end != self::words(cpus, promises.spis()) {
             return Err(Refusal::NoState);
         }
-        Ok(Saved { words, cpus })
+        let (words, last) = words.split_at(len - at_end);
+        Ok(Saved { words, cpus, last })
     }
 
     /// The identification registers that the guest knows. The machine that goes on has them as [`el1::Identity::before`].
@@ -406,6 +425,10 @@ impl<'a> Saved<'a> {
         &self.words[of_cpu(number)]
     }
 
+    fn last(&self, number: usize) -> u64 {
+        self.last.get(number).copied().unwrap_or(0)
+    }
+
     /// Whether vCPU `number` is on, and has orders.
     pub fn power(&self, number: usize) -> Result<Switch, Refusal> {
         let words = self.cpu(number);
@@ -414,7 +437,9 @@ impl<'a> Saved<'a> {
             return Err(refusal);
         };
         // One that doesn't go on in the middle has nothing of its own but where it is to start, if it sleeps for that.
-        let is_empty = |but: &[usize]| (0..OWN).all(|at| words[at] == 0 || but.contains(&at));
+        let is_empty = |but: &[usize]| {
+            self.last(number) == 0 && (0..OWN).all(|at| words[at] == 0 || but.contains(&at))
+        };
         let ordered = |entry, context| Switch::Ordered { entry, context };
         match (switch, words[0]) {
             (OFF, _) if entry | context == 0 && is_empty(&[]) => Ok(Switch::Off),
@@ -458,7 +483,9 @@ impl<'a> Saved<'a> {
         let cpu = machine.number;
         // Nobody is told anything yet.
         let _ = el1::reset(vcpu, machine, words[PC], 0);
-        for (&(register, place), &value) in REGISTERS.iter().zip(&words[REST..]) {
+        let last = ((INTEL_FLAGS, Place::IntelFlags), self.last(cpu));
+        let rest = REGISTERS.into_iter().zip(words[REST..].iter().copied());
+        for ((register, place), value) in rest.chain([last]) {
             let _ = el1::write(vcpu, machine, register, value);
             if place.get(vcpu) != value {
                 return Err(Refusal::Register {

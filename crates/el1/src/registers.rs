@@ -251,6 +251,11 @@ const EL0VCTEN: u64 = 1 << 1;
 const EL0VTEN: u64 = 1 << 8;
 const EL0PTEN: u64 = 1 << 9;
 
+/// S3_6_C15_C8_3, which is Apple's own. The kernel of macOS reads and writes it for each thread of an Intel program as it goes from one to
+/// another, and doesn't ask whether it is there. By measurement it holds two of Intel's flags, PF and AF, which ARM has no place for. Here it
+/// keeps what is written, all 64 bits of it, and nothing else reads or changes it: no instruction sets the two flags yet.
+pub const INTEL_FLAGS: SysReg = SysReg::new(3, 6, 15, 8, 3);
+
 /// Sorted by encoding. The range that Arm keeps for identification is not in it: [`Identity::read`].
 static ROWS: &[Row] = &[
     word(SysReg::DBGBVR0_EL1, Place::Dbgbvr0, !3),
@@ -374,6 +379,7 @@ static ROWS: &[Row] = &[
     word(SysReg::CNTV_CVAL_EL0, Place::CntvCval, u64::MAX)
         .el0(El0::Cntkctl(EL0VTEN))
         .after(After::Timers),
+    word(INTEL_FLAGS, Place::IntelFlags, u64::MAX),
 ];
 
 /// The rest of the range that Arm keeps for identification.

@@ -319,7 +319,8 @@ fn every_register_with_a_name_is_listed_or_left_out_for_a_reason() {
 fn a_register_is_read_and_written_where_arm_has_it_so() {
     let mut fixture = Fixture::new();
     for register in all_numbers() {
-        if fixture.read(register).err() == Some(Why::Missing) {
+        // Apple's own has no name of Arm's.
+        if fixture.read(register).err() == Some(Why::Missing) || register == INTEL_FLAGS {
             continue;
         }
         for write in [false, true] {
@@ -340,6 +341,23 @@ fn a_register_is_read_and_written_where_arm_has_it_so() {
             fixture.set(SysReg::CPACR_EL1, 3 << 20);
         }
     }
+}
+
+/// The kernel of macOS goes from a thread of an Intel program to one of another, and back. It stops if either is refused.
+#[test]
+fn the_register_for_intel_programs_keeps_what_each_thread_had_and_is_for_the_kernel_alone() {
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.get(INTEL_FLAGS), 0);
+    let mut threads = [0, 1, 2, 3, u64::MAX];
+    for turn in 0..12 {
+        let its = &mut threads[turn % 5];
+        fixture.set(INTEL_FLAGS, *its);
+        *its = fixture.get(INTEL_FLAGS);
+    }
+    assert_eq!(threads, [0, 1, 2, 3, u64::MAX]);
+    fixture.drop_to_el0(0x1000, 0);
+    assert_eq!(fixture.read(INTEL_FLAGS), Err(Why::Level));
+    assert_eq!(fixture.write(INTEL_FLAGS, 1).err(), Some(Why::Level));
 }
 
 #[test]

@@ -84,7 +84,7 @@ pub use exception::{Trap, allows, at, eret, pstate, raise, reset, returns, set_p
 pub use identity::{Absent, Identity};
 pub use interrupt::{LOOK, due, interrupt, is_quick, masks_all, quick, wakes};
 pub use place::{Place, stack_pointers};
-pub use registers::{Effect, Plain, Refused, Why, paging, plain, read, unmet, write};
+pub use registers::{Effect, INTEL_FLAGS, Plain, Refused, Why, paging, plain, read, unmet, write};
 
 pub use shown::{Lacks, SHOWN, Shown};
 
