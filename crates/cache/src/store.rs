@@ -242,13 +242,18 @@ const PROFILES: [u8; IDENTITY] = [0xff; IDENTITY];
 pub struct Profile(Arc<[u8]>);
 
 impl Profile {
-    /// Its bytes at most.
+    /// The bytes of one of a page's at most.
     pub const MOST: usize = 512;
 
     /// `None`: it is too long.
     #[must_use]
     pub fn new(bytes: &[u8]) -> Option<Profile> {
-        (bytes.len() <= Profile::MOST).then(|| Profile(bytes.into()))
+        (bytes.len() <= Profile::MOST).then(|| Profile::of_a_run(bytes))
+    }
+
+    /// The [note](last) of a run: there are two or three in a file, so it may be longer.
+    fn of_a_run(bytes: &[u8]) -> Profile {
+        Profile(bytes.into())
     }
 
     #[must_use]

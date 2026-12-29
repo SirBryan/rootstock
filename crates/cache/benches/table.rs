@@ -12,17 +12,23 @@
 //!   An eighth of such a start, with an eighth of the room.
 //! - `TABLE_CASE=notes`: how often what is known of a page is read again, when somebody goes over all pages again and again: each is asked for
 //!   when it gets its stops, and once more when 8,000 others had theirs.
+//! - `TABLE_CASE=cold`: three logins, one behind the other, with a file of `TABLE_GIB` (1) GiB of which it has four fifths. Each wants 61,000 pages within
+//!   a minute, four beside each other and then others, from all over it, and all of them twice. First what a look costs when the host has the
+//!   file in its memory, and how often a block of the table is read, by how much of the table may be at hand. Then with nothing of the file in
+//!   the host's memory: the disk gives 500 MB a second, and the host reads 4 GiB ahead at most. How many units come late, and for how many of
+//!   those that is the table's fault.
 //! - `TABLE_FILE=PATH`: the same as the first with a real file, which is made there and removed again, and what a start and a page cost
 //!   when the host has nothing of it in memory. It is written at 50 MB a second.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cache::Image;
 use cache::store::{
-    ALIGN, Act, Fetched, File, Host, Identity, Kept, MAGIC, PageDigest, Part, Profile, Room, Sink,
+    ALIGN, Act, Begins, Fetched, File, Host, Identity, Kept, MAGIC, PageDigest, Part, Profile,
+    Room, Sink,
 };
 use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit, Words};
 
@@ -43,13 +49,14 @@ static PAGE: [u32; 4096] = [0; 4096];
 #[derive(Default)]
 struct Sparse {
     size: usize,
-    /// It has the code of one batch in so many.
+    /// It has the code of one batch in so many. 0: of all of them, [packed](Packed). None may take the place of an older one then.
     has: usize,
     /// It takes so many bytes a microsecond, or any number.
     speed: u64,
     /// Until then it is not done with what it was given last.
     busy: Mutex<Option<Instant>>,
     blocks: Mutex<HashMap<usize, Box<[u8; ALIGN]>>>,
+    packed: Mutex<Packed>,
     reads: AtomicU64,
     /// Of `reads`, those of less than a block: the table is read by the block.
     records: AtomicU64,
@@ -57,6 +64,61 @@ struct Sparse {
 }
 
 const NOP: u8 = 0x90;
+
+/// Batches whose units all have the same code: they differ in little but the pages' digests and the sums.
+#[derive(Default)]
+struct Packed {
+    whole: Vec<Vec<u8>>,
+    /// By the block where it begins: its length, the one of `whole` that it is like, and what is different.
+    batches: BTreeMap<usize, (usize, usize, Vec<Piece>)>,
+}
+
+/// So many bytes, and which of a batch they are.
+type Piece = (u32, [u8; 32]);
+
+impl Packed {
+    fn put(&mut self, at: usize, bytes: &[u8]) {
+        let differs = |whole: &Vec<u8>| -> Vec<Piece> {
+            let pairs = bytes.as_chunks().0.iter().zip(whole.as_chunks().0);
+            let other = (0..).zip(pairs).filter(|(_, (its, whole))| its != whole);
+            other.map(|(n, (its, _))| (n, *its)).collect()
+        };
+        for (n, whole) in self.whole.iter().enumerate() {
+            // The first records of one that is like it are enough to see it.
+            let some = bytes.len().min(1 << 16);
+            let is_like = whole.len() >= bytes.len()
+                && (bytes[..some].as_chunks::<32>().0.iter())
+                    .zip(whole.as_chunks().0)
+                    .filter(|(its, whole)| its != whole)
+                    .count()
+                    < some / 32 / 4;
+            if is_like {
+                self.batches.insert(at, (bytes.len(), n, differs(whole)));
+                return;
+            }
+        }
+        self.whole.push(bytes.to_vec());
+        self.batches
+            .insert(at, (bytes.len(), self.whole.len() - 1, Vec::new()));
+    }
+
+    fn block(&self, at: usize) -> Option<[u8; ALIGN]> {
+        let (first, (len, whole, other)) = self.batches.range(..=at).next_back()?;
+        let from = (at - first) * ALIGN;
+        let mut block = [0; ALIGN];
+        block.copy_from_slice(self.whole[*whole][..*len].get(from..from + ALIGN)?);
+        let each = 32;
+        let its = other.partition_point(|(n, _)| (*n as usize) < from / each);
+        for (n, bytes) in &other[its..] {
+            let at = *n as usize * each - from;
+            if at >= ALIGN {
+                break;
+            }
+            block[at..at + each].copy_from_slice(bytes);
+        }
+        Some(block)
+    }
+}
 
 impl File for Sparse {
     fn size(&self) -> usize {
@@ -73,7 +135,11 @@ impl File for Sparse {
             let (now, rest) = to.split_at_mut((ALIGN - from).min(to.len()));
             match blocks.get(&(at / ALIGN)) {
                 Some(block) => now.copy_from_slice(&block[from..from + now.len()]),
-                None => now.fill(0),
+                None => {
+                    let packed = self.packed.lock().unwrap_or_else(PoisonError::into_inner);
+                    let block = packed.block(at / ALIGN).unwrap_or([0; ALIGN]);
+                    now.copy_from_slice(&block[from..from + now.len()]);
+                }
             }
             at += now.len();
             to = rest;
@@ -104,6 +170,11 @@ impl Sink for Sparse {
             self.written.fetch_add(bytes.len() as u64, Relaxed);
             // Of most batches the index is enough, which is what a full file reads when they leave.
             let is_batch = bytes.starts_with(&MAGIC);
+            if is_batch && self.has == 0 {
+                let mut packed = self.packed.lock().unwrap_or_else(PoisonError::into_inner);
+                packed.put(to / ALIGN, &bytes);
+                continue;
+            }
             let keep = if is_batch && !(to / ALIGN).is_multiple_of(self.has) {
                 1
             } else {
@@ -353,6 +424,220 @@ impl Host for Quick<'_> {
     fn room(&self) -> bool {
         true
     }
+}
+
+/// A host whose memory has nothing of the file at first, and a time that goes on only as somebody says. What is read ahead comes at the disk's
+/// speed, and what somebody looks for comes beside that.
+struct Cold<'a> {
+    disk: &'a Sparse,
+    now: AtomicU64,
+    has: Mutex<Memory>,
+}
+
+struct Memory {
+    /// When each block is there.
+    blocks: Vec<u64>,
+    /// When the disk has done what it is to read ahead, in microseconds, and how many bytes that is, in how many runs.
+    until: f64,
+    read: usize,
+    runs: usize,
+    /// Whether somebody looked for something that wasn't there since this was last asked, and whether for a block of the table.
+    is_late: [bool; 2],
+}
+
+impl Cold<'_> {
+    const MOST: usize = 4 << 30;
+    const SPEED: f64 = 500.0;
+    /// For each run of blocks.
+    const SEEK: f64 = 25.0;
+    /// For what somebody looks for: longer than a vCPU waits, as on a disk that has other work.
+    const LOOK: u64 = 400;
+
+    fn new(disk: &Sparse) -> Cold<'_> {
+        Cold {
+            disk,
+            now: AtomicU64::new(0),
+            has: Mutex::new(Memory {
+                blocks: vec![u64::MAX; disk.size / ALIGN],
+                until: 0.0,
+                read: 0,
+                runs: 0,
+                is_late: [false; 2],
+            }),
+        }
+    }
+
+    fn has(&self) -> std::sync::MutexGuard<'_, Memory> {
+        self.has.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Host for Cold<'_> {
+    fn size(&self) -> usize {
+        self.disk.size
+    }
+
+    fn fetch(&self, parts: &mut [Part]) -> bool {
+        let now = self.now();
+        let mut has = self.has();
+        for part in parts.iter_mut().filter(|part| part.is_late()) {
+            let its = part.at / ALIGN..(part.at + part.bytes.len()).div_ceil(ALIGN);
+            // A record begins anywhere.
+            let is_table = part.at.is_multiple_of(ALIGN) && part.bytes.len().is_multiple_of(ALIGN);
+            if has.blocks[its.clone()].iter().all(|at| *at <= now) {
+                self.disk.look(core::slice::from_mut(part));
+                continue;
+            }
+            has.is_late = [true, has.is_late[1] || is_table];
+            for at in &mut has.blocks[its] {
+                *at = (*at).min(now + Cold::LOOK);
+            }
+        }
+        true
+    }
+
+    fn pause(&self, until: u64) {
+        self.now.fetch_max(until, Relaxed);
+    }
+
+    /// Whoever asks again and again sees it go on.
+    fn now(&self) -> u64 {
+        self.now.fetch_add(1, Relaxed)
+    }
+
+    fn hand(&self, acts: Vec<Act>) {
+        let now = self.now();
+        let mut has = self.has();
+        for act in &acts {
+            match act {
+                Act::Write { to, bytes } => {
+                    let its = to / ALIGN..(to + bytes.len()).div_ceil(ALIGN);
+                    has.blocks[its].fill(now);
+                }
+                Act::ReadAhead(range) => {
+                    has.until = has.until.max(now as f64) + Cold::SEEK;
+                    has.runs += 1;
+                    for block in range.start / ALIGN..range.end.div_ceil(ALIGN) {
+                        if has.blocks[block] == u64::MAX && has.read < Cold::MOST {
+                            has.until += ALIGN as f64 / Cold::SPEED;
+                            has.read += ALIGN;
+                            has.blocks[block] = has.until as u64;
+                        }
+                    }
+                }
+                Act::GiveBack(_) => {}
+            }
+        }
+        drop(has);
+        self.disk.hand(acts);
+    }
+
+    fn ready(&self) -> bool {
+        self.disk.ready()
+    }
+
+    fn took(&self) -> bool {
+        true
+    }
+
+    fn room(&self) -> bool {
+        true
+    }
+}
+
+fn cold(gib: usize) -> Result<(), &'static str> {
+    const PAGES: u64 = 61_000;
+    const LOOKS: u64 = 2 * PAGES;
+    const MINUTE: u64 = 60_000_000;
+    let disk = Sparse {
+        size: gib << 30,
+        has: 0,
+        ..Sparse::default()
+    };
+    // The file of a few logins has a record for each 10 KB. None of this one may leave for want of room.
+    let unit = unit_with(CODE * 7 / 6, &[0]).ok_or("a unit has a form")?;
+    let pages = (disk.size / unit.bytes().len()) as u64 * 8 / 10;
+    {
+        // Its note is none for the logins.
+        let kept = Kept::open_for(Begins::FromAState, &disk, IDENTITY, ROOM);
+        for number in 0..pages {
+            kept.add(page(number), Ctx(0), 0, &unit);
+            while kept.rest(number, 1_000) {}
+        }
+        while !kept.save() {}
+        assert_eq!(kept.tally().lost, 0);
+    }
+    let each = disk.written() / pages;
+    println!(
+        "{gib} GiB, {pages} pages, {each} bytes written for each, {} of a unit",
+        unit.bytes().len()
+    );
+    // One in twenty of what lies together is another one in the second login and in the third.
+    let wants = |start: u64| {
+        (0..LOOKS).map(move |n| {
+            let (some, which) = (n % PAGES / 4, n % PAGES % 4);
+            let other = if page(some << 8).0 % 20 == 0 {
+                start
+            } else {
+                0
+            };
+            page((page(some << 8 | other << 2 | 1).0 + which) % pages)
+        })
+    };
+    for table in [16, 32, 64, 128] {
+        let file = Fetched::new(Quick(&disk));
+        let room = Room {
+            table: table << 20,
+            ..ROOM
+        };
+        let kept = Kept::open(&file, IDENTITY, room);
+        let since = used();
+        let mut missing = 0;
+        for page in wants(0) {
+            missing += u32::from(kept.unit(page, Ctx(0), 0, &PAGE).is_none());
+        }
+        let took = (used() - since) * 1e6 / LOOKS as f64;
+        let (tally, counts) = (kept.tally(), file.counts());
+        let ((read, bytes), looks) = (tally.table, tally.pages);
+        println!(
+            "in memory, {table} MiB for the table: {read} of its blocks read for {looks} pages, {:.3} each, in {} looks at the file in all; {} KiB of rows; {took:.2} us of a CPU a unit; {missing} units weren't there",
+            read as f64 / looks as f64,
+            counts.looks,
+            bytes >> 10
+        );
+    }
+    for start in 0..3 {
+        let file = Fetched::new(Cold::new(&disk));
+        let since = Instant::now();
+        let kept = Kept::open(&file, IDENTITY, ROOM);
+        let opened = since.elapsed().as_secs_f64() * 1e3;
+        let mut late = [0; 2];
+        for (n, page) in (0..).zip(wants(start)) {
+            file.host().pause(n * MINUTE / LOOKS);
+            file.host().has().is_late = [false; 2];
+            kept.unit(page, Ctx(0), 0, &PAGE);
+            let its = file.host().has().is_late;
+            late[0] += u32::from(its[0]);
+            late[1] += u32::from(its[1]);
+            kept.rest(file.host().now(), MINUTE / 30);
+        }
+        // And then nobody wants more for a while.
+        for n in 0..1000 {
+            file.host().pause(MINUTE + MINUTE / 30 + n * 1_000);
+            kept.rest(file.host().now(), MINUTE / 30);
+        }
+        while !kept.save() {}
+        let has = file.host().has();
+        println!(
+            "from the disk, login {start}: {} of {LOOKS} units late, {} of them for the table; {} MiB read ahead in {} runs, the last there at {:.1} s; opened in {opened:.1} ms",
+            late[0],
+            late[1],
+            has.read >> 20,
+            has.runs,
+            has.until / 1e6
+        );
+    }
+    Ok(())
 }
 
 fn start() -> Result<(), &'static str> {
@@ -837,6 +1122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("start") => start()?,
         Ok("first") => first()?,
         Ok("notes") => notes()?,
+        Ok("cold") => cold(gib)?,
         _ => long(gib)?,
     }
     Ok(())

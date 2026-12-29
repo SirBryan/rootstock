@@ -14,7 +14,8 @@
 //! So that the file has nothing of a page is known without a read of it, but for one page in some hundred.
 //!
 //! The rows of the blocks that were looked at stay in memory ([`Rows`]): a page's digest is as good as a random number, so what lies beside a
-//! block in the file is of no use for the next page. For a file of 1 GiB they take some 10 MiB, a third of what its table has.
+//! block in the file is of no use for the next page. They take 4 MiB for each GiB of the file, a quarter of what its table
+//! has.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -53,7 +54,9 @@ const LINES: usize = WORDS / LINE - 1;
 /// So many blocks a step of a merge writes at most: some 30 microseconds of a vCPU.
 const STEP: usize = 16;
 /// Of a table whose rows all have room in memory so many blocks are read at once, which costs hardly more than one.
-const TOGETHER: usize = 16;
+const TOGETHER: u64 = 16;
+/// What the rows of a block take in memory: 25 of them, on average.
+const TAKEN: u64 = 1 << 10;
 
 /// How the blocks behind the heads are shared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +102,8 @@ impl Shape {
         [from..from + filter, table..table + wide as usize * ALIGN]
     }
 
-    fn at(self, slot: u64) -> usize {
+    /// Where a block of the table lies in the file.
+    pub(super) fn at(self, slot: u64) -> usize {
         (self.table() + slot) as usize * ALIGN
     }
 
@@ -175,6 +179,8 @@ impl Shape {
 /// The table as whoever looks for a page sees it: what was read of it once stays, up to a bound.
 pub(super) struct Rows {
     shape: Shape,
+    /// The bytes that they may take.
+    most: usize,
     has: Lock<Blocks>,
 }
 
@@ -203,6 +209,7 @@ impl Rows {
         };
         Rows {
             shape,
+            most,
             has: Lock::new(has),
         }
     }
@@ -215,6 +222,15 @@ impl Rows {
     pub(super) fn counts(&self) -> (u64, u64) {
         let has = self.has.lock();
         (has.read, has.bytes as u64)
+    }
+
+    /// The blocks that are read when somebody wants this one, while there is room.
+    pub(super) fn read_with(&self, slot: u64, wide: u64) -> Range<u64> {
+        if wide * TAKEN > self.most as u64 {
+            return slot..slot + 1;
+        }
+        let first = slot - slot % TOGETHER;
+        first..wide.min(first + TOGETHER)
     }
 
     /// The rows of a page in a context, by the order of the file, but for those of batches before `first`. `wide`: so many blocks are
@@ -246,14 +262,14 @@ impl Rows {
             return Ok(then(rows));
         }
         let since = regret::now();
-        let (written, bytes) = (has.written, has.bytes);
-        let has_room = bytes + TOGETHER * (NODE + ALIGN) <= has.most;
+        let written = has.written;
+        // It has more rows than most have, or others were written.
+        let is_full = has.bytes + TOGETHER as usize * (NODE + ALIGN) > has.most;
         drop(has);
-        let slots = if has_room {
-            let first = slot - slot % TOGETHER as u64;
-            first..wide.min(first + TOGETHER as u64)
-        } else {
+        let slots = if is_full {
             slot..slot + 1
+        } else {
+            self.read_with(slot, wide)
         };
         let all = self.shape.read_all(file, slots, slot)?;
         regret::needed(Kind::Table, regret::hash(&[slot])).took(since);
@@ -313,7 +329,7 @@ fn taken(rows: &[Record]) -> usize {
 }
 
 /// Which of so many blocks has the rows of a page. [Those](super::salted) of one block follow each other, however many there are.
-const fn slot(page: PageDigest, wide: u64) -> u64 {
+pub(super) const fn slot(page: PageDigest, wide: u64) -> u64 {
     page.0.reverse_bits() & (wide - 1)
 }
 

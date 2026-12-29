@@ -73,7 +73,7 @@ const NOT_YET: &[&str] = &[
     "cache/store/kept.rs AHEAD",
     // Where more was read of the file than its units were worth, a page's units are made again. The file's tally has how often.
     "cache/store/kept.rs WORTH",
-    "cache/store/last.rs RANGES",
+    "cache/store/last.rs MOST",
     // A register map that is there already is noted once more.
     "image/join.rs LAST",
     // A page that has no place there, or that is written by more mappings, takes a look at all tables to be watched again.
@@ -219,12 +219,15 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/store/ring.rs HEADS",
             "cache/store/table.rs AT_ONCE",
             "cache/store/table.rs STEP",
+            "cache/store/table.rs TAKEN",
             "cache/store/table.rs TOGETHER",
             "monitor/store.rs LONGEST",
             "cache/store/table.rs TRIES",
             "cache/store/kept.rs TABLE",
             "cache/store/kept.rs BYTES",
             "cache/store/kept.rs UNITS",
+            "cache/store/last.rs FIRST",
+            "cache/store/last.rs TURNS",
             "mmu/shadow.rs LOOKS",
             "mmu/shadow.rs MANY",
             "mmu/shadow/origins.rs PARTS",
@@ -375,8 +378,7 @@ const OTHERS: &[(&str, &[&str])] = &[
         "No share: one unit of measure made into another, or two numbers in one word",
         &[
             "cache/marks.rs free",
-            "cache/store/last.rs is_wanted",
-            "cache/store/last.rs part",
+            "cache/store/last.rs EACH",
             "image/side.rs count",
             "image/trail.rs code",
             "image/trail.rs how",

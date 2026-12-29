@@ -15,9 +15,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use regret::{Again, Bound};
 use unit::{Ctx, Words};
 
-use super::last::{self, Begins, Wanted};
+use super::last::{self, Begins, Told, Wanted};
 use super::ring::{Blocks, Placed, Ring};
-use super::table::{Filter, Has, Merge, Rows, Shape, Step, Write};
+use super::table::{self, Filter, Has, Merge, Rows, Shape, Step, Write};
 use super::{
     ALIGN, Batch, File, Found, Given, IDENTITY, Identity, Index, Kind, Late, Listing, MOST_RECORDS,
     Miss, Opened, PageDigest, Profile, Record, Region, Store, Written, bit, regions, wanted,
@@ -85,7 +85,9 @@ const REFUSED: usize = 1 << 15;
 const STARTS: u32 = 100;
 /// So much of the file's newest batches the host reads ahead at the start: those that nobody has noted yet whether a start [wants](last) them.
 const AHEAD: usize = 4 << 30;
-/// The table is read ahead if it is no longer than this.
+/// The host is told of so many pieces to read ahead with one list.
+const AT_ONCE: usize = 48;
+/// The table is read ahead as a whole if it is no longer than this. Of a longer one the note says which blocks, if there is one.
 const TABLE: usize = 32 << 20;
 /// What a run wants of the file counts for so many times as long as a page waits before it goes there: a minute.
 const FIRST: u64 = 30;
@@ -1239,7 +1241,7 @@ impl<'a> Kept<'a> {
             start: ring.start(),
             next_rest: AtomicU64::new(0),
             wide: AtomicU64::new(ring.wide()),
-            wanted: Wanted::new(file.size()),
+            wanted: Wanted::new(file.size(), ring.shape().blocks()),
             rested: AtomicBool::new(false),
             hurries: AtomicBool::new(false),
             rows,
@@ -1304,21 +1306,28 @@ impl<'a> Kept<'a> {
         let mut ranges = Vec::new();
         let start = Some(Begins::Anew).filter(|&start| self.begins != start);
         for begins in once(self.begins).chain(start) {
-            let (its, place) = self.wanted_by(begins);
-            ranges.extend(its);
-            newest = newest.max(place);
+            let told = self.wanted_by(begins);
+            ranges.extend(told.ranges);
+            newest = newest.max(told.place);
+        }
+        if ranges.is_empty() {
+            // Nobody knows which blocks of the table: without its rows none of the units is of use.
+            let [_, table] = self.table.shape().used(self.wide.load(Ordering::Relaxed));
+            ranges.push(table);
         }
         ranges.extend(self.blocks.pieces(newest.clamp(first, end)..end));
         ranges.retain(|range| !range.is_empty());
-        while !self.file.ready() {
-            spin_loop();
+        for some in ranges.chunks(AT_ONCE) {
+            while !self.file.ready() {
+                spin_loop();
+            }
+            self.file
+                .hand(some.iter().cloned().map(Act::ReadAhead).collect());
         }
-        self.file
-            .hand(ranges.into_iter().map(Act::ReadAhead).collect());
     }
 
-    /// What the last run that began like this has noted, and where its own batches begin. Nothing and 0 if none has.
-    fn wanted_by(&self, begins: Begins) -> (Vec<Range<usize>>, u64) {
+    /// What the last run that began like this has noted. Nothing if none has.
+    fn wanted_by(&self, begins: Begins) -> Told {
         let note = loop {
             match self.read_profile(&self.sources(&self.note(begins), KNOWN)) {
                 Ok(note) => break note,
@@ -1326,7 +1335,10 @@ impl<'a> Kept<'a> {
                 Err(Late::Away) => spin_loop(),
             }
         };
-        let note = note.and_then(|note| last::read(&note, self.file.size()).ok());
+        let (wide, shape) = (self.wide.load(Ordering::Relaxed), self.table.shape());
+        let read =
+            |note: Profile| last::read(&note, self.file.size(), wide, |slot| shape.at(slot)).ok();
+        let note = note.and_then(read);
         note.unwrap_or_default()
     }
 
@@ -1338,7 +1350,10 @@ impl<'a> Kept<'a> {
     /// Notes for the next run that begins like this one what it has wanted.
     fn note_wanted(&self) {
         let (page, ctx) = self.note(self.begins);
-        if let Some(note) = self.wanted.note(self.since) {
+        if let Some(note) = self
+            .wanted
+            .note(self.since, self.wide.load(Ordering::Relaxed))
+        {
             self.profiled(page, ctx, &note);
         }
     }
@@ -1497,7 +1512,7 @@ impl<'a> Kept<'a> {
         };
         let mut bytes = self.read_records([last], from.first);
         let bytes = bytes.pop().unwrap_or(Ok(None))?;
-        Ok(bytes.and_then(|bytes| Profile::new(&bytes)))
+        Ok(bytes.map(|bytes| Profile::of_a_run(&bytes)))
     }
 
     /// As the table is now. While it is read another vCPU may give it more blocks, and the rows that belong to those leave the one that
@@ -1526,6 +1541,8 @@ impl<'a> Kept<'a> {
         if may_have {
             // Behind the look at the newest: they are there until the table has them.
             let list = &mut from.records;
+            let blocks = self.table.read_with(table::slot(page.0, wide), wide);
+            blocks.for_each(|slot| self.wanted.add_block(slot));
             match self.table.of(self.file, wide, &page, from.first) {
                 Ok(rows) => list.extend(rows),
                 Err(_) => from.is_late = true,
