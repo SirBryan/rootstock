@@ -26,6 +26,8 @@ QEMU, must have the same one.
 
 ### Fixed
 
+- A program could see half of what another virtual processor had written with one LDP or STP of two 32-bit registers, where ARM promises both halves at
+  once. It took an access that the monitor does by itself, as it seldom does. A test found it; no guest is known to have met it.
 - When `bin/linux` refuses a kernel, it gives the address of the page that says which start. It named a file that only the source has.
 - A guest that goes on from a suspended state no longer sees the time that the monitor needs to start: its clock went on meanwhile, for half a
   second with a translation file of macOS's.
