@@ -1,0 +1,45 @@
+name: Something went wrong
+description: A crash, a freeze, a wrong result, something slow, or a PC that Rootstock refuses
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what came instead. If it happens every time, the steps. If it was once, about when.
+    validations:
+      required: true
+  - type: dropdown
+    id: ran
+    attributes:
+      label: What Rootstock ran
+      options:
+        - macOS, started by reims-ctl
+        - Another arm64 system in QEMU
+        - An arm64 Linux program, by run-user
+        - Something else
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        **For macOS, attach the file that `reims-ctl report NAME` writes into your Downloads folder.** NAME is the virtual machine's. If macOS is frozen, make the
+        report before you turn it off. The report has the logs of the last five starts, so make it before you have tried many more.
+
+        If you can make it happen again, run `reims-ctl set NAME --logs` first, start macOS, and make the report after it has happened. Only then do the logs have times and
+        what macOS's kernel says. If one program in macOS crashed, attach macOS's own report about it too: the app Console has it under Crash Reports.
+
+        **Look through the files before you attach them, as everybody can read them here.** `reims-ctl report` puts stand-ins for your home folder, your user name in
+        paths, the virtual machine's serial numbers and network addresses. It still has the virtual machine's name, your PC's hardware, the QEMU command, and whatever else was written to the logs.
+        `reims-ctl report --help` lists all of it.
+
+        **Don't attach** the virtual machine's disk, the file `translated-code` in its folder, or a dump of its memory. They hold Apple's code and your files.
+  - type: textarea
+    id: files
+    attributes:
+      label: Report or log
+      description: Drop the report here. For QEMU without reims-ctl, all that QEMU wrote to the terminal. For run-user, the command and all that it wrote.
+  - type: textarea
+    id: pc
+    attributes:
+      label: Your PC and the version
+      description: "Not needed with a report of reims-ctl. Otherwise what `grep -m1 'model name' /proc/cpuinfo` and `uname -sr` print, and which release or commit of Rootstock it is."
