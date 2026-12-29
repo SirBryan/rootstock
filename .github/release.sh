@@ -35,7 +35,7 @@ arm64  bin/run-user                run-user      --bin run-user       aarch64-un
 '
 
 # What can load the monitor for x86-64 today. For the README in the archive and for the release's text.
-loaded_by="QEMU can't load the monitor for x86-64 yet, and macOS needs a QEMU of our own that isn't published."
+loaded_by="The QEMU of https://github.com/steelbrain/reims-vgpu loads the monitor for x86-64, and its reims-ctl makes and starts a macOS with it."
 
 die() {
   echo "release.sh: $*" >&2
