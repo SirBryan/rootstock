@@ -823,7 +823,7 @@ impl Hardware for On<'_> {
         self.moment(true).cpus[self.cpu].waits_at = line;
     }
 
-    fn is_held(&self, cpu: usize) -> bool {
+    fn is_held(&self, cpu: usize, _: u32) -> bool {
         let mut w = self.own_step();
         if w.broken == Broken::Held {
             return true;

@@ -19,12 +19,14 @@
 #define MONITOR_MAX_CPUS 64
 #define MONITOR_ALIVE_STEP 64
 #define MONITOR_STATE_LEN 0x40000
+/* In own_cpus of the image: KVM's leaves of CPUID may be at 0x40000100. */
+#define MONITOR_FINDS_KVM 0x100
 
 typedef struct MonitorImageHeader {
     uint8_t jump[8];
     uint64_t magic;
     uint32_t version;
-    /* How many vCPUs of its own it has work for, 0 or 1. */
+    /* How many vCPUs of its own it has work for, 0 or 1, and MONITOR_FINDS_KVM. */
     uint32_t own_cpus;
     uint64_t memory;
 } MonitorImageHeader;

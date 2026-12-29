@@ -3,7 +3,8 @@
 //! It also says how much of the heap is left and how large the largest block of that is: only after hours small pieces may lie everywhere, so
 //! that large ones are [joined](crate::joined) from single frames, and how often somebody [waited](crate::apart::take) for one, and how long. And how much was left at the least: a heap that nearly ran out is no
 //! different from others a moment later. And how often [frames for page tables](crate::tables::KERNELS_GIVEN_UP) ran out by the kernel's part of them:
-//! a desktop as it begins has a sixth of them there and never gets to the half at which that goes.
+//! a desktop as it begins has a sixth of them there and never gets to the half at which that goes. And how often a vCPU that didn't answer was
+//! [thrown out](crate::patience::is_held) of the guest: thousands in a minute are a host that fetches the machine's memory from a disk.
 //!
 //! A vCPU that begins to rest adds nothing until it is over, so a minute may lack up to one rest of each.
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -110,11 +111,12 @@ mod told {
         let [left, least, largest] = heap::stands().map(kib);
         let [joined, waits, longest] = apart::stands();
         log::log!(
-            "monitor: the minute until {} ms after the start: the vCPUs had something to do for {busy} % of it, and the host had no CPU for them for {taken} %, {worst} % in the worst second; the heap has {left} KiB left and had {least} at the least, the largest block {largest} KiB, and {} KiB are in large pieces of single frames, whose addresses were waited for {waits} times, {} ms at most; vCPUs gave up the kernel's half of their page tables {} times so far",
+            "monitor: the minute until {} ms after the start: the vCPUs had something to do for {busy} % of it, and the host had no CPU for them for {taken} %, {worst} % in the worst second; the heap has {left} KiB left and had {least} at the least, the largest block {largest} KiB, and {} KiB are in large pieces of single frames, whose addresses were waited for {waits} times, {} ms at most; vCPUs gave up the kernel's half of their page tables {} times so far, and were thrown out of the guest as they didn't answer {} times",
             hearing::since_start(),
             kib(joined),
             longest * 1000 / second,
-            tables::KERNELS_GIVEN_UP.load(Relaxed)
+            tables::KERNELS_GIVEN_UP.load(Relaxed),
+            patience::THROWN_OUT.load(Relaxed)
         );
     }
 }

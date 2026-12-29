@@ -86,7 +86,8 @@ pub(crate) trait Around {
     fn pause_for(&mut self, cpu: usize);
     /// Whether that vCPU, which was interrupted by now, is known to run no more translated code before it has looked at
     /// what was dropped.
-    fn is_held(&self, cpu: usize) -> bool;
+    /// `turns`: how often this wait has gone round so far.
+    fn is_held(&self, cpu: usize, turns: u32) -> bool;
 }
 
 /// The mapping of a page of code, if this is one of it, and lets it be run.
@@ -568,7 +569,9 @@ impl Codes {
         };
         while behind != 0 {
             let cpu = behind.trailing_zeros() as usize;
-            while shared.cache.is_behind(cpu, moment) && !around.is_held(cpu) {
+            let mut turns = 0;
+            while shared.cache.is_behind(cpu, moment) && !around.is_held(cpu, turns) {
+                turns = turns.wrapping_add(1).max(1);
                 around.pause_for(cpu);
             }
             behind &= behind - 1;

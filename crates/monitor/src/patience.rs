@@ -50,6 +50,8 @@ pub(crate) fn stolen_from(cpu: u32) -> u64 {
 
 // SAFETY: what is no atomic is KVM's alone, and nobody here reads it.
 unsafe impl Sync for StealTime {}
+// SAFETY: as above, but for `empties`, which its own vCPU alone writes, and KVM reads for it.
+unsafe impl Sync for Seen {}
 
 #[repr(C)]
 pub(crate) struct Seen {
@@ -59,6 +61,12 @@ pub(crate) struct Seen {
     /// It waits for others to do something.
     waiting: AtomicBool,
     word: Word,
+    /// For [`is_out`]: since when it waits, and until when it asks early.
+    since: AtomicU64,
+    early: AtomicU64,
+    /// Which bit of the call is this vCPU's, or 0 while it has none.
+    bit: AtomicU64,
+    empties: UnsafeCell<x86::Empties>,
 }
 
 impl Seen {
@@ -89,6 +97,10 @@ static ALL: [Seen; abi::MAX_CPUS as usize] = [const {
         asleep: AtomicBool::new(false),
         waiting: AtomicBool::new(false),
         word: Word::new(),
+        since: AtomicU64::new(0),
+        early: AtomicU64::new(0),
+        bit: AtomicU64::new(0),
+        empties: UnsafeCell::new(x86::Empties([0; 3])),
     }
 }; abi::MAX_CPUS as usize];
 
@@ -103,6 +115,16 @@ pub(crate) fn init() {
     const YIELD: u32 = 1 << 13;
     const MSR_STEAL_TIME: u32 = 0x4b56_4d03;
     const ON: u64 = 1;
+    if x86::as_hyperv() {
+        let how = if x86::calls_as_intel() { INTEL } else { AMD };
+        THROWS_OUT.store(how, Relaxed);
+        // SAFETY: it has one, as the VMM says.
+        let number = unsafe { x86::number_for_kvm() };
+        let bit = u32::try_from(number)
+            .ok()
+            .and_then(|number| 1u64.checked_shl(number));
+        own().bit.store(bit.unwrap_or(0), Relaxed);
+    }
     if x86::kvm_features() & STEAL_TIME == 0 {
         return;
     }
@@ -169,7 +191,9 @@ pub(crate) fn pause_for(wanted: impl Fn(u32) -> bool) {
 /// Whether vCPU `cpu`, which this one has sent an interrupt, is off its CPU. Then it runs nothing before that interrupt
 /// if it takes interrupts: KVM marks it only once it is out of the guest, takes the mark away before it looks for
 /// interrupts, and delivers those as it lets it in. `sti` and `iretq` with one waiting run no instruction of a unit either.
-pub(crate) fn is_held(cpu: usize) -> bool {
+///
+/// `turns`: how often this wait has gone round so far.
+pub(crate) fn is_held(cpu: usize, turns: u32) -> bool {
     #[cfg(feature = "checks")]
     if crate::checks::held_back::has_to_ask(cpu) {
         return false;
@@ -180,7 +204,56 @@ pub(crate) fn is_held(cpu: usize) -> bool {
     // the instruction (Intel's manual, volume 3C, "IPI Virtualization Using Virtual-Interrupt Posting"; AMD's, volume 2, "Interprocessor
     // Interrupts" of the AVIC). So what is needed is that the WRMSR is done. That takes an LFENCE on Intel's, and on AMD's an MFENCE does it.
     apic::order();
-    ALL[cpu].kvm.preempted.load(SeqCst) != 0
+    ALL[cpu].kvm.preempted.load(SeqCst) != 0 || is_out(cpu, turns)
+}
+
+/// How to have KVM throw a vCPU out of the guest, or 0 if it can't.
+static THROWS_OUT: AtomicU8 = AtomicU8::new(0);
+/// How often that was done.
+pub(crate) static THROWN_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// The same for one that doesn't answer. KVM marks no vCPU whose memory the host has to fetch from a disk first, and that takes it
+/// milliseconds to seconds, for which all would wait. So whoever has waited for longer than an answer takes has KVM [throw it
+/// out](x86::leaves_guest), which doesn't wait for such a one either. From then on it is where a marked one is: the interrupt was there before
+/// it was out, so it comes before anything of a unit runs. That its TLB is emptied too isn't needed. So this is for no vCPU that wasn't sent
+/// the interrupt, and not for an access that a vCPU does by hand, which goes on behind it.
+fn is_out(cpu: usize, turns: u32) -> bool {
+    // In microseconds. An answer takes a few, but the host may have more to do than to run this vCPU. Tests do it at once, as nobody is late there.
+    const UNANSWERED: u64 = if cfg!(feature = "checks") { 0 } else { 100 };
+    // Where one was late a moment ago the next is likely to be.
+    const SOON: u64 = 10;
+    let own = own();
+    if turns == 0 {
+        own.since.store(rdtsc(), Relaxed);
+    }
+    if turns == 0 || !turns.is_multiple_of(TURNS) {
+        return false;
+    }
+    let (how, bit) = (THROWS_OUT.load(Relaxed), ALL[cpu].bit.load(Relaxed));
+    // No bit at all would be every vCPU.
+    if how == 0 || bit == 0 {
+        return false;
+    }
+    let (now, us) = (rdtsc(), boot().tsc_hz / 1_000_000);
+    let waited = now - own.since.load(Relaxed);
+    let is_long = waited > UNANSWERED * us;
+    if !is_long && (waited < SOON * us || now > own.early.load(Relaxed)) {
+        return false;
+    }
+    const ALL_SPACES: u64 = 2;
+    let empties = own.empties.get();
+    // SAFETY: it is this vCPU's own.
+    unsafe { *empties = x86::Empties([0, ALL_SPACES, bit]) };
+    let call = || {
+        // SAFETY: it is there as `how` isn't 0, and the order was just written.
+        unsafe { x86::leaves_guest(physical(empties), how == INTEL) }
+    };
+    let is_out = counts::part(What::ThrowsOut, call);
+    THROWN_OUT.fetch_add(1, Relaxed);
+    if is_out && is_long {
+        own.early.store(now + 1000 * us, Relaxed);
+    }
+    is_out
 }
 
 /// How often a `dsb` left a vCPU behind that [had no CPU](is_held) and might be in old code.

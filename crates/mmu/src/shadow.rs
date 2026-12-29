@@ -110,7 +110,8 @@ pub trait Hardware: Tables {
     }
 
     /// Whether vCPU `cpu`, which was requested by now, is known to do nothing more in ARM code before it answers.
-    fn is_held(&self, _cpu: usize) -> bool {
+    /// `turns`: how often this wait has gone round so far.
+    fn is_held(&self, _cpu: usize, _turns: u32) -> bool {
         false
     }
 
@@ -1258,11 +1259,13 @@ impl Shadow {
                 h.pause_for(cpu);
                 self.answer(h);
             }
+            let mut turns = 0;
             while asked >> cpu & 1 != 0
                 && h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for
                 && h.load(self.shape.cpu(cpu, IN_USE)) != 0
-                && !h.is_held(cpu)
+                && !h.is_held(cpu, turns)
             {
+                turns = turns.wrapping_add(1).max(1);
                 h.pause_for(cpu);
                 self.answer(h);
             }
@@ -1318,7 +1321,9 @@ impl Shadow {
             while by_hand & 1 != 0 && h.load(self.shape.cpu(cpu, BY_HAND)) == by_hand {
                 h.pause_for(cpu);
             }
-            while asked >> cpu & 1 != 0 && is_inside(cpu) && !h.is_held(cpu) {
+            let mut turns = 0;
+            while asked >> cpu & 1 != 0 && is_inside(cpu) && !h.is_held(cpu, turns) {
+                turns = turns.wrapping_add(1).max(1);
                 h.pause_for(cpu);
             }
         }

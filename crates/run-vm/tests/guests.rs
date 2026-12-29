@@ -1277,6 +1277,7 @@ mod tests {
             let machine = || {
                 let mut machine = of_program(&monitor, &programs, number, program);
                 machine.without_steal_time = true;
+                machine.without_hyperv = true;
                 machine
             };
             let whole = machine().run().unwrap();
@@ -1653,6 +1654,59 @@ mod tests {
             println!("{seconds} s: ran {:?}", outcome.ran);
             // Its own 0.96 s, and the 0.3 s in which no vCPU ran.
             assert!(outcome.ran > Duration::from_millis(1250));
+        }
+    }
+
+    /// The host fetches memory for a vCPU from a slow disk, and KVM keeps it out of the guest for that long, without a word to the others. Then a
+    /// `dsb` behind a `TLBI` doesn't wait for it: a user's machine stood still for half a second at a time, as all vCPUs waited for the one that
+    /// did. Here the first does nothing but that for two seconds, and counts those that took over 49 ms, while the second is out every
+    /// other 100 ms.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn nobody_waits_for_a_vcpu_that_the_host_keeps_out_of_the_guest() {
+        let program = [
+            0xd2b8_8000_u32, // mov x0, #0xc4000000
+            0x9100_0c00,     // add x0, x0, #3: CPU_ON
+            0xd280_0021,     // mov x1, #1
+            0x1000_0302,     // adr x2, 2f
+            0xaa1f_03e3,     // mov x3, xzr
+            0xd400_0002,     // hvc #0
+            0xd280_000a,     // mov x10, #0: how many were long
+            0xd2a0_024c,     // mov x12, #0x120000: 49 ms
+            0xd2a0_5c0d,     // mov x13, #0x2e00000: 2 s
+            0xd53b_e04e,     // mrs x14, cntvct_el0
+            0xd503_3fdf,     // 1: isb
+            0xd53b_e049,     // mrs x9, cntvct_el0
+            0xd508_831f,     // tlbi vmalle1is
+            0xd503_3b9f,     // dsb ish
+            0xd503_3fdf,     // isb
+            0xd53b_e04b,     // mrs x11, cntvct_el0
+            0xcb09_0169,     // sub x9, x11, x9
+            0xeb0c_013f,     // cmp x9, x12
+            0x9a8a_954a,     // cinc x10, x10, hi
+            0xcb0e_0169,     // sub x9, x11, x14
+            0xeb0d_013f,     // cmp x9, x13
+            0x54ff_fea3,     // b.lo 1b
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
+            0xf100_0d5f,     // cmp x10, #3: the host may be late by itself
+            0x9a80_9400,     // cinc x0, x0, hi: SYSTEM_RESET
+            0xd400_0002,     // hvc #0
+            0x1400_0000,     // 2: b .
+        ];
+        let bytes: Vec<u8> = program.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        // With nothing at all to go by, it waits: so the program does see it.
+        for (without_hyperv, end) in [(false, End::Off), (true, End::Reset)] {
+            let mut machine = Machine::new(monitor.clone());
+            machine.cpus = 2;
+            machine.arm_entry = machine.ram.at + 0x8000;
+            machine.load.push((machine.arm_entry, bytes.clone()));
+            machine.without_steal_time = true;
+            machine.without_hyperv = without_hyperv;
+            machine.keeps_out = Some((1, Duration::from_millis(100)));
+            let outcome = machine.run().unwrap();
+            assert_eq!(outcome.end, end, "{}\n{}", outcome.log, outcome.cpus);
         }
     }
 

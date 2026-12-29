@@ -46,6 +46,10 @@ pub const ALIVE_STEP: u64 = 64;
 /// The state of a machine has no more bytes than this, whatever machine it is.
 pub const STATE_LEN: u64 = 256 << 10;
 
+/// In [`ImageHeader::own_cpus`]: the monitor finds KVM's leaves of CPUID at 0x40000100 as well as at 0x40000000, so the VMM may put Hyper-V's
+/// at the first place. Every VMM asks of that word only whether it is 0.
+pub const FINDS_KVM: u32 = 1 << 8;
+
 /// The image's first 32 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +58,7 @@ pub struct ImageHeader {
     pub jump: [u8; 8],
     pub magic: u64,
     pub version: u32,
-    /// How many vCPUs of its own it has work for, 0 or 1. A monitor from before there were any says 0.
+    /// How many vCPUs of its own it has work for, 0 or 1. A monitor from before there were any says 0. And [`FINDS_KVM`].
     pub own_cpus: u32,
     /// Bytes of memory the image takes, its zeroed data included: a multiple of 4096.
     pub memory: u64,

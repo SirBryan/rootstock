@@ -130,6 +130,11 @@ pub struct Machine<'a> {
     pub without_pcid: bool,
     /// KVM doesn't tell the monitor which vCPUs are off their CPUs. Whoever waits for one has only what the monitor itself knows of it.
     pub without_steal_time: bool,
+    /// KVM has nothing of Hyper-V's interface, as one that was built without it. Then nobody can have it throw a vCPU out of the guest.
+    pub without_hyperv: bool,
+    /// The host keeps this vCPU out of the guest for so long, again and again with as much time between, as one does that fetches memory
+    /// from a slow disk.
+    pub keeps_out: Option<(u32, Duration)>,
     /// The host has small pages for the ARM memory, as one whose free memory is in pieces.
     pub small_pages: bool,
     /// The CPU may wait for a word to change without leaving the machine, if this KVM can have it so.
@@ -598,6 +603,9 @@ struct Common<'a> {
     turns: Turns,
     /// For the host's sleep.
     stands: Stop,
+    /// As [`Machine::keeps_out`] says, and whether that vCPU is to stay out once more.
+    keeps_out: Option<(u32, Duration)>,
+    stays_out: AtomicBool,
 }
 
 struct Text<'a> {
@@ -801,6 +809,8 @@ impl<'a> Machine<'a> {
             without_avx512: false,
             without_pcid: false,
             without_steal_time: false,
+            without_hyperv: false,
+            keeps_out: None,
             small_pages: false,
             waits_inside: true,
             limit: HANGS,
@@ -951,6 +961,7 @@ impl<'a> Machine<'a> {
         }
 
         let cpuid = system.supported_cpuid()?;
+        let throws_out = system.throws_out()? && !self.without_hyperv;
         let mut counted = true;
         for (n, vcpu) in (0..).zip(&vcpus) {
             let mut own = cpuid.clone();
@@ -983,6 +994,9 @@ impl<'a> Machine<'a> {
                     entry.eax &= !(1 << 5);
                 }
             }
+            if throws_out {
+                own.speak_as_hyperv();
+            }
             vcpu.set_cpuid(&mut own)?;
             start_state(vcpu, n)?;
             counted &= vcpu.count(&self.count);
@@ -1013,6 +1027,8 @@ impl<'a> Machine<'a> {
             stop: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             stands: Stop::default(),
+            keeps_out: self.keeps_out,
+            stays_out: AtomicBool::new(false),
             serial: Mutex::new(serial),
             text: Mutex::new(text),
             faults: AtomicU64::new(0),
@@ -1393,6 +1409,18 @@ fn run_all(
             let tasks = tasks.clone();
             scope.spawn(move || forget(common, &tasks, every));
         }
+        if let Some((cpu, long)) = common.keeps_out {
+            scope.spawn(move || {
+                while !common.stop.load(SeqCst) {
+                    std::thread::sleep(2 * long);
+                    common.stays_out.store(true, SeqCst);
+                    let to = common.turns.threads[cpu as usize].load(SeqCst);
+                    if to != 0 {
+                        interrupt(to);
+                    }
+                }
+            });
+        }
         let started = Instant::now();
         let mut panicked = None;
         let end = loop {
@@ -1558,6 +1586,12 @@ fn run_loop(common: &Common, number: u32, vcpu: &Fd, page: *mut u8) -> Result<()
     while !common.stop.load(SeqCst) {
         common.turns.answer(number, vcpu, &mut heard);
         common.stands.wait(|| common.stop.load(SeqCst));
+        if let Some((cpu, long)) = common.keeps_out
+            && cpu == number
+            && common.stays_out.swap(false, SeqCst)
+        {
+            std::thread::sleep(long);
+        }
         // SAFETY: a plain call on a vCPU that only this thread runs.
         let answer = unsafe { libc::ioctl(vcpu.raw(), kvm::RUN, 0) };
         if answer < 0 {

@@ -372,7 +372,7 @@ impl Around for Waits<'_> {
         wait_for(cpu);
     }
 
-    fn is_held(&self, cpu: usize) -> bool {
+    fn is_held(&self, cpu: usize, _: u32) -> bool {
         step();
         self.guest.each[cpu].held.load(SeqCst)
     }

@@ -1,5 +1,6 @@
 //! The x86 instructions Rust has no word for.
 use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 pub(crate) const MSR_APIC_BASE: u32 = 0x1b;
 /// What an Intel CPU says of its own faults.
@@ -221,14 +222,32 @@ pub(crate) fn keeps_kernel_apart() -> bool {
 
 /// What KVM has for its guests, by the bits of its documentation; 0 under any other hypervisor.
 pub(crate) fn kvm_features() -> u32 {
-    const KVM: u32 = 0x4000_0000;
-    let leaf = cpuid(KVM, 0);
     let name = [*b"KVMK", *b"VMKV", *b"M\0\0\0"].map(u32::from_le_bytes);
-    if [leaf.ebx, leaf.ecx, leaf.edx] == name {
-        cpuid(KVM + 1, 0).eax
-    } else {
-        0
-    }
+    // In the second place where KVM also [speaks as Hyper-V does](as_hyperv).
+    let all = [0x4000_0000, 0x4000_0100];
+    let is_there = |&at: &u32| {
+        let leaf = cpuid(at, 0);
+        [leaf.ebx, leaf.ecx, leaf.edx] == name
+    };
+    all.into_iter()
+        .find(is_there)
+        .map_or(0, |at| cpuid(at + 1, 0).eax)
+}
+
+/// Whether [`leaves_guest`] works: the VMM says so in the leaves of Hyper-V's interface, whose bit this is: a TLB is best emptied by a call.
+pub(crate) fn as_hyperv() -> bool {
+    let is_it = cpuid(0x4000_0001, 0).eax == u32::from_le_bytes(*b"Hv#1");
+    is_it && cpuid(0x4000_0004, 0).eax & 1 << 2 != 0
+}
+
+/// This vCPU's number for [`leaves_guest`], which KVM gives out.
+///
+/// # Safety
+/// [`as_hyperv`] says that it has one.
+pub(crate) unsafe fn number_for_kvm() -> u64 {
+    const VP_INDEX: u32 = 0x4000_0002;
+    // SAFETY: the caller's.
+    unsafe { rdmsr(VP_INDEX) }
 }
 
 /// Whether a call to KVM is Intel's instruction, and not AMD's.
@@ -238,13 +257,51 @@ pub(crate) fn calls_as_intel() -> bool {
 
 /// Asks the host to run vCPU `cpu` in place of this one, if that has something to do but no CPU: a call that KVM's documentation has, and only
 /// where [`kvm_features`] says so. `as_intel` is [`calls_as_intel`]'s, which itself is a way out of the machine.
+///
+/// While another vCPU is in [`leaves_guest`], KVM takes this for a call of Hyper-V's, whose number is in RCX. There is none of number 0, so
+/// that nothing is done, as if the host had not listened.
 pub(crate) fn yield_to(cpu: u32, as_intel: bool) {
     const YIELD: u64 = 11;
     // SAFETY: the call changes RAX alone and reads no memory. RBX is the compiler's, so it is put back.
     unsafe {
-        asm!("xchg rbx, rdx", "test ecx, ecx", "jz 2f", "vmcall", "jmp 3f", "2:", "vmmcall", "3:", "xchg rbx, rdx",
-            inout("rdx") u64::from(cpu) => _, in("ecx") u32::from(as_intel), inout("rax") YIELD => _, options(nostack));
+        asm!("xchg rbx, rdx", "test r9d, r9d", "jz 2f", "vmcall", "jmp 3f", "2:", "vmmcall", "3:", "xchg rbx, rdx",
+            inout("rdx") u64::from(cpu) => _, in("rcx") 0_u64, in("r9") u32::from(as_intel), inout("rax") YIELD => _, options(nostack));
     }
+}
+
+/// What a call to empty TLBs says, as Hyper-V's specification lays it out: which address space, how, and a bit for each vCPU.
+#[repr(C, align(32))]
+pub(crate) struct Empties(pub(crate) [u64; 3]);
+
+/// Has KVM empty a TLB as `order`, at physical `at`, says. Whether it did: then each vCPU that is named there was out of the guest at some
+/// moment since this was called. KVM throws out those that are in it and waits for that, and does not wait for one that is out already, whatever that
+/// one waits for. `as_intel` as for [`yield_to`].
+///
+/// Once a guest has said what it is, KVM takes every call of all vCPUs as Hyper-V's, so this says it for the moment of the call only. Another
+/// that ends meanwhile may take it back too early, and then KVM doesn't know this one: the caller asks again.
+///
+/// # Safety
+/// [`as_hyperv`] says that it works, and at `at` is an [`Empties`].
+pub(crate) unsafe fn leaves_guest(at: u64, as_intel: bool) -> bool {
+    const GUEST_IS: u32 = 0x4000_0000;
+    /// Those that are in here.
+    static CALLERS: AtomicU32 = AtomicU32::new(0);
+    const EMPTY_SPACE: u64 = 2;
+    // No call of KVM's own, for which it is taken when it comes too late.
+    let mut result = u64::MAX;
+    CALLERS.fetch_add(1, SeqCst);
+    // SAFETY: the register is there, and any number but 0 will do.
+    unsafe { wrmsr(GUEST_IS, 1) };
+    // SAFETY: the call reads what the caller has put at `at`, and changes RAX alone.
+    unsafe {
+        asm!("test r9d, r9d", "jz 2f", "vmcall", "jmp 3f", "2:", "vmmcall", "3:",
+            in("r9") u32::from(as_intel), in("rcx") EMPTY_SPACE, in("rdx") at, in("r8") 0, inout("rax") result, options(nostack));
+    }
+    if CALLERS.fetch_sub(1, SeqCst) == 1 {
+        // SAFETY: as above, and with 0 all calls are KVM's own again.
+        unsafe { wrmsr(GUEST_IS, 0) };
+    }
+    result == 0
 }
 
 pub(crate) fn rdtsc() -> u64 {

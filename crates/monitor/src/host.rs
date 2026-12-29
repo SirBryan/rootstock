@@ -1567,8 +1567,8 @@ impl Around for Waits<'_> {
         patience::pause_for(|other| other as usize == cpu);
     }
 
-    fn is_held(&self, cpu: usize) -> bool {
-        let is_held = patience::is_held(cpu);
+    fn is_held(&self, cpu: usize, turns: u32) -> bool {
+        let is_held = patience::is_held(cpu, turns);
         #[cfg(feature = "selftest")]
         patience::LEFT.fetch_add(is_held.into(), Relaxed);
         is_held

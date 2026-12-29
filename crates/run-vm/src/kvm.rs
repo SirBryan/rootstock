@@ -129,6 +129,11 @@ pub(crate) struct CpuidEntry {
     pub(crate) pad: [u32; 3],
 }
 
+/// That a TLB can be emptied by a call of Hyper-V's interface.
+const CAP_HYPERV_TLBFLUSH: c_ulong = 155;
+/// Of Linux 5.17, as is that such a call waits until the vCPUs that it throws out are out.
+const CAP_XSAVE2: c_ulong = 208;
+
 const CPUID_ENTRIES: usize = 256;
 #[repr(C)]
 #[derive(Clone)]
@@ -276,6 +281,38 @@ fn failed(what: &str) -> Error {
     Error::new(format!("{what}: {}", io::Error::last_os_error()))
 }
 
+impl Cpuid {
+    /// Says that KVM has Hyper-V's interface, of which the monitor uses one call. KVM takes that only from a vCPU whose CPUID has the
+    /// interface's name, at the place where its own leaves are otherwise: they go to the next one that KVM's documentation has for them.
+    pub(crate) fn speak_as_hyperv(&mut self) {
+        let count = self.count as usize;
+        let leaf = |function, eax| CpuidEntry {
+            function,
+            eax,
+            ..CpuidEntry::default()
+        };
+        let new = [
+            // The last leaf.
+            leaf(0x4000_0000, 0x4000_0004),
+            leaf(0x4000_0001, u32::from_le_bytes(*b"Hv#1")),
+            // Better empty other vCPUs' TLBs by a call.
+            leaf(0x4000_0004, 1 << 2),
+        ];
+        let Some(room) = self.entries.get_mut(count..count + new.len()) else {
+            return;
+        };
+        room.copy_from_slice(&new);
+        self.count += new.len() as u32;
+        for entry in &mut self.entries[..count] {
+            match entry.function {
+                0x4000_0000 => (entry.function, entry.eax) = (0x4000_0100, 0x4000_0101),
+                0x4000_0001 => entry.function = 0x4000_0101,
+                _ => (),
+            }
+        }
+    }
+}
+
 impl Fd {
     pub(crate) fn system() -> Result<Fd, Error> {
         let file = File::options().read(true).write(true).open("/dev/kvm");
@@ -344,6 +381,12 @@ impl Fd {
         // SAFETY: the structure is KVM's, and `count` says how many entries it has room for.
         unsafe { self.with("KVM_GET_SUPPORTED_CPUID", GET_SUPPORTED_CPUID, &mut *all)? };
         Ok(all)
+    }
+
+    /// Whether a vCPU may [ask for others to be thrown out](Cpuid::speak_as_hyperv).
+    pub(crate) fn throws_out(&self) -> Result<bool, Error> {
+        let has = |what| self.call("KVM_CHECK_EXTENSION", CHECK_EXTENSION, what);
+        Ok(has(CAP_HYPERV_TLBFLUSH)? != 0 && has(CAP_XSAVE2)? != 0)
     }
 
     /// Has an eventfd ring when a vCPU writes these four bytes to a port. That vCPU doesn't leave the kernel for it.

@@ -222,8 +222,8 @@ impl Hardware for Here {
         patience::pause_for(|other| other as usize == cpu);
     }
 
-    fn is_held(&self, cpu: usize) -> bool {
-        patience::is_held(cpu)
+    fn is_held(&self, cpu: usize, turns: u32) -> bool {
+        patience::is_held(cpu, turns)
     }
 
     fn gives_up_high(&self) {
