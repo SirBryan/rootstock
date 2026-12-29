@@ -14,8 +14,7 @@
 #   release.sh selftest              what `due` and `prune` choose, on listings made up for it
 #
 #   release.sh publish nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
-#   release.sh prune                 deletes nightlies older than 14 days, but never the newest, and nothing else. One that somebody still
-#                                    needs stays if its page no longer calls it a pre-release
+#   release.sh prune                 deletes nightlies older than 14 days, but never the newest or one in .github/kept-nightlies, and nothing else
 #   release.sh unrehearse VERSION    deletes the rehearsal
 #
 # The last three change GitHub's releases in the workflow's own runs only. Anywhere else they say what they would do.
@@ -329,39 +328,41 @@ check() { # OUT
 due() {
   jq -r --argjson now "$1" --arg version "$2" --arg re "^$version_re\$" '
     map(select(.isDraft | not)) as $out
-    | ($out | map(select((.isPrerelease | not) and (.tagName | test($re))))) as $weeklies
+    | ($out | map(select(.tagName | test($re)))) as $weeklies
     | ($weeklies | map(.publishedAt | fromdateiso8601) | max) as $last
     | "nightly=\($out | any(.tagName == "nightly-" + $version) | not)",
       "weekly=\(($weeklies | any(.tagName == $version) | not)
         and (($now | gmtime | .[6]) == 1 or $last == null or $last < $now - 7 * 86400))"'
 }
 
-# old NOW: the nightlies that go.
+# old NOW KEPT: the nightlies that go. KEPT has the tag of one that stays in each line, and comments.
 old() {
-  jq -r --argjson now "$1" --arg re "^nightly-$version_re\$" '
-    map(select(.isPrerelease and (.isDraft | not) and (.tagName | test($re))))
+  jq -r --argjson now "$1" --rawfile kept "$2" --arg re "^nightly-$version_re\$" '
+    ($kept | split("\n")) as $kept
+    | map(select(.isPrerelease and (.isDraft | not) and (.tagName | test($re))))
     | sort_by(.publishedAt) | .[:-1][]
+    | select(.tagName | IN($kept[]) | not)
     | select((.publishedAt | fromdateiso8601) < $now - 14 * 86400) | .tagName'
 }
 
 last_weekly() {
   jq -r --arg re "^$version_re\$" '
-    map(select((.isPrerelease or .isDraft | not) and (.tagName | test($re)))) | sort_by(.publishedAt) | last | .tagName // empty'
+    map(select((.isDraft | not) and (.tagName | test($re)))) | sort_by(.publishedAt) | last | .tagName // empty'
 }
 
 selftest() {
   local all idle at version of want got
   release() { jq -nc --arg tag "$1" --argjson pre "$2" --argjson draft "$3" --arg at "$4" '{tagName: $tag, isPrerelease: $pre, isDraft: $draft, publishedAt: (if $at == "" then null else $at end)}'; }
   same() { [[ $2 == "$3" ]] || die "selftest: $1: \"$2\" and not \"$3\""; }
+  printf '# Kept.\nnightly-2026-12-01.aaaaaaa\n' >"$scratch/kept"
   # The newest weekly came out on Tuesday 2026-12-01. Nothing below it is a weekly or a nightly, whatever it is called.
   all=$({
-    release 2026-11-24.1111111 false false 2026-11-24T08:10:00Z
-    release 2026-12-01.2222222 false false 2026-12-01T08:10:00Z
+    release 2026-11-24.1111111 true false 2026-11-24T08:10:00Z
+    release 2026-12-01.2222222 true false 2026-12-01T08:10:00Z
     release nightly-2026-12-01.aaaaaaa true false 2026-12-01T08:10:00Z
     release nightly-2026-12-02.bbbbbbb true false 2026-12-02T08:10:00Z
     release nightly-2026-12-08.ccccccc true false 2026-12-08T08:30:00Z
     release nightly-2026-12-14.ddddddd true false 2026-12-14T08:10:00Z
-    release 2026-12-13.3333333 true false 2026-12-13T08:10:00Z
     release 2026-12-12.4444444 false true ''
     release nightly-2026-11-02.eeeeeee true true ''
     release nightly-2026-11-03.fffffff false false 2026-11-03T08:10:00Z
@@ -373,10 +374,11 @@ selftest() {
   } | jq -s .)
   idle=$(jq '[.[] | select(.tagName | endswith("aaaaaaa") or endswith("bbbbbbb"))]' <<<"$all")
   # 1797321600 is Tuesday 2026-12-15, 08:00 UTC.
-  same "what goes" "$(old 1797926400 <<<"$all" | xargs)" 'nightly-2026-12-01.aaaaaaa nightly-2026-12-02.bbbbbbb'
-  same "what goes a week before" "$(old 1797321600 <<<"$all")" ''
-  same "what goes after an idle month" "$(old 1799321600 <<<"$idle")" nightly-2026-12-01.aaaaaaa
-  same "what goes of none" "$(old 1797321600 <<<'[]')" ''
+  same "what goes" "$(old 1797926400 /dev/null <<<"$all" | xargs)" 'nightly-2026-12-01.aaaaaaa nightly-2026-12-02.bbbbbbb'
+  same "what goes with one kept" "$(old 1797926400 "$scratch/kept" <<<"$all")" nightly-2026-12-02.bbbbbbb
+  same "what goes a week before" "$(old 1797321600 /dev/null <<<"$all")" ''
+  same "what goes after an idle month" "$(old 1799321600 /dev/null <<<"$idle")" nightly-2026-12-01.aaaaaaa
+  same "what goes of none" "$(old 1797321600 /dev/null <<<'[]')" ''
   same "the last weekly" "$(last_weekly <<<"$all")" 2026-12-01.2222222
   same "the last weekly of none" "$(last_weekly <<<'[]')" ''
   while read -r at version of want; do
@@ -472,15 +474,13 @@ publish() { # nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
   (cd "$4" && sha256sum --quiet -c SHA256SUMS) && [[ ${#files[@]} == 4 ]] || die "$4 doesn't have the three archives and their sums"
   notes "$kind" "$version" "$commit" >"$scratch/words"
   page "https://github.com/steelbrain/rootstock/blob/$commit" <"$scratch/words" >"$scratch/notes"
-  args=(--target "$commit" --notes-file "$scratch/notes")
+  # While Rootstock is in beta GitHub is to call none of them the latest.
+  args=(--target "$commit" --notes-file "$scratch/notes" --prerelease --latest=false)
   case $kind in
-    nightly | rehearsal) tag=$kind-$version args+=(--prerelease --latest=false) ;;
-    versioned)
-      tag=v$version title="Rootstock $version"
-      if [[ $version == *-* ]]; then args+=(--prerelease --latest=false); else args+=(--latest); fi
-      ;;
+    nightly | rehearsal) tag=$kind-$version ;;
+    versioned) tag=v$version title="Rootstock $version" ;;
     weekly)
-      tag=$version args+=(--latest)
+      tag=$version
       # GitHub adds what has changed since. The first one would list all of history.
       last=$(listing | last_weekly)
       [[ -z $last ]] || args+=(--generate-notes --notes-start-tag "$last")
@@ -492,7 +492,7 @@ publish() { # nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
     cat "$scratch/notes"
     return
   fi
-  want=$({ [[ ${args[*]} == *--prerelease* ]] && echo true || echo false; stat -c '%n %s' "${files[@]}" | sed 's|.*/||' | sort; })
+  want=$({ echo true; stat -c '%n %s' "${files[@]}" | sed 's|.*/||' | sort; })
   got=$(gh release view "$tag" --json isPrerelease,assets --jq '.isPrerelease, (.assets | sort_by(.name)[] | "\(.name) \(.size)")')
   [[ $(sort <<<"$got") == "$(sort <<<"$want")" ]] || die "$tag is out, but GitHub has of it: $got"
   gh release download "$tag" --dir "$scratch/back"
@@ -502,7 +502,7 @@ publish() { # nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
 
 prune() {
   local tag
-  for tag in $(listing | old "$(date -u +%s)"); do
+  for tag in $(listing | old "$(date -u +%s)" "$root/.github/kept-nightlies"); do
     does nightly gh release delete "$tag" --yes --cleanup-tag
   done
 }
