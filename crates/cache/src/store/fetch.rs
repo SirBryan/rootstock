@@ -324,6 +324,10 @@ impl<H: Host> File for Fetched<H> {
         }
     }
 
+    fn now(&self) -> Option<u64> {
+        Some(self.host.now())
+    }
+
     fn memory(&self, len: usize) -> Option<Vec<u8>> {
         let bytes = self.host.memory(len);
         if bytes.is_none() {

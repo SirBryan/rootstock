@@ -108,6 +108,11 @@ pub trait File: Sync {
         }
     }
 
+    /// In microseconds, if what a vCPU looks for may be [late](Miss::Late): so it knows when to ask again.
+    fn now(&self) -> Option<u64> {
+        None
+    }
+
     /// So many zeros, for units that are to be read. `None`: there is no memory to spare, and they are made without the file. What several
     /// vCPUs read of large pages at the same time is more than a small machine has.
     fn memory(&self, len: usize) -> Option<Vec<u8>> {

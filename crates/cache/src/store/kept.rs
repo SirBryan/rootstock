@@ -276,6 +276,8 @@ pub struct Tally {
     pub pages: u64,
     /// How often a page wasn't read, as too much had been read for the few units that were asked for.
     pub unread: u64,
+    /// How often a page wasn't read, as what is wanted of it had been late just before.
+    pub spared: u64,
     /// The bytes that the units at hand take: no more than these.
     pub at_hand: u64,
     /// So many blocks of the file's table were read, and the bytes that their rows take in memory.
@@ -642,6 +644,33 @@ struct OfPage {
     is_old: bool,
     /// Units of some records are missing: those had left the file or were damaged, or there was no memory.
     lacks: bool,
+    /// What the disk had not brought when somebody looked: records, by [`Record::order`], and `None` for what says which there are.
+    away: Vec<(Option<(u32, u32)>, Away)>,
+}
+
+/// Something that came late. A disk may take half a second, and as many units of a page may be made in that time as it has entries: each
+/// would look for the same record, which costs more than to make it. So the longer it is on its way, the longer nobody asks again.
+#[derive(Clone, Copy)]
+struct Away {
+    /// In microseconds: when it was late first, and from when on it is worth to ask.
+    since: u64,
+    next: u64,
+}
+
+/// So many microseconds at the least are between two looks for the same, and else this part of the time it has taken by then: whoever finds it
+/// does so that much later than it was there.
+const AGAIN: u64 = 200;
+const OF_ITS_TIME: u64 = 8;
+
+impl Away {
+    /// What was late `before` is so now as well.
+    fn again(before: Option<Away>, now: u64) -> Away {
+        // If nobody has asked for long it may have come and gone since, and nobody knows how long it takes this time.
+        let is_same = |its: &Away| now < its.next + AGAIN.max(its.next - its.since);
+        let since = before.filter(is_same).map_or(now, |its| its.since);
+        let next = now + AGAIN.max((now - since) / OF_ITS_TIME);
+        Away { since, next }
+    }
 }
 
 /// Any word: see [`bit`].
@@ -664,6 +693,39 @@ impl OfPage {
             .filter(|(_, record)| record.entries & words != 0)
             .copied()
             .collect()
+    }
+
+    /// Whether this was late, and it is too early to ask for it again. `None`: which records there are.
+    fn is_away(&self, what: Option<&Record>, now: Option<u64>) -> bool {
+        let what = what.map(Record::order);
+        let mut away = self.away.iter();
+        now.is_some_and(|now| away.any(|(its, away)| *its == what && now < away.next))
+    }
+
+    /// Notes what came of a look for these. The records that are still unread were late, if `is_late` says so.
+    fn looked(&mut self, asked: &[(u32, Record)], is_late: bool, now: Option<u64>) {
+        if !is_late && self.away.is_empty() {
+            return;
+        }
+        let unread: BTreeSet<_> = self.unread.iter().map(|(_, its)| its.order()).collect();
+        let is_unread = |its: &(u32, u32)| unread.contains(its);
+        self.away
+            .retain(|(its, _)| its.as_ref().is_none_or(is_unread));
+        let asked = asked.iter().map(|(_, record)| record.order());
+        for its in asked.filter(|its| is_late && is_unread(its)) {
+            self.late(Some(its), now);
+        }
+    }
+
+    /// This is late now.
+    fn late(&mut self, what: Option<(u32, u32)>, now: Option<u64>) {
+        let Some(now) = now else { return };
+        let mut away = self.away.iter_mut();
+        if let Some((_, its)) = away.find(|(its, _)| *its == what) {
+            *its = Away::again(Some(*its), now);
+        } else if self.away.try_reserve(1).is_ok() {
+            self.away.push((what, Away::again(None, now)));
+        }
     }
 
     /// Adds the units that were read from its records, but for those that another vCPU has added meanwhile. Returns the bytes they take.
@@ -1583,9 +1645,24 @@ impl<'a> Kept<'a> {
         then: impl FnOnce(&mut New, &mut Vec<Half<OfPage>>, Option<Late>) -> T,
     ) -> (T, Option<Late>) {
         let since = regret::now();
+        let now = self.file.now();
         let wanted = {
-            let its = new.page(&key, gone).filter(|its| !its.is_old);
-            let wanted = its.map(|its| its.wanted(words));
+            let its = new.page(&key, gone);
+            let mut is_away = its
+                .as_ref()
+                .is_some_and(|its| its.is_old && its.is_away(None, now));
+            let wanted = its.filter(|its| !its.is_old).map(|its| {
+                let mut wanted = its.wanted(words);
+                let all = wanted.len();
+                wanted.retain(|(_, record)| !its.is_away(Some(record), now));
+                is_away = wanted.len() < all;
+                wanted
+            });
+            if is_away && wanted.as_ref().is_none_or(Vec::is_empty) {
+                new.tally.spared += 1;
+                let late = Some(Late::Away);
+                return (then(&mut new, gone, late), late);
+            }
             if wanted.as_ref().is_some_and(Vec::is_empty) {
                 return (then(&mut new, gone, None), None);
             }
@@ -1602,18 +1679,23 @@ impl<'a> Kept<'a> {
                 let late = Some(Late::Away);
                 return (then(&mut new, gone, late), late);
             }
-            let wanted = wanted.map(|wanted| (wanted, new.ring.first()));
+            let wanted = wanted.map(|wanted| (wanted, is_away, new.ring.first()));
             drop(new);
             wanted
         };
-        if let Some((wanted, first)) = wanted {
+        if let Some((wanted, is_away, first)) = wanted {
             let (read, late) = self.read_units(&wanted, first);
+            let is_late = late == Some(Late::Away);
+            let late = late.max(is_away.then_some(Late::Away));
             // Else its batch has left the file, and what was used of it went there once more.
             let is_there = read.iter().all(|read| !read.units.is_empty());
             let mut new = self.new.lock();
             new.owed += bytes_of(&read);
             if is_there && new.put(&key, &read, gone, since) {
                 new.tally.pages += 1;
+                if let Some(its) = new.page(&key, gone) {
+                    its.looked(&wanted, is_late, self.file.now());
+                }
                 return (then(&mut new, gone, late), late);
             }
             if !is_there && let Some(its) = new.page(&key, gone) {
@@ -1625,9 +1707,11 @@ impl<'a> Kept<'a> {
         self.store.use_page(key.0);
         let from = self.sources(&key, UNITS);
         let (mut its, is_all) = self.page(&from);
-        let (read, late) = self.read_units(&its.wanted(words), from.first);
+        let wanted = its.wanted(words);
+        let (read, late) = self.read_units(&wanted, from.first);
         let (regions, are_late) = self.read_regions(&from);
         its.is_old |= from.is_late || are_late.is_some();
+        let is_unknown = from.is_late || are_late == Some(Late::Away);
         let mut new = self.new.lock();
         new.owed += bytes_of(&read);
         // Another vCPU may have done the same, and added to it.
@@ -1636,6 +1720,7 @@ impl<'a> Kept<'a> {
             // A page that is late is looked for again and again. Counted anew each time it would have all others go.
             let had = there.as_ref().and_then(|there| there.size()).unwrap_or(0);
             if let Some(there) = there {
+                its.away = take(&mut there.away);
                 // Those that this run made may be nowhere else, and what the file has now may be late.
                 there.places.retain(|place| place.age >= NEW || its.is_old);
                 if its.places.try_reserve(there.places.len()).is_ok() {
@@ -1652,6 +1737,15 @@ impl<'a> Kept<'a> {
             new.at_hand.of[0].insert(key, its);
         }
         new.put(&key, &read, gone, since);
+        if let Some(its) = new.page(&key, gone) {
+            let now = self.file.now();
+            its.looked(&wanted, late == Some(Late::Away), now);
+            if is_unknown {
+                its.late(None, now);
+            } else {
+                its.away.retain(|(what, _)| what.is_some());
+            }
+        }
         for region in &regions {
             new.list(key.1, region, false, &mut parted.lists);
         }
@@ -1757,6 +1851,7 @@ impl<'a> Kept<'a> {
                 unread,
                 is_old,
                 lacks: false,
+                away: Vec::new(),
             },
             is_all,
         )
@@ -2765,6 +2860,10 @@ mod tests {
         is_stuck: AtomicBool,
         /// What the host was to read ahead.
         ahead: Mutex<Vec<Range<usize>>>,
+        /// The time in microseconds, if it has a clock. Till `comes_at` all that a vCPU looks for is late, and so often it was.
+        now: Mutex<Option<u64>>,
+        comes_at: AtomicU64,
+        lates: AtomicUsize,
     }
 
     impl Default for Disk {
@@ -2787,7 +2886,15 @@ mod tests {
             }
             self.file.read(at, to)
         }
+        fn now(&self) -> Option<u64> {
+            *self.now.lock().unwrap()
+        }
         fn look(&self, parts: &mut [Part]) {
+            if self.now().unwrap_or(0) < self.comes_at.load(Ordering::Relaxed) {
+                // They are late as they come.
+                self.lates.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             for part in parts {
                 let is_new = |piece| self.came.lock().unwrap().insert(piece);
                 let pieces = part.at / PIECE..(part.at + part.bytes.len()).div_ceil(PIECE);
@@ -2868,6 +2975,9 @@ mod tests {
                 is_stuck: AtomicBool::new(false),
                 came: Mutex::default(),
                 ahead: Mutex::default(),
+                now: Mutex::default(),
+                comes_at: AtomicU64::new(0),
+                lates: AtomicUsize::new(0),
             }
         }
 
@@ -5093,6 +5203,72 @@ mod tests {
             while kept.merge() {}
             assert_eq!(kept.new.lock().rows, 0);
         }
+    }
+
+    /// A disk may take half a second, and what is made of a page meanwhile isn't to look for its record each time.
+    #[test]
+    fn what_a_slow_disk_brings_is_not_asked_for_again_for_each_unit() {
+        let page = PageDigest(1);
+        let mut disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        for word in 3..11 {
+            let mut unit = full(0);
+            unit.entries.truncate(1);
+            unit.entries[0].word = word;
+            kept.put(page, Ctx(0), word, &unit, &WORDS);
+        }
+        while !kept.save() {}
+        drop(kept);
+        for comes_at in [0, 150, 5_000, 500_000] {
+            disk = disk.restarted();
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            *disk.now.lock().unwrap() = Some(0);
+            disk.comes_at.store(comes_at, Ordering::Relaxed);
+            let step = 10;
+            let found = (0..).find(|n| {
+                *disk.now.lock().unwrap() = Some(n * step);
+                kept.unit(page, Ctx(0), (3 + n % 8) as u32, &WORDS)
+                    .is_some()
+            });
+            let (found, lates) = (found.unwrap() * step, disk.lates.load(Ordering::Relaxed));
+            let most = comes_at + (comes_at / OF_ITS_TIME).max(AGAIN) + step;
+            assert!(comes_at <= found && found <= most, "{comes_at}: {found}");
+            assert!(lates <= 60, "{comes_at}: {lates} looks in vain");
+            let spared = kept.tally().spared;
+            assert_eq!(spared + lates as u64, found / step, "{comes_at}");
+        }
+    }
+
+    /// Mostly nobody asks again: whoever wanted it has made the unit. That says nothing of the next record, nor of how long this one takes
+    /// another time.
+    #[test]
+    fn what_was_late_long_ago_has_nothing_else_wait() {
+        let page = PageDigest(1);
+        let mut disk = Disk::default();
+        for words in [3..7, 7..11] {
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            for word in words {
+                let mut unit = full(0);
+                unit.entries.truncate(1);
+                unit.entries[0].word = word;
+                kept.put(page, Ctx(0), word, &unit, &WORDS);
+            }
+            while !kept.save() {}
+            drop(kept);
+            disk = disk.restarted();
+        }
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let asks = |word, at, comes_at| {
+            *disk.now.lock().unwrap() = Some(at);
+            disk.comes_at.store(comes_at, Ordering::Relaxed);
+            kept.unit(page, Ctx(0), word, &WORDS).is_some()
+        };
+        assert!(!asks(3, 0, u64::MAX));
+        // Another record, at once and long after.
+        assert!(asks(8, 10, 0));
+        assert!(!asks(4, 1_000_000, u64::MAX));
+        assert!(!asks(4, 1_000_100, 0), "asked again too early");
+        assert!(asks(4, 1_000_200, 0));
     }
 
     /// As a crash leaves it at any moment, whatever the disk had written by then.
