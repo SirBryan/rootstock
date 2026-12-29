@@ -6,6 +6,8 @@ on:
   pull_request:
   push:
     branches: [master]
+    # Text alone. A README's Rust example is compiled within a day, or with the next code.
+    paths-ignore: ["**.md", LICENSE]
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:
