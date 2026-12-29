@@ -34,6 +34,7 @@ mod full;
 mod hash;
 mod imports;
 mod inside;
+mod invalid;
 mod jit;
 mod kernel_calls;
 mod kernel_code;
@@ -113,6 +114,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "alive" => alive::run(),
         "stops" => stops::run(),
         "inside" => inside::run(),
+        "invalid" => invalid::run(),
         "switch" => switch::run(),
         "page" => page::run(),
         "pairs" => pairs::run(),

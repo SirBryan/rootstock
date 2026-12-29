@@ -19,6 +19,7 @@ QEMU, must have the same one.
   monitor's header says that it can go by that. What has run there so far is in [windows.md](docs/windows.md#amds-cpus). The accelerator for QEMU isn't public yet.
 - SB, which a kernel puts where the CPU must not run ahead, by a guess, into what a program may not see, did nothing, though the guest was told that it is there. Now it
   holds the CPU back. Linux has it in the programs that others give it to run in the kernel (BPF).
+- A loop that takes roots of negative numbers no longer stops the virtual processor for each of them. Compilers make such loops of `sqrt(d > 0 ? d : 0)`, as in a ray tracer.
 
 ### Faster
 
