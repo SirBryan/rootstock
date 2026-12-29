@@ -36,8 +36,10 @@ const HELD_US: u64 = 200;
 const MEANWHILE_US: u64 = 100;
 /// How long a wait lasts at least that nothing ends.
 const LEAST_US: u64 = 500;
-/// How long the lock is held at the longest.
-const LONG_US: u64 = 5_000;
+/// How long the lock is held at the longest. Rootstock's wait ends by itself after 5 ms, and then the vCPU asks again: so this is well over
+/// that, and not over twice that. Where both come at once, the kick may be about to come as the vCPU already sees that it has the lock,
+/// and then it ends the next round's wait at once.
+const LONG_US: u64 = 8_000;
 /// How long a wait goes on behind its kick, at most, where the vCPU has a CPU.
 const LATE_US: u64 = 400;
 /// An interrupt that was masked comes at once when it is let in, and one that hasn't come behind so long never will.
@@ -73,7 +75,7 @@ const STEPS: [(Step, &str); 9] = [
     (Step::LetIn, "an SGI that is let in"),
     (
         Step::Long,
-        "a kick after 5 ms, with the timer due and masked",
+        "a kick after 8 ms, with the timer due and masked",
     ),
     (Step::Wfi, "wfi, with the timer or an SGI masked"),
 ];
