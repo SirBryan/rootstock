@@ -27,7 +27,10 @@ Only what has run. "Zen 4" is a Ryzen 7 or 9 of the 7000 and 8000 series, "Core"
 
 macOS needs a QEMU with an accelerator of ours, which is not in this repository (2.3). Its desktop was drawn by the graphics of AMD's and Intel's processors; on an NVIDIA card (RTX 2080) it ran for minutes, not hours.
 
-**What isn't proven:** any other CPU; more than 14 vCPUs; macOS for a whole day; a host that sleeps (2.6); macOS on an arm64 host.
+**More than 16 vCPUs:** macOS 27.3 has come up with 18, 20 and 24, numbered in a row (`Boot.cpu_numbers`), counted them all and shut down cleanly: one start each on a Core i9-13900H, on 29 December 2026. That says nothing of its speed, as this CPU has 20
+threads. Linux starts with 17, 18, 24 and 32 and uses them all.
+
+**What isn't proven:** any other CPU; macOS with more than 24 vCPUs, or for more than some minutes with more than 14; macOS for a whole day; a host that sleeps (2.6); macOS on an arm64 host.
 
 ## 1. Decisions
 

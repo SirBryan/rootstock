@@ -58,7 +58,7 @@ Monitor ABI 8, as before.
   give, Debian 13's kernel runs programs some 20 times slower. The cause isn't known yet.
 - The boot block says how the guest numbers its vCPUs: `cpu_numbers`, until now `reserved`. 0 is as before, by 16, so that vCPU 16 is 0x100. 1 is all in a row, so that vCPU 16 is 0x10, as in macOS's
   own description of a virtual Mac. With up to 16 vCPUs the two are the same. A monitor that knows the field says so with `MONITOR_NUMBERS_CPUS` in its header, and one from before numbers by 16 without a word. So a program
-  that starts macOS with more than 16 vCPUs has to look for that first. macOS 27.3 comes up with 20 numbered in a row.
+  that starts macOS with more than 16 vCPUs has to look for that first. macOS 27.3 comes up with 18, 20 and 24 numbered in a row.
   With more than 16 numbered the other way its kernel stops as it starts ("No redistributor for CPU 16"), and the monitor's log now has a line about that.
 - A line in the log when the guest starts a CPU that the machine doesn't have, with the number that it asked for, and one when the guest resets the machine, with how long after its start.
 - A machine with more vCPUs than the monitor's memory is enough for is refused as it starts, with a sentence that says so. Before, the monitor ended with "memory allocation failed" as one of them was started.
