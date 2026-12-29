@@ -676,7 +676,8 @@ impl Monitor {
     ) -> Option<u64> {
         let user = El::of(vcpu.private.ctx) == El::El0;
         let asked = (value.is_some(), user, pan(&self.regime, vcpu));
-        // It may take the VMM long to answer, and no other vCPU is to wait for this one meanwhile.
+        // It may take the VMM long to answer, and no other vCPU is to wait for this one meanwhile: neither for its units, nor, once
+        // `shadow` knows the page, for the access.
         self.shadow.sleep(&self.here);
         let regime = &self.regime;
         let done = self.shadow.by_hand_with(&self.here, |shadow, here| {
@@ -1313,7 +1314,13 @@ impl Monitor {
                 }
                 let mut find = |va: u64| {
                     let at = regime.untag(va, false);
-                    let leaf = walk(*here, regime, vcpu, at, access, user);
+                    // By this others needn't wait for a device. But then it has to be all that is accessed.
+                    let asked = (access == Access::Write, user, pan(regime, vcpu));
+                    let known = (first == len)
+                        .then(|| shadow.device(here, regime, at, asked).copied())
+                        .flatten();
+                    let leaf =
+                        known.map_or_else(|| walk(*here, regime, vcpu, at, access, user), Ok);
                     let pa = leaf.map_err(|_| va)?.at(at);
                     if access == Access::Write {
                         shadow.writes(here, pa);

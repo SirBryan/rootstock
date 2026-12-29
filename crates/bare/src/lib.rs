@@ -194,6 +194,7 @@ pub const CASES: &[Case] = cases! {
     "kernel-calls" 1
     "kernel-code" 1 room 1024
     "kicks" 4
+    "late" 8
     "lookup" 1
     "own-page" 4
     "click" 4

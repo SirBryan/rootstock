@@ -197,8 +197,8 @@ mod tests {
                 if let Ok(leaf) = leaf {
                     let (pa, by_hand) = (leaf.at(what.va), true);
                     let mut w = on.machine.world();
-                    if w.broken == Broken::ByHand {
-                        // The host takes the CPU away now, or it takes hundreds of runs until one shows it.
+                    if w.broken == Broken::ByHand || known.is_some() && w.random.one_in(4) {
+                        // The host takes the CPU away now, or it takes hundreds of runs until one shows it. And a device may take its time.
                         w.cpus[on.cpu].stalled_until = w.steps + 2000;
                     }
                     drop(w);

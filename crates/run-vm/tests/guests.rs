@@ -1656,6 +1656,35 @@ mod tests {
         }
     }
 
+    /// All of macOS stood still for 5 s, as one vCPU read a clock and QEMU answered late, and every other one's `dsb` waited for that. The
+    /// case has a device that takes 200 ms each time, five times in each part, and one vCPU with a `TLBI` and its `dsb` each millisecond. If
+    /// they wait for the device, there are ten of those in a part.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn nobody_waits_for_a_device_that_answers_late() {
+        let number = CASES.iter().position(|of| of.name == "late").unwrap();
+        let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+        machine.cpus = CASES[number].cpus;
+        machine.ram = Span {
+            at: RAM,
+            len: RAM_LEN,
+        };
+        machine.load.push((LOAD, file("ROOTSTOCK_BARE")));
+        machine.arm_entry = LOAD;
+        machine.arm_x0 = (PROGRAMS.len() + number) as u64;
+        let Outcome {
+            end, console, log, ..
+        } = machine.run().unwrap();
+        assert_eq!(end, End::Off, "{console}\n{log}");
+        let times: Vec<u64> = console
+            .lines()
+            .filter_map(|line| line.split_once("us at most, of ")?.1.split_once(';'))
+            .map(|(times, _)| times.parse().unwrap())
+            .collect();
+        assert_eq!(times.len(), 3, "{console}");
+        assert!(times.iter().all(|&times| times > 50), "{console}");
+    }
+
     /// Runs a program given by its words, each part at its place behind the first instruction.
     fn runs_to_its_end(parts: &[(u64, &[u32])]) {
         let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());

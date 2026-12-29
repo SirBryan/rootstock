@@ -57,7 +57,7 @@ use core::sync::atomic::{Ordering, fence};
 use regret::Bound;
 
 use crate::regime::Regime;
-use crate::walk::{Beside, Known, LastTable, Noted, Path, TOGETHER, Tables, Walker};
+use crate::walk::{Beside, Known, LEVELS, LastTable, Noted, Path, TOGETHER, Tables, Walker};
 use crate::{Access, Fault, Leaf};
 
 mod books;
@@ -175,13 +175,19 @@ const LOG_WORDS: usize = 4;
 /// The number the next entry of the log gets.
 const HEAD: usize = 0;
 const ENTRIES: usize = 8;
-const CPU_WORDS: usize = 8;
+const CPU_WORDS: usize = 16;
 /// In a vCPU's words: up to where its tables in use follow the log.
 const FOLLOWED: usize = 0;
 /// Which tables it uses: `Shadow::packed`, or 0 while it uses none.
 const IN_USE: usize = 1;
 /// Odd while the vCPU does an ARM access by hand.
 const BY_HAND: usize = 2;
+/// What [`BY_HAND`] was when the vCPU wrote its [`WAY`]: from then on it reads no more of ARM's tables until that is even.
+const HAS_READ: usize = 3;
+/// All that led it to the device's page where it is now: words of ARM's tables, each with its address before it.
+const WAY: usize = 4;
+const WAY_WORDS: usize = 2 * LEVELS;
+const _: () = assert!(WAY + WAY_WORDS <= CPU_WORDS);
 const WORDS: usize = 512;
 /// What a vCPU has about each of its frames, by the words after one another. The next frame of its list.
 const LINK: usize = 0;
@@ -1246,7 +1252,9 @@ impl Shadow {
         let own = self.cpu;
         for cpu in (0..self.shape.cpus).filter(|&cpu| cpu != own) {
             let by_hand = h.load(self.shape.cpu(cpu, BY_HAND));
-            while by_hand & 1 != 0 && h.load(self.shape.cpu(cpu, BY_HAND)) == by_hand {
+            while self.uses_by_hand(h, cpu, by_hand)
+                && h.load(self.shape.cpu(cpu, BY_HAND)) == by_hand
+            {
                 h.pause_for(cpu);
                 self.answer(h);
             }
@@ -1271,13 +1279,26 @@ impl Shadow {
         let others = || (0..self.shape.cpus).filter(|&cpu| cpu != self.cpu);
         if others().any(|cpu| {
             h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for && self.may_use(h, cpu)
-        }) || others().any(|cpu| h.load(self.shape.cpu(cpu, BY_HAND)) & 1 != 0)
+        }) || others().any(|cpu| self.uses_by_hand(h, cpu, h.load(self.shape.cpu(cpu, BY_HAND))))
         {
             return false;
         }
         self.answer(h);
         self.waiting_count = 0;
         true
+    }
+
+    /// Whether vCPU `cpu`, whose [`BY_HAND`] was that, may be doing an access by a mapping that ARM's tables don't have any more. The
+    /// device may take seconds to answer. Nobody has to wait for that if a walk now would lead to the same place: then the access is no
+    /// other than one that begins now, and those may be under way when a `dsb` returns. This vCPU sees what its `TLBI`s are about, as that was
+    /// stored before them.
+    ///
+    /// If the access has ended meanwhile, the answer is nothing to go by, and no matter: the word is another one then.
+    fn uses_by_hand<H: Hardware>(&self, h: &H, cpu: usize, by_hand: u64) -> bool {
+        let word = |n| h.load(self.shape.cpu(cpu, n));
+        let is_still = |at| h.read(word(at)) == Some(word(at + 1));
+        by_hand & 1 != 0
+            && !(word(HAS_READ) == by_hand && (WAY..WAY + WAY_WORDS).step_by(2).all(is_still))
     }
 
     /// Waits until no other vCPU runs ARM code or does an access by hand. The caller, who does neither, has stored before this what has
@@ -1671,6 +1692,9 @@ impl Shadow {
 
     /// The mapping of `va` for a read or a write that [`Shadow::by_hand_with`] runs, if that is a device's page which
     /// [`Shadow::fill`] has met, a walk now would end there as it did then, and the access is allowed. `None` says nothing at all.
+    ///
+    /// Until the access is over, a `dsb` waits for it only if the mapping has changed. So it is all that is accessed, and nothing walks
+    /// ARM's tables behind this.
     pub fn device<H: Hardware>(
         &self,
         h: &H,
@@ -1679,7 +1703,14 @@ impl Shadow {
         (write, user, pan): (bool, bool, bool),
     ) -> Option<&Leaf> {
         let known = self.devices[device_at(va)].as_ref()?;
-        known.leaf(h, regime, va, (write, user, pan))
+        let leaf = known.leaf(h, regime, va, (write, user, pan))?;
+        let word = |n| self.shape.cpu(self.cpu, n);
+        for (at, (place, entry)) in (WAY..).step_by(2).zip(known.way()) {
+            h.store(word(at), place);
+            h.store(word(at + 1), entry);
+        }
+        h.store(word(HAS_READ), h.load(word(BY_HAND)));
+        Some(leaf)
     }
 
     /// Whose tables have an address, of those in use: a set's, or `None` for the high half's.

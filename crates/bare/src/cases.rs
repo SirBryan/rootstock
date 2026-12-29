@@ -35,6 +35,7 @@ mod jit;
 mod kernel_calls;
 mod kernel_code;
 mod kicks;
+mod late;
 mod lock;
 mod lookup;
 mod own_page;
@@ -90,6 +91,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "kernel-calls" => kernel_calls::run(),
         "kernel-code" => kernel_code::run(),
         "kicks" => kicks::run(),
+        "late" => late::run(),
         "lookup" => lookup::run(),
         "send" => send::run(),
         "own-page" => own_page::run(),
@@ -134,6 +136,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "wake" => wake::other(),
         "jit" => jit::other(),
         "kicks" => kicks::other(),
+        "late" => late::other(number),
         "own-page" => own_page::other(),
         "page" => page::other(),
         "slept" => slept::other(),

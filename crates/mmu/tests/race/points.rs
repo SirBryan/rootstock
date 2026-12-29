@@ -401,6 +401,117 @@ fn while_it_is_read_by_hand() {
     assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
 }
 
+/// The page as a device's.
+const DEVICE: u64 = MEMORY | OPEN | NOT_GLOBAL | 4;
+
+/// Has ARM's tables call the page at `va` of the first space a device's, and the vCPU know that way.
+fn know_device(v: &mut Vcpu<'_>, va: u64) {
+    v.enter(0);
+    let entry = v.h.on.machine.world().guest.entry_of(0, va);
+    v.h.on.machine.world().tables.insert(entry, DEVICE);
+    let regime = v.h.on.machine.world().guest.spaces[0].regime;
+    let filled = v.shadow.fill(&v.h, &regime, va, Access::Read, false, false);
+    assert!(matches!(filled, Ok(Filled::ByHand(_))), "{filled:?}");
+    assert!(v.shadow.has_device(va));
+}
+
+/// A read of a device's page. `is_there` hears whether its way was still known, and whether the other's `dsb` has returned under it.
+fn read_device(v: &mut Vcpu<'_>, va: u64, is_there: impl Fn(bool, bool)) {
+    let regime = v.h.on.machine.world().guest.spaces[0].regime;
+    let gone = v.gone;
+    v.shadow.by_hand_with(&v.h, |shadow, h| {
+        let before = gone.get();
+        let asked = (false, false, false);
+        let found = shadow.device(h, &regime, va, asked).is_some();
+        h.is_memory(0);
+        (h.before)(false);
+        is_there(found, before != gone.get());
+    });
+}
+
+#[test]
+fn while_a_device_is_read_there() {
+    let counts = at_every_point(
+        (0, NEAR),
+        24,
+        |v| know_device(v, NEAR),
+        |v| {
+            read_device(v, NEAR, |found, went| {
+                assert!(!found || !went, "a page went under an access");
+            });
+        },
+    );
+    assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
+}
+
+/// The device may take seconds to answer.
+#[test]
+fn nobody_waits_for_a_device_whose_mapping_stays() {
+    let nobody_waited = Cell::new(0);
+    let counts = changed_at_every_point(
+        (0, NEAR),
+        DEVICE,
+        24,
+        |v| know_device(v, NEAR),
+        |v| {
+            read_device(v, NEAR, |found, went| {
+                assert!(found);
+                nobody_waited.set(nobody_waited.get() + usize::from(went));
+            });
+        },
+    );
+    // While it walks they do.
+    assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
+    assert!(nobody_waited.get() > 0);
+}
+
+/// The way to the one is never taken for that to the other.
+#[test]
+fn while_a_device_is_read_there_behind_another() {
+    let counts = at_every_point(
+        (0, FAR),
+        24,
+        |v| {
+            // Of those that are remembered in different places.
+            know_device(v, NEAR + PAGE);
+            know_device(v, FAR);
+            read_device(v, NEAR + PAGE, |found, _| assert!(found));
+        },
+        |v| {
+            read_device(v, FAR, |found, went| {
+                assert!(!found || !went, "a page went under an access");
+            });
+        },
+    );
+    assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
+}
+
+/// What a vCPU said of its last access is not taken for what it does now.
+#[test]
+fn while_it_is_read_by_hand_behind_a_device() {
+    let counts = at_every_point(
+        (0, FAR),
+        24,
+        |v| know_device(v, NEAR),
+        |v| {
+            read_device(v, NEAR, |found, _| assert!(found));
+            let regime = v.h.on.machine.world().guest.spaces[0].regime;
+            let gone = v.gone;
+            v.shadow.by_hand(&v.h, |h| {
+                let was_gone = gone.get();
+                let found = walk(h, &regime, FAR, false).is_ok();
+                h.is_memory(0);
+                (h.before)(false);
+                assert!(
+                    !found || was_gone == gone.get(),
+                    "a page went under an access"
+                );
+            });
+        },
+    );
+    assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
+}
+
 #[test]
 fn nobody_waits_for_a_vcpu_that_sleeps() {
     let (free, waited) = at_every_point(

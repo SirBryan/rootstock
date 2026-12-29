@@ -1647,6 +1647,8 @@ fn call(common: &Common, number: u32, value: u32) {
 
 /// An access outside of memory: `value` is what is written, the result what is read.
 fn device(common: &Common, vcpu: &Fd, at: u64, value: Option<u64>) -> Result<u64, Error> {
+    /// No register of the serial port. It reads as any other, but late: for `bare`'s case `late`.
+    const LATE: u64 = 0xf00;
     let offset = at.wrapping_sub(LOW_BASE + SERIAL);
     if offset >= SERIAL_LEN {
         let what = value.map_or("read".to_owned(), |v| format!("written: {v:#x}"));
@@ -1658,6 +1660,9 @@ fn device(common: &Common, vcpu: &Fd, at: u64, value: Option<u64>) -> Result<u64
     }
     let devices = common.devices(Some(vcpu));
     let Some(value) = value else {
+        if offset == LATE {
+            std::thread::sleep(Duration::from_millis(200));
+        }
         return Ok(devices.serial(|serial| serial.read(offset))?.into());
     };
     if let Some(byte) = devices.serial(|serial| serial.write(offset, value as u32))? {

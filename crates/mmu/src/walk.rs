@@ -20,7 +20,7 @@ impl<T: Tables + ?Sized> Tables for &T {
 }
 
 /// The most levels that tables have.
-const LEVELS: usize = 4;
+pub(crate) const LEVELS: usize = 4;
 
 /// So many pages lie side by side in what a fault fills at once, its own among them: see [`Noted::beside`].
 pub(crate) const TOGETHER: usize = 4;
@@ -153,6 +153,11 @@ impl Known {
     /// Whether it may be a walk of `va`, by the address alone.
     pub(crate) fn has(&self, va: u64) -> bool {
         (self.leaf.va ^ va) >> self.leaf.bits == 0
+    }
+
+    /// All that it read, each word behind its address.
+    pub(crate) fn way(&self) -> [(u64, u64); LEVELS] {
+        self.entries
     }
 
     /// Where a walk of `va` leads now for a read or a write, if this one tells and it is allowed.
