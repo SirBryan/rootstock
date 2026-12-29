@@ -132,9 +132,10 @@ pub(crate) fn make() {
         plan,
     });
     suspend::make();
-    // The self-tests count the interrupts that they get, and to give back a piece that was joined takes some.
+    // The self-tests count the interrupts that they get, and to give back a piece that was joined takes some. With `better` they have that too: two
+    // that held too much were found by it.
     #[cfg(feature = "checks")]
-    if !start::is_selftest() {
+    if !start::is_selftest() || cfg!(feature = "better") {
         apart::crumble();
     }
     system::count_from(saved.map_or(0, |saved| saved.counter()));
