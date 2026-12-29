@@ -74,12 +74,16 @@ It says so in one sentence on its standard output, starts nothing, and ends with
 
 | Code | When |
 |---|---|
-| 0 | It can |
-| 1 | It can't. The sentence says why: no KVM, no right to open `/dev/kvm`, something that KVM or the CPU lacks, a clock that isn't steady, no monitor, or one of another version |
-| 2 | All that is needed is there, but nobody has tried it on such a CPU, or that macOS on it |
+| 0 | It can. A CPU that nobody has tried is tested first, which takes a second |
+| 1 | It can't. The sentence says why: no KVM, no right to open `/dev/kvm`, something that KVM or the CPU lacks, a CPU that failed the test, a clock that isn't steady, no monitor, or one of another version |
+| 2 | All that is needed is there, but nobody has tried that macOS, or the CPU could not be tested, as QEMU may use only one processor |
 
 `check=on` leaves the macOS out. `check=abi` only compares the monitor's file with QEMU and needs no KVM, for a machine that
 builds the two. The CPUs that count as tried are in QEMU's `cpu_was_tried()`, and in the table of [the README](../README.md): a CPU is added to both.
+
+The test is about what no feature bit tells: whether another processor ever sees one half of a value without the other. ARM promises whole ones in cases where Intel and AMD
+promise nothing in writing: 8 bytes at any place within 16, and pairs of 8 at multiples of 8. Two threads write and read such values, over the ends of cache lines and pages too, and
+a value that has to be seen torn shows that the test can see it. It can find a CPU that fails; it is no proof for one that passes.
 
 ## What a program that starts macOS has to do
 
@@ -100,7 +104,7 @@ threads as well. On an idle Zen 4 with 8 cores and 16 threads, macOS 26's deskto
 a CPU with 6 fast and 8 small ones, fewer pictures came late in drags with 6 than with 8 or 10. With 4 cores and 8 threads it is 4; 6 is being measured. Fewer than 4 cores, and Intel's with fewer than 6 fast
 ones, nobody has measured.
 
-**Memory.** The monitor's own memory is not part of macOS's. It may use half of what the PC has beside macOS's, at least 1 GiB and at most 4, and takes
+**Memory.** The monitor's own memory is not part of macOS's. The accelerator chooses how much that may be, from what the PC has beside macOS's, so nothing has to be passed. The monitor takes
 it as it needs it: 1.7 to 2.5 GiB when the desktop is there, 3.3 after 47 minutes with many programs. It is not given back while macOS runs. The graphics took 0.6 GiB more, and QEMU itself about 0.2. So a start needs about 4.8 GiB
 beside macOS's memory. That is worth a warning, not a refusal, as most of it is only needed after a while.
 
@@ -119,7 +123,7 @@ Not for others are QEMU's options that begin with `x-`, and the environment vari
 
 ## Suspending
 
-A suspended macOS goes on with the monitor, the QEMU and the disks of its start, all as they were. A state of Rootstock's can't be loaded by TCG, nor one of TCG's by Rootstock: QEMU says so, ends, and leaves the
+A suspended macOS goes on with the monitor, the QEMU and the disks of its start, all as they were. A state of Rootstock's can't be loaded by TCG, nor one of TCG's by Rootstock: QEMU says so, ends with code 1 before anything of macOS has run, and leaves the
 state's file as it was. So a macOS that was suspended under one goes on under it, or is started anew.
 
 ## Versions
