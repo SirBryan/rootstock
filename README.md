@@ -72,6 +72,8 @@ that CPU. Programs that mostly make system calls or start others run at 30 % to 
   refused. Alpine's `vmlinuz-virt` and `vmlinuz-lts` have 48 bits in their configuration, and we have not started them. Alpine's `vmlinuz-rpi`, with 39 bits, and
   Debian's kernel with 16 KiB pages start, unmodified.
 - When other programs keep the PC busy, the guest waits noticeably for its turn.
+- With a program such as Chrome open, dragging and scrolling in macOS can stutter, more so with more virtual processors than the CPU has fast cores. When a
+  large program is started for the first time, all of macOS can stand still for a moment.
 - Debuggers in a guest have no breakpoints.
 - In macOS, programs for Intel Macs don't run, as they need Rosetta.
 - The host's time-stamp counter has to be steady. Where Linux keeps time by something else, as on some laptops, the

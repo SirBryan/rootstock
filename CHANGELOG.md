@@ -8,6 +8,12 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+## 0.1.0-beta.3 - 2026-12-29
+
+Monitor ABI 8, as in 0.1.0-beta.2. A machine that was suspended under that one can go on with this one: tried once each on an AMD and an Intel CPU, with
+macOS 27.3. But reims-vgpu's `reims-ctl` resumes it with the monitor that saved it. There what is new below begins once macOS has been shut down and started
+again.
+
 ### New
 
 - A program that starts the monitor can first ask whether a suspended machine can go on, before anything of it has changed: `looks_only` in
@@ -31,6 +37,15 @@ QEMU, must have the same one.
 - When `bin/linux` refuses a kernel, it gives the address of the page that says which start. It named a file that only the source has.
 - A guest that goes on from a suspended state no longer sees the time that the monitor needs to start: its clock went on meanwhile, for half a
   second with a translation file of macOS's.
+
+### Known limits
+
+- With a program such as Chrome open, dragging and scrolling in macOS can stutter. When a large program is started for the first time, all of macOS can
+  stand still for a moment. Neither is mended yet.
+- On a CPU with fast and slow cores, give macOS no more virtual processors than there are fast cores. On an Intel CPU with 6 fast ones, nine drags of a
+  window had 66 late pictures with 8 virtual processors, and 9 with 6. `reims-ctl` chooses so for a new macOS where there are 6 fast cores or more.
+
+[README.md](README.md#known-limits) has the whole list.
 
 ## 0.1.0-beta.2 - 2026-12-29
 
