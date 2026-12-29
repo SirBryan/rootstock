@@ -3,8 +3,9 @@
 //! `monitorx` and `mwaitx` on AMD's CPUs, `umonitor` and `umwait` on Intel's. Both also end at a time, and by an
 //! interrupt. One that comes before the CPU waits must end it too, so its vector goes on [behind](interrupted) the wait.
 //! Where there is neither, a loop looks at the word, and KVM may take the CPU from it. So does it where KVM has `mwaitx`
-//! leave the machine: it goes on behind it at once then, after 1.6 us in which the CPU did not rest. Whether it does
-//! is for the VMM to say.
+//! leave the machine: it goes on behind it at once then, after 1.6 us in which the CPU did not rest. The VMM says whether
+//! it does ([`abi::Boot::mwait_leaves`]). To try it out instead was wrong now and then: on a full host the way out and back
+//! takes as long as a wait.
 use core::arch::naked_asm;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 
@@ -21,41 +22,25 @@ static KIND: AtomicU8 = AtomicU8::new(LOOP);
 /// Looks which there are, once the vCPU takes exceptions.
 pub(crate) fn init() {
     // KVM has the CPU do AMD's for its guests, but its CPUID keeps silent about them. Every one of AMD's from family 17h
-    // on has them. Where they are refused all the same, the try below finds out.
+    // on has them. Where they are refused all the same, the wait below finds out.
     let (vendor, version) = (cpuid(0, 0), cpuid(1, 0).eax);
     let amd = [vendor.ebx, vendor.edx, vendor.ecx]
         == [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
     let kind = if amd && (version >> 8 & 0xf) + (version >> 20 & 0xff) >= 0x17 {
-        AMD
+        if start::boot().mwait_leaves == 0 {
+            AMD
+        } else {
+            LOOP
+        }
     } else if cpuid(7, 0).ecx & 1 << 5 != 0 {
         INTEL
     } else {
         LOOP
     };
     KIND.store(kind, Relaxed);
-    if kind == AMD
-        && (0..TRIES).filter(|_| waits()).count() < TRIES / 2
-        && IN_VAIN.fetch_add(1, Relaxed) + 1 == start::boot().cpus
-    {
-        KIND.store(LOOP, Relaxed);
+    if kind == AMD {
+        until(&AtomicU32::new(0), 0, rdtsc());
     }
-}
-
-/// How many vCPUs have seen the CPU wait too seldom. It takes all of them, as one can be out of luck.
-static IN_VAIN: AtomicU32 = AtomicU32::new(0);
-
-/// How often [`init`] looks on each vCPU whether the CPU waits. Half of them decide: an interrupt of the host's may end some, and
-/// a vCPU that the host takes off its CPU meanwhile seems to have waited.
-///
-/// Only for AMD's. No hypervisor can pass over `umwait`: it works, or it is refused.
-const TRIES: usize = 8;
-
-/// Whether the CPU waits for about as long as it is told to.
-fn waits() -> bool {
-    let time = start::boot().tsc_hz / 50_000;
-    let from = rdtsc();
-    until(&AtomicU32::new(0), 0, from + time);
-    rdtsc() - from >= time / 2
 }
 
 /// How the CPU waits, for the log, and whether it does nothing meanwhile.

@@ -893,7 +893,8 @@ impl<'a> Machine<'a> {
             kvm::CHECK_EXTENSION,
             kvm::CAP_DISABLE_EXITS.into(),
         )?;
-        if self.waits_inside && may as u64 & kvm::EXITS_OF_MWAIT != 0 {
+        let waits_inside = self.waits_inside && may as u64 & kvm::EXITS_OF_MWAIT != 0;
+        if waits_inside {
             vm.enable(kvm::CAP_DISABLE_EXITS, kvm::EXITS_OF_MWAIT)?;
         }
         let run_size = system.call("KVM_GET_VCPU_MMAP_SIZE", kvm::GET_VCPU_MMAP_SIZE, 0)? as usize;
@@ -926,7 +927,7 @@ impl<'a> Machine<'a> {
         let store = self.store.as_deref();
         let store = store.map(|path| open(path, self.store_len)).transpose()?;
         let stored = store.as_ref().map(|(_, len)| *len);
-        let low = self.monitors(tsc_hz, own_cpus, stored, from.as_ref())?;
+        let low = self.monitors(tsc_hz, (own_cpus, waits_inside), stored, from.as_ref())?;
         let (serial, mut console) = (Serial::new(), Vec::new());
         let (ram, firmware, serial) = match from {
             None => (self.memory()?, self.firmwares()?, serial),
@@ -1138,7 +1139,7 @@ impl<'a> Machine<'a> {
     fn monitors(
         &self,
         tsc_hz: u64,
-        own_cpus: u32,
+        (own_cpus, waits_inside): (u32, bool),
         stored: Option<u64>,
         from: Option<&Saved>,
     ) -> Result<Memory, Error> {
@@ -1202,7 +1203,7 @@ impl<'a> Machine<'a> {
             firmware: self.firmware(),
             engine: self.engine,
             own_cpus,
-            zero: 0,
+            mwait_leaves: (!waits_inside).into(),
             state,
         };
         let low = Memory::new(end)?;
@@ -1747,7 +1748,7 @@ mod tests {
             file[8..16].copy_from_slice(&abi::MAGIC.to_le_bytes());
             file[16..20].copy_from_slice(&version.to_le_bytes());
             file[24..32].copy_from_slice(&4096_u64.to_le_bytes());
-            let memory = Machine::new(file).monitors(1, 0, None, None);
+            let memory = Machine::new(file).monitors(1, (0, true), None, None);
             memory.err().map(|error| error.to_string())
         };
         let (own, other) = (abi::VERSION, abi::VERSION - 1);

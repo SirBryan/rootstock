@@ -158,7 +158,9 @@ pub struct Boot {
     /// No more than [`ImageHeader::own_cpus`]. A VMM from before there were any writes nothing here, and the memory that `Boot` is in begins as
     /// zeros. So a monitor and a VMM of one version go together, whether or not either knows of this.
     pub own_cpus: u32,
-    pub zero: u32,
+    /// Not 0 where the CPU leaves the machine for `mwait` and `mwaitx`, and so doesn't wait in them. The VMM knows it: it asks KVM to have them stay,
+    /// and KVM may not offer that. 0 as well from a VMM that says nothing of it.
+    pub mwait_leaves: u32,
 }
 
 impl Boot {
@@ -408,6 +410,7 @@ const _: () = {
     assert!(offset_of!(Boot, store_len) == 160 && offset_of!(Boot, firmware) == 176);
     assert!(offset_of!(Boot, engine) == 192 && offset_of!(Engine, key) == 16);
     assert!(offset_of!(Boot, state) == 368 && offset_of!(Boot, own_cpus) == 384);
+    assert!(offset_of!(Boot, mwait_leaves) == 388);
     assert!(size_of::<EngineKey>() == 40 && offset_of!(EngineKey, key) == 8);
     assert!(
         offset_of!(Shared, raised) == 128

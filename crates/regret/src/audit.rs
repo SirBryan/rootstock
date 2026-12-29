@@ -255,7 +255,6 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/percpu.rs CALLERS",
             "monitor/system.rs MOST",
             "monitor/tables.rs SLICE",
-            "monitor/waits.rs TRIES",
             "monitor/walk.rs DEEPEST",
             "monitor/walk.rs GOES",
             "monitor/walk.rs LONGEST",

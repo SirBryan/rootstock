@@ -74,7 +74,8 @@ typedef struct MonitorBoot {
     MonitorSpan state;
     /* vCPUs of the monitor's own, by the numbers from `cpus` on: no more than the image's header says. */
     uint32_t own_cpus;
-    uint32_t zero;
+    /* Not 0 where the CPU leaves the machine for mwait and mwaitx: KVM did not take KVM_X86_DISABLE_EXITS_MWAIT. */
+    uint32_t mwait_leaves;
 } MonitorBoot;
 
 #define MONITOR_LOG_LEN (16384 - 496)
@@ -171,6 +172,7 @@ static_assert(offsetof(MonitorBoot, store_len) == 160, "store_len");
 static_assert(offsetof(MonitorBoot, engine) == 192, "engine");
 static_assert(offsetof(MonitorBoot, state) == 368, "state");
 static_assert(offsetof(MonitorBoot, own_cpus) == 384, "own_cpus");
+static_assert(offsetof(MonitorBoot, mwait_leaves) == 388, "mwait_leaves");
 static_assert(sizeof(MonitorEngineKey) == 40, "MonitorEngineKey");
 static_assert(offsetof(MonitorEngine, key) == 16, "key");
 static_assert(sizeof(MonitorShared) == 16384, "MonitorShared");
