@@ -8313,6 +8313,28 @@ fn who_is_in_a_page_as_it_leaves_goes_by_no_link_from_there() {
     );
 }
 
+/// Two pages leave a run together, one after the other, and the second one leads straight to a page that stays. Somebody who has found both
+/// of them, but has another page in place of that one, gets the mark of the run that they come to while the second is on its way there. When
+/// he comes to that, he goes on to his own page: the straight jump is gone before anything says which run the page is of now.
+#[test]
+fn who_comes_to_a_page_as_it_leaves_goes_by_no_link_to_the_run_that_it_was_of() {
+    let all = [3 * PAGE, 2 * PAGE, 0, PAGE].map(Branch);
+    for goes in [&all[..3], &all[1..3]] {
+        let history = History {
+            words: four_pages(&[2, 3]),
+            cpus: vec![
+                (C, vec![Await(1), Start, Branch(0), Branch(PAGE)]),
+                (B, [&[Await(2)], goes].concat()),
+                (A, [&all[..], &all, &[Branch(3 * PAGE), Tell]].concat()),
+            ],
+            units: 32,
+        };
+        hold(&history);
+        let order = [(0, 1, 160), (1, 8, 88), (0, 4, 20)];
+        hold_stops(&history, &order, &[1, 0, 2]);
+    }
+}
+
 /// A `TLBI` that names a page of which one program has a global mapping goes through the runs, as every ASID's counts for that. It has
 /// done with the one that the page comes to before that comes there, and gets to the other when the page has left. The one is of a lower
 /// number, which a run had that has gone.

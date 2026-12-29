@@ -2890,9 +2890,30 @@ impl Inner {
 
     /// A page of a run, `from`, is another's now, `to`. Its gates ask for that one's mark, whoever comes by them, and links that went straight
     /// between the two runs go to gates. What vCPUs know of its units says which run they are of.
+    ///
+    /// The links are first. Whoever has found the pages of `to` may have its mark already, and come to the page without the cache's lock as
+    /// soon as anything says that it is of that run: nothing may lead from there to pages that he hasn't found. Until then only those come
+    /// who have the mark of `from`, for whom gates are as right as jumps.
     fn renumber(&mut self, key: &Key, from: u32, to: u32) {
         self.cut_regions(key);
         let level = level(key.ctx);
+        // Few are left, as they went some at a time before.
+        self.thin(key, usize::MAX, true);
+        let Some(page) = self.pages.get(key) else {
+            return;
+        };
+        for slot in slots_of(&page.starts) {
+            for exit in self.exits_of(slot) {
+                let link = self
+                    .link_of(level, exit)
+                    .filter(|link| link.is_straight() && self.placed.run(link.to()) == Some(from));
+                // Its own units are still of `from` too.
+                if link.is_some_and(|link| self.placed.of(link.to()).key() != *key) {
+                    self.bend(level, exit);
+                }
+            }
+        }
+        // They may have got gates just now.
         let Some(page) = self.pages.get_mut(key) else {
             return;
         };
@@ -2909,21 +2930,9 @@ impl Inner {
                 }
             }
         }
-        for &slot in &slots_of(&starts) {
+        for slot in slots_of(&starts) {
             // Whoever finds it by an old entry has either mark, or none.
             self.placed.renumber(slot, to);
-        }
-        // Few are left, as they went some at a time before.
-        self.thin(key, usize::MAX, true);
-        for &slot in &slots_of(&starts) {
-            for exit in self.exits_of(slot) {
-                let link = self.link_of(level, exit);
-                let across =
-                    |link: &Link| link.is_straight() && self.placed.run(link.to()) == Some(from);
-                if link.is_some_and(across) {
-                    self.bend(level, exit);
-                }
-            }
         }
     }
 
