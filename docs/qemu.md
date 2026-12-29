@@ -48,7 +48,7 @@ ninja qemu-system-aarch64
 cd ..
 ```
 
-Most distributions' arm64 kernels use 48 bits of address, and the monitor has 47: [run-vm's README](../crates/run-vm/README.md)
+Many distributions' standard arm64 kernels use 48 bits of address, and the monitor has 47: [run-vm's README](../crates/run-vm/README.md)
 says which can start. Alpine's for the Raspberry Pi is one:
 
 ```sh
@@ -87,7 +87,7 @@ a value that has to be seen torn shows that the test can see it. It can find a C
 
 ## What a program that starts macOS has to do
 
-`reims-ctl` starts macOS on the `vmapple` machine. What it does differently with Rootstock than with KVM on an arm64 PC:
+`reims-ctl` starts macOS on the `vmapple` machine. What differs there with Rootstock from KVM on an arm64 PC:
 
 | What | Why |
 |---|---|
@@ -96,25 +96,20 @@ a value that has to be seen torn shows that the test can see it. It can find a C
 | RAM as with KVM: shared, taken whole before the start | The accelerator adds nothing to it. Large pages are QEMU's business, for the guest's RAM and for the monitor's |
 | no holds of the pointer | The accelerator sets `move-hold-us=4000` of `usb-vmapple-tablet` itself. A value on the command line would win over it |
 | sound devices as with KVM | TCG has none for macOS |
-| macOS's memory kept out of a swap on a disk (`MemorySwapMax=0` on the scope that QEMU runs in) | Where the PC writes macOS's memory into a swap, all of macOS stands still until it is read back. Only where there is a swap on a disk: one in compressed memory (zram) is quick. And only where the PC has 9 GiB beside macOS's memory, or Linux may end macOS for want of memory |
+| macOS's memory kept out of a swap on a disk (`MemorySwapMax=0` on the scope that QEMU runs in). `reims-ctl` doesn't do this yet, on 29 December 2026 | Where the PC writes macOS's memory into a swap, all of macOS stands still until it is read back. Only where there is a swap on a disk: one in compressed memory (zram) is quick. And only where the PC has 9 GiB beside macOS's memory, or Linux may end macOS for want of memory |
 | the monitor's file beside the QEMU of its build | A suspended macOS goes on with both files of its start, so an update must not replace one of them alone |
 
 **vCPUs.** One for each core, 8 at most: a vCPU that shares its core with another gets much less done, and QEMU and the graphics need
 threads as well. On an idle Zen 4 with 8 cores and 16 threads, macOS 26's desktop was there after 22.5 s with 8 vCPUs and 32.4 with 4, one start each. On Intel's CPUs with two kinds of cores, the number of fast ones, 6 at least: on
-a CPU with 6 fast and 8 small ones, fewer pictures came late in drags with 6 than with 8 or 10. With 4 cores and 8 threads it is 4; 6 is being measured. Fewer than 4 cores, and Intel's with fewer than 6 fast
+a CPU with 6 fast and 8 small ones, fewer pictures came late in drags with 6 than with 8 or 10. With 4 cores and 8 threads it is 4. Fewer than 4 cores, and Intel's with fewer than 6 fast
 ones, nobody has measured.
 
 **Memory.** The monitor's own memory is not part of macOS's. The accelerator chooses how much that may be, from what the PC has beside macOS's, so nothing has to be passed. The monitor takes
 it as it needs it: 1.7 to 2.5 GiB when the desktop is there, 3.3 after 47 minutes with many programs. It is not given back while macOS runs. The graphics took 0.6 GiB more, and QEMU itself about 0.2. So a start needs about 4.8 GiB
 beside macOS's memory. That is worth a warning, not a refusal, as most of it is only needed after a while.
 
-| The PC has | macOS gets |
-|---|---|
-| under 15 GiB | 4 GiB |
-| 15 to 23 | 6 GiB |
-| 24 and more | 8 GiB |
-
-8 is no limit: nobody has measured more as better. With 4 and 12 GiB in the PC, 6 brought nothing.
+`reims-ctl` leaves 4 GiB for the monitor and gives a new macOS half of what the PC has beside that, but 4 GiB at least and 16 at most.
+Nobody has shown a gain by more than 8.
 
 **Files.** The translation file is sparse: it says 64 GiB, or a tenth of what the disk has free, and takes what was written, some GiB. It belongs into no backup, copy or report. Whoever
 starts the machine may delete it while the machine is off, and the next start is slower. QEMU only names files of `~/.cache/rootstock` that no start has used for 60 days, and deletes nothing.

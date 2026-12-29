@@ -28,6 +28,8 @@ curl -O https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/net
 cargo run --release -p run-vm --example linux -- vmlinuz-rpi initramfs-rpi --append quiet
 ```
 
+With a [release](https://github.com/steelbrain/rootstock/releases) in place of the source the last line is `rootstock-*-x86_64/bin/linux vmlinuz-rpi initramfs-rpi --append quiet`.
+
 It looks for Alpine's disk for five seconds, says "Mounting boot media failed" as there is none, and gives a shell. `poweroff -f` ends it. The machine has no
 disk and no network.
 
