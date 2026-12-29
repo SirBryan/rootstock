@@ -504,8 +504,9 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
   of date once others have taken two nodes and put the first one back.
   - **What is left as the store comes decides.** A pair is *strict* if a register or a flag then hangs on something that was loaded in between, whether anybody reads it or not, or if a branch on such a value had two ways that both lead to a
     store-exclusive. It is too if a store or a call comes between, and wherever the translator can't follow. All others go by the value, also one with a load that only decides whether to go on to the store: programs count an object's users
-    so, and look at a flag of its class in between. That flag can be out of date then; [plan.md](plan.md) has it among the differences from an ARM CPU. The same source compiled for LSE is a load, a look at the flag and a CAS, which goes by the
-    value on every CPU.
+    so, and look at a flag of its class in between. That flag can be out of date then, and so the guard may choose wrongly whether this store is done: "take the last one if there is no next" may take it though there is a next by now.
+    [plan.md](plan.md) has it among the differences from an ARM CPU. A source that is right with a load, a look and a CAS is right here too, as that goes by the value on every CPU. A way out of the unit counts as one that leads to no
+    store-exclusive, though one may be behind it: that one is strict, and the one in the unit goes by the value. To count it otherwise would make a pair strict or not by where units happen to end.
 
   For strict pairs, and only for them:
   - **A unit notes that something came between.** At the latest before the STXR it stores a byte into `excl_addr` that makes it no address (`Cpu::BETWEEN`), and so it does before a call or a return and on every other way out
