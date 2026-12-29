@@ -3864,6 +3864,24 @@ fn a_vcpu_between_a_stubs_call_and_its_jump_goes_on_though_the_call_is_stopped_a
 }
 
 #[test]
+fn a_stop_behind_bytes_that_look_like_a_stubs_call_is_no_jump() {
+    let mut two = TwoBranches::new();
+    // `mov qword ptr [rbp - 24], 0`, and the same for the next place, where a branch goes on.
+    let stores = [0x48, 0xc7, 0x45, 0xe8, 0, 0, 0, 0, 0x48, 0xc7, 0x45, 0xf0];
+    two.unit.code[8..][..stores.len()].copy_from_slice(&stores);
+    let page = key(1, A);
+    let placed = two.place(page);
+    two.stop(&page, &Notes::new(&two.words));
+    let there = |at| u8::from_le_bytes(read(placed.host + at));
+    assert_eq!([15, 16].map(there), [0, INT3]);
+    let cache = &two.b.cache;
+    // SAFETY: this thread alone uses the cache, and hasn't been quiet since it placed the unit.
+    assert!(!unsafe { cache.pass_jump(placed.host + 16) });
+    assert!(two.come(placed, 2));
+    assert_eq!(there(16), 0x48);
+}
+
+#[test]
 fn a_page_says_which_ways_its_branches_took() {
     let two = TwoBranches::new();
     let (b, page, mut known) = (&two.b, key(1, A), Notes::new(&two.words));

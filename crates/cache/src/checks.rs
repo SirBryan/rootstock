@@ -227,7 +227,10 @@ impl Cache {
         let code = &self.codes[level];
         // While this vCPU was between the two, another may have had the call stopped at.
         let byte = |inside| self.stops.behind(slot, inside, code, unit + inside);
+        // An instruction may end as that call is written, as the store of a 0 to some places of the state does, and one of the others may
+        // stand behind it. Their list says what belongs there.
         let is_jump = inside >= BEFORE
+            && matches!(byte(inside), INT3 | JMP)
             && (0..BEFORE).all(|n| byte(inside - BEFORE + n) == CALL_NEXT[n as usize]);
         if is_jump {
             code.store_byte(unit + inside, JMP);
