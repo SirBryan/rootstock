@@ -8,7 +8,7 @@ programs and whole operating systems, kernel included, and leaves them unchanged
 - **arm64e on plain arm64.** Many ARM CPUs lack what arm64e code uses, such as pointer authentication and the newer atomic
   instructions. The code runs on the CPU as it is, and only the instructions that the CPU can't do are replaced.
 
-**Rootstock is in beta.** It changes daily, there are no releases yet, and you build it from source.
+**Rootstock is in beta.** It changes daily, and any release may change any interface: [CHANGELOG.md](CHANGELOG.md) says which.
 
 ## What it can run
 
@@ -72,7 +72,24 @@ that CPU. Programs that mostly make system calls or start others run at 30 % to 
 
 [docs/plan.md](docs/plan.md#6-known-differences-from-an-arm-cpu) lists all that differs from an ARM CPU.
 
-## Try it
+## Releases
+
+[The releases](https://github.com/steelbrain/rootstock/releases) have an archive for x86-64 Linux and one for arm64 Linux. In each there are `run-user`, which
+runs a static arm64 Linux program as a command, and the monitor, which runs a whole system in a virtual machine. `run-user` needs nothing else, on any
+distribution:
+
+```sh
+tar xzf rootstock-*-x86_64.tar.gz
+rootstock-*-x86_64/bin/run-user PROGRAM [ARGS...]
+```
+
+The monitor is loaded by the program that starts the virtual machine. For x86-64 that is [run-vm](crates/run-vm/README.md) so far, which you build from
+source, and macOS needs more ([below](#macos)).
+
+Beside the versions there is a nightly of each day with a change, which stays for two weeks, and a weekly, which stays for good. Each comes with its complete
+source.
+
+## Try it from source
 
 You need a C compiler, whose linker is used, and [rustup](https://rustup.rs), which installs the toolchain that `rust-toolchain.toml` names.
 
