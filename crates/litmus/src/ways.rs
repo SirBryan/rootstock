@@ -959,6 +959,17 @@ pub(crate) const STORE_8: &[Way] = &[
             0xb5ff_ffa7, // cbnz x7, -3
         ],
     },
+    // Of a pair of 32 bits each, too, FEAT_LSE2 promises all 8 bytes at once.
+    Way {
+        name: "stp w",
+        words: &[
+            0xd280_0107, // mov x7, #8
+            0x2900_0cc3, // stp w3, w3, [x6]
+            0x2900_7cdf, // stp wzr, wzr, [x6]
+            0xd100_04e7, // sub x7, x7, #1
+            0xb5ff_ffa7, // cbnz x7, -3
+        ],
+    },
     Way {
         name: "str d",
         words: &[
@@ -1029,6 +1040,19 @@ pub(crate) const LOAD_8: &[Way] = &[
             0x9a8a_954a, // cinc x10, x10, hi
             0xd100_04e7, // sub x7, x7, #1
             0xb5ff_ff67, // cbnz x7, -5
+        ],
+    },
+    Way {
+        name: "ldp w",
+        words: &[
+            0xd280_0107, // mov x7, #8
+            0x2940_24c8, // ldp w8, w9, [x6]
+            0xaa09_8108, // orr x8, x8, x9, lsl #32
+            0x9100_0508, // add x8, x8, #1
+            0xf100_051f, // cmp x8, #1
+            0x9a8a_954a, // cinc x10, x10, hi
+            0xd100_04e7, // sub x7, x7, #1
+            0xb5ff_ff47, // cbnz x7, -6
         ],
     },
     Way {

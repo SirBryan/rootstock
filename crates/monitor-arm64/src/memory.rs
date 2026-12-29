@@ -146,13 +146,14 @@ pub(crate) struct ByHand<'a> {
 
 impl ByHand<'_> {
     /// Calls `each` with every aligned piece of `len` bytes from `va` on: its physical address, how far it is
-    /// from `va`, and its length of 1, 2, 4 or 8 bytes. The error is the first address that the access cannot
-    /// reach; then nothing was called.
+    /// from `va`, and its length of 1, 2, 4 or 8 bytes, and of `widest` at most for a device. The error is the first
+    /// address that the access cannot reach; then nothing was called.
     fn pieces(
         &mut self,
         va: u64,
         len: usize,
         access: Access,
+        widest: usize,
         mut each: impl FnMut(u64, usize, usize),
     ) -> Result<(), u64> {
         let first = len.min((PAGE - va % PAGE) as usize);
@@ -164,10 +165,11 @@ impl ByHand<'_> {
             }
         }
         for (start, (from, to)) in found.into_iter().zip(parts) {
+            let widest = if ram(start).is_some() { 8 } else { widest };
             let mut done = from;
             while done < to {
                 let at = va.wrapping_add(done as u64);
-                let size = 1 << at.trailing_zeros().min((to - done).ilog2()).min(3);
+                let size = widest.min(1 << at.trailing_zeros().min((to - done).ilog2()));
                 each(start + (done - from) as u64, done, size);
                 done += size;
             }
@@ -199,17 +201,16 @@ impl ByHand<'_> {
         }
         Ok(pa)
     }
-}
 
-impl Memory for ByHand<'_> {
-    fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
+    /// Reads the system's memory in one step where Apple's CPUs do, and a device by accesses of `widest` bytes at most.
+    fn load(&mut self, va: u64, to: &mut [u8], widest: usize) -> Result<(), u64> {
         if let Some(from) = self.whole(va, to.len(), Access::Read)? {
             // SAFETY: the system's memory, mapped for good, and no reference of ours is to it. It holds the same after.
             let value = unsafe { runtime::exchange(from, to.len(), 0, 0) };
             to.copy_from_slice(&value.to_le_bytes()[..to.len()]);
             return Ok(());
         }
-        self.pieces(va, to.len(), Access::Read, |pa, at, len| {
+        self.pieces(va, to.len(), Access::Read, widest, |pa, at, len| {
             let value = system::load(pa, len).unwrap_or_else(|| {
                 let from = ram(pa).or_else(|| device(pa));
                 // SAFETY: `answers` has said that something is there, and what a device does is the system's
@@ -220,14 +221,15 @@ impl Memory for ByHand<'_> {
         })
     }
 
-    fn write(&mut self, _: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
+    /// Writes it, likewise.
+    fn store(&mut self, va: u64, from: &[u8], widest: usize) -> Result<(), u64> {
         if let Some(to) = self.whole(va, from.len(), Access::Write)? {
             let mut value = [0; 16];
             value[..from.len()].copy_from_slice(from);
             let value = u128::from_le_bytes(value);
             let mut old = value;
             loop {
-                // SAFETY: as in `read`.
+                // SAFETY: as in `load`.
                 let there = unsafe { runtime::exchange(to, from.len(), old, value) };
                 if there == old {
                     return Ok(());
@@ -235,17 +237,35 @@ impl Memory for ByHand<'_> {
                 old = there;
             }
         }
-        self.pieces(va, from.len(), Access::Write, |pa, at, len| {
+        self.pieces(va, from.len(), Access::Write, widest, |pa, at, len| {
             let mut value = [0; 8];
             value[..len].copy_from_slice(&from[at..][..len]);
             let value = u64::from_le_bytes(value);
             if system::store(pa, len, value).is_none()
                 && let Some(to) = ram(pa).or_else(|| device(pa))
             {
-                // SAFETY: as in `read`; no reference of ours is to the system's memory.
+                // SAFETY: as in `load`; no reference of ours is to the system's memory.
                 unsafe { way::store(to, len, value) };
             }
         })
+    }
+}
+
+impl Memory for ByHand<'_> {
+    fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
+        self.load(va, to, 8)
+    }
+
+    fn write(&mut self, _: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
+        self.store(va, from, 8)
+    }
+
+    fn read_words(&mut self, _: &Vcpu, va: u64, to: &mut [u8; 8]) -> Result<(), u64> {
+        self.load(va, to, 4)
+    }
+
+    fn write_words(&mut self, _: &Vcpu, va: u64, from: &[u8; 8]) -> Result<(), u64> {
+        self.store(va, from, 4)
     }
 
     fn exchange(

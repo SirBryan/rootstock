@@ -17,6 +17,8 @@ struct Device {
     seen: Vec<Seen>,
     /// Others are kept out.
     is_alone: bool,
+    /// It is memory, and no device.
+    is_plain: bool,
 }
 
 fn inside(va: u64, len: usize) -> Result<(), u64> {
@@ -43,6 +45,23 @@ impl Memory for Device {
         let value = u128::from_le_bytes(value);
         self.seen.push((va, from.len(), Some(value)));
         Ok(())
+    }
+
+    fn read_words(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8; 8]) -> Result<(), u64> {
+        if self.is_plain {
+            return self.read(vcpu, va, to);
+        }
+        let (first, second) = to.split_at_mut(4);
+        self.read(vcpu, va, first)?;
+        self.read(vcpu, va + 4, second)
+    }
+
+    fn write_words(&mut self, vcpu: &Vcpu, va: u64, from: &[u8; 8]) -> Result<(), u64> {
+        if self.is_plain {
+            return self.write(vcpu, va, from);
+        }
+        self.write(vcpu, va, &from[..4])?;
+        self.write(vcpu, va + 4, &from[4..])
     }
 
     fn exchange(
@@ -76,11 +95,19 @@ fn done(word: u32, at: u64) -> (Vcpu, Vec<Seen>, Result<(), Undone>) {
 
 /// The same for several instructions, up to the first that fails, and with `found` for the exchanges.
 fn all_done(words: &[u32], at: u64, found: &[u128]) -> (Vcpu, Vec<Seen>, Result<(), Undone>) {
+    let found = found.to_vec();
+    done_on(
+        Device {
+            found,
+            ..Device::default()
+        },
+        words,
+        at,
+    )
+}
+
+fn done_on(mut device: Device, words: &[u32], at: u64) -> (Vcpu, Vec<Seen>, Result<(), Undone>) {
     let mut vcpu = Vcpu::RESET;
-    let mut device = Device {
-        found: found.to_vec(),
-        ..Device::default()
-    };
     for (n, x) in (0..).zip(&mut vcpu.cpu.x) {
         *x = 0x101 * n;
     }
@@ -125,6 +152,43 @@ fn a_device_sees_one_access_of_its_size_for_each_element() {
     ] {
         let (_, saw, done) = done(word, DEVICE);
         assert_eq!((done, &saw[..]), (Ok(()), seen), "{word:08x}");
+    }
+}
+
+/// A device is told of each word. In memory no other vCPU may see one without the other, where ARM promises both at once.
+#[test]
+fn two_words_are_one_access_inside_16_bytes_of_memory_and_two_of_a_device() {
+    // ldp w1, w3, [x2]; ldpsw x1, x3, [x2]; stp w1, w3, [x2]
+    for (word, value) in [
+        (0x2940_0c41, None),
+        (0x6940_0c41, None),
+        (0x2900_0c41, Some([0x101, 0x303])),
+    ] {
+        for (is_plain, at) in [false, true]
+            .into_iter()
+            .flat_map(|is_plain| [0, 4, 6, 8, 12].map(|at| (is_plain, at)))
+        {
+            let device = Device {
+                is_plain,
+                ..Device::default()
+            };
+            let (vcpu, saw, done) = done_on(device, &[word], DEVICE + at);
+            let first = |value: [u128; 2]| value[0];
+            let second = |value: [u128; 2]| value[1];
+            let seen = if is_plain && at <= 8 {
+                vec![(DEVICE + at, 8, value.map(|[low, high]| high << 32 | low))]
+            } else {
+                vec![
+                    (DEVICE + at, 4, value.map(first)),
+                    (DEVICE + at + 4, 4, value.map(second)),
+                ]
+            };
+            assert_eq!((done, saw), (Ok(()), seen), "{word:08x} at {at}");
+            if value.is_none() {
+                let word = |at: u64| (0..4).fold(0, |all, n| all | (at + n) << (8 * n));
+                assert_eq!([vcpu.cpu.x[1], vcpu.cpu.x[3]], [word(at), word(at + 4)]);
+            }
+        }
     }
 }
 

@@ -1278,7 +1278,7 @@ impl Monitor {
     }
 
     /// Calls `each` with every aligned piece of `len` bytes from `va` on: where it is, how far that is from `va`, and its length of 1, 2, 4 or 8 bytes. An access of such a size to a multiple
-    /// of it is one piece, and so done at once. The error is the first address that the access cannot
+    /// of it is one piece, and so done at once, but for a device, whose pieces have `widest` bytes at most. The error is the first address that the access cannot
     /// reach; then nothing was called.
     fn pieces(
         &mut self,
@@ -1286,17 +1286,55 @@ impl Monitor {
         va: u64,
         len: usize,
         access: Access,
+        widest: usize,
         mut each: impl FnMut(Piece, usize, usize),
     ) -> Result<(), u64> {
         self.parts(vcpu, va, len, access, |start, from, to| {
             let mut done = from;
             while done < to {
                 let piece = start.on(done - from);
-                let size = piece.reach(to - done);
+                let size = piece.reach(to - done, widest);
                 each(piece, done, size);
                 done += size;
             }
         })
+    }
+
+    /// Reads guest memory by pieces.
+    fn load(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8], widest: usize) -> Result<(), u64> {
+        self.pieces(
+            vcpu,
+            va,
+            to.len(),
+            Access::Read,
+            widest,
+            |piece, at, len| {
+                to[at..][..len].copy_from_slice(&piece.load(len).to_le_bytes()[..len]);
+            },
+        )
+    }
+
+    /// Writes it, likewise.
+    fn store(&mut self, vcpu: &Vcpu, va: u64, from: &[u8], widest: usize) -> Result<(), u64> {
+        self.pieces(
+            vcpu,
+            va,
+            from.len(),
+            Access::Write,
+            widest,
+            |piece, at, len| {
+                let mut value = [0; 16];
+                value[..len].copy_from_slice(&from[at..][..len]);
+                piece.store(len, u128::from_le_bytes(value));
+            },
+        )?;
+        if aes::has_job() {
+            // It takes a while, and no other vCPU is to wait for this one meanwhile.
+            self.shadow.sleep(&self.here);
+            aes::finish();
+            self.shadow.wake(&self.here);
+        }
+        Ok(())
     }
 
     /// Calls `each` for the part of `len` bytes from `va` on that is on one x86 page, and for the one on
@@ -1892,24 +1930,19 @@ impl Host for Monitor {
 
 impl Memory for Monitor {
     fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
-        self.pieces(vcpu, va, to.len(), Access::Read, |piece, at, len| {
-            to[at..][..len].copy_from_slice(&piece.load(len).to_le_bytes()[..len]);
-        })
+        self.load(vcpu, va, to, 8)
     }
 
     fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
-        self.pieces(vcpu, va, from.len(), Access::Write, |piece, at, len| {
-            let mut value = [0; 16];
-            value[..len].copy_from_slice(&from[at..][..len]);
-            piece.store(len, u128::from_le_bytes(value));
-        })?;
-        if aes::has_job() {
-            // It takes a while, and no other vCPU is to wait for this one meanwhile.
-            self.shadow.sleep(&self.here);
-            aes::finish();
-            self.shadow.wake(&self.here);
-        }
-        Ok(())
+        self.store(vcpu, va, from, 8)
+    }
+
+    fn read_words(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8; 8]) -> Result<(), u64> {
+        self.load(vcpu, va, to, 4)
+    }
+
+    fn write_words(&mut self, vcpu: &Vcpu, va: u64, from: &[u8; 8]) -> Result<(), u64> {
+        self.store(vcpu, va, from, 4)
     }
 
     fn exchange(

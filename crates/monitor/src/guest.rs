@@ -80,13 +80,13 @@ impl Piece {
 
     /// How many of the next `left` bytes, up to 16 and all on this page, are the next piece. In the RAM an
     /// access that x86 has is one, wherever it is, as other vCPUs may see no half of it: that is how
-    /// units do it. A device gets aligned ones of up to 8 bytes.
-    pub(crate) fn reach(self, left: usize) -> usize {
+    /// units do it. A device gets aligned ones of up to `widest` bytes.
+    pub(crate) fn reach(self, left: usize, widest: usize) -> usize {
         let (at, most) = match self {
             Piece::Ram(at) if left == 16 => (at.addr() as u64, 16),
             Piece::Ram(_) if left <= 8 && left.is_power_of_two() => return left,
             Piece::Ram(at) => (at.addr() as u64, 8),
-            Piece::Device(pa) => (pa, 8),
+            Piece::Device(pa) => (pa, widest),
         };
         most.min(1 << at.trailing_zeros().min(left.ilog2()))
     }

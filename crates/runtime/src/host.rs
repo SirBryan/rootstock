@@ -187,6 +187,18 @@ pub trait Memory {
     /// Writes it, likewise.
     fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
 
+    /// Reads the two words of an LDP of W registers, all of them inside 16 aligned bytes: in memory one step for other vCPUs, as
+    /// ARM has it with FEAT_LSE2, and for a device two accesses of 4 bytes. A host with devices has one of its own; what is here
+    /// does for one without.
+    fn read_words(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8; 8]) -> Result<(), u64> {
+        self.read(vcpu, va, to)
+    }
+
+    /// Writes those of an STP, likewise.
+    fn write_words(&mut self, vcpu: &Vcpu, va: u64, from: &[u8; 8]) -> Result<(), u64> {
+        self.write(vcpu, va, from)
+    }
+
     /// In one step against other vCPUs: stores the lowest `bytes` of `new` if memory holds those of
     /// `old`. Returns what memory held. Bytes above the lowest `bytes` are 0 in all three.
     ///

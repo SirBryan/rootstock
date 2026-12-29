@@ -103,7 +103,7 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
             let [first, second] = if size == Size::D {
                 hand.read_16(va)?
             } else {
-                [hand.read(va, size)?, hand.read(nth(va, size, 1), size)?]
+                hand.read_words(va)?
             };
             let back = hand.back(Addr::Imm { rn, wb, off });
             hand.set(rt, filled(first, size, fill));
@@ -123,9 +123,7 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
             if size == Size::D {
                 hand.write_16(va, values)?;
             } else {
-                for (n, value) in (0..).zip(values) {
-                    hand.write(nth(va, size, n), size, value)?;
-                }
+                hand.write_words(va, values)?;
             }
             let back = hand.back(Addr::Imm { rn, wb, off });
             hand.write_back(back);
@@ -453,6 +451,33 @@ impl Hand<'_> {
         let both = u128::from(high) << 64 | u128::from(low);
         self.memory
             .write(self.vcpu, va, &both.to_le_bytes())
+            .map_err(|va| Undone::Fault(Access { va, write: true }))
+    }
+
+    /// Two words: at once where they lie inside 16 aligned bytes, by FEAT_LSE2, and two accesses elsewhere.
+    fn read_words(&mut self, va: u64) -> Done<[u64; 2]> {
+        if va % 16 > 8 {
+            return Ok([
+                self.read(va, Size::S)?,
+                self.read(nth(va, Size::S, 1), Size::S)?,
+            ]);
+        }
+        let mut bytes = [0; 8];
+        self.memory
+            .read_words(self.vcpu, va, &mut bytes)
+            .map_err(|va| Undone::Fault(Access { va, write: false }))?;
+        let both = u64::from_le_bytes(bytes);
+        Ok([both & u64::from(u32::MAX), both >> 32])
+    }
+
+    fn write_words(&mut self, va: u64, [low, high]: [u64; 2]) -> Done {
+        if va % 16 > 8 {
+            self.write(va, Size::S, low)?;
+            return self.write(nth(va, Size::S, 1), Size::S, high);
+        }
+        let both = high << 32 | low & u64::from(u32::MAX);
+        self.memory
+            .write_words(self.vcpu, va, &both.to_le_bytes())
             .map_err(|va| Undone::Fault(Access { va, write: true }))
     }
 
