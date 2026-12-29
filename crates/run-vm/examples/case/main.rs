@@ -198,7 +198,7 @@ mod on_kvm {
                         tell_parts(&told);
                         let gone = thrown_out(&told.log);
                         // These are about it.
-                        if gone != 0 && !["apps", "full", "day"].contains(&case.name) {
+                        if gone != 0 && !["apps", "full", "day", "turned"].contains(&case.name) {
                             return Err(format!(
                                 "the cache was full and threw out {gone} units: the numbers are of that, not of {}",
                                 case.name

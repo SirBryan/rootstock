@@ -21,7 +21,7 @@ use crate::cases::{Samples, now};
 use crate::gic::{self, VIRTUAL};
 use crate::mmu::{Granule, climb, fresh};
 
-const MOST: usize = 24;
+pub(crate) const MOST: usize = 24;
 pub(crate) const A_DAY: usize = 30;
 /// In each part of the day.
 pub(crate) const VISITS: usize = 3 * A_DAY;
@@ -88,7 +88,7 @@ pub(crate) fn run() -> ! {
 }
 
 /// Installs so many apps, and has the vCPU go to the first.
-fn install<const N: usize>() -> [Program; N] {
+pub(crate) fn install<const N: usize>() -> [Program; N] {
     let calls = frame_of(0, &CALLS);
     let data = fresh(1);
     let app = |number: usize| {
@@ -117,12 +117,12 @@ extern "C" fn main() {
         ("fourteen apps in turn", 14),
         ("twenty-four apps in turn", MOST),
     ] {
-        apps[..few].iter().enumerate().for_each(visit);
+        apps[..few].iter().enumerate().for_each(call_all);
         let mut samples = Samples::begin(name);
         for _ in 0..ROUNDS {
             for one in apps[..few].iter().enumerate() {
                 let since = now();
-                visit(one);
+                call_all(one);
                 samples.add(now() - since, FUNCTIONS);
             }
         }
@@ -137,14 +137,14 @@ extern "C" fn main() {
     ] {
         let mut samples = Samples::begin(name);
         let since = now();
-        visit((MOST / 2, &apps[MOST / 2]));
+        call_all((MOST / 2, &apps[MOST / 2]));
         samples.add(now() - since, FUNCTIONS);
         samples.tell();
     }
 }
 
 /// Calls each function of an app once.
-fn visit((number, app): (usize, &Program)) {
+pub(crate) fn call_all((number, app): (usize, &Program)) {
     app.go();
     call(number, 0, PAGES);
 }
@@ -191,7 +191,7 @@ extern "C" fn a_day() {
     can_sleep();
     together(CPUS);
     let apps = install::<A_DAY>();
-    apps.iter().enumerate().for_each(visit);
+    apps.iter().enumerate().for_each(call_all);
     let mut last = 0;
     let mut in_turn = || {
         last = (last + 1) % A_DAY;

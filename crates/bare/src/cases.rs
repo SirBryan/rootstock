@@ -60,6 +60,7 @@ mod stops;
 mod switch;
 mod timer;
 mod tiny;
+mod turned;
 mod visits;
 mod wake;
 mod ways;
@@ -123,6 +124,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "parts" => parts::run(),
         "tiny" => tiny::run(),
         "prefetch" => ahead::run(),
+        "turned" => turned::run(),
         "queue" => queue::run(14),
         "queue-of-8" => queue::run(8),
         "range" => range::run(),
