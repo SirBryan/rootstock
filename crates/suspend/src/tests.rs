@@ -533,6 +533,26 @@ fn one_that_is_late_leaves_what_others_wrote() {
     assert_eq!(Whole::load(&spoilt).err(), Some(Refusal::NoState));
 }
 
+/// Without that the state would be summed up while a vCPU still writes its part, and nobody could go on from it.
+#[test]
+fn one_that_stops_twice_for_a_park_is_not_taken_for_another() {
+    let stopped = Stopped::new();
+    for park in 1..4 {
+        assert!(!stopped.is_last(0, park, 3));
+        assert!(!stopped.is_last(1, park, 3));
+        assert!(!stopped.is_last(1, park, 3), "vCPU 2 still runs");
+        assert!(!stopped.is_last(0, park, 3));
+        assert!(stopped.is_last(2, park, 3));
+        // Nor does the last one do its work twice.
+        assert!(!stopped.is_last(2, park, 3));
+        assert!(!stopped.is_last(1, park, 3));
+    }
+    // Who is late for one park still counts for the next.
+    assert!(!stopped.is_last(0, 5, 2));
+    assert!(!stopped.is_last(1, 4, 2));
+    assert!(stopped.is_last(1, 5, 2));
+}
+
 #[test]
 fn each_park_counts_its_own_vcpus() {
     let mut seen = 0;

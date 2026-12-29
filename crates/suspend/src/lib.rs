@@ -30,9 +30,10 @@ mod tests;
 
 use core::fmt;
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
 use a64::SysReg;
+use abi::MAX_CPUS;
 use el1::psci::{Power, Switch};
 use el1::timer;
 use el1::{SHOWN, Shown};
@@ -86,10 +87,46 @@ const fn of_cpu(number: usize) -> Range<usize> {
     CPUS + number * CPU..CPUS + (number + 1) * CPU
 }
 
-/// What a count of the vCPUs that have stopped is after one more, for the park with this number: the number in the high half, how many in the low one. `None`: it is one that
-/// is late for a park which is over, and doesn't count.
-#[must_use]
-pub fn count(before: u64, park: u32) -> Option<u64> {
+/// Which vCPUs have stopped for the last park. Each counts once, however often it says so.
+#[derive(Debug)]
+pub struct Stopped {
+    /// The number of the park for which each one stopped last. Only that vCPU writes it.
+    parks: [AtomicU32; MAX_CPUS as usize],
+    /// The number of the last park, and in the low half how many vCPUs have stopped for it.
+    all: AtomicU64,
+}
+
+impl Stopped {
+    #[must_use]
+    pub const fn new() -> Stopped {
+        Stopped {
+            parks: [const { AtomicU32::new(0) }; MAX_CPUS as usize],
+            all: AtomicU64::new(0),
+        }
+    }
+
+    /// vCPU `number`, which calls this, has stopped for the park with this number. `true` for one alone: with it all `cpus` have.
+    ///
+    /// One that is late for a park which is over doesn't count, and one that has said so before doesn't count again.
+    pub fn is_last(&self, number: usize, park: u32, cpus: u32) -> bool {
+        let is_told = |last: &AtomicU32| last.swap(park, Relaxed) == park;
+        if self.parks.get(number).is_none_or(is_told) {
+            return false;
+        }
+        let count = |before| count(before, park);
+        let before = self.all.try_update(AcqRel, Acquire, count);
+        before.ok().and_then(count) == Some(u64::from(park) << 32 | u64::from(cpus))
+    }
+}
+
+impl Default for Stopped {
+    fn default() -> Stopped {
+        Stopped::new()
+    }
+}
+
+/// What `Stopped::all` is after one more, for the park with this number. `None`: it is one that is late for a park which is over, and doesn't count.
+fn count(before: u64, park: u32) -> Option<u64> {
     let last = (before >> 32) as u32;
     if park == last {
         return Some(before + 1);

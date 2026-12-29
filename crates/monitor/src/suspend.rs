@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
-use ::suspend::{Image, Parked, Promises, Refusal, Saved, count, switches, words};
+use ::suspend::{Image, Parked, Promises, Refusal, Saved, Stopped, switches, words};
 use el1::Identity;
 use state::Vcpu;
 
@@ -23,8 +23,7 @@ struct Out {
 }
 
 static OUT: Once<Out> = Once::new();
-/// The number of the park that came last, and in the low half how many vCPUs have stopped for it.
-static PARKED: AtomicU64 = AtomicU64::new(0);
+static STOPPED: Stopped = Stopped::new();
 
 fn promises(identity: &Identity) -> Promises {
     Promises::new(start::boot(), system::spis(), identity)
@@ -58,10 +57,7 @@ pub(crate) fn stopped(number: u32, park: u32, how: Parked<'_>) {
         return;
     };
     out.image.vcpu(number as usize, how);
-    let count = |before| count(before, park);
-    let before = PARKED.try_update(AcqRel, Acquire, count);
-    let now = before.ok().and_then(count);
-    if now == Some(u64::from(park) << 32 | u64::from(start::boot().cpus)) {
+    if STOPPED.is_last(number as usize, park, start::boot().cpus) {
         last(out);
     }
 }
