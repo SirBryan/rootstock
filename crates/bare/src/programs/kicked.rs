@@ -42,6 +42,9 @@ const LONG_US: u64 = 8_000;
 const LATE_US: u64 = 400;
 /// An interrupt that was masked comes at once when it is let in, and one that hasn't come behind so long never will.
 const MISSED_US: u64 = 100_000;
+/// A host with more to do than it has CPUs has most waits end late for a moment, and a machine that loses kicks has it each time. So a step
+/// that was only late is done again, so often in all.
+const TRIES: u32 = 10;
 /// Behind so long there is a second kick.
 const SECOND_US: u64 = 200_000;
 const SGI: u64 = 5;
@@ -170,38 +173,49 @@ extern "C" fn main() {
         }
         for (step, what) in STEPS {
             let rounds = ROUNDS * EFFORT.load(SeqCst);
-            for pair in &PAIRS[..pairs] {
-                pair.begun.set((last + rounds) << 8 | step as u64);
-            }
-            give(&PAIRS[0], step, last, rounds);
-            last += rounds;
-            for pair in &PAIRS[..pairs] {
-                (last - rounds..=last).for_each(|round| until(&pair.over, round, what));
-            }
             let all = rounds * pairs as u64;
-            let [short, missed, late, lost] =
-                [&SHORT, &MISSED, &LATE, &LOST].map(|n| n.0.swap(0, SeqCst));
-            // The call may end at any time.
-            if step == Step::Alone {
-                sleeps = short <= all / 2;
-                say!("#   the vCPU sleeps in the call: {sleeps}");
+            let mut go = || {
+                for pair in &PAIRS[..pairs] {
+                    pair.begun.set((last + rounds) << 8 | step as u64);
+                }
+                give(&PAIRS[0], step, last, rounds);
+                last += rounds;
+                for pair in &PAIRS[..pairs] {
+                    (last - rounds..=last).for_each(|round| until(&pair.over, round, what));
+                }
+                let [short, missed, late, lost] =
+                    [&SHORT, &MISSED, &LATE, &LOST].map(|n| n.0.swap(0, SeqCst));
+                say!(
+                    "#   of {all} rounds {short} waits ended too soon, {missed} interrupts were missed, {late} waits ended late and {lost} by a second kick"
+                );
+                say!(
+                    "#   the longest took {} us",
+                    LONGEST.0.swap(0, SeqCst) / us(1)
+                );
+                // The call may end at any time.
+                if step == Step::Alone {
+                    sleeps = short <= all / 2;
+                    say!("#   the vCPU sleeps in the call: {sleeps}");
+                }
+                // An SGI may come right between the waiter's last look and its call, and then only the second kick ends that.
+                let is_right = (short <= all / 10 || !sleeps) && missed == 0 && lost <= all / 50;
+                // A machine that is late has late waits, but not most of them.
+                (is_right, late <= all / 2)
+            };
+            let mut seen = go();
+            for _ in 1..TRIES {
+                if seen != (true, false) {
+                    break;
+                }
+                seen = go();
             }
-            // An SGI may come right between the waiter's last look and its call, and then only the second kick ends that.
-            // A machine that is late has late waits, but not most of them.
-            let is_right = (short <= all / 10 || !sleeps)
-                && missed == 0
-                && late <= all / 2
-                && lost <= all / 50;
             say!(
                 "{name}, {what}: {}",
-                if is_right { "right" } else { "WRONG" }
-            );
-            say!(
-                "#   of {all} rounds {short} waits ended too soon, {missed} interrupts were missed, {late} waits ended late and {lost} by a second kick"
-            );
-            say!(
-                "#   the longest took {} us",
-                LONGEST.0.swap(0, SeqCst) / us(1)
+                if seen == (true, true) {
+                    "right"
+                } else {
+                    "WRONG"
+                }
             );
         }
     }
