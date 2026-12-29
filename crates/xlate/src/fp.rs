@@ -29,6 +29,7 @@ mod tests;
 mod estimates;
 mod halves;
 mod lanes;
+mod nans;
 mod products;
 
 use a64::{
@@ -80,13 +81,14 @@ const fn width(sf: bool) -> Width {
     if sf { Width::B64 } else { Width::B32 }
 }
 
-/// Whether a unit does the instruction `word` by itself for all operands once it has met some that it
-/// didn't: a quotient of zeros, a step to one or to a root, of zero and infinity, or the root of a negative number.
+/// Whether a unit does the instruction `word` by itself for all operands, or for more of them, once it has met some that it didn't: a
+/// quotient of zeros, a step to one or to a root, of zero and infinity, the root of a negative number, a NaN, or a number too large for an
+/// integer.
 #[must_use]
 pub fn learns(word: u32) -> bool {
     let size = match decode(word) {
         Inst::Fp2 {
-            op: Fp2Op::Div,
+            op: Fp2Op::Div | Fp2Op::Max | Fp2Op::Min | Fp2Op::MaxNm | Fp2Op::MinNm,
             size,
             ..
         }
@@ -95,16 +97,55 @@ pub fn learns(word: u32) -> bool {
             size,
             ..
         }
-        | Inst::V2 {
-            op: V2Op::Fsqrt,
-            esz: size,
+        | Inst::Fp3 { size, .. }
+        | Inst::Fcmp {
+            signal: true, size, ..
+        }
+        | Inst::FcmpZero {
+            signal: true, size, ..
+        }
+        | Inst::Fccmp {
+            signal: true, size, ..
+        } => size,
+        Inst::V3 { op, esz, .. } => {
+            use V3Op::{
+                Facge, Facgt, Fcmge, Fcmgt, Fmax, Fmaxnm, Fmin, Fminnm, Fmla, Fmls, Frecps, Frsqrts,
+            };
+            if !matches!(
+                op,
+                Facge
+                    | Facgt
+                    | Fcmge
+                    | Fcmgt
+                    | Fmax
+                    | Fmaxnm
+                    | Fmin
+                    | Fminnm
+                    | Fmla
+                    | Fmls
+                    | Frecps
+                    | Frsqrts
+            ) {
+                return false;
+            }
+            esz
+        }
+        Inst::VElem {
+            op: V3Op::Fmla | V3Op::Fmls,
+            esz,
             ..
         }
-        | Inst::V3 {
-            op: V3Op::Frecps | V3Op::Frsqrts,
-            esz: size,
+        | Inst::V2 {
+            op: V2Op::Fcmge | V2Op::Fcmgt | V2Op::Fcmle | V2Op::Fcmlt | V2Op::Fsqrt,
+            esz,
             ..
-        } => size,
+        } => esz,
+        Inst::V2 {
+            op: V2Op::Fcvtzs | V2Op::Fcvtns | V2Op::Fcvtms | V2Op::Fcvtps,
+            esz,
+            lanes,
+            ..
+        } if esz != Size::D || lanes == Lanes::One => esz,
         _ => return false,
     };
     size != Size::H
@@ -193,8 +234,12 @@ impl Emitter<'_> {
                 Fp2Op::Mul => self.multiply(false, size, vd, vn, vm),
                 Fp2Op::Nmul => self.multiply(true, size, vd, vn, vm),
                 // A quiet NaN is an invalid operand for x86 here, so the two kinds are one.
-                Fp2Op::Max | Fp2Op::MaxNm => self.extreme(true, size, vd, vn, vm),
-                Fp2Op::Min | Fp2Op::MinNm => self.extreme(false, size, vd, vn, vm),
+                Fp2Op::Max | Fp2Op::MaxNm => {
+                    self.extreme(true, op == Fp2Op::MaxNm, size, vd, [vn, vm]);
+                }
+                Fp2Op::Min | Fp2Op::MinNm => {
+                    self.extreme(false, op == Fp2Op::MinNm, size, vd, [vn, vm]);
+                }
             },
             Inst::Fp3 {
                 op,
@@ -591,13 +636,20 @@ impl Emitter<'_> {
     }
 
     /// x86 gives its second operand for two zeros, so it is asked both ways round.
-    fn extreme(&mut self, largest: bool, size: Size, vd: V, vn: V, vm: V) {
+    fn extreme(&mut self, largest: bool, to_numbers: bool, size: Size, vd: V, [vn, vm]: [V; 2]) {
         let [t, u, w] = self.vector_scratch();
         let (op, join) = if largest {
             (by(size, VMAXSS, VMAXSD), VANDPS)
         } else {
             (by(size, VMINSS, VMINSD), VORPS)
         };
+        if size != Size::H && self.meets_nans() {
+            let shape = lanes::Shape {
+                lanes: Lanes::One,
+                esz: size,
+            };
+            return self.extremes_and_nans(largest, to_numbers, shape, vd, [vn, vm]);
+        }
         if size == Size::H {
             self.widen_half(t, vn);
             self.widen_half(u, vm);
@@ -639,6 +691,19 @@ impl Emitter<'_> {
             self.tell_underflow(false, u, t);
             return self.write_half(vd, t);
         }
+        let meets_nans = self.meets_nans();
+        if meets_nans && self.is_again() {
+            let (op, turned) = nans::of_scalars(op);
+            let shape = lanes::Shape {
+                lanes: Lanes::One,
+                esz: size,
+            };
+            let factor = nans::Factor {
+                from: vm,
+                lane: None,
+            };
+            return self.sum_and_nans(op, turned, shape, vd, [va, vn], factor);
+        }
         let clean = self.is_clean(va, size);
         let a = self.vector_read_low(va, size, t);
         let n = self.vector_read_low(vn, size, u);
@@ -652,6 +717,9 @@ impl Emitter<'_> {
         let enough = known_a && (known_n || op == Fp3Op::Madd);
         if self.one_nan() || self.flushes() {
             // The check covers it.
+        } else if !enough && meets_nans {
+            self.asm.vector_flags(by(size, VUCOMISS, VUCOMISD), a, n);
+            self.again_if(Cc::P);
         } else if !enough {
             if a.0 < 16 && n.0 < 16 {
                 const LESS: u8 = 1;
@@ -662,7 +730,12 @@ impl Emitter<'_> {
             self.vector_numbers_are(va, bits);
             self.vector_numbers_are(vn, bits);
         }
-        let numbers = known_m && (known_n || !enough);
+        let numbers = known_m
+            && if meets_nans {
+                known_a && known_n
+            } else {
+                known_n || !enough
+            };
         // If it traps, it has written nothing.
         let direct = va == vd && clean && !self.one_nan() && !self.flushes();
         let to = if direct { a } else { t };
@@ -851,7 +924,11 @@ impl Emitter<'_> {
         }
         let read = self.next().map_or(0, |next| next.conditions());
         let swapped = read & SWAPPED != 0;
-        self.float_flags(signal, swapped, size, vn, vm);
+        if signal && size != Size::H && self.meets_nans() {
+            self.signal_flags(swapped, size, vn, vm);
+        } else {
+            self.float_flags(signal, swapped, size, vn, vm);
+        }
         self.set_flags(Form::Compare { swapped });
     }
 
@@ -878,7 +955,11 @@ impl Emitter<'_> {
                 (Some(not), None)
             }
         };
-        self.float_flags(signal, false, size, vn, Some(vm));
+        if signal && size != Size::H && self.meets_nans() {
+            self.signal_flags(false, size, vn, Some(vm));
+        } else {
+            self.float_flags(signal, false, size, vn, Some(vm));
+        }
         self.compared_to_ax(false);
         for not in [first, second].into_iter().flatten() {
             self.asm.land(not);

@@ -42,6 +42,8 @@ Monitor ABI 8, as before.
   that for a number that may be an integer. In Bun a turn of a loop with `Math.floor` of such numbers takes 43 ns in place of 1,071, and one with
   `s = s * 16807 % 2147483647` 34 in place of 653.
 - Four numbers at once to integers without a sign, rounded to the nearest, or with bits behind the point: 1 ns or less, in place of 0.2 us.
+- Code that meets a NaN again and again in a comparison, a maximum or minimum, or a sum of products no longer stops the virtual processor for each.
+  After 100 at one place each takes 0.5 to 4.5 ns (AMD EPYC 9V74). In JavaScript a comparison with `undefined` is one with a NaN.
 - Programs that shift vectors by a register, with rounding and without an overflow (SQSHL, UQSHL, SQRSHL and UQRSHL of 16 and 32 bits), as neural networks with small integers and
   some code for pictures do: a loop that scales sums to bytes took 4,061 ms on an Intel Core i9-13900H and takes 76; built for that CPU it takes 24
   (`cargo xtask speed quantize`, best of seven).

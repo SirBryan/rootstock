@@ -1775,3 +1775,163 @@ fn an_integer_without_a_sign_becomes_a_number_whatever_made_it() {
         }
     }
 }
+
+/// Where the state of a filter has met a NaN once, or JavaScript compares what is undefined, an instruction meets one in each turn. Once
+/// it has met that often it takes any numbers and any quiet NaN without help, and says of them what ARM does.
+#[test]
+fn what_often_meets_a_nan_learns_to_do_without_help() {
+    let is_other = |name: &str| {
+        ["fdiv", "frec", "frsq", "fsqrt"]
+            .iter()
+            .any(|it| name.starts_with(it))
+    };
+    let all = [forms(), vector_forms()];
+    let words = all.iter().flatten().filter(|(name, _)| !is_other(name));
+    let words = words.flat_map(|(_, words)| words.iter().copied());
+    // Of the comparisons under a condition one for each of these.
+    let words: Vec<u32> = words
+        .filter(|&word| crate::learns(word))
+        .filter(|&word| !matches!(decode(word), Inst::Fccmp { nzcv, .. } if nzcv != 5))
+        .collect();
+    assert!(words.len() > 100, "{}", words.len());
+    let mut window = Box::new([0; WINDOW_BYTES]);
+    let sets = [
+        [0, 1, 2, 3],
+        [1, 1, 2, 3],
+        [2, 1, 2, 3],
+        [3, 1, 2, 3],
+        [30, 17, 31, 16],
+        [0, 1, 1, 1],
+    ];
+    for features in [Features::default(), Features::AVX512] {
+        let plan = Plan::new(features);
+        if plan.features.has(Features::AVX512) && !is_x86_feature_detected!("avx512vl") {
+            continue;
+        }
+        for (&word, registers) in words
+            .iter()
+            .flat_map(|word| sets.map(|registers| (word, registers)))
+        {
+            let translator = Counting(Translator::new(plan.clone()), 0);
+            let mut tester = Tester::new(translator, plan.clone()).unwrap();
+            let inst = decode(word);
+            let places = fields(&inst).or_else(|| vector_fields(&inst)).unwrap();
+            let [d, n, m, a] = registers;
+            let step = places.iter().fold(word, |word, field| {
+                word | match field {
+                    Field::Vector(0) => d,
+                    Field::Vector(5) => n << 5,
+                    Field::Vector(10) => a << 10,
+                    field => field.with(m),
+                }
+            });
+            let inst = decode(step);
+            // Each turn has the operands anew: mov v0, v20 and so on, msr nzcv, x3, and mrs x2, nzcv, subs x1, x1, #1, b.ne behind it.
+            let copy = |from: u32, to: u32| 0x4ea0_1c00 | from << 16 | from << 5 | to;
+            let words = [
+                copy(20, d),
+                copy(21, n),
+                copy(22, m),
+                copy(23, a),
+                0xd51b_4203,
+                step,
+                0xd53b_4202,
+                0xf100_0421,
+                0x54ff_ff01,
+            ];
+            let size = match inst {
+                Inst::Fp2 { size, .. }
+                | Inst::Fp3 { size, .. }
+                | Inst::Fcmp { size, .. }
+                | Inst::FcmpZero { size, .. }
+                | Inst::Fccmp { size, .. } => size,
+                _ => lanes_of(&inst).0,
+            };
+            let mut run =
+                |rounds: u64, fpcr: u32, nzcv: u32, operand: &dyn Fn(usize, usize) -> u64| {
+                    let mut before = State {
+                        x: [0; 31],
+                        sp: 0,
+                        pc: CODE_AT,
+                        nzcv: 0,
+                        v: [!0; 32],
+                        fpcr,
+                        fpsr: 0,
+                    };
+                    (before.x[1], before.x[3]) = (rounds, nzcv.into());
+                    for which in 0..4 {
+                        let v = (0..128 / size.bits() as usize).rev();
+                        let v = v.fold(0, |v, lane| {
+                            v << (size.bits() % 128) | u128::from(operand(which, lane))
+                        });
+                        before.v[20 + which] = v;
+                    }
+                    let mut moved = State { nzcv, ..before };
+                    for (to, from) in [d, n, m, a].into_iter().zip(20..) {
+                        moved.v[to as usize] = moved.v[from];
+                    }
+                    let (after, _) = expected(&moved, &[step]);
+                    let mut now = before;
+                    let mut memory = Window {
+                        at: WINDOW_AT,
+                        bytes: &mut window,
+                    };
+                    let outcome = tester.run(&words, &mut now, &mut memory);
+                    assert_eq!(
+                        (outcome, now.v, now.fpsr, now.x[2]),
+                        (Outcome::Done, after.v, after.fpsr, after.nzcv.into()),
+                        "{inst}, {registers:?}: {before:x?}"
+                    );
+                    tester.translator().1
+                };
+            let minus = 1 << (size.bits() - 1);
+            let infinity = if size == Size::S {
+                0x7f80_0000
+            } else {
+                0x7ff0 << 48
+            };
+            let quiet = infinity | infinity >> 1;
+            let numbers = [
+                quiet | 5,
+                quiet | minus | 9,
+                0,
+                minus,
+                power_of_two(size, 1),
+                power_of_two(size, 0) | minus | 3,
+                power_of_two(size, 70),
+            ];
+            let nzcv = match inst {
+                Inst::Fccmp { cond, .. } => (0..16).map(|it| it << 28).find(|&it| holds(cond, it)),
+                _ => None,
+            };
+            let nzcv = nzcv.unwrap_or(1 << 30);
+            assert_eq!(run(1000, 0, nzcv, &|_, _| quiet), 100, "{inst}");
+            for turn in (0..numbers.len().pow(3)).step_by(5) {
+                let operand = |which: usize, lane: usize| {
+                    let turn = turn + lane * 37;
+                    numbers[turn / numbers.len().pow(which as u32 % 3) % numbers.len()]
+                };
+                let asked = run(1, 0, (turn as u32) << 28, &operand);
+                assert_eq!(asked, 100, "{inst}, turn {turn}");
+            }
+            // Others may ask, but the answers are the same.
+            let others = [
+                infinity,
+                infinity | minus,
+                infinity | 1,
+                quiet | 7,
+                1,
+                minus,
+                power_of_two(size, 2) | 1,
+            ];
+            for fpcr in [0, FZ, DN, 1 << 22, 2 << 22, 3 << 22] {
+                for turn in (0..others.len().pow(3)).step_by(31) {
+                    run(1, fpcr, (turn as u32) << 28, &|which, lane| {
+                        let turn = turn + lane * 11;
+                        others[turn / others.len().pow(which as u32 % 3) % others.len()]
+                    });
+                }
+            }
+        }
+    }
+}

@@ -7,6 +7,7 @@
 use a64::{Inst, Lanes, Reg, Round, Size, V, V2Op, V3Op, VAcrossOp, VNarrowOp, VPairOp};
 use unit::Ctx;
 
+use super::nans::{Factor, PASSES};
 use super::{AS_MXCSR, DOWN, QUIET, TO_EVEN, TO_ZERO, UP, power, width};
 use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, Rm, Shift, Vm, Vop, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
@@ -14,25 +15,27 @@ use crate::vector::{SRLD, SRLDQ, SRLQ, Spread, number_bits, sign, splat};
 use crate::vop::*;
 
 /// The predicates of `VCMPPS`. Of these only the first and the last two let a quiet NaN pass.
-const EQUAL: u8 = 0;
+pub(super) const EQUAL: u8 = 0;
 const LESS: u8 = 1;
 const LESS_OR_EQUAL: u8 = 2;
-const GREATER_OR_EQUAL: u8 = 13;
+pub(super) const GREATER_OR_EQUAL: u8 = 13;
 const GREATER: u8 = 14;
-const UNORDERED: u8 = 3;
+pub(super) const UNORDERED: u8 = 3;
+pub(super) const NOT_LESS: u8 = 5;
+pub(super) const ORDERED: u8 = 7;
 const EQUAL_OR_UNORDERED: u8 = 8;
 const LESS_QUIET: u8 = 0x11;
 
 /// An operation on S and on D: of one lane, and of all.
 #[derive(Clone, Copy)]
-struct Float {
+pub(super) struct Float {
     one: [Vop; 2],
     all: [Vop; 2],
 }
 
 macro_rules! float {
     ($($name:ident = $ss:ident $sd:ident $ps:ident $pd:ident,)*) => {
-        $(const $name: Float = Float { one: [$ss, $sd], all: [$ps, $pd] };)*
+        $(pub(super) const $name: Float = Float { one: [$ss, $sd], all: [$ps, $pd] };)*
     };
 }
 
@@ -48,6 +51,8 @@ float! {
     ROUND = VROUNDSS VROUNDSD VROUNDPS VROUNDPD,
     MADD = VFMADD231SS VFMADD231SD VFMADD231PS VFMADD231PD,
     NMADD = VFNMADD231SS VFNMADD231SD VFNMADD231PS VFNMADD231PD,
+    MSUB = VFMSUB231SS VFMSUB231SD VFMSUB231PS VFMSUB231PD,
+    NMSUB = VFNMSUB231SS VFNMSUB231SD VFNMSUB231PS VFNMSUB231PD,
 }
 
 /// Which lanes an instruction works on.
@@ -58,7 +63,7 @@ pub(super) struct Shape {
 }
 
 impl Shape {
-    fn of(self, float: Float) -> Vop {
+    pub(super) fn of(self, float: Float) -> Vop {
         let ops = if self.lanes == Lanes::One {
             float.one
         } else {
@@ -67,7 +72,7 @@ impl Shape {
         ops[usize::from(self.esz == Size::D)]
     }
 
-    fn packed(self, single: Vop, double: Vop) -> Vop {
+    pub(super) fn packed(self, single: Vop, double: Vop) -> Vop {
         if self.esz == Size::D { double } else { single }
     }
 }
@@ -106,10 +111,24 @@ impl Emitter<'_> {
                     V3Op::Fmul | V3Op::Fmulx => self.each(MUL, shape, vd, vn, vm),
                     V3Op::Fdiv => self.each(DIV, shape, vd, vn, vm),
                     V3Op::Fabd => self.difference(shape, vd, vn, vm),
-                    V3Op::Fmax | V3Op::Fmaxnm => self.extremes(true, shape, vd, vn, vm),
-                    V3Op::Fmin | V3Op::Fminnm => self.extremes(false, shape, vd, vn, vm),
+                    V3Op::Fmax | V3Op::Fmaxnm => {
+                        self.extremes(true, op == V3Op::Fmaxnm, shape, vd, [vn, vm]);
+                    }
+                    V3Op::Fmin | V3Op::Fminnm => {
+                        self.extremes(false, op == V3Op::Fminnm, shape, vd, [vn, vm]);
+                    }
                     V3Op::Fmla | V3Op::Fmls => {
                         let [_, u, _] = self.vector_scratch();
+                        let factor = Factor {
+                            from: vm,
+                            lane: None,
+                        };
+                        if self.meets_nans() && self.is_again() {
+                            let minus = op == V3Op::Fmls;
+                            let op = if minus { NMADD } else { MADD };
+                            self.sum_and_nans(op, [false, minus], shape, vd, [vd, vn], factor);
+                            return Ok(());
+                        }
                         let m = self.source(vm, shape, u);
                         let from = (m, vm, number_bits(lanes, esz));
                         self.accumulate_lanes(op == V3Op::Fmls, shape, vd, vn, from);
@@ -150,8 +169,19 @@ impl Emitter<'_> {
             } => {
                 let shape = Shape { lanes, esz };
                 let [t, ..] = self.vector_scratch();
+                let is_sum = matches!(op, V3Op::Fmla | V3Op::Fmls);
+                if is_sum && self.meets_nans() && self.is_again() {
+                    let minus = op == V3Op::Fmls;
+                    let op = if minus { NMADD } else { MADD };
+                    let factor = Factor {
+                        from: vm,
+                        lane: Some(idx),
+                    };
+                    self.sum_and_nans(op, [false, minus], shape, vd, [vd, vn], factor);
+                    return Ok(());
+                }
                 let m = self.element(shape, vm, idx);
-                if matches!(op, V3Op::Fmla | V3Op::Fmls) {
+                if is_sum {
                     let lane = number_bits(Lanes::One, esz) << idx;
                     self.accumulate_lanes(op == V3Op::Fmls, shape, vd, vn, (m, vm, lane));
                 } else {
@@ -362,7 +392,7 @@ impl Emitter<'_> {
 
     /// A host register with the lanes: the register's home, not to be written, or `scratch`. Above 64
     /// bits it is zero; above a single lane it may be anything.
-    fn source(&mut self, register: V, shape: Shape, scratch: Xmm) -> Xmm {
+    pub(super) fn source(&mut self, register: V, shape: Shape, scratch: Xmm) -> Xmm {
         match shape.lanes {
             Lanes::Full => self.vector_read(register, scratch),
             Lanes::One => self.vector_read_low(register, shape.esz, scratch),
@@ -387,7 +417,7 @@ impl Emitter<'_> {
 
     /// One lane of a register, in all lanes: in a register not to be written, which is the second scratch
     /// register or the lane's own.
-    fn element(&mut self, shape: Shape, from: V, lane: u8) -> Xmm {
+    pub(super) fn element(&mut self, shape: Shape, from: V, lane: u8) -> Xmm {
         let [_, u, _] = self.vector_scratch();
         let Shape { lanes, esz } = shape;
         if lanes == Lanes::One && lane == 0 {
@@ -418,7 +448,7 @@ impl Emitter<'_> {
 
     /// The register = `value`, which is in a scratch register or already there. `clear`: it is zero
     /// above the lanes.
-    fn write_lanes(&mut self, vd: V, shape: Shape, value: Xmm, clear: bool) {
+    pub(super) fn write_lanes(&mut self, vd: V, shape: Shape, value: Xmm, clear: bool) {
         let size = match shape.lanes {
             Lanes::Full => Size::Q,
             Lanes::Low => Size::D,
@@ -433,7 +463,14 @@ impl Emitter<'_> {
 
     /// `to` = ones where the comparison holds, a scratch register, as `a` and `b` have to be where there
     /// are 32: the instruction knows 16.
-    fn compare_into(&mut self, shape: Shape, predicate: u8, to: Xmm, a: Xmm, b: impl Into<Vm>) {
+    pub(super) fn compare_into(
+        &mut self,
+        shape: Shape,
+        predicate: u8,
+        to: Xmm,
+        a: Xmm,
+        b: impl Into<Vm>,
+    ) {
         self.asm.vector_imm(shape.of(CMP), to, a, b, predicate);
     }
 
@@ -623,8 +660,25 @@ impl Emitter<'_> {
             .vector(if largest { VANDPS } else { VORPS }, to, w, u);
     }
 
-    fn extremes(&mut self, largest: bool, shape: Shape, vd: V, vn: V, vm: V) {
+    fn extremes(&mut self, largest: bool, to_numbers: bool, shape: Shape, vd: V, from: [V; 2]) {
+        if self.meets_nans() {
+            return self.extremes_and_nans(largest, to_numbers, shape, vd, from);
+        }
         let [t, u, _] = self.vector_scratch();
+        let n = self.source(from[0], shape, t);
+        let m = self.source(from[1], shape, u);
+        self.write_extremes(largest, shape, vd, from, [n, m]);
+    }
+
+    /// The same of numbers. `n` and `m` have the lanes of the two registers.
+    pub(super) fn write_extremes(
+        &mut self,
+        largest: bool,
+        shape: Shape,
+        vd: V,
+        [vn, vm]: [V; 2],
+        [n, m]: [Xmm; 2],
+    ) {
         let clear = match shape.lanes {
             Lanes::One => {
                 let (n, m) = (self.is_clear(vn, shape), self.is_clear(vm, shape));
@@ -632,8 +686,6 @@ impl Emitter<'_> {
             }
             _ => true,
         };
-        let n = self.source(vn, shape, t);
-        let m = self.source(vm, shape, u);
         let to = self.place_for(vd, clear);
         self.extreme_of(largest, shape, to, n, m);
         self.write_lanes(vd, shape, to, clear);
@@ -693,7 +745,12 @@ impl Emitter<'_> {
             self.vector1(VMOVQ, w, from);
         }
         // The checks see any NaN.
-        if !self.is_checked() && !enough {
+        if !enough && self.meets_nans() {
+            self.look_for_nans(shape, sum, n);
+            if !direct {
+                self.vector1(VMOVQ, w, from);
+            }
+        } else if !self.is_checked() && !enough {
             let next = self.next_addend(shape, vd).filter(|_| factor);
             let other = next.map_or(n, |(_, home)| home.into());
             self.trap_nans(shape, w, sum, other);
@@ -703,7 +760,7 @@ impl Emitter<'_> {
                 self.vector1(VMOVQ, w, from);
             }
         }
-        let all = known_m && self.vector_has_numbers(vn, bits);
+        let all = known_m && [vd, vn].map(|v| self.vector_has_numbers(v, bits)) == [true; 2];
         let op = shape.of(if minus { NMADD } else { MADD });
         match n {
             Vm::Reg(n) => self.asm.vector(op, sum, n, m),
@@ -752,7 +809,7 @@ impl Emitter<'_> {
     }
 
     /// The constant for each lane that counts, and zeros elsewhere.
-    fn lanes_of(&mut self, shape: Shape, value: u64) -> Vm {
+    pub(super) fn lanes_of(&mut self, shape: Shape, value: u64) -> Vm {
         let all = splat(shape.esz, value);
         let bits = match shape.lanes {
             Lanes::Full => 128,
@@ -1042,6 +1099,20 @@ impl Emitter<'_> {
             Order::Greater => (GREATER, true),
             Order::Less => (LESS, true),
         };
+        let predicate = if predicate != EQUAL && self.meets_nans() {
+            if self.is_again() {
+                self.tell_invalid();
+            } else {
+                let [t, u, w] = self.vector_scratch();
+                let other = [t, u, w].into_iter().find(|&it| it != n && it != m);
+                let other = other.unwrap_or(t);
+                self.compare_into(shape, UNORDERED, other, n, m);
+                self.again_if_any(shape, other);
+            }
+            predicate | PASSES
+        } else {
+            predicate
+        };
         let clear = match shape.lanes {
             Lanes::Full => true,
             Lanes::Low => zeros_differ,
@@ -1170,7 +1241,7 @@ impl Emitter<'_> {
     // ------------------------------------------------------------------ conversions
 
     /// As [`Emitter::source`], with zeros above a single S too.
-    fn isolated(&mut self, register: V, shape: Shape, scratch: Xmm) -> Xmm {
+    pub(super) fn isolated(&mut self, register: V, shape: Shape, scratch: Xmm) -> Xmm {
         let from = self.source(register, shape, scratch);
         if shape.lanes != Lanes::One || self.is_clear(register, shape) {
             return from;
@@ -1180,7 +1251,7 @@ impl Emitter<'_> {
     }
 
     /// The register = `rax`, and `high` above it.
-    fn write_general_lanes(&mut self, vd: V, high: Option<crate::asm::Gpr>) {
+    pub(super) fn write_general_lanes(&mut self, vd: V, high: Option<crate::asm::Gpr>) {
         let [t, ..] = self.vector_scratch();
         self.asm.low_from(t, RAX);
         if let Some(high) = high {
@@ -1211,13 +1282,27 @@ impl Emitter<'_> {
 
     /// To zero, or first rounded to an integer.
     fn lanes_to_signed(&mut self, rounding: Option<u8>, shape: Shape, fbits: u8, vd: V, vn: V) {
+        if fbits == 0 && self.meets_nans() {
+            if shape.esz == Size::S {
+                return self.lanes_to_nearest(rounding, shape, vd, vn);
+            }
+            if shape.lanes == Lanes::One {
+                return self.double_to_nearest(rounding, shape, vd, vn);
+            }
+        }
         let [t, ..] = self.vector_scratch();
         let n = match shape.esz {
             Size::S => self.isolated(vn, shape, t),
             _ => self.source(vn, shape, t),
         };
         self.look_at_lanes(shape, n);
-        let mut n = self.scaled(shape, fbits, true, n, t);
+        let n = self.scaled(shape, fbits, true, n, t);
+        self.convert_lanes(rounding, shape, vd, n);
+    }
+
+    /// The same of numbers that are in reach, which are zero above the lanes if they are of S.
+    pub(super) fn convert_lanes(&mut self, rounding: Option<u8>, shape: Shape, vd: V, mut n: Xmm) {
+        let [t, ..] = self.vector_scratch();
         if let Some(rounding) = rounding {
             // All lanes of S, as the conversion below reads them.
             let op = shape.packed(VROUNDPS, shape.of(ROUND));
@@ -1546,7 +1631,7 @@ const fn one_and_a_half(esz: Size) -> u64 {
 
 impl Shape {
     /// The same with instructions for all lanes, for one that has zeros above.
-    const fn packed_low(self) -> Shape {
+    pub(super) const fn packed_low(self) -> Shape {
         match self.lanes {
             Lanes::One => Shape {
                 lanes: Lanes::Low,
