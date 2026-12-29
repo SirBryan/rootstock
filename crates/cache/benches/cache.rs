@@ -1516,45 +1516,166 @@ fn libraries() {
 /// they need, on all vCPUs. Each has tables of its own, and a page is in them from the first time that it goes there, so that what is one
 /// run for the first is none for the others. A vCPU goes from one process to another after some pages, as threads do. Between two pages
 /// each has some guest code to run, and what counts is the longest time in which none of the eight had any: the machine stands still then.
+/// Each vCPU has a timer as well, and waits for nothing longer than for what it does as that comes.
 fn begins() {
     println!(
         "a large program begins on 8 vCPUs, 3 rounds: us at most without guest code on any, all such times over 200 us, all \
-         together; runs parted, pages moved"
+         together; of 1,000 calls of a vCPU how many it comes to 200 us late; runs parted, pages moved"
     );
+    let none = |_| false;
+    // As in a program that has begun, and goes on to what it hasn't had yet.
+    let half = |page| mix(page * 5).is_multiple_of(2);
     for (what, processes, is_mapped) in [
-        ("3 processes behind one", (1, 3), false),
-        ("3 processes behind 10", (10, 3), false),
-        ("10 processes behind 10", (10, 10), false),
-        ("3 behind 10, all mapped before", (10, 3), true),
+        (
+            "3 processes behind one",
+            (1, 3),
+            &none as &(dyn Fn(usize) -> bool + Sync),
+        ),
+        ("3 processes behind 10", (10, 3), &none),
+        ("10 processes behind 10", (10, 10), &none),
+        ("3 behind 10, half mapped before", (10, 3), &half),
+        ("3 behind 10, all mapped before", (10, 3), &|_| true),
     ] {
         print!("{what:<32}");
         for _ in 0..3 {
-            let [longest, stood, took, runs, pages] = begins_once(processes, is_mapped);
-            print!(" {longest:>7.0} {stood:>7.0} {took:>7.0} {runs:>5.0} {pages:>5.0} |");
+            let [longest, stood, took, late, runs, pages] = begins_once(processes, is_mapped);
+            print!(
+                " {longest:>7.0} {stood:>7.0} {took:>7.0} {late:>6.0} {runs:>5.0} {pages:>5.0} |"
+            );
         }
         println!();
     }
 }
 
-fn begins_once((older, processes): (usize, usize), is_mapped: bool) -> [f64; 5] {
-    const CPUS: usize = 8;
-    /// Code is in two of three pages of the file.
-    const PAGES: usize = 8_000;
+/// A vCPU's timer, and the way it finds what it looks for meanwhile.
+struct Timed<'a> {
+    b: &'a Bench,
+    cpu: usize,
+    due: Instant,
+    /// How often it was called while it did something else than run code, and came 200 us later or more.
+    called: [usize; 2],
+    /// The program that it runs, and which pages each program has mapped.
+    process: usize,
+    mapped: &'a [Vec<AtomicBool>],
+}
+
+impl Timed<'_> {
+    const EACH: Duration = Duration::from_millis(1);
+    const LATE: Duration = Duration::from_micros(200);
+    const FILE: u64 = 0x1_4000_0000;
     const UNITS: usize = 20;
-    const PAGES_IN_TURN: usize = 16;
     /// A fault maps the pages beside its own as well.
     const MAPPED_AT_ONCE: usize = 4;
-    const FILE: u64 = 0x1_4000_0000;
-    /// What a fault of the guest's and the code of a page take.
-    const GUEST: Duration = Duration::from_micros(30);
-    let at = |page: usize| {
+
+    /// Code is in two of three pages of the file.
+    fn at(page: usize) -> Key {
         let at = (page * 3 / 2) as u64 * PAGE;
         Key {
             frame: 0x8_0000_0000 + at,
-            va_page: FILE + at,
+            va_page: Self::FILE + at,
             ctx: Ctx(0),
         }
-    };
+    }
+
+    fn goes_to(&mut self, process: usize) {
+        self.process = process;
+        self.b.cache.go_to(self.cpu, SpaceId(process as u32));
+    }
+
+    fn maps(&self, page: usize) {
+        self.mapped[self.process][page].store(true, Ordering::Release);
+    }
+
+    /// Where a page's unit goes on: most go to few.
+    fn target(page: usize, unit: usize) -> usize {
+        let random = (mix(page * Self::UNITS + unit) % 1000) as f64 / 1000.0;
+        (random.powi(3) * page as f64) as usize
+    }
+
+    fn find(&mut self, page: usize, unit: usize) -> Option<Found> {
+        let (_, word) = position(unit);
+        let (cache, cpu) = (&self.b.cache, self.cpu);
+        cache.find_by(cpu, &Self::at(page), word, cache.now(), self)
+    }
+
+    /// Between two things that it does.
+    fn breathe(&mut self) {
+        let now = Instant::now();
+        if now >= self.due {
+            self.called[0] += 1;
+            self.called[1] += usize::from(now - self.due >= Self::LATE);
+            self.b.cache.quiet(self.cpu);
+            self.due = now + Self::EACH;
+        }
+    }
+
+    /// Goes to a page, whose units are made if nobody has, and from each of them on.
+    fn comes(&mut self, page: usize, template: &mut Unit) {
+        let (b, key) = (self.b, Self::at(page));
+        let near = page / Self::MAPPED_AT_ONCE * Self::MAPPED_AT_ONCE;
+        let last = self.mapped[self.process].len();
+        (near..last.min(near + Self::MAPPED_AT_ONCE)).for_each(|page| self.maps(page));
+        while self.find(page, 0).is_none() {
+            self.breathe();
+            if !b.cache.is_new(&key) {
+                continue;
+            }
+            for unit in 0..Self::UNITS {
+                become_unit(template, unit);
+                let (_, word) = position(unit);
+                let to = Self::at(Self::target(page, unit)).va_page + u64::from(word) * 4;
+                template.exits[1].target = to.wrapping_sub(key.va_page).cast_signed();
+                let Ok(image) = Image::new(template, &COPY) else {
+                    fail("the template is no unit");
+                };
+                if let Err(error) = b.cache.place(key, b.cache.now(), None, &image, &b.at) {
+                    fail(&format!("page {page}: {error:?}"));
+                }
+                self.breathe();
+            }
+        }
+        for unit in 0..Self::UNITS {
+            let to = Self::target(page, unit);
+            if b.cache.is_new(&Self::at(to)) {
+                continue;
+            }
+            self.maps(to);
+            if let Some(from) = self.find(page, unit)
+                && let Some(to) = self.find(to, unit)
+            {
+                b.cache.link(exit(from, 1), to);
+            }
+            self.breathe();
+        }
+    }
+}
+
+impl Walks for Timed<'_> {
+    fn look(&mut self, pages: &mut [Asked]) {
+        for page in pages {
+            let n = (page.key.va_page - Self::FILE) / PAGE;
+            let n = (n as usize * 2).div_ceil(3);
+            let has = self.mapped[self.process][n].load(Ordering::Acquire);
+            page.found = has.then_some(Mapping::PAGE);
+        }
+    }
+
+    fn compare(&mut self, _: &mut [Look]) {}
+
+    fn is_called(&mut self) -> bool {
+        Instant::now() >= self.due
+    }
+}
+
+fn begins_once(
+    (older, processes): (usize, usize),
+    is_mapped: &(dyn Fn(usize) -> bool + Sync),
+) -> [f64; 6] {
+    const CPUS: usize = 8;
+    const PAGES: usize = 8_000;
+    const PAGES_IN_TURN: usize = 16;
+    /// What a fault of the guest's and the code of a page take.
+    const GUEST: Duration = Duration::from_micros(30);
     let (stubs, [user, kernel, user_tables, kernel_tables]) = areas([128, 1, 16, 1]);
     let level = |code, tables| Level { code, tables };
     let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
@@ -1563,69 +1684,24 @@ fn begins_once((older, processes): (usize, usize), is_mapped: bool) -> [f64; 5] 
         at: At(stubs),
     };
     let mapped: Vec<Vec<AtomicBool>> = (0..processes + older)
-        .map(|_| (0..PAGES).map(|_| AtomicBool::new(is_mapped)).collect())
+        .map(|_| {
+            (0..PAGES)
+                .map(|page| AtomicBool::new(is_mapped(page)))
+                .collect()
+        })
         .collect();
     // One in four is needed by one process and not by another. The older ones have run every second page of those that one needs.
     let needs = |process: usize, page: usize| {
         !mix(page * 16 + process.min(processes)).is_multiple_of(4)
             && (process < processes || mix(page).is_multiple_of(2))
     };
-    let find = |cpu: usize, process: usize, page: usize, unit: usize| {
-        let look = |pages: &mut [Asked]| {
-            for page in pages {
-                let n = (page.key.va_page - FILE) / PAGE;
-                let n = (n as usize * 2).div_ceil(3);
-                let has = mapped[process][n].load(Ordering::Acquire);
-                page.found = has.then_some(Mapping::PAGE);
-            }
-        };
-        let (_, word) = position(unit);
-        b.cache.find(cpu, &at(page), word, b.cache.now(), look)
-    };
-    // Where a page's unit goes on: most go to few.
-    let target = |page: usize, unit: usize| {
-        let random = (mix(page * UNITS + unit) % 1000) as f64 / 1000.0;
-        (random.powi(3) * page as f64) as usize
-    };
-    // Goes to a page, whose units are made if nobody has, and from each of them on.
-    let comes = |cpu: usize, process: usize, page: usize, template: &mut Unit| {
-        let key = at(page);
-        let near = page / MAPPED_AT_ONCE * MAPPED_AT_ONCE;
-        for near in &mapped[process][near..PAGES.min(near + MAPPED_AT_ONCE)] {
-            near.store(true, Ordering::Release);
-        }
-        loop {
-            if find(cpu, process, page, 0).is_some() {
-                for unit in 0..UNITS {
-                    let to = target(page, unit);
-                    if b.cache.is_new(&at(to)) {
-                        continue;
-                    }
-                    mapped[process][to].store(true, Ordering::Release);
-                    if let Some(from) = find(cpu, process, page, unit)
-                        && let Some(to) = find(cpu, process, to, unit)
-                    {
-                        b.cache.link(exit(from, 1), to);
-                    }
-                }
-                return;
-            }
-            if !b.cache.is_new(&key) {
-                continue;
-            }
-            for unit in 0..UNITS {
-                become_unit(template, unit);
-                let (_, word) = position(unit);
-                let to = at(target(page, unit)).va_page + u64::from(word) * 4;
-                template.exits[1].target = to.wrapping_sub(key.va_page).cast_signed();
-                let Ok(image) = Image::new(template, &COPY) else {
-                    fail("the template is no unit");
-                };
-                if let Err(error) = b.cache.place(key, b.cache.now(), None, &image, &b.at) {
-                    fail(&format!("page {page}: {error:?}"));
-                }
-            }
-        }
+    let timed = |cpu: usize| Timed {
+        b: &b,
+        cpu,
+        due: Instant::now() + Timed::EACH,
+        called: [0; 2],
+        process: 0,
+        mapped: &mapped,
     };
     let mut first = template();
     for (process, its) in mapped.iter().enumerate().skip(processes) {
@@ -1633,9 +1709,10 @@ fn begins_once((older, processes): (usize, usize), is_mapped: bool) -> [f64; 5] 
             its[page].store(true, Ordering::Release);
         }
         for cpu in 0..CPUS {
-            b.cache.go_to(cpu, SpaceId(process as u32));
+            let mut vcpu = timed(cpu);
+            vcpu.goes_to(process);
             for page in (0..PAGES).filter(|&page| needs(process, page)) {
-                comes(cpu, process, page, &mut first);
+                vcpu.comes(page, &mut first);
                 b.cache.quiet(cpu);
             }
         }
@@ -1644,27 +1721,25 @@ fn begins_once((older, processes): (usize, usize), is_mapped: bool) -> [f64; 5] 
     let ready = AtomicUsize::new(0);
     let ways: Vec<AtomicUsize> = (0..processes).map(|_| AtomicUsize::new(0)).collect();
     let begin = Instant::now();
+    let mut called = [0; 2];
     let mut ran: Vec<(Duration, Duration)> = std::thread::scope(|scope| {
         let all: Vec<_> = (0..CPUS)
             .map(|cpu| {
-                let (b, ready, ways, needs, comes) = (&b, &ready, &ways, &needs, &comes);
+                let (b, ready, ways, needs, timed) = (&b, &ready, &ways, &needs, &timed);
                 scope.spawn(move || {
                     let mut template = template();
-                    let (mut ran, mut its) = (Vec::with_capacity(PAGES), 0);
+                    let mut ran = Vec::with_capacity(PAGES);
                     b.cache.quiet(cpu);
                     ready.fetch_add(1, Ordering::SeqCst);
                     while ready.load(Ordering::SeqCst) < CPUS {
                         core::hint::spin_loop();
                     }
+                    let mut vcpu = timed(cpu);
                     for turn in 0.. {
-                        let process = if turn % PAGES_IN_TURN == 0 {
-                            let process = mix(turn * CPUS + cpu) % processes;
-                            b.cache.go_to(cpu, SpaceId(process as u32));
-                            its = process;
-                            process
-                        } else {
-                            its
-                        };
+                        if turn % PAGES_IN_TURN == 0 {
+                            vcpu.goes_to(mix(turn * CPUS + cpu) % processes);
+                        }
+                        let process = vcpu.process;
                         // The next that this process needs, or none if it is through, as the others soon are.
                         let next = || ways[process].fetch_add(1, Ordering::Relaxed);
                         let page = core::iter::from_fn(|| Some(next()))
@@ -1672,21 +1747,27 @@ fn begins_once((older, processes): (usize, usize), is_mapped: bool) -> [f64; 5] 
                         let Some(page) = page.filter(|&page| page < PAGES) else {
                             break;
                         };
-                        comes(cpu, process, page, &mut template);
+                        vcpu.comes(page, &mut template);
                         let from = begin.elapsed();
                         while begin.elapsed() < from + GUEST {
                             core::hint::spin_loop();
                         }
                         ran.push((from, begin.elapsed()));
                         b.cache.quiet(cpu);
+                        // Guest code is left at once.
+                        vcpu.due = vcpu.due.max(Instant::now());
                     }
                     b.cache.away(cpu);
-                    ran
+                    (ran, vcpu.called)
                 })
             })
             .collect();
         let all = all.into_iter().map(|one| one.join().unwrap_or_default());
-        all.flatten().collect()
+        let each = all.map(|(ran, its)| {
+            (0..2).for_each(|n| called[n] += its[n]);
+            ran
+        });
+        each.flatten().collect()
     });
     ran.sort_unstable();
     let us = |time: Duration| time.as_secs_f64() * 1e6;
@@ -1700,7 +1781,15 @@ fn begins_once((older, processes): (usize, usize), is_mapped: bool) -> [f64; 5] 
     }
     let [runs, pages] = b.cache.tally().split;
     let split = [runs - before[0], pages - before[1]].map(|count| count as f64);
-    [longest, stood, us(until - start), split[0], split[1]]
+    let took = us(until - start);
+    [
+        longest,
+        stood,
+        took,
+        1e3 * called[1] as f64 / called[0].max(1) as f64,
+        split[0],
+        split[1],
+    ]
 }
 
 /// Programs with other libraries at the same addresses take turns on each vCPU, and the kernel does a TLBI of all in between, as macOS does
