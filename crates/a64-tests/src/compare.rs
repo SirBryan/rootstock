@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::io::{self, Read};
 
-use a64::{Flow, decode};
+use a64::{Flow, Inst, decode};
 
 use crate::answers::{Answer, Reader, run};
 use crate::block::{self, Kind, Maker, Trace};
@@ -508,6 +508,12 @@ fn unlike(
     }
     let [here, there] = [&end.1, &trace.memory].map(|memory| block::settled(outcome, memory));
     let state = but_for_unread_flags(&live_flags(&block.words), &trace.state, &end.0);
+    let state = match outcome {
+        Outcome::Fault { write: false, .. } => {
+            but_for_half_a_pair(word_at(&block.words, &state), &trace.state, &state)
+        }
+        _ => state,
+    };
     differences(&trace.state, &state)
         .map(|what| format!("ends with {what}"))
         .or_else(|| {
@@ -617,6 +623,26 @@ fn but_for_unread_flags(live: &[u32], right: &State, state: &State) -> State {
     }
 }
 
+/// A state behind the fault of a load, with what is right in the registers that it may have changed by then: all that a pair loads but
+/// for its base, by docs/interfaces.md, section 9, rule 1.
+pub(crate) fn but_for_half_a_pair(word: Option<&u32>, right: &State, state: &State) -> State {
+    let mut state = *state;
+    if let Some(Inst::LoadPair { rt, rt2, rn, .. }) = word.map(|&word| decode(word)) {
+        for register in [rt, rt2].into_iter().filter(|&register| register != rn) {
+            let at = usize::from(register.0);
+            if let (Some(its), Some(&right)) = (state.x.get_mut(at), right.x.get(at)) {
+                *its = right;
+            }
+        }
+    }
+    state
+}
+
+/// The word of a block that a state is at.
+fn word_at<'a>(block: &'a [u32], state: &State) -> Option<&'a u32> {
+    block.get((state.pc.wrapping_sub(CODE_AT) / 4) as usize)
+}
+
 /// Whether a state is one between two instructions, but for flags that nobody reads. If not, what is unlike the nearest.
 fn between(
     trace: &Trace,
@@ -636,7 +662,11 @@ fn between(
         if right.pc != state.pc {
             continue;
         }
+        let is_fault = matches!(disturbance, Disturbance::Faults | Disturbance::Pages);
         let mut state = but_for_unread_flags(live, right, state);
+        if is_fault {
+            state = but_for_half_a_pair(trace.steps.get(at).map(|step| &step.word), right, &state);
+        }
         // An instruction that was interrupted may have told of its exceptions already. It will again.
         let next = ends.get(at + 1).map_or(0, |(next, _)| next.fpsr);
         state.fpsr &= right.fpsr | !next;
@@ -645,9 +675,7 @@ fn between(
             continue;
         }
         // A store that faults may have done a part of what it does.
-        let after = ends
-            .get(at + 1)
-            .filter(|_| matches!(disturbance, Disturbance::Faults | Disturbance::Pages));
+        let after = ends.get(at + 1).filter(|_| is_fault);
         let after = after.map_or(before, |(_, after)| after);
         let mut bytes = memory.iter().zip(before.iter().zip(after.iter()));
         let at = bytes.position(|(now, (a, b))| now != a && now != b)?;

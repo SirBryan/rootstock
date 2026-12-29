@@ -9,13 +9,14 @@
 //!
 //! A model in plain code does the same instructions one at a time. At every fault and at the end all registers, the
 //! flags and all pages are to be what the model has. Only of the bytes that the faulting instruction stores some may be
-//! there already, and some of the vector registers that it loads may have been loaded.
+//! there already, and some of the registers that it loads may have been loaded, if its address isn't made of them.
 //!
 //! **Choices.** Flags that are written before anybody reads them may be old at a fault here, as the monitor's are:
 //! those are compared by what comes of them. Which of the bytes, and which of two missing pages is named first. What a
 //! load of several vector registers has loaded when it faults, as ARM leaves those registers open. An Apple M3 shows
 //! the first of a pair loaded now and then, and after LD4 half of what a register is to have, twice. So one may be as
-//! before or loaded, and after LD2 to LD4 anything. General registers are to be as before: the M3 never showed others.
+//! before or loaded, and after LD2 to LD4 anything. Of a pair of general registers ARM leaves both open too. The M3 never
+//! showed one that had changed, and here each may be as before or loaded. All others are to be as before.
 //! No instruction here is one whose result ARM leaves open: none writes its base back and loads it or stores it.
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
@@ -1370,7 +1371,7 @@ impl Run {
         }
         // What the registers have once it is done.
         let mut done = self.model;
-        if access.load && access.vector {
+        if access.load && (access.vector || access.count == 2) {
             let mut bytes = [0; 64];
             self.memory.read(va, &mut bytes[..access.len()]);
             access.load(&mut done, &bytes);
@@ -1380,7 +1381,10 @@ impl Run {
                 }
             }
         }
-        self.compare(frame, &done.v);
+        for made_of in [access.base, INDEX].map(usize::from) {
+            done.x[made_of] = self.model.x[made_of];
+        }
+        self.compare(frame, &done);
         let bytes = access.stored(&self.model);
         let but = if access.load { va..va } else { range };
         let (thief, spare, how) = (
@@ -1426,8 +1430,8 @@ impl Run {
         while !matches!(self.block.ops[self.model.at], Op::End) {
             step(&mut self.model, &self.block.ops, &mut self.memory);
         }
-        let vectors = self.model.v;
-        self.compare(frame, &vectors);
+        let done = self.model;
+        self.compare(frame, &done);
         if frame.spsr & FLAGS != self.model.flags {
             self.tell(format_args!("the flags at the end"), frame);
         }
@@ -1437,17 +1441,18 @@ impl Run {
         }
     }
 
-    /// The registers. Each vector register has what the model has, or what it has in `done`.
-    fn compare(&mut self, frame: &Frame, done: &Vectors) {
+    /// The registers. Each has what the model has, or what it has in `done`.
+    fn compare(&mut self, frame: &Frame, done: &State) {
         let model = self.model;
         let real = frame.x.iter().chain([&frame.sp]);
-        let other = real.zip(&model.x).position(|(real, model)| real != model);
+        let mut both = real.zip(model.x.iter().zip(&done.x));
+        let other = both.position(|(real, (model, done))| real != model && real != done);
         if let Some(n) = other {
             let real = if n == 31 { frame.sp } else { frame.x[n] };
             let model = model.x[n];
             self.tell(format_args!("x{n} is {real:x} and not {model:x}"), frame);
         }
-        let vectors = self.vectors.iter().zip(model.v.iter().zip(done));
+        let vectors = self.vectors.iter().zip(model.v.iter().zip(&done.v));
         let other = vectors.map(|(real, (model, done))| real != model && real != done);
         if let Some(n) = other.into_iter().position(|other| other) {
             let (real, model) = (self.vectors[n], model.v[n]);

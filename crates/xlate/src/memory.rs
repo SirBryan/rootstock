@@ -404,54 +404,57 @@ impl Emitter<'_> {
     /// Two registers of 64 bits.
     fn load_pair(&mut self, whole: bool, stored: [bool; 2], rt: Reg, rt2: Reg, place: Place) {
         let at = place.at;
-        // Nothing is written before both halves are there, as the second access may fault.
-        let second = self.dest(rt2, RDX);
+        // Each half goes straight into its register's home. The second access may fault behind the first, and then the instruction starts
+        // again with the first register changed, as ARM allows. So the address, and the new base, may not be made of what is changed.
+        let made_of =
+            |home: Gpr| at.base == home || at.index.is_some_and(|(index, _)| index == home);
+        let [first, second] = [(rt, RAX), (rt2, RDX)].map(|(register, scratch)| {
+            let to = self.dest(register, scratch);
+            if made_of(to) || rt == rt2 {
+                scratch
+            } else {
+                to
+            }
+        });
         if !whole {
-            self.asm.mov(Width::B64, RAX, at);
+            self.asm.mov(Width::B64, first, at);
             self.asm.mov(Width::B64, second, above(at, 8));
             self.write(rt2, second);
-            return self.write(rt, RAX);
+            return self.write(rt, first);
         }
         let [both, ..] = self.plan.vector_scratch().map(Xmm);
         // The new base is made of what `rcx` holds.
         let has_room = place.back.is_none() || at.base != RCX;
         let soon = [(rt, stored[0]), (rt2, stored[1])]
             .map(|(register, stored)| has_room && (stored || self.leads_on(register)));
-        if soon != [false; 2] {
-            // The one access says what the halves are (docs/interfaces.md, rule 9). But out of a vector register they come some 5
-            // cycles later than by a load of their own.
-            self.asm.vector_load_all(both, at);
-            let mut differs = [None; 2];
-            for (n, to) in [RAX, RDX].into_iter().enumerate() {
-                if soon[n] {
-                    self.asm.mov(Width::B64, to, above(at, 8 * n as i32));
-                }
-            }
-            for (n, to) in [RAX, RDX].into_iter().enumerate() {
-                let its = if soon[n] { RCX } else { to };
-                if n == 0 {
-                    self.asm.low_half(its, both);
-                } else {
-                    self.asm.high_half(its, both);
-                }
-                if soon[n] {
-                    self.asm.alu(Width::B64, Alu::Cmp, RCX, to);
-                    differs[n] = Some(self.asm.jump_if(Cc::Ne));
-                }
-            }
-            let back = self.asm.position();
-            for jump in differs.into_iter().flatten() {
-                self.leave(jump, Away::Whole(back), false);
-            }
-            self.write(rt2, RDX);
-            return self.write(rt, RAX);
-        }
         self.asm.vector_load_all(both, at);
-        let first = self.dest(rt, RAX);
-        self.asm.low_half(first, both);
-        self.write(rt, first);
-        self.asm.high_half(second, both);
+        // The one access says what the halves are (docs/interfaces.md, rule 9). But out of a vector register they come some 5
+        // cycles later than by a load of their own.
+        let mut differs = [None; 2];
+        for (n, to) in [first, second].into_iter().enumerate() {
+            if soon[n] {
+                self.asm.mov(Width::B64, to, above(at, 8 * n as i32));
+            }
+        }
+        for (n, to) in [first, second].into_iter().enumerate() {
+            let its = if soon[n] { RCX } else { to };
+            if n == 0 {
+                self.asm.low_half(its, both);
+            } else {
+                self.asm.high_half(its, both);
+            }
+            if soon[n] {
+                self.asm.alu(Width::B64, Alu::Cmp, RCX, to);
+                differs[n] = Some(self.asm.jump_if(Cc::Ne));
+            }
+        }
+        let back = self.asm.position();
+        let changed = self.asm.changed().is_some();
+        for jump in differs.into_iter().flatten() {
+            self.leave(jump, Away::Whole(back, [first, second]), changed);
+        }
         self.write(rt2, second);
+        self.write(rt, first);
     }
 
     /// Which half of a pair one of the next instructions stores, from the same base. Memory is given out so:

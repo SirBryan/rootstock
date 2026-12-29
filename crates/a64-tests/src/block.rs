@@ -19,6 +19,7 @@ use std::io;
 use a64::{Addr, Extend, Flow, Inst, Need, Reg, Size, SysReg, Wb, decode};
 
 use crate::case::{Case, Hash, fpcr, predictable, untestable};
+use crate::compare::but_for_half_a_pair;
 use crate::random::Random;
 use crate::table::{Leaf, Table};
 use crate::values::{self, Class};
@@ -1344,8 +1345,12 @@ pub(crate) fn trace_from(
             at: WINDOW_AT,
             bytes: &mut memory,
         };
+        let before = state;
         let outcome = machine.run(&[word], &mut state, &mut window);
         if outcome != Outcome::Done {
+            if matches!(outcome, Outcome::Fault { .. }) {
+                state = but_for_half_a_pair(Some(&word), &before, &state);
+            }
             break outcome;
         }
         length += 1;

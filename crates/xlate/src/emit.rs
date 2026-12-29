@@ -205,9 +205,9 @@ pub(crate) enum Away {
     /// Has the host follow the page tables, and then back into the same instruction at this position, where nothing has been
     /// done yet and no scratch register holds anything.
     Tables(u32),
-    /// To the two registers of a pair from the vector register that has it whole, as `rax` and `rdx` have something else, and back into
-    /// the same row at this position.
-    Whole(u32),
+    /// To these two registers from the vector register that has a pair whole, as they have something else, and back into the same row
+    /// at this position.
+    Whole(u32, [Gpr; 2]),
     /// An atomic access of this many bytes and one at an address that is no multiple of its size: it faults if it is not inside 16
     /// aligned bytes, and else goes back into the same row at this position. Uses `rdx`.
     Unaligned { at: Gpr, last: i32, back: u32 },
@@ -1220,11 +1220,11 @@ impl<'a> Emitter<'a> {
                     self.stub_aside(stub, word, commit);
                 }
                 Away::Tables(back) => self.follow_tables(back, word, commit),
-                Away::Whole(back) => {
+                Away::Whole(back, [first, second]) => {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     let [both, ..] = self.plan.vector_scratch().map(Xmm);
-                    self.asm.low_half(RAX, both);
-                    self.asm.high_half(RDX, both);
+                    self.asm.low_half(first, both);
+                    self.asm.high_half(second, both);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
                 }

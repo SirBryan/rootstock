@@ -70,7 +70,8 @@ pub enum Outcome {
     /// The word at [`State::pc`] is undefined.
     Undefined,
     /// The instruction at [`State::pc`] accessed memory outside the window. The registers are what
-    /// they were before it, but a store may have written the part inside.
+    /// they were before it, but a load of a pair may have changed those that it loads and has no address in, and a store may
+    /// have written the part inside.
     Fault {
         /// The lowest address outside the window that it accessed.
         va: u64,

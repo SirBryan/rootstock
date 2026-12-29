@@ -158,6 +158,7 @@ pub fn wrong(unit: &Unit, words: &[u32], plan: &RegisterMap) -> Vec<Wrong> {
         calls: BTreeMap::new(),
         reached: BTreeMap::new(),
         open: BTreeSet::new(),
+        midway: BTreeSet::new(),
         found: BTreeSet::new(),
     };
     for reloc in &unit.relocs {
@@ -186,6 +187,8 @@ struct Check<'a> {
     reached: BTreeMap<u32, Places>,
     /// Those to be gone on from.
     open: BTreeSet<u32>,
+    /// The rows that do a part of an instruction which [another one](Check::goes_back_into) has begun.
+    midway: BTreeSet<u32>,
     found: BTreeSet<Wrong>,
 }
 
@@ -229,11 +232,7 @@ impl Check<'_> {
     /// Whether the row's instruction is done in it, and not only prepared for or cleaned up after; and whether
     /// the runtime does it.
     fn does(&self, row: &Row) -> (bool, bool) {
-        let next = self
-            .unit
-            .side
-            .partition_point(|other| other.host <= row.host);
-        let end = self.unit.side.get(next).map_or(u32::MAX, |row| row.host);
+        let end = self.end(row);
         let calls = || self.calls.range(row.host..end);
         // What the first two of these read is in `rax` then, and only what comes behind them takes it from there: in the row that has the
         // call, or in another one that is gone back to. Behind the third the instruction begins again.
@@ -248,6 +247,31 @@ impl Check<'_> {
         (by_code || by_runtime, by_runtime)
     }
 
+    /// Where the row after this one begins.
+    fn end(&self, row: &Row) -> u32 {
+        let next = self
+            .unit
+            .side
+            .partition_point(|other| other.host <= row.host);
+        self.unit.side.get(next).map_or(u32::MAX, |row| row.host)
+    }
+
+    /// Whether a row off the main way ends with a jump into the middle of the other one, or behind it: it does a part of an instruction
+    /// that has begun there, and may not be started again as a register has changed.
+    fn goes_back_into(&self, row: &Row, other: &Row) -> bool {
+        let (end, mut at) = (self.end(row), row.host);
+        while at < end
+            && let Some(inst) = self.unit.code.get(at as usize..).and_then(Host::read)
+        {
+            at += inst.len;
+            if let Goes::To(distance) = inst.goes {
+                let to = at.wrapping_add_signed(distance);
+                return to > other.host && to <= self.end(other);
+            }
+        }
+        false
+    }
+
     /// Control goes from the row `from` to the host offset `to`, or enters there.
     fn come(&mut self, from: Option<Row>, to: u32, mut places: Places) {
         let Some(row) = locate(&self.unit.side, to).copied() else {
@@ -260,8 +284,15 @@ impl Check<'_> {
             if let Some(from) = from {
                 // Rows off the main way for an instruction that has not been done, or not all of it.
                 let words = from.word..from.word + u32::from(from.len);
-                let waits = to > from.host && row.commit != 0 && words.contains(&row.word);
-                self.leave(&from, if waits { row.word } else { u32::MAX }, &mut places);
+                let is_its = to > from.host && words.contains(&row.word);
+                if is_its && row.commit == 0 && self.goes_back_into(&row, &from) {
+                    self.midway.insert(row.host);
+                }
+                let waits = is_its && (row.commit != 0 || self.midway.contains(&row.host));
+                let end = if waits { row.word } else { u32::MAX };
+                // It has done the rest where it goes on with the next instruction.
+                let has_ended = from.word != row.word && self.midway.contains(&from.host);
+                self.leave(&from, end, has_ended, &mut places);
             }
             self.enter(&row, to, &mut places);
         }
@@ -280,10 +311,11 @@ impl Check<'_> {
         self.open.insert(to);
     }
 
-    /// The row's instructions before the word `end` are done: what they write has new values.
-    fn leave(&self, row: &Row, end: u32, places: &mut Places) {
+    /// The row's instructions before the word `end` are done: what they write has new values. `has_ended`: they are, though the row
+    /// does not say so.
+    fn leave(&self, row: &Row, end: u32, has_ended: bool, places: &mut Places) {
         let (done, by_runtime) = self.does(row);
-        if done {
+        if done || has_ended {
             let map = self.map(row);
             let defs = self.defs(row, end);
             // One that was nowhere is in a home that the next row names.
@@ -343,7 +375,7 @@ impl Check<'_> {
 
     /// Control leaves the unit from here.
     fn go_out(&mut self, row: &Row, at: u32, mut places: Places) {
-        self.leave(row, u32::MAX, &mut places);
+        self.leave(row, u32::MAX, false, &mut places);
         let out = Row {
             map: unit::MapId::PLAN,
             ..*row

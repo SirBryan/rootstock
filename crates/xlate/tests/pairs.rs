@@ -579,3 +579,66 @@ fn a_lane_loaded_into_a_register_makes_it_a_long_one() {
     assert_ne!(state.v[30], 7);
     assert_eq!(state.v[1], 7);
 }
+
+/// LDP of two general registers over the end of a page, of which the second is missing for a moment or for good, or the first: in both
+/// orders, with the base among the two, written back, and where the next instruction goes on with one of them. A first half may be in its
+/// register when the second one faults, and then the instruction starts again, or a device does it.
+#[test]
+fn a_load_of_two_registers_over_a_pages_end_starts_again_with_what_its_address_is_made_of() {
+    const BASE: u32 = 1;
+    const PAGE: u64 = 4096;
+    // Post-indexed, with an offset, pre-indexed.
+    let [post, offset, pre] = [0xa8c0_0000, 0xa940_0000, 0xa9c0_0000];
+    let ldp = |form: u32, [first, second]: [u32; 2], by: u32| {
+        form | (by / 8) << 15 | second << 10 | BASE << 5 | first
+    };
+    let mut programs = Vec::new();
+    for pair in [[2, 3], [3, 2], [BASE, 2], [2, BASE], [31, 2], [2, 31]] {
+        programs.push((0, ldp(offset, pair, 0), pair));
+        programs.push((16, ldp(offset, pair, 16), pair));
+        if !pair.contains(&BASE) {
+            programs.push((0, ldp(post, pair, 16), pair));
+            programs.push((16, ldp(pre, pair, 16), pair));
+        }
+    }
+    // Every value is an address.
+    let mut memory = Box::new([0; WINDOW_BYTES]);
+    for (n, bytes) in memory.chunks_mut(8).enumerate() {
+        bytes.copy_from_slice(&(WINDOW_AT + 8 * n as u64).to_le_bytes());
+    }
+    let end = WINDOW_AT + WINDOW_BYTES as u64;
+    let places =
+        [WINDOW_AT + PAGE, end, WINDOW_AT].map(|end| [4, 8, 12, 16].map(|before| end - before));
+    let plan = Plan::new(Features::default());
+    // One after the other: each has the window at the same place.
+    for new in [Tester::new, Tester::by_hand] {
+        let mut tester = new(Translator::new(plan.clone()), plan.clone()).unwrap();
+        for (at, (before, word, pair)) in places
+            .iter()
+            .flatten()
+            .flat_map(|&at| programs.iter().map(move |&program| (at, program)))
+        {
+            for next in [None, Some(pair[0]), Some(pair[1])] {
+                let mut state = State {
+                    x: std::array::from_fn(|n| 0x1111 * n as u64),
+                    sp: WINDOW_AT + 2 * PAGE,
+                    pc: CODE_AT,
+                    nzcv: 0,
+                    v: [0; 32],
+                    fpcr: 0,
+                    fpsr: 0,
+                };
+                state.x[BASE as usize] = at - before;
+                let case = Case {
+                    // ldr x4, [x of the pair]
+                    words: std::iter::once(word)
+                        .chain(next.map(|from| 0xf940_0004 | from << 5))
+                        .collect(),
+                    state,
+                    memory: memory.clone(),
+                };
+                assert_eq!(compare_program(&mut tester, &case), None, "at {at:x}");
+            }
+        }
+    }
+}
