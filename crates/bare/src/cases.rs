@@ -7,11 +7,13 @@
 //! only got ready. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod aged;
+mod alive;
 mod all;
 mod apps;
 mod atomics;
 mod back;
 mod begin;
+mod begins;
 mod blocks;
 mod branches;
 mod busy;
@@ -100,6 +102,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "drag" => click::drag(),
         "slept" => slept::run(),
         "slide" => slide::run(),
+        "begins" => begins::run(),
+        "alive" => alive::run(),
         "stops" => stops::run(),
         "inside" => inside::run(),
         "switch" => switch::run(),
@@ -142,6 +146,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "slept" => slept::other(),
         "slide" => slide::other(number),
         "queue" | "queue-of-8" => queue::other(),
+        "begins" => begins::other(number),
         "range" => range::other(),
         "relay" => relay::other(),
         "fill" => fill::other(number),
