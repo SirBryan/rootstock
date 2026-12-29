@@ -51,6 +51,10 @@ bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` g
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
 the tables. `BARE_CPUS=3` gives them 3, all but `order`, whose tests need 4, for a machine with 3 CPUs to spare: a race needs vCPUs that run at the same time.
 
+Each `order` program has time for 12 combinations of a shape's ways. The eight together run every way of each vCPU, which a test of
+[litmus](../litmus) asks. No other program chooses by steps: they go through all of a list, or draw from it by a random number with a fixed seed, many
+times as often as it is long (`hot`, whose lists are the longest: some 2,400 times from 89 instructions, and 300 times from 21 groups).
+
 ## Cases
 
 Some of the programs measure. Each repeats the shape of something that is slow in a real system: how many pages, tables

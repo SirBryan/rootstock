@@ -115,10 +115,9 @@ impl Shape {
 
     /// Up to `most` of the variants, different ones for each `first`.
     pub fn some(&self, most: usize, first: usize) -> impl Iterator<Item = Choice> + use<> {
-        // A prime that divides no number of variants, so that none comes twice.
-        const STEP: usize = 7919;
         let all = self.variants();
-        (0..most.min(all)).map(move |n| (first * most + n) * STEP % all)
+        let step = golden(all);
+        (0..most.min(all)).map(move |n| (first * most + n) * step % all)
     }
 
     /// Each vCPU's way, and the offset of `X`.
@@ -245,6 +244,24 @@ const DRIVER: &[u32] = &[
     0xd65f_03c0, // ret
 ];
 
+/// The golden section of `all`, or the first number behind it that has no factor in common with `all`. By such steps none
+/// comes twice, and the first few lie evenly among all, so that each vCPU's ways are all among them. By one prime for every shape the
+/// steps of some fell beside each other: of the 20 pairs of loads for a message, the programs of `bare` never ran 13.
+fn golden(all: usize) -> usize {
+    let mut step = all * 618 / 1000 + 1;
+    while !has_no_common_factor(step, all) {
+        step += 1;
+    }
+    step
+}
+
+fn has_no_common_factor(mut a: usize, mut b: usize) -> bool {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a == 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +280,24 @@ mod tests {
                     let count = shape.code(choice, vcpu, &mut words);
                     assert_eq!(words[count - 1], RET, "{}", shape.name);
                 }
+            }
+        }
+    }
+
+    /// `order` is eight programs, and each runs 12 variants of a shape.
+    #[test]
+    fn the_programs_of_bare_run_every_way_and_place() {
+        extern crate std;
+        use std::collections::BTreeSet;
+        for shape in SHAPES {
+            let chosen = (0..8).flat_map(|program| shape.some(12, program));
+            let chosen: std::vec::Vec<_> = chosen.map(|choice| shape.chosen(choice)).collect();
+            let places: BTreeSet<_> = chosen.iter().map(|&(_, offset)| offset).collect();
+            assert_eq!(places.len(), shape.offsets.len(), "{}", shape.name);
+            for (vcpu, part) in shape.parts.iter().enumerate() {
+                let ways = chosen.iter().filter_map(|(ways, _)| ways[vcpu]);
+                let ways: BTreeSet<_> = ways.map(core::ptr::from_ref).collect();
+                assert_eq!(ways.len(), part.ways.len(), "{}, {vcpu}", shape.name);
             }
         }
     }
