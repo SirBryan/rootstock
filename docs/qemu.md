@@ -97,7 +97,7 @@ a value that has to be seen torn shows that the test can see it. It can find a C
 | no holds of the pointer | The accelerator sets `move-hold-us=4000` of `usb-vmapple-tablet` itself. A value on the command line would win over it |
 | sound devices as with KVM | TCG has none for macOS |
 | macOS's memory kept out of a swap on a disk (`MemorySwapMax=0` on the scope that QEMU runs in). `reims-ctl` doesn't do this yet, on 29 December 2026 | Where the PC writes macOS's memory into a swap, all of macOS stands still until it is read back. Only where there is a swap on a disk: one in compressed memory (zram) is quick. And only where the PC has 9 GiB beside macOS's memory, or Linux may end macOS for want of memory |
-| the monitor's file beside the QEMU of its build | A suspended macOS goes on with both files of its start, so an update must not replace one of them alone |
+| the monitor's file beside the QEMU of its build | A suspended macOS surely goes on only with both files of its start, so an update must not replace one of them alone |
 
 **vCPUs.** One for each core, 8 at most: a vCPU that shares its core with another gets much less done, and QEMU and the graphics need
 threads as well. On an idle Zen 4 with 8 cores and 16 threads, macOS 26's desktop was there after 22.5 s with 8 vCPUs and 32.4 with 4, one start each. On Intel's CPUs with two kinds of cores, the number of fast ones, 6 at least: on
@@ -118,7 +118,8 @@ Not for others are QEMU's options that begin with `x-`, and the environment vari
 
 ## Suspending
 
-A suspended macOS goes on with the monitor, the QEMU and the disks of its start, all as they were. A state of Rootstock's can't be loaded by TCG, nor one of TCG's by Rootstock: QEMU says so, ends with code 1 before anything of macOS has run, and leaves the
+A suspended macOS goes on with its disks as they were, and surely with the monitor and the QEMU of its start: keep both for it, as `reims-ctl` does. Another monitor or QEMU may take the state, if the form is the same. Not every pair is tested, and an
+update may change the form. A state of Rootstock's can't be loaded by TCG, nor one of TCG's by Rootstock: QEMU says so, ends with code 1 before anything of macOS has run, and leaves the
 state's file as it was. So a macOS that was suspended under one goes on under it, or is started anew.
 
 **What doesn't fit is refused while the state is loaded**, before anything has changed. The state and the disks stay as they were, and `query-migrate` has the reason in one sentence: another number of vCPUs, another size of
