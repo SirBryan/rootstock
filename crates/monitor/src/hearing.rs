@@ -28,18 +28,21 @@ pub(crate) enum What {
     Device,
     /// It asks for something of the translation file.
     File,
-    /// Work that can wait, with interrupts off.
+    /// Work that can wait.
     Spare,
+    /// It has given its CPU up for a moment, for another vCPU that it waits for.
+    Nap,
     /// It sleeps for want of work, and its timer was to wake it.
     Asleep,
     /// Anything else: its timer came late.
     Else,
 }
 
-const ALL: [What; 5] = [
+const ALL: [What; 6] = [
     What::Device,
     What::File,
     What::Spare,
+    What::Nap,
     What::Asleep,
     What::Else,
 ];
@@ -50,6 +53,7 @@ impl Display for What {
             What::Device => "at a device",
             What::File => "for the translation file",
             What::Spare => "in spare work",
+            What::Nap => "in a nap for another",
             What::Asleep => "in its sleep",
             What::Else => "in something else",
         })
@@ -98,6 +102,8 @@ struct Own {
     at: AtomicU64,
     /// What it is in, and 1; or 0.
     doing: AtomicU8,
+    /// The same of what [has no length of its own](within).
+    within: AtomicU8,
     /// Since when its timer is to come.
     set: AtomicU64,
     /// For how many ns the host had no CPU for it until its timer came last.
@@ -123,6 +129,7 @@ static OWN: [Own; abi::MAX_CPUS as usize] = [const {
         }; ALL.len()],
         at: AtomicU64::new(0),
         doing: AtomicU8::new(0),
+        within: AtomicU8::new(0),
         set: AtomicU64::new(0),
         stolen: AtomicU64::new(0),
         unsaid: AtomicBool::new(false),
@@ -173,6 +180,17 @@ pub(crate) fn during<T>(what: What, run: impl FnOnce() -> T) -> T {
     if note(what, took, stolen) {
         tell(what, took, stolen);
     }
+    done
+}
+
+/// Does `run`, which may take as long as it likes, as it lets interrupts in. One that comes late there is told as `what`: for all of these the vCPU
+/// [is asleep](patience::is_asleep) to others, and in the log a wait for another vCPU was no other than a sleep for want of work.
+pub(crate) fn within<T>(what: What, run: impl FnOnce() -> T) -> T {
+    let within = &own().within;
+    let outer = within.load(Relaxed);
+    within.store(what as u8 + 1, Relaxed);
+    let done = run();
+    within.store(outer, Relaxed);
     done
 }
 
@@ -284,10 +302,11 @@ pub(crate) fn timer(at: u64) {
     // One that is set for a time that is over comes at once.
     let since = at.max(own.set.load(Relaxed));
     let late = x86::rdtsc().saturating_sub(since);
-    let what = if patience::is_asleep(me().number as usize) {
-        What::Asleep
-    } else {
-        What::Else
+    let within = own.within.load(Relaxed).checked_sub(1);
+    let what = match within.and_then(|within| ALL.get(usize::from(within))) {
+        Some(&what) => what,
+        None if patience::is_asleep(me().number as usize) => What::Asleep,
+        None => What::Else,
     };
     let taken = stolen - before;
     if note(what, late, taken) {
@@ -388,9 +407,9 @@ pub(crate) fn tell_all() {
         let sum = &SUMS[what as usize];
         (sum.long.load(Relaxed), sum.all.load(Relaxed))
     };
-    let [device, file, spare, asleep, other] = ALL.map(most);
+    let [device, file, spare, nap, asleep, other] = ALL.map(most);
     log::log!(
-        "monitor: the longest that a vCPU heard nothing: {device} us at a device, {file} for the translation file, {spare} in spare work, {asleep} in its sleep, {other} in something else"
+        "monitor: the longest that a vCPU heard nothing: {device} us at a device, {file} for the translation file, {spare} in spare work, {nap} in a nap for another, {asleep} in its sleep, {other} in something else"
     );
     for (what, (times, all)) in ALL.map(|what| (what, long(what))) {
         if times != 0

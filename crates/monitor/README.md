@@ -96,7 +96,7 @@ a vCPU may run, and `spaces.rs` which program is which. `store.rs` is the transl
 
 Every build says how long a vCPU let no interrupt in, as macOS may stand still for that time: a line for each time of 50 ms or more, such as
 `monitor: vCPU 2 heard nothing for 312 ms at a device (0x10013040), until 163204 ms after the start; the host had no CPU for it for 2 ms`, and at the machine's end
-the longest of each kind, how many were over 20 ms, and which vCPU the longest one of those was on and until when (`src/hearing.rs`). A vCPU without work that comes back 50 ms or more behind its timer, though
+the longest of each kind, how many were over 20 ms, and which vCPU the longest one of those was on and until when (`src/hearing.rs`). `in a nap for another` is a wait for a lock or an answer whose vCPU has no CPU, `in its sleep` one for work. A vCPU without work that comes back 50 ms or more behind its timer, though
 the host had a CPU for it, says so too: `rested for 4970 ms past its timer`, with what woke it at last and what its timer was set to.
 Once a minute it says for how much of it the vCPUs had something to do and the host had no CPU for them, and how the heap stands (`src/minute.rs`).
 

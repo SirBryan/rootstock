@@ -749,6 +749,18 @@ fn deaf() {
     x86::interrupts_for_a_moment();
     hearing::say();
     hearing::say();
+    // One that comes late in a nap is told as that, in spare work too, and behind it as spare work again.
+    let late = |time: u64| {
+        apic::deadline(x86::rdtsc() + ms);
+        wait(time);
+        x86::interrupts_for_a_moment();
+        hearing::tells_again();
+        hearing::say();
+    };
+    hearing::within(hearing::What::Spare, || {
+        hearing::within(hearing::What::Nap, || late(150));
+        late(170);
+    });
     // One that slept on though its timer was over, and one that was woken before that.
     let mut rest = hearing::Rest::default();
     rest.begins(x86::rdtsc() + ms);

@@ -357,7 +357,8 @@ pub(crate) fn nap() {
     if me().handles_interrupt(x86::stack()) {
         return;
     }
-    x86::without_interrupts(|| rest::nap(&Own));
+    let nap = || hearing::within(hearing::What::Nap, || rest::nap(&Own));
+    x86::without_interrupts(nap);
 }
 
 /// Naps, again and again until those run that wait for others. The host may have other programs to run in place of them,
@@ -495,7 +496,7 @@ pub(crate) fn rest<T>(
             return true;
         }
         let mut worked = false;
-        without_work(|| worked = idle::go_on());
+        without_work(|| worked = hearing::within(hearing::What::Spare, idle::go_on));
         worked
     };
     let found = minute::resting(|| rest::rest(&Own, &own().word, look, spare));
@@ -510,7 +511,8 @@ pub(crate) static GAP: AtomicU64 = AtomicU64::new(0);
 /// Does a little of the work of those that rest, for one that does not: while all have something to do nobody else would, and it makes
 /// what they do faster. With interrupts off, as they are again behind it.
 pub(crate) fn lend() {
-    without_work(|| _ = idle::go_on_for(boot().tsc_hz / LENT));
+    let work = || idle::go_on_for(boot().tsc_hz / LENT);
+    without_work(|| _ = hearing::within(hearing::What::Spare, work));
 }
 /// The part of a second that is lent at one time: 200 us, which no program notices in a tick of the kernel's.
 const LENT: u64 = 5000;
