@@ -39,6 +39,10 @@ It is tested on these CPUs:
 
 Other CPUs may work or not: nobody has tried.
 
+A virtual machine on x86-64 needs an Intel Core of the 5th generation or later, or an AMD Zen. A Pentium, Celeron or Atom will do
+only if it has the same instructions, AVX2 among them, which many of them don't. It also needs Linux on the host, the right to use
+`/dev/kvm`, and a time-stamp counter that Linux finds steady ([known limits](#known-limits)).
+
 ## How fast it is
 
 Ten real programs in a Linux virtual machine on a Zen 4, built for arm64, run at 58 % (Python) to 108 % (SHA-256) of
