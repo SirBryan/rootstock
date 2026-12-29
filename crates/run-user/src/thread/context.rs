@@ -108,17 +108,28 @@ mod system {
             frame.gpr = GENERAL.map(|register| self.get(register));
             frame.rip = self.rip();
             frame.eflags = self.get(REG_EFL);
+            let general = (&raw const self.0.uc_mcontext).cast::<*const u8>();
+            let behind = general.wrapping_add(self.0.uc_mcontext.gregs.len());
+            // SAFETY: the system puts its address behind the 23 general registers. Not every C library's header says so.
+            let state = unsafe { behind.read() };
             // SAFETY: a 64-bit process always has it.
-            let vectors = unsafe { &*self.0.uc_mcontext.fpregs };
-            for (to, from) in frame.v.iter_mut().zip(&vectors._xmm) {
-                let [a, b, c, d] = from.element.map(u64::from);
-                *to = [a | b << 32, c | d << 32];
-            }
+            let vectors = unsafe { &*state.cast::<Legacy>() };
+            frame.v[..16].copy_from_slice(&vectors.xmm);
             frame.mxcsr = vectors.mxcsr.into();
             if let Some(upper) = upper {
-                store_upper(&raw const *vectors, upper, frame);
+                store_upper(state, upper, frame);
             }
         }
+    }
+
+    /// The first 416 bytes of what the CPU's XSAVE and FXSAVE write.
+    #[repr(C)]
+    struct Legacy {
+        _x87: [u32; 6],
+        mxcsr: u32,
+        _mask: u32,
+        _st: [[u64; 2]; 8],
+        xmm: [[u64; 2]; 16],
     }
 
     /// Where the CPU's extended state has `xmm16` to `xmm31`, as the system lays it out for a handler.
@@ -133,13 +144,12 @@ mod system {
     }
 
     /// `state` is what the CPU's XSAVE wrote, and starts with the legacy area.
-    fn store_upper(state: *const libc::_libc_fpstate, upper: usize, frame: &mut Frame) {
+    fn store_upper(state: *const u8, upper: usize, frame: &mut Frame) {
         /// From the start to the bits of the parts that were written. The others are all zero.
         const WRITTEN: usize = 512;
         const PART: u64 = 1 << 7;
         /// The registers have 512 bits.
         const BYTES: usize = 64;
-        let state = state.cast::<u8>();
         // SAFETY: the header follows the legacy area, and is aligned to 64 like all of it. It is there, as
         // the system saves the registers behind it.
         let written = unsafe { state.wrapping_add(WRITTEN).cast::<u64>().read() };

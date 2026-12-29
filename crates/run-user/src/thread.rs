@@ -53,8 +53,8 @@ pub struct Interrupter(Arc<Shared>);
 struct Shared {
     /// Asked for, and not yet reported by [`Thread::enter`].
     interrupt: AtomicBool,
-    /// Whom to send the signal, while there is a [`Thread`].
-    thread: Mutex<Option<libc::pthread_t>>,
+    /// Whom to send the signal, while there is a [`Thread`]: a `pthread_t`, which is a pointer in musl.
+    thread: Mutex<Option<usize>>,
 }
 
 impl Interrupter {
@@ -64,7 +64,7 @@ impl Interrupter {
         self.0.interrupt.store(true, Ordering::SeqCst);
         let thread = self.0.thread.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(thread) = *thread {
-            signals::interrupt(thread);
+            signals::interrupt(thread as libc::pthread_t);
         }
     }
 }
@@ -105,7 +105,7 @@ impl Thread {
             selectors: way::selectors(),
             shared: Arc::new(Shared {
                 interrupt: AtomicBool::new(false),
-                thread: Mutex::new(Some(this)),
+                thread: Mutex::new(Some(this as usize)),
             }),
             interrupt_after: 0,
             interrupt_at: None,
