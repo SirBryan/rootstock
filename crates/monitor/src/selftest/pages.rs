@@ -456,13 +456,15 @@ fn refusals(t: &Test, b: &mut Bench) {
         b.run(pc, &[(0, LOW + 3 * size), (2, asid)]);
         let told = at(form.page(4) + u64::from(place));
         assert_eq!(told.load(SeqCst), asid);
-        // An atomic and a pair of exclusives, beside those of other vCPUs.
+        // An atomic and a pair of exclusives, beside those of other vCPUs. The store may fail, and does if the vCPU leaves its unit behind
+        // the load. So it is asked again, as by any program.
         let program = [
             add(6, 0, place),
             ldadd(2, 3, 6),
             ldxr(4, 6),
             add(5, 4, 1),
             stxr(7, 5, 6),
+            cbnz(7, -3),
             svc(WELL),
         ];
         let pc = t.program(b, 0, &program);
