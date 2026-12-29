@@ -9,12 +9,14 @@ use crate::vm::{GUEST_TARGET, TARGET, succeeded};
 /// which the host has only small pages for the ARM memory; `--code` to have the CPU count in ARM's code alone; `--file` for turns
 /// with a translation file that an earlier start has filled; `--forgotten` for the same beside turns in which the host has to read that
 /// from the disk again 20 times a second, as one with little memory does; `--rest` to start each case on an empty one, with some seconds of rest in it
-/// and without, and then on what each left there; `--own` to start each with a vCPU of the monitor's own for work that can wait, and without; `--x86` for an x86-64 kernel that does the same beside them; `--before FILE` for another monitor to take turns with this tree's, as often as wanted; and the
+/// and without, and then on what each left there; `--own` to start each with a vCPU of the monitor's own for work that can wait, and without; `--rounds N` to compare the others' times with the first `--before` one's round by round,
+/// which holds on a host with other work too; `--x86` for an x86-64 kernel that does the same beside them; `--before FILE` for another monitor to take turns with this tree's, as often as wanted; and the
 /// names of cases, or none for all.
 pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     let (mut counts, mut small, mut code, mut x86) = (false, false, false, false);
     let (mut stored, mut rest, mut own, mut forgotten) = (false, false, false, false);
     let (mut others, mut names) = (Vec::new(), Vec::new());
+    let mut rounds = None;
     let mut arguments = arguments.iter();
     while let Some(&argument) = arguments.next() {
         match argument {
@@ -26,6 +28,7 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
             "--rest" => rest = true,
             "--own" => own = true,
             "--x86" => x86 = true,
+            "--rounds" => rounds = arguments.next(),
             "--before" => others.extend(arguments.next().copied()),
             name => names.push(name),
         }
@@ -96,6 +99,8 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
         cases.arg("--rest");
     } else if own {
         cases.arg("--own");
+    } else if let Some(rounds) = rounds {
+        cases.args(["--rounds", rounds]);
     } else if x86 {
         let kernel: PathBuf = [TARGET, "dist", "monitor"].iter().collect();
         cases.arg("--x86").arg(target_x86.join(kernel));

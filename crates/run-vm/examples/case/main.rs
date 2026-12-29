@@ -1,9 +1,12 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL]
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N]
 //! MONITOR... -- [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
 //! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`. With `--rest` each monitor starts with an empty translation
 //! file, once with some seconds of rest in the case and behind it and once with none, and then once more with what is in that file. With `--own`
-//! each has a vCPU of its own for work that can wait, and then none.
+//! each has a vCPU of its own for work that can wait, and then none. With `--rounds` each is started once a round, and what a part takes is compared
+//! with the first one's in the same round.
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+mod apart;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod whose;
 
@@ -17,6 +20,7 @@ mod on_kvm {
     use bare::{CASES, COUNTED, Case, DISK, ENGINE, FAR, FAR_LEN, LOAD, PROGRAMS, RAM, RESTS_AT};
     use run_vm::{Control, End, Machine, flat};
 
+    use crate::apart::{against, word};
     use crate::whose::Whose;
 
     type Error = Box<dyn std::error::Error>;
@@ -107,11 +111,12 @@ mod on_kvm {
         let names = names.get(1..).unwrap_or_default();
         let (programs, how, monitors) = match files {
             [programs, "--x86", _, monitors @ ..] => (programs, "--x86", monitors),
+            [programs, "--rounds", _, monitors @ ..] => (programs, "--rounds", monitors),
             [programs, how, monitors @ ..] if how.starts_with("--") => (programs, *how, monitors),
             [programs, monitors @ ..] => (programs, "", monitors),
             [] => {
                 return Err(
-                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL] MONITOR... -- [NAME...]"
+                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N] MONITOR... -- [NAME...]"
                         .into(),
                 );
             }
@@ -122,6 +127,10 @@ mod on_kvm {
         // microseconds more for each way out of the machine and back.
         let kernel = match files {
             [_, "--x86", kernel, ..] => Some(monitor(kernel)?),
+            _ => None,
+        };
+        let rounds: Option<usize> = match files {
+            [_, "--rounds", rounds, ..] => Some(rounds.parse()?),
             _ => None,
         };
         let programs = std::fs::read(programs)?;
@@ -147,7 +156,19 @@ mod on_kvm {
                 || names.contains(&case.name)
             {
                 println!("{}", case.name);
-                if counts {
+                if let Some(rounds) = rounds {
+                    by_rounds(monitors, &loaded, rounds, case.name, |monitor| {
+                        let place = Place {
+                            monitor,
+                            small_pages: false,
+                            is_x86: false,
+                            store: None,
+                            has_own: false,
+                            forgotten: false,
+                        };
+                        run(place, &programs, number, case, Look::Times, rings)
+                    })?;
+                } else if counts {
                     for (file, monitor) in monitors.iter().zip(&loaded) {
                         let place = Place {
                             monitor,
@@ -543,6 +564,68 @@ mod on_kvm {
         })
     }
 
+    /// A part of a case and its time, if the line says one.
+    fn timed(line: &str) -> Option<(&str, f64)> {
+        let (name, rest) = line.rsplit_once(": ")?;
+        Some((name, rest.split(" ns").next()?.parse().ok()?))
+    }
+
+    /// Each monitor is started once a round, without counting, and each round begins with another one. A host with other work has another speed each
+    /// minute, so a time is compared with the first monitor's in the same round. That one may be given several times, as a control: a part is only
+    /// called slower or faster than it if it is so against each of them.
+    fn by_rounds(
+        files: &[&str],
+        monitors: &[Vec<u8>],
+        rounds: usize,
+        case: &str,
+        start: impl Fn(&[u8]) -> Result<Told, Error>,
+    ) -> Result<(), Error> {
+        if rounds == 0 || monitors.len() < 2 {
+            return Err("rounds are of two monitors or more".into());
+        }
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo")?;
+        let cpu = (cpuinfo.lines())
+            .find_map(|line| line.strip_prefix("model name")?.split_once(": "))
+            .map_or("?", |(_, name)| name);
+        let mut names: Vec<String> = Vec::new();
+        let mut times: BTreeMap<(String, usize), Vec<f64>> = BTreeMap::new();
+        for round in 0..rounds {
+            for which in (0..monitors.len()).map(|place| (round + place) % monitors.len()) {
+                let told = start(&monitors[which])?;
+                for (name, time) in told.console.lines().filter_map(timed) {
+                    if !names.iter().any(|known| known == name) {
+                        names.push(name.to_owned());
+                    }
+                    let its = times.entry((name.to_owned(), which)).or_default();
+                    its.push(time);
+                }
+            }
+        }
+        let is_first = |which: &usize| monitors[*which] == monitors[0];
+        for name in &names {
+            let compared = |which: usize, other: usize| {
+                let its = |which| times.get(&(name.clone(), which));
+                against(its(which)?, its(other)?, rounds)
+            };
+            let controls: Vec<_> = (0..monitors.len()).filter(is_first).collect();
+            let control = controls.get(1).and_then(|&which| compared(which, 0));
+            let control = control.map_or("none".into(), |(by, _)| format!("x{by:.2}"));
+            for which in (0..monitors.len()).filter(|which| !is_first(which)) {
+                let beside = controls.iter().map(|&control| compared(which, control));
+                let Some(all) = beside.collect::<Option<Vec<_>>>() else {
+                    continue;
+                };
+                let (by, more) = all[0];
+                let word = word(&all, rounds);
+                println!(
+                    "SPEED {word} {case} | {name} | x{by:.2} | {more} of {rounds} rounds | control {control} | {cpu} | {}",
+                    files[which]
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The places take turns, and the middle of each one's starts counts.
     fn compare(
         files: &[String],
@@ -582,11 +665,7 @@ mod on_kvm {
                     .lines()
                     .filter(|line| !MARKS.iter().any(|mark| line.starts_with(mark)))
                 {
-                    let part = line.rsplit_once(": ").and_then(|(name, rest)| {
-                        let time = rest.split(" ns").next()?;
-                        Some((name, time.parse::<f64>().ok()?))
-                    });
-                    let Some((name, time)) = part else {
+                    let Some((name, time)) = timed(line) else {
                         // A monitor with self-tests says more than its times.
                         if !place.is_x86 {
                             println!("  {line}");

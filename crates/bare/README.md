@@ -63,6 +63,7 @@ and vCPUs, in which order, but nothing of that system itself. Nobody compares wh
 ```sh
 cargo xtask case                              # all, on this tree's monitor
 cargo xtask case calls --before MONITOR       # one, by turns with another monitor: a file of `cargo build`, or a flat one
+cargo xtask case calls --rounds 20 --before MONITOR --before MONITOR   # only times, each round against MONITOR's, which is given twice as a control
 cargo xtask case calls --counts               # what each vCPU and the monitor did with the time
 cargo xtask case opening --code               # what the CPU counted in ARM's code, without the monitor
 cargo xtask case far --small-pages            # by turns with a host that has only pages of 4 KiB for the ARM memory
@@ -92,6 +93,11 @@ not what the host did meanwhile: cycles that don't fit the time say that the cas
 On a host with other work, compare the cycles: they stand still while the host runs others, and the times don't. A vCPU
 that waits for another has cycles and instructions too, more of them if the host has no CPU for that one. All of this
 needs a Zen 4 CPU whose KVM gives guests its counters.
+
+With `--rounds` each monitor is started once a round, and each round begins with another one. A part is called slower or faster if it is so by over 5 %
+in the middle, and in 4 of 5 rounds, against each place of the first monitor. Such a line begins with `SPEED`. Times say what counts of instructions
+don't: from 27 to 29 December 2026 the start of a program (`begin`) got 18 % slower with 2 % more instructions. So
+[`speed.yml`](../../.github/workflows/speed.yml) compares some cases with the last release each night.
 
 With `--counts` each part is told by itself, once: what every vCPU did, in shares of the time, that the host had no CPU
 for it, and for how long how many were at work at once; and then all that the monitor did.
