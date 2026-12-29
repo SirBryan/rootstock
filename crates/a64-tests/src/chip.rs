@@ -21,6 +21,8 @@ mod system;
 mod system;
 
 use system::Registers;
+#[cfg(target_os = "macos")]
+pub use system::has;
 
 use crate::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 

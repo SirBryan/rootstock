@@ -1,11 +1,29 @@
 //! What macOS gives a signal's handler.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
+use std::ptr;
 
 use crate::State;
 
 unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut c_void, bytes: usize);
+}
+
+/// Whether macOS says that this CPU has an extension, by a name such as `hw.optional.arm.FEAT_BF16`.
+#[must_use]
+pub fn has(name: &CStr) -> bool {
+    let (mut there, mut bytes) = (0u32, size_of::<u32>());
+    // SAFETY: macOS writes at most `bytes` into `there`, and nothing is set.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut there).cast(),
+            &raw mut bytes,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    result == 0 && there != 0
 }
 
 /// The registers of what a signal interrupted.
