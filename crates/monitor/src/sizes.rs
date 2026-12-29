@@ -1,11 +1,11 @@
 //! The sizes that small blocks of memory come in: eight between one power of two and the next, so that little of a
 //! block is left over: some 6 %. Most of what is allocated for long, what the code cache keeps about units, is of any size
-//! up to some thousand bytes.
+//! up to some ten thousand bytes.
 
 /// The largest. Anything above it is whole frames.
-pub(crate) const MOST: usize = 8192;
+pub(crate) const MOST: usize = 32 << 10;
 const LEAST: usize = 16;
-pub(crate) const CLASSES: usize = 56;
+pub(crate) const CLASSES: usize = 72;
 
 /// Which size serves so many bytes, aligned so; `None`: none.
 pub(crate) const fn class(size: usize, align: usize) -> Option<usize> {
@@ -65,5 +65,6 @@ mod tests {
             }
         }
         assert_eq!(class(16, 8192), None);
+        assert_eq!(class(MOST, 8192), None);
     }
 }

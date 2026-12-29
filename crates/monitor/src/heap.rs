@@ -129,8 +129,8 @@ fn pages(l: Layout) -> u64 {
     (l.size() as u64).div_ceil(FRAME)
 }
 
-/// Blocks of a power of two, though what is over is lost: some 7 % of what is kept about units. Given back at once it would go to small ones, which stay
-/// for long, and in the end no large block is left: `frames` has a test for that.
+/// Blocks of a power of two, though what is over is lost. Given back at once it would go to small ones, which stay for long, and in the end no
+/// large block is left: `frames` has a test for that.
 fn order(l: Layout) -> usize {
     pages(l).next_power_of_two().ilog2() as usize
 }
@@ -163,7 +163,7 @@ impl Heap {
             small.take(reach)
         });
         drop(small);
-        // Of these sizes one takes two frames.
+        // The larger ones of these sizes take several frames.
         let joined = || (l.size() as u64 > FRAME).then(|| apart::take(pages(l)))?;
         block.map(reach).or_else(joined)
     }

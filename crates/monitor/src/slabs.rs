@@ -1,4 +1,4 @@
-//! Blocks of up to two frames: a slab, one frame or a few, is cut into blocks of one size. It goes back once all of them
+//! Blocks of up to eight frames: a slab, one frame or a few, is cut into blocks of one size. It goes back once all of them
 //! are free, so memory that was used in small pieces is there again for large ones.
 //!
 //! Like `frames` it keeps physical addresses, and reaches the memory through `reach`.
@@ -26,7 +26,7 @@ struct Slab {
 
 /// The slabs with blocks of one size.
 pub(crate) struct Slabs {
-    /// A multiple of 16, up to two frames.
+    /// A multiple of 16, up to eight frames.
     size: u64,
     /// The physical address of the first frame there is, and of a [`Slab`] for each.
     start: u64,
@@ -52,14 +52,16 @@ impl Slabs {
             0
         } else if self.size <= FRAME / 4 {
             2
-        } else {
+        } else if self.size <= 2 * FRAME {
             4
+        } else {
+            5
         }
     }
 
     /// The same where there is no such run of frames: a block has to fit.
     pub(crate) const fn least(&self) -> usize {
-        (self.size > FRAME) as usize
+        self.size.div_ceil(FRAME).next_power_of_two().ilog2() as usize
     }
 
     /// The bytes of the table for that many frames.
@@ -224,7 +226,7 @@ mod tests {
     /// frames, but for one slab of each size.
     #[test]
     fn small_blocks_never_overlap_and_their_frames_come_back() {
-        const COUNT: u64 = 3000;
+        const COUNT: u64 = 8000;
         let table = vec![0u32; Slabs::table_len(COUNT) as usize / 4];
         let memory = vec![0u8; ((COUNT + 1) * FRAME) as usize];
         let start = (memory.as_ptr() as u64).next_multiple_of(FRAME);
@@ -292,5 +294,91 @@ mod tests {
         }
         let rest = every.iter().map(|slabs| 1 << slabs.order()).sum::<u64>();
         assert!(frames.left() >= all - rest);
+    }
+
+    /// What is kept about units comes and goes in any order, beside single frames and larger pieces. The slabs that it is cut from are whole
+    /// blocks, so there are large ones all the time, and little of the slabs stands empty.
+    #[test]
+    fn a_heap_whose_slabs_come_and_go_keeps_its_large_blocks() {
+        const ALL: u64 = 1 << 15;
+        let table = vec![0u32; Slabs::table_len(ALL) as usize / 4];
+        let memory = vec![0u8; ((ALL + 1024) * FRAME) as usize];
+        let start = (memory.as_ptr() as u64).next_multiple_of(FRAME);
+        for share in [50, 70] {
+            // SAFETY: the frames lie inside `memory`.
+            let mut frames = unsafe { Frames::new(start, start + ALL * FRAME, reach) };
+            let all = frames.left();
+            let mut every: [_; CLASSES] =
+                core::array::from_fn(|class| Slabs::new(sizes::size(class) as u64));
+            for slabs in &mut every {
+                // SAFETY: `frames` gives none from before `start`, and the table is long enough.
+                unsafe { slabs.init(start, table.as_ptr() as u64) };
+            }
+            let mut seed = 1u64;
+            let mut random = |n: usize| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            };
+            // Of a slab's block the class, of whole frames the order.
+            let mut held: Vec<(u64, Result<usize, usize>)> = vec![];
+            let bytes = |of: Result<usize, usize>| match of {
+                Ok(class) => sizes::size(class) as u64,
+                Err(order) => FRAME << order,
+            };
+            let mut used = 0;
+            for step in 0..300_000 {
+                let of = match random(10) {
+                    0..=1 => Err(0),
+                    2 => Err(4 + random(3)),
+                    n => Ok(CLASSES - if n < 7 { 32 } else { 16 } + random(16)),
+                };
+                while used + bytes(of) > all * FRAME * share / 100 {
+                    let (at, of) = held.swap_remove(random(held.len()));
+                    used -= bytes(of);
+                    let given = match of {
+                        // SAFETY: it was one of this class, and nobody uses it.
+                        Ok(class) => unsafe { every[class].give(at, reach) },
+                        Err(order) => Some((at, order)),
+                    };
+                    if let Some((at, order)) = given {
+                        frames.give(at, order, reach);
+                    }
+                }
+                used += bytes(of);
+                let at = match of {
+                    Ok(class) => {
+                        let slabs = &mut every[class];
+                        slabs.take(reach).or_else(|| {
+                            let at = frames.take(slabs.order(), reach)?;
+                            // SAFETY: they were just taken.
+                            unsafe { slabs.add(at, slabs.order(), reach) };
+                            slabs.take(reach)
+                        })
+                    }
+                    Err(order) => frames.take(order, reach),
+                };
+                held.push((at.expect("there is room"), of));
+                assert!(
+                    frames.largest() >= ALL / 16,
+                    "{} at {step}",
+                    frames.largest()
+                );
+            }
+            // A table grows to a 32nd of all, each time beside the one before. Those of a real heap stay below a 100th.
+            let mut table: Option<(u64, usize)> = None;
+            for order in 4..=10 {
+                let at = frames.take(order, reach).expect("there is room");
+                if let Some((before, order)) = table.replace((at, order)) {
+                    frames.give(before, order, reach);
+                }
+            }
+            if let Some((at, order)) = table {
+                frames.give(at, order, reach);
+            }
+            let taken = (all - frames.left()) * FRAME;
+            assert!(taken < used + used / 8, "{used} used of {taken} taken");
+        }
     }
 }

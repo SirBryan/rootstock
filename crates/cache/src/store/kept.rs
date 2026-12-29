@@ -4782,6 +4782,8 @@ mod tests {
         unit.code.resize(PIECE / 4, 0x90);
         let room = Room {
             waiting: 2 * BATCH,
+            // What is at hand and had no room before goes to the file in the end. All that one run writes is to be less than the file holds.
+            at_hand: 7 * BATCH,
             ..few_rows(20)
         };
         let mut others = 1000_u64..;
