@@ -791,7 +791,7 @@ fn kept(b: &mut Bench) {
     let (pc, hook) = (b.base + at, &percpu::me().hook);
     // More bits than an address has.
     let far = 1 << 54;
-    let mut faulted = || {
+    let faulted = |b: &mut Bench| {
         hook.set(Some(note_fault));
         assert_eq!(b.start(pc, &[(3, far)]), Stopped::Left);
         hook.set(None);
@@ -800,17 +800,25 @@ fn kept(b: &mut Bench) {
     // An interrupt that came meanwhile is told of before the program runs on, which may be for long.
     for noted in [false, true, false] {
         // The cache leaves the lookup table as it is while another vCPU has the lock.
-        let mut goes = (0..100).map(|_| way::goes_there(&mut faulted(), pc, noted));
+        let mut goes = (0..100).map(|_| way::goes_there(&mut faulted(b), pc, noted));
         assert_eq!(goes.any(|goes| goes), !noted);
         assert_eq!(way::resumes(noted), !noted);
     }
-    let mut vcpu = faulted();
-    let rip = FAULT[b.number as usize].load(Relaxed);
-    let deeper = vcpu.private.ready[0].returns - 48;
-    b.host.alone = false;
-    let short = way::fault_is_short(&mut vcpu, &mut b.host, (rip, deeper), far);
-    (b.host.alone, b.el) = (true, el);
-    assert!(short);
+    // The short way is not for a vCPU that an interrupt has come for on the way here, so that one tries again.
+    let (vcpu, deeper) = loop {
+        let mut vcpu = faulted(b);
+        let rip = FAULT[b.number as usize].load(Relaxed);
+        let deeper = vcpu.private.ready[0].returns - 48;
+        percpu::me().way.take_noted();
+        b.host.alone = false;
+        let short = way::fault_is_short(&mut vcpu, &mut b.host, (rip, deeper), far);
+        b.host.alone = true;
+        if short {
+            break (vcpu, deeper);
+        }
+        assert!(percpu::me().way.take_noted());
+    };
+    b.el = el;
     assert_eq!(El::of(vcpu.private.ctx), El::El1);
     assert_eq!(vcpu.private.ready[0].returns, deeper);
 }
