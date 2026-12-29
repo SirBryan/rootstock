@@ -1191,7 +1191,8 @@ fn asked_at_every_point(during: impl Fn(&mut Vcpu<'_>)) -> (usize, usize, usize)
                 }
                 fired.set(true);
                 machine.world().drain(1, out);
-                let done = catch_unwind(AssertUnwindSafe(|| other.wait_until_alone(&asks)));
+                let done =
+                    catch_unwind(AssertUnwindSafe(|| other.wait_until_alone(&asks, || true)));
                 gone.set(done.is_ok());
             };
             let h = Watched {
@@ -1248,6 +1249,43 @@ fn whoever_is_to_be_alone_waits_for_code_and_for_what_is_done_by_hand() {
         v.h.fence();
     });
     assert!(free > 0 && waited > 0, "by hand: {free} {waited}");
+}
+
+/// Nobody waits for longer than he wants to, and he is told that the others are not out.
+#[test]
+fn whoever_is_to_be_alone_can_stop_waiting() {
+    let (machine, shape) = machine_of(1, true, 24, 2);
+    let on = |cpu| Watched {
+        on: On {
+            machine: &machine,
+            cpu,
+        },
+        before: &|_| (),
+    };
+    let (gone, asks) = (Cell::new(false), on(0));
+    let alone = Shadow::new(&asks, shape, 0, Some(RESERVED));
+    let is_alone = || {
+        let turns = Cell::new(3);
+        alone.wait_until_alone(&asks, || turns.replace(turns.get().max(1) - 1) != 0)
+    };
+    let mut v = Vcpu {
+        shadow: Shadow::new(&on(1), shape, 1, Some(RESERVED)),
+        h: on(1),
+        gone: &gone,
+    };
+    v.enter(0);
+    v.shadow.wake(&v.h);
+    v.h.fence();
+    assert!(!is_alone(), "in code");
+    v.shadow.sleep(&v.h);
+    v.h.fence();
+    assert!(is_alone(), "it is out");
+    v.shadow.by_hand(&v.h, |h| {
+        h.fence();
+        assert!(!is_alone(), "by hand");
+    });
+    v.h.fence();
+    assert!(is_alone(), "that is done");
 }
 
 /// A look at a program's tables, with something changed at two of its steps, for each two that there are. `before` comes before it, `then` changes

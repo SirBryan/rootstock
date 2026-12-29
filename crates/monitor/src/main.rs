@@ -28,13 +28,13 @@
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
 //! `frames`, `slabs`, `sizes`, `joined`, `copies`, `spaces`, `calls`, `said`, `walk` and `path` are tested there.
-//! So is `budget`.
+//! So are `alone` and `budget`.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(any(target_os = "none", test))]
 extern crate alloc;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", all(test, target_arch = "x86_64")))]
 mod alone;
 #[cfg(any(target_os = "none", test))]
 mod budget;

@@ -1751,7 +1751,19 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: its `virt` has no such device"]
     fn nobody_waits_for_a_device_that_answers_late() {
-        let number = CASES.iter().position(|of| of.name == "late").unwrap();
+        let console = goes_through("late");
+        let times: Vec<u64> = console
+            .lines()
+            .filter_map(|line| line.split_once("us at most, of ")?.1.split_once(';'))
+            .map(|(times, _)| times.parse().unwrap())
+            .collect();
+        assert_eq!(times.len(), 3, "{console}");
+        assert!(times.iter().all(|&times| times > 50), "{console}");
+    }
+
+    /// Runs one of the cases, and gives what it says.
+    fn goes_through(case: &str) -> String {
+        let number = CASES.iter().position(|of| of.name == case).unwrap();
         let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
         machine.cpus = CASES[number].cpus;
         machine.ram = Span {
@@ -1765,13 +1777,16 @@ mod tests {
             end, console, log, ..
         } = machine.run().unwrap();
         assert_eq!(end, End::Off, "{console}\n{log}");
-        let times: Vec<u64> = console
-            .lines()
-            .filter_map(|line| line.split_once("us at most, of ")?.1.split_once(';'))
-            .map(|(times, _)| times.parse().unwrap())
-            .collect();
-        assert_eq!(times.len(), 3, "{console}");
-        assert!(times.iter().all(|&times| times > 50), "{console}");
+        console
+    }
+
+    /// A pair of exclusives with another load between them needs all others out of its way for a moment. Nothing may come of that for long
+    /// if one vCPU after the other has it.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
+    fn eight_vcpus_get_all_their_pairs_at_one_address_done() {
+        let console = goes_through("pairs");
+        assert!(console.contains("32000 of 32000 pairs"), "{console}");
     }
 
     /// Runs a program given by its words, each part at its place behind the first instruction.

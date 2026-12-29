@@ -1386,7 +1386,9 @@ impl Shadow {
 
     /// Waits until no other vCPU runs ARM code or does an access by hand. The caller, who does neither, has stored before this what has
     /// each find out that it is to stay out: behind [`Shadow::wake`], and at the start of what [`Shadow::by_hand_with`] runs.
-    pub fn wait_until_alone<H: Hardware>(&self, h: &H) {
+    ///
+    /// Only for as long as `goes_on` says so. False if somebody was still there then.
+    pub fn wait_until_alone<H: Hardware>(&self, h: &H, goes_on: impl Fn() -> bool) -> bool {
         h.fence();
         let others = || (0..self.shape.cpus).filter(|&cpu| cpu != self.cpu);
         let is_inside = |cpu: usize| h.load(self.shape.cpu(cpu, IN_USE)) != 0;
@@ -1399,14 +1401,21 @@ impl Shadow {
         for cpu in others() {
             let by_hand = h.load(self.shape.cpu(cpu, BY_HAND));
             while by_hand & 1 != 0 && h.load(self.shape.cpu(cpu, BY_HAND)) == by_hand {
+                if !goes_on() {
+                    return false;
+                }
                 h.pause_for(cpu);
             }
             let mut turns = 0;
             while asked >> cpu & 1 != 0 && is_inside(cpu) && !h.is_held(cpu, turns) {
+                if !goes_on() {
+                    return false;
+                }
                 turns = turns.wrapping_add(1).max(1);
                 h.pause_for(cpu);
             }
         }
+        true
     }
 
     /// Whether vCPU `cpu` may be using a mapping that this vCPU's unfinished `TLBI`s drop.

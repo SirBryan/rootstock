@@ -42,6 +42,7 @@ mod lock;
 mod lookup;
 mod own_page;
 mod page;
+mod pairs;
 mod queue;
 mod range;
 mod relay;
@@ -108,6 +109,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "inside" => inside::run(),
         "switch" => switch::run(),
         "page" => page::run(),
+        "pairs" => pairs::run(),
         "tiny" => tiny::run(),
         "queue" => queue::run(14),
         "queue-of-8" => queue::run(8),
@@ -141,6 +143,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "jit" => jit::other(),
         "kicks" => kicks::other(),
         "late" => late::other(number),
+        "pairs" => pairs::other(number),
         "own-page" => own_page::other(),
         "page" => page::other(),
         "slept" => slept::other(),

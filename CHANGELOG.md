@@ -28,6 +28,11 @@ QEMU, must have the same one.
   a real file went from 3.2 GiB to 1.5 with the first update, and to 0.2 with the next. A machine that was suspended under a version older than that goes on,
   and translates again what it needs.
 
+### Fixed
+
+- One thread of a guest could hold up all of its other vCPUs for up to 16 ms, again and again: with a load-exclusive, another load, and a store-exclusive that it never tries a second time,
+  or in the middle of which it loses its vCPU. Now that takes 0.1 ms at a time, and a twentieth of any 10 ms at most. No program is known to have done it.
+
 ## 0.1.0-beta.3 - 2026-12-29
 
 Monitor ABI 8, as in 0.1.0-beta.2. A machine that was suspended under that one can go on with this one: tried once each on an AMD and an Intel CPU, with

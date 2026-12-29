@@ -265,7 +265,7 @@ impl Spread {
     }
 
     /// What all but so many of a thousand took at most.
-    fn but(&self, slower: u32) -> u64 {
+    pub(crate) fn but(&self, slower: u32) -> u64 {
         let enough = self.all - self.all * slower / 1000;
         let mut seen = 0;
         let at = self.counts.iter().position(|count| {

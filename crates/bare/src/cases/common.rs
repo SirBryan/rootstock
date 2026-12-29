@@ -167,6 +167,10 @@ impl Line {
     pub(crate) const fn new() -> Line {
         Line(AtomicU64::new(0))
     }
+    /// For instructions of a case's own.
+    pub(crate) fn at(&self) -> *mut u64 {
+        self.0.as_ptr()
+    }
     pub(crate) fn get(&self) -> u64 {
         self.0.load(SeqCst)
     }

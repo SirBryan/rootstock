@@ -4,124 +4,225 @@
 //! "Exclusives". So its store fails once, and from then on the others are kept out of ARM code and from what is stored by hand, until the
 //! store of the program's next try is done. That one has seen nothing but what stands.
 //!
-//! **Nobody is kept out for ever.** The program may never try again, or its thread may have lost its vCPU. So whoever waits ends it after
-//! a [while](SHORTEST), and the next such store, which can't know what has happened since, fails once more. Then the while is twice as
-//! long, up to [`LONGEST`]: a try that takes longer than that ends in an exception's return anyway, which opens the monitor on ARM's CPUs
-//! too. Where nobody waits, it lasts for as long as nobody does.
+//! **Nobody is kept out for long.** The program may never try again, or its thread may have lost its vCPU. So whoever waits ends it once
+//! [`WHOLE`] is over, which has room for a few hundred such tries, and the next such store, which can't know what has happened since, fails
+//! once more. Where nobody waits, it lasts for as long as nobody does.
+//!
+//! **Nor often for nothing.** Each time has its [price](PRICE), which who gets its store done has back. With [`AHEAD`] of it owed no such store keeps anybody out:
+//! it only fails, as ARM lets it, until enough time is over. So all programs together, whatever they do, keep the others out in vain for
+//! a twentieth of any 10 ms at most, and for half of that in the long run.
 //!
 //! **One at a time**, for all addresses. A second vCPU that asks meanwhile gets no answer but that its store has failed, and waits like the
 //! others as it goes back in. So nobody who keeps others out waits for one who does.
-
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use crate::{patience, start, x86};
+use crate::lock::step;
 
-/// Who keeps the others out: his number and 1, [`FIRM`], and from bit 8 on when that may be ended, by the counter. 0: nobody.
-///
-/// Whoever begins stores this first and then looks who is inside, and whoever goes in says that first and then looks here.
-static ALONE: Apart = Apart(AtomicU64::new(0));
+#[cfg(target_os = "none")]
+pub(crate) use here::*;
 
-/// Every entry into translated code loads it, so nothing that others write often is beside it.
-#[repr(align(128))]
-struct Apart(AtomicU64);
+#[cfg(all(test, not(target_os = "none")))]
+mod tests;
 
-/// It is not to be ended by others: he waits for them to come out, or is storing.
+/// It is not to be ended by others: he is storing.
 const FIRM: u64 = 1 << 7;
 const WHO: u64 = FIRM - 1;
-const _: () = assert!((abi::MAX_CPUS as u64) < WHO);
 
-/// In 1 / 2^n s: 30 and 15 600 us.
-const SHORTEST: u32 = 15;
-const LONGEST: u32 = 6;
+/// For so long, in 100 us, one vCPU keeps the others out at most.
+const WHOLE: u64 = 1;
+/// What that costs if nothing comes of it, in the same.
+const PRICE: u64 = 40;
+/// Who owes no more than this may do it: three times one after the other, and then once in each [`PRICE`].
+const AHEAD: u64 = 2 * PRICE;
 
-/// What a vCPU remembers of its last time.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Tries {
-    /// It has begun and not stored since.
-    is_open: bool,
-    /// How often in a row others ended it.
-    ended: u32,
+/// Every entry into translated code loads the first, so nothing that others write often is beside it.
+#[repr(align(128))]
+struct Alone {
+    /// Who keeps the others out: his number and 1, [`FIRM`], and from bit 8 on when others may end that, by the counter. 0: nobody.
+    ///
+    /// Whoever begins stores this first and then looks who is inside, and whoever goes in says that first and then looks here.
+    whose: AtomicU64,
+    /// By the counter, when all is paid for.
+    owed: AtomicU64,
+}
+
+/// The counter, and how much of it 100 us are.
+#[derive(Clone, Copy)]
+struct Time {
+    now: u64,
+    unit: u64,
 }
 
 fn owns(word: u64, cpu: usize) -> bool {
     word & WHO == cpu as u64 + 1
 }
 
-/// Whether another vCPU than this keeps it out.
-#[inline(always)]
-pub(crate) fn is_anothers(cpu: usize) -> bool {
-    let word = ALONE.0.load(SeqCst);
-    word != 0 && !owns(word, cpu)
-}
-
 /// Whether whoever waits may end it now.
-fn may_be_ended(word: u64) -> bool {
-    // The counter's highest bits are not there, and the difference is right without them.
-    let since = (x86::rdtsc() << 8).wrapping_sub(word & !0xff).cast_signed();
-    word & FIRM == 0 && since >= 0
+fn may_be_ended(word: u64, time: Time) -> bool {
+    // The counter's highest bits are not there, and the difference is right without them. One that ends later than any can is from before
+    // the counter was set back.
+    let left = (word & !0xff).wrapping_sub(time.now << 8).cast_signed() >> 8;
+    word & FIRM == 0 && !(1..=(WHOLE * time.unit).cast_signed()).contains(&left)
 }
 
-/// Waits until no other vCPU keeps this one out. It is in no ARM code, and says so to whoever asks.
-#[cold]
-pub(crate) fn wait(cpu: usize) {
-    loop {
-        let word = ALONE.0.load(SeqCst);
+impl Alone {
+    const fn new() -> Alone {
+        Alone {
+            whose: AtomicU64::new(0),
+            owed: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn is_anothers(&self, cpu: usize) -> bool {
+        step();
+        let word = self.whose.load(SeqCst);
+        word != 0 && !owns(word, cpu)
+    }
+
+    /// Whom `cpu` has to wait for, by number, if anybody keeps it out.
+    fn waits_for(&self, cpu: usize, time: Time) -> Option<u32> {
+        step();
+        let word = self.whose.load(SeqCst);
         if word == 0 || owns(word, cpu) {
-            return;
+            return None;
         }
-        if may_be_ended(word) {
-            let _ = ALONE.0.compare_exchange(word, 0, SeqCst, SeqCst);
-            continue;
+        if may_be_ended(word, time) {
+            self.end(word);
         }
-        patience::pause_for(|other| other + 1 == (word & WHO) as u32);
+        Some((word & WHO) as u32 - 1)
+    }
+
+    /// If another one has begun since, that goes on.
+    fn end(&self, word: u64) {
+        step();
+        let _ = self.whose.compare_exchange(word, 0, SeqCst, SeqCst);
+    }
+
+    /// Whether it is time to pay for one more, which it does.
+    fn pays(&self, Time { now, unit }: Time) -> bool {
+        step();
+        let pays = |owed: u64| {
+            // More than anybody can owe is from before the counter was set back.
+            let owes =
+                Some(owed.saturating_sub(now)).filter(|&owes| owes <= (AHEAD + PRICE) * unit);
+            let owes = owes.unwrap_or(0);
+            (owes <= AHEAD * unit).then_some(now + owes + PRICE * unit)
+        };
+        (self.owed.try_update(SeqCst, SeqCst, pays)).is_ok()
+    }
+
+    fn has_back(&self, unit: u64) {
+        step();
+        self.owed.fetch_sub(PRICE * unit, SeqCst);
+    }
+
+    /// Keeps the others out from now on: what [`Alone::end`] takes. Those that are inside still have to come out.
+    fn begin(&self, cpu: usize, time: Time) -> Option<u64> {
+        step();
+        if self.whose.load(SeqCst) != 0 || !self.pays(time) {
+            return None;
+        }
+        let word = (time.now + WHOLE * time.unit) << 8 | (cpu as u64 + 1);
+        step();
+        let begun = self.whose.compare_exchange(0, word, SeqCst, SeqCst).is_ok();
+        if !begun {
+            self.has_back(time.unit);
+        }
+        begun.then_some(word)
+    }
+
+    fn is_kept(&self, cpu: usize) -> bool {
+        step();
+        let word = self.whose.load(SeqCst);
+        step();
+        // It is his alone, and FIRM only between two calls of his that nothing comes between.
+        owns(word, cpu)
+            && (self.whose)
+                .compare_exchange(word, word | FIRM, SeqCst, SeqCst)
+                .is_ok()
+    }
+
+    fn done(&self, unit: u64) {
+        step();
+        self.whose.store(0, SeqCst);
+        self.has_back(unit);
     }
 }
 
-/// This vCPU has kept the others out since [`keep_others_out`], and nobody will end it before [`done`].
-pub(crate) fn is_kept(cpu: usize) -> bool {
-    let word = ALONE.0.load(SeqCst);
-    // It is his alone, and FIRM only between two calls of his that nothing comes between.
-    owns(word, cpu)
-        && ALONE
-            .0
-            .compare_exchange(word, word | FIRM, SeqCst, SeqCst)
-            .is_ok()
-}
+#[cfg(target_os = "none")]
+mod here {
+    use super::{Alone, Time, WHO, WHOLE};
+    use crate::{patience, start, x86};
 
-/// Keeps the others out from now on, once `all_out` has seen to it that they are. Not if another vCPU does so.
-pub(crate) fn keep_others_out(cpu: usize, tries: &mut Tries, all_out: impl FnOnce()) {
-    tries.ended = if tries.is_open { tries.ended + 1 } else { 0 };
-    let own = cpu as u64 + 1;
-    tries.is_open = ALONE
-        .0
-        .compare_exchange(0, own | FIRM, SeqCst, SeqCst)
-        .is_ok();
-    if tries.is_open {
-        all_out();
-        let while_ = start::boot().tsc_hz >> SHORTEST.saturating_sub(tries.ended).max(LONGEST);
-        ALONE.0.store((x86::rdtsc() + while_) << 8 | own, SeqCst);
+    const _: () = assert!((abi::MAX_CPUS as u64) < WHO);
+
+    static ALONE: Alone = Alone::new();
+
+    fn time() -> Time {
+        Time {
+            now: x86::rdtsc(),
+            unit: start::boot().tsc_hz / 10_000,
+        }
     }
-}
 
-/// Others may end it once its while is over, but not from the moment that the store has begun.
-#[expect(clippy::disallowed_methods, reason = "it waits for its own clock")]
-#[cfg(feature = "selftest")]
-pub(crate) fn selftest(cpu: usize) {
-    let mut tries = Tries::default();
-    keep_others_out(cpu, &mut tries, || {
-        assert!(!may_be_ended(ALONE.0.load(SeqCst)), "while they come out");
-    });
-    while !may_be_ended(ALONE.0.load(SeqCst)) {
-        core::hint::spin_loop();
+    /// Whether another vCPU than this keeps it out.
+    #[inline(always)]
+    pub(crate) fn is_anothers(cpu: usize) -> bool {
+        ALONE.is_anothers(cpu)
     }
-    assert!(is_kept(cpu), "nobody ended it");
-    assert!(!may_be_ended(ALONE.0.load(SeqCst)), "its store has begun");
-    done(&mut tries);
-    assert!(!is_kept(cpu), "it is done");
-}
 
-/// The store is done.
-pub(crate) fn done(tries: &mut Tries) {
-    *tries = Tries::default();
-    ALONE.0.store(0, SeqCst);
+    /// Waits until no other vCPU keeps this one out. It is in no ARM code, and says so to whoever asks.
+    #[cold]
+    pub(crate) fn wait(cpu: usize) {
+        while let Some(other) = ALONE.waits_for(cpu, time()) {
+            patience::pause_for(|cpu| cpu == other);
+        }
+    }
+
+    /// This vCPU has kept the others out since [`keep_others_out`], and nobody will end it before [`done`].
+    pub(crate) fn is_kept(cpu: usize) -> bool {
+        ALONE.is_kept(cpu)
+    }
+
+    /// Keeps the others out from now on, if `all_out` sees to it that they are before what it is given says that it is too late for that. Not if another
+    /// vCPU does so, or too much is owed.
+    pub(crate) fn keep_others_out(cpu: usize, all_out: impl FnOnce(&dyn Fn() -> bool) -> bool) {
+        let time = time();
+        if let Some(word) = ALONE.begin(cpu, time)
+            // Half of it is for the try.
+            && !all_out(&|| x86::rdtsc() - time.now < WHOLE * time.unit / 2)
+        {
+            ALONE.end(word);
+        }
+    }
+
+    /// The store is done.
+    pub(crate) fn done() {
+        ALONE.done(time().unit);
+    }
+
+    /// Others may end it once its time is over, but not from the moment that the store has begun.
+    #[expect(clippy::disallowed_methods, reason = "it waits for its own clock")]
+    #[cfg(feature = "selftest")]
+    pub(crate) fn selftest(cpu: usize) {
+        use super::may_be_ended;
+        use core::sync::atomic::Ordering::SeqCst;
+        let may_be_ended = || may_be_ended(ALONE.whose.load(SeqCst), time());
+        keep_others_out(cpu, |_| true);
+        while !may_be_ended() {
+            core::hint::spin_loop();
+        }
+        assert!(is_kept(cpu), "nobody ended it");
+        assert!(!may_be_ended(), "its store has begun");
+        done();
+        assert!(!is_kept(cpu), "it is done");
+        keep_others_out(cpu, |goes_on| {
+            while goes_on() {
+                core::hint::spin_loop();
+            }
+            false
+        });
+        assert!(!is_kept(cpu), "they didn't come out in time");
+    }
 }

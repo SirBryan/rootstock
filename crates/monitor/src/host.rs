@@ -311,7 +311,6 @@ pub(crate) struct Monitor {
     row: Row,
     /// The last moment that [`Monitor::go_in`] has come back for.
     told: Moment,
-    tries: alone::Tries,
     #[cfg(feature = "checks")]
     checks: crate::checks::Checks,
     /// There is no ARM kernel: an exception ends [`run`], and any interrupt ends a `wfi`.
@@ -523,7 +522,6 @@ impl Monitor {
             events: EVENTS.load(Relaxed),
             row: Row::default(),
             told: Moment::default(),
-            tries: alone::Tries::default(),
             #[cfg(feature = "checks")]
             checks: crate::checks::Checks::new(),
             #[cfg(feature = "selftest")]
@@ -1980,14 +1978,16 @@ impl Memory for Monitor {
         if start::boot().cpus == 1 || alone::is_kept(number) {
             return true;
         }
-        alone::keep_others_out(number, &mut self.tries, || {
-            self.shadow.wait_until_alone(&self.here);
+        alone::keep_others_out(number, |goes_on| {
+            // There is no time to give anybody long to answer.
+            patience::is_in_a_hurry();
+            self.shadow.wait_until_alone(&self.here, goes_on)
         });
         false
     }
 
     fn let_others_in(&mut self) {
-        alone::done(&mut self.tries);
+        alone::done();
     }
 }
 

@@ -237,6 +237,7 @@ pub const CASES: &[Case] = cases! {
     "blocks" 1
     "one-block" 1
     "left-blocks" 1
+    "pairs" 8
 };
 
 /// The first line in which two answers differ.

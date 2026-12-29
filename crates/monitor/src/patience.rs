@@ -258,6 +258,12 @@ pub(crate) fn is_out(cpu: usize, turns: u32) -> bool {
     is_out
 }
 
+/// This vCPU is about to wait for no longer than [`is_out`] gives others to answer, so that asks early.
+pub(crate) fn is_in_a_hurry() {
+    let soon = rdtsc() + boot().tsc_hz / 10_000;
+    own().early.store(soon, Relaxed);
+}
+
 /// Whether KVM does that here.
 #[cfg(feature = "selftest")]
 pub(crate) fn can_throw_out() -> bool {
