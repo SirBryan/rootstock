@@ -21,6 +21,9 @@ pub(crate) struct Frames {
     state: u64,
     /// The first free block of each order; its first 16 bytes are the next and the one before.
     free: [u64; ORDERS],
+    /// So many of the largest blocks, from `base` on, are in no list yet, as nobody has needed them. Nothing is written to them before, for a
+    /// host that gives memory in larger pieces than a page: a list of all of them would have it give the whole span at once.
+    ahead: u64,
     left: u64,
     /// The fewest that were ever left.
     least: u64,
@@ -32,6 +35,7 @@ impl Frames {
         count: 0,
         state: 0,
         free: [NONE; ORDERS],
+        ahead: 0,
         left: 0,
         least: 0,
     };
@@ -47,20 +51,15 @@ impl Frames {
             base: start + states * FRAME,
             count,
             state: start,
+            ahead: count >> (ORDERS - 1),
             ..Self::EMPTY
         };
         // SAFETY: the caller's; `states` frames have room for `count` bytes.
         unsafe { reach(start).write_bytes(0, count as usize) };
-        let mut at = 0;
+        let mut at = f.ahead << (ORDERS - 1);
         while at < count {
-            let fits = (count - at).ilog2() as usize;
-            let order = (if at == 0 {
-                ORDERS - 1
-            } else {
-                at.trailing_zeros() as usize
-            })
-            .min(fits)
-            .min(ORDERS - 1);
+            // Each is smaller than the one before, so it is aligned to its size.
+            let order = (count - at).ilog2() as usize;
             f.push(at, order, reach);
             at += 1 << order;
         }
@@ -76,6 +75,9 @@ impl Frames {
 
     /// How many frames the largest block has. 0: none is left.
     pub(crate) fn largest(&self) -> u64 {
+        if self.ahead > 0 {
+            return 1 << (ORDERS - 1);
+        }
         let order = self.free.iter().rposition(|&first| first != NONE);
         order.map_or(0, |order| 1 << order)
     }
@@ -140,7 +142,15 @@ impl Frames {
     /// The physical address of 2^`order` frames. They hold what was there before. Blocks are aligned to their size
     /// from `base`, not from 0.
     pub(crate) fn take(&mut self, order: usize, reach: Reach) -> Option<u64> {
-        let from = (order..ORDERS).find(|&o| self.free[o] != NONE)?;
+        let from = match (order..ORDERS).find(|&o| self.free[o] != NONE) {
+            Some(from) => from,
+            None if order < ORDERS && self.ahead > 0 => {
+                self.ahead -= 1;
+                self.push(self.ahead << (ORDERS - 1), ORDERS - 1, reach);
+                ORDERS - 1
+            }
+            None => return None,
+        };
         let index = self.free[from];
         self.unlink(index, from, reach);
         for o in (order..from).rev() {
@@ -276,6 +286,62 @@ mod tests {
                 assert!(f.largest() >= ALL / 16, "{} at {step}", f.largest());
             }
         }
+    }
+
+    /// The largest blocks are written to one by one, as they are needed, and are free all along. What is given out is the same, frame for frame,
+    /// as with all of them in the list from the start.
+    #[test]
+    fn a_large_block_is_not_written_to_before_it_is_needed() {
+        const WHOLE: u64 = 1 << (ORDERS - 1);
+        const REST: u64 = WHOLE / 2 + 5;
+        let all = 3 * WHOLE + REST;
+        let span = (all + 16) * FRAME;
+        // Zeros that the host gives as they are touched.
+        let memory = [0; 2].map(|_| vec![0u8; (span + FRAME) as usize]);
+        let [mut late, mut early] = memory.each_ref().map(|memory| {
+            let start = (memory.as_ptr() as u64).next_multiple_of(FRAME);
+            // SAFETY: the frames lie inside `memory`.
+            unsafe { Frames::new(start, start + span, reach) }
+        });
+        let all = late.left();
+        assert_eq!((late.ahead, late.largest()), (3, WHOLE));
+        assert!(late.count >= 3 * WHOLE + REST);
+        for block in 0..core::mem::take(&mut early.ahead) {
+            early.push(block * WHOLE, ORDERS - 1, reach);
+        }
+        let mut seed = 1u64;
+        let mut random = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut held: Vec<(u64, usize)> = vec![];
+        let mut fewest = 3;
+        for step in 0..60_000u64 {
+            // More is asked for as time goes by, until there is nothing left.
+            if held.is_empty() || random(60_000) < 25_000 + step / 2 {
+                let order = random(ORDERS as u64).min(random(ORDERS as u64)) as usize;
+                let at = late.take(order, reach).map(|at| at - late.base);
+                assert_eq!(at, early.take(order, reach).map(|at| at - early.base));
+                held.extend(at.map(|at| (at, order)));
+            } else {
+                let (at, order) = held.swap_remove(random(held.len() as u64) as usize);
+                late.give(late.base + at, order, reach);
+                early.give(early.base + at, order, reach);
+            }
+            assert_eq!(late.left(), early.left());
+            assert_eq!(late.largest(), early.largest());
+            for block in 0..late.ahead {
+                assert_eq!(late.links(block * WHOLE, reach), [0; 2], "at {step}");
+            }
+            fewest = fewest.min(late.ahead);
+        }
+        assert_eq!(fewest, 0, "the test never came to the last block");
+        for (at, order) in held {
+            late.give(late.base + at, order, reach);
+        }
+        assert_eq!((late.left(), late.largest()), (all, WHOLE));
     }
 
     #[test]
