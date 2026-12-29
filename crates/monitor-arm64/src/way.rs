@@ -283,6 +283,20 @@ pub(crate) fn forget(va: u64) {
     };
 }
 
+/// The same for each of these addresses, with one wait for all.
+pub(crate) fn forget_each(at: &[u64]) {
+    // SAFETY: as above.
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+    for va in at {
+        // SAFETY: as above.
+        unsafe {
+            asm!("tlbi vaae1is, {}", in(reg) va >> 12 & 0xfff_ffff_ffff, options(nostack, preserves_flags));
+        };
+    }
+    // SAFETY: it only waits.
+    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+}
+
 /// The CPU has been told to forget what it knew, so tables that nothing leads to any more can become something else. Without it
 /// they can't be freed: a walk that began before might read them still, and no test on a Cortex-A72 has seen one do so.
 pub(crate) struct Forgotten(());

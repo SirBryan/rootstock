@@ -13,6 +13,7 @@
 //! ([`of`]). So a `TLBI` or an `IC` that takes the mappings out of every vCPU's tables ([`all`]) leaves nothing
 //! behind that was found before it. Only the owner frees tables: the others' CPUs may be walking them.
 use alloc::alloc::{alloc_zeroed, dealloc};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::sync::atomic::{
@@ -95,6 +96,17 @@ fn most() -> usize {
     (boot.own / 4 / boot.cpus.max(1) / PAGE) as usize
 }
 
+/// Bits of a table's descriptor that the CPU leaves to us: which 32 entries of the table below have ever had something, for each
+/// of its 16 such groups. A program has a few entries in each of its tables, and to look at all takes most of a `TLBI`'s time.
+const GROUPS: u64 = 0x3ff << 2 | 0x3f << 52;
+const GROUP: u64 = 32;
+
+/// That bit for the entry of `va` in a table of `level`.
+fn group(va: u64, level: u32) -> u64 {
+    let group = (va >> shift(level)) / GROUP % 16;
+    1 << if group < 10 { 2 + group } else { 42 + group }
+}
+
 /// A table: 512 entries, at an address of the monitor's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Frame(u64);
@@ -126,24 +138,27 @@ impl Frame {
     }
 
     /// Gives back the frame, and with `level` those below it, and says how many, once no walk can come to them any more. The
-    /// monitor's own slot is not among them.
-    fn free(self, level: u32, _: &Forgotten) -> usize {
-        fn all(frame: Frame, level: u32) -> usize {
+    /// monitor's own slot is not among them. `groups` are those of this table that have something.
+    fn free(self, level: u32, groups: u64, _: &Forgotten) -> usize {
+        fn all(frame: Frame, level: u32, groups: u64) -> usize {
             let mut count = 1;
-            if level > 1 {
-                for index in 0..512 {
-                    let entry = frame.entry(index).load(Relaxed);
-                    let own = level == 4 && index as usize == SLOT && entry == start::slot();
-                    if entry & (VALID | TABLE) == VALID | TABLE && !own {
-                        count += all(Frame::under(entry), level - 1);
-                    }
+            let has_something = |first: &u64| groups & group(first << shift(level), level) != 0;
+            let firsts = (0..512).step_by(GROUP as usize).filter(has_something);
+            for index in firsts
+                .flat_map(|first| first..first + GROUP)
+                .take_while(|_| level > 1)
+            {
+                let entry = frame.entry(index).load(Relaxed);
+                let own = level == 4 && index as usize == SLOT && entry == start::slot();
+                if entry & (VALID | TABLE) == VALID | TABLE && !own {
+                    count += all(Frame::under(entry), level - 1, entry);
                 }
             }
             // SAFETY: it came from `new`, and no table leads to it any more.
             unsafe { dealloc(frame.0 as *mut u8, FRAME) };
             count
         }
-        all(self, level)
+        all(self, level, groups)
     }
 }
 
@@ -178,6 +193,10 @@ struct Set {
     key: Key,
     low: Frame,
     high: Frame,
+    /// The groups of `low` that have ever had something, as [`GROUPS`] says.
+    groups: u64,
+    /// `low` has had a mapping that is global for the guest, as while a kernel starts.
+    low_global: bool,
     /// When it was last put to use.
     used: u64,
 }
@@ -241,9 +260,7 @@ pub(crate) struct Tables {
     kernel: Frame,
     /// The space that `kernel` is of, if it has mappings that are not global.
     private: Option<u16>,
-    /// Some low half has had a mapping that is global for the guest.
-    low_global: bool,
-    large: Vec<(u64, u32)>,
+    large: Large,
     /// Whether anything is mapped in the other view.
     others: bool,
     /// How many frames there are, and how many of them are the kernel's half, their roots left out.
@@ -280,8 +297,7 @@ impl Tables {
             clock: 0,
             kernel: high_half(),
             private: None,
-            low_global: false,
-            large: Vec::new(),
+            large: Large::default(),
             others: false,
             frames: 0,
             kernels: 0,
@@ -322,6 +338,8 @@ impl Tables {
                 key,
                 low: Frame::new(),
                 high: if key.el0 { high_half() } else { self.kernel },
+                groups: 0,
+                low_global: false,
                 used: 0,
             });
             place
@@ -356,9 +374,9 @@ impl Tables {
     fn discard(&mut self, place: usize) {
         if let Some(set) = self.sets[place].take() {
             let forgotten = way::forget_space(self.asid(place));
-            self.frames -= set.low.free(4, &forgotten);
+            self.frames -= set.low.free(4, set.groups, &forgotten);
             if set.key.el0 {
-                self.frames -= set.high.free(4, &forgotten);
+                self.frames -= set.high.free(4, GROUPS, &forgotten);
             }
         }
     }
@@ -398,11 +416,11 @@ impl Tables {
 
     /// Every mapping goes. The tables stay. Whether there was code among them.
     pub(crate) fn clear(&mut self) -> bool {
-        let mut code = clear(self.kernel, 4, 0, u64::MAX, 0, &mut |_| {});
+        let mut code = clear(self.kernel, 4, GROUPS, 0, u64::MAX, 0, &mut |_| {});
         for set in self.sets.iter().flatten() {
-            code |= clear(set.low, 4, 0, u64::MAX, 0, &mut |_| {});
+            code |= clear(set.low, 4, set.groups, 0, u64::MAX, 0, &mut |_| {});
             if set.key.el0 {
-                code |= clear(set.high, 4, 0, u64::MAX, 0, &mut |_| {});
+                code |= clear(set.high, 4, GROUPS, 0, u64::MAX, 0, &mut |_| {});
             }
         }
         self.large.clear();
@@ -458,11 +476,20 @@ impl Tables {
     /// becomes pages.
     fn table(&mut self, va: u64, level: u32) -> Frame {
         let mut table = self.root(va);
+        if !is_high(va)
+            && let Some(set) = &mut self.sets[self.now]
+        {
+            set.groups |= group(va, 4);
+        }
         let of_kernel = table == self.kernel;
         for at in (level + 1..=4).rev() {
             let place = table.entry(va >> shift(at));
             let entry = place.load(Relaxed);
+            let group = group(va, at - 1);
             if entry & (VALID | TABLE) == VALID | TABLE {
+                if entry & group == 0 {
+                    place.store(entry | group, Relaxed);
+                }
                 table = Frame::under(entry);
                 continue;
             }
@@ -477,7 +504,8 @@ impl Tables {
                 place.store(0, Relaxed);
                 way::forget(va);
             }
-            place.store(new.physical() | VALID | TABLE, Relaxed);
+            let groups = if entry & VALID != 0 { GROUPS } else { group };
+            place.store(new.physical() | groups | VALID | TABLE, Relaxed);
             table = new;
         }
         table
@@ -487,18 +515,19 @@ impl Tables {
     fn note(&mut self, leaf: &Leaf) {
         self.make_room();
         // First, as it may take the set in use away with what is noted of it.
-        let mapping = (leaf.va, leaf.bits);
-        if 1 << leaf.bits > LEAST && !self.large.contains(&mapping) {
-            if self.large.len() == LARGE {
-                let key = self.sets[self.now].as_ref().map(|set| set.key);
-                self.drop_all();
-                if let Some(key) = key {
-                    self.enter(key);
-                }
+        if 1 << leaf.bits > LEAST && !self.large.add(leaf.va, leaf.bits) {
+            let key = self.sets[self.now].as_ref().map(|set| set.key);
+            self.drop_all();
+            if let Some(key) = key {
+                self.enter(key);
             }
-            self.large.push(mapping);
+            self.large.add(leaf.va, leaf.bits);
         }
-        self.low_global |= leaf.allows.global && !is_high(leaf.va);
+        if !is_high(leaf.va)
+            && let Some(set) = &mut self.sets[self.now]
+        {
+            set.low_global |= leaf.allows.global;
+        }
         if is_high(leaf.va)
             && !leaf.allows.global
             && let Some(set) = &self.sets[self.now]
@@ -644,14 +673,14 @@ impl Tables {
             Op::Space(asid) => {
                 let mut code = false;
                 if self.private == Some(asid) {
-                    code |= clear(self.kernel, 4, 0, u64::MAX, 0, &mut |_| {});
+                    code |= clear(self.kernel, 4, GROUPS, 0, u64::MAX, 0, &mut |_| {});
                     way::forget_everywhere();
                 }
                 for place in 0..SETS {
                     if let Some(set) = &self.sets[place]
                         && set.key.asid == asid
                     {
-                        code |= clear(set.low, 4, 0, u64::MAX, 0, &mut |_| {});
+                        code |= clear(set.low, 4, set.groups, 0, u64::MAX, 0, &mut |_| {});
                         way::forget_space(self.asid(place));
                     }
                 }
@@ -659,21 +688,18 @@ impl Tables {
             }
             Op::Range { asid, va, len } => {
                 let mut range = (va & !(LEAST - 1), va.saturating_add(len - 1) | (LEAST - 1));
-                self.large.retain(|&(at, bits)| {
-                    let last = at + ((1 << bits) - 1);
-                    let inside = at <= va.saturating_add(len - 1) && last >= va;
-                    if inside {
-                        range = (range.0.min(at), range.1.max(last));
-                    }
-                    !inside
-                });
+                self.large
+                    .take(va, va.saturating_add(len - 1), |first, last| {
+                        range = (range.0.min(first), range.1.max(last));
+                    });
                 self.drop_range(asid, range.0, range.1)
             }
         }
     }
 
     fn drop_range(&mut self, asid: Option<u16>, first: u64, last: u64) -> bool {
-        let code = self.drop_view(asid, first, last);
+        let mut gone = Gone::default();
+        let mut code = self.drop_view(asid, first, last, &mut gone);
         if self.others {
             // Whatever goes beyond the 47 bits is half of everything.
             let (first, last) = if (first ^ last) & (1 << 63 | OTHER) == 0 {
@@ -683,36 +709,29 @@ impl Tables {
             } else {
                 (0, u64::MAX >> 16)
             };
-            self.drop_view(asid, first, last);
+            code |= self.drop_view(asid, first, last, &mut gone);
         }
+        gone.forget();
         code
     }
 
-    fn drop_view(&mut self, asid: Option<u16>, first: u64, last: u64) -> bool {
-        let (mut count, mut code) = (0, false);
-        let mut forget = |va| {
-            count += 1;
-            if count <= 64 {
-                way::forget(va);
-            }
-        };
+    fn drop_view(&mut self, asid: Option<u16>, first: u64, last: u64, gone: &mut Gone) -> bool {
+        let mut code = false;
+        let mut note = |va| gone.note(va);
         if is_high(first) {
-            code |= clear(self.kernel, 4, first, last, 0, &mut forget);
+            code |= clear(self.kernel, 4, GROUPS, first, last, 0, &mut note);
         }
         for set in self.sets.iter().flatten() {
             if is_high(first) {
                 if set.key.el0 {
-                    code |= clear(set.high, 4, first, last, 0, &mut forget);
+                    code |= clear(set.high, 4, GROUPS, first, last, 0, &mut note);
                 }
             } else if asid.is_none_or(|asid| asid == set.key.asid) {
-                code |= clear(set.low, 4, first, last, 0, &mut forget);
-            } else if self.low_global {
+                code |= clear(set.low, 4, set.groups, first, last, 0, &mut note);
+            } else if set.low_global {
                 // A `TLBI` for an address is also for what is global there, whatever ASID it names.
-                code |= clear(set.low, 4, first, last, GLOBAL, &mut forget);
+                code |= clear(set.low, 4, set.groups, first, last, GLOBAL, &mut note);
             }
-        }
-        if count > 64 {
-            way::forget_everywhere();
         }
         code
     }
@@ -731,17 +750,90 @@ fn empty(root: Frame) -> usize {
         let before = entry.load(Relaxed);
         if before & VALID != 0 && !(index as usize == SLOT && before == start::slot()) {
             entry.store(0, Relaxed);
-            gone += Frame::under(before).free(3, &way::forget_all());
+            gone += Frame::under(before).free(3, before, &way::forget_all());
         }
     }
     gone
 }
 
+/// Large mappings of the guest's, by their size: of each size there are up to some hundred, and hardly any two sizes.
+#[derive(Default)]
+struct Large {
+    sizes: Vec<(u32, BTreeSet<u64>)>,
+    count: usize,
+}
+
+impl Large {
+    /// The one at `va` of so many bits. False: there are too many.
+    fn add(&mut self, va: u64, bits: u32) -> bool {
+        let known = self.sizes.iter().position(|(of, _)| *of == bits);
+        let at = known.unwrap_or_else(|| {
+            self.sizes.push((bits, BTreeSet::new()));
+            self.sizes.len() - 1
+        });
+        let of = &mut self.sizes[at].1;
+        if self.count == LARGE {
+            return of.contains(&va);
+        }
+        self.count += usize::from(of.insert(va));
+        true
+    }
+
+    /// Takes out those that have a part in `first..=last`, and gives the first and the last address of each.
+    fn take(&mut self, first: u64, last: u64, mut each: impl FnMut(u64, u64)) {
+        for (bits, of) in &mut self.sizes {
+            let rest = (1 << *bits) - 1;
+            while let Some(&at) = of.range(first & !rest..=last).next() {
+                of.remove(&at);
+                self.count -= 1;
+                each(at, at | rest);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Large::default();
+    }
+}
+
+/// Addresses whose mappings were taken out, for which the CPU is told once.
+struct Gone {
+    at: [u64; 64],
+    count: usize,
+}
+
+impl Default for Gone {
+    fn default() -> Gone {
+        Gone {
+            at: [0; 64],
+            count: 0,
+        }
+    }
+}
+
+impl Gone {
+    fn note(&mut self, va: u64) {
+        if let Some(at) = self.at.get_mut(self.count) {
+            *at = va;
+        }
+        self.count += 1;
+    }
+
+    fn forget(&self) {
+        match self.at.get(..self.count) {
+            Some([]) => {}
+            Some(at) => way::forget_each(at),
+            None => way::forget_everywhere(),
+        }
+    }
+}
+
 /// Takes out the mappings of `first..=last` that have the bits `only`, and tells the address of each. The tables stay.
-/// Whether one of them could be run.
+/// `groups` are those of this table that have something. Whether one of them could be run.
 fn clear(
     table: Frame,
     level: u32,
+    groups: u64,
     first: u64,
     last: u64,
     only: u64,
@@ -751,29 +843,38 @@ fn clear(
     let size = 1 << shift(level);
     let mut at = first & !(size - 1);
     // Beyond the table's own part of the addresses is another table's.
-    for _ in 0..512 {
-        let entry = table.entry(at >> shift(level));
-        let value = entry.load(Relaxed);
-        if value & VALID != 0 {
-            if level > 1 && value & TABLE != 0 {
-                if !(level == 4 && value == start::slot()) {
-                    let end = at + (size - 1);
-                    code |= clear(
-                        Frame::under(value),
-                        level - 1,
-                        at.max(first),
-                        end.min(last),
-                        only,
-                        gone,
-                    );
+    let mut left = 512;
+    while left > 0 {
+        let index = at >> shift(level);
+        let step = if groups & group(at, level) == 0 {
+            GROUP - index % GROUP
+        } else {
+            let entry = table.entry(index);
+            let value = entry.load(Relaxed);
+            if value & VALID != 0 {
+                if level > 1 && value & TABLE != 0 {
+                    if !(level == 4 && value == start::slot()) {
+                        let end = at + (size - 1);
+                        code |= clear(
+                            Frame::under(value),
+                            level - 1,
+                            value,
+                            at.max(first),
+                            end.min(last),
+                            only,
+                            gone,
+                        );
+                    }
+                } else if value & only == only {
+                    entry.store(0, Relaxed);
+                    code |= value & NEVER_RUNS == 0;
+                    gone(at);
                 }
-            } else if value & only == only {
-                entry.store(0, Relaxed);
-                code |= value & NEVER_RUNS == 0;
-                gone(at);
             }
-        }
-        match at.checked_add(size) {
+            1
+        };
+        left -= step.min(left);
+        match at.checked_add(step * size) {
             Some(next) if next <= last => at = next,
             _ => break,
         }

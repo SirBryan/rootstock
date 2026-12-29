@@ -350,6 +350,8 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   later. All vCPUs' together have a quarter of the monitor's memory, each the same. When a vCPU has no more, the tables of the address space that it left the longest time ago go, then those of the one in use. The kernel's half goes only
   when it leaves the others less than 4 MiB, or half of all if that is less. So whoever needs room finds it. A macOS kernel's half is some 21 MiB on each vCPU: with 8 of them the monitor needs 800 MiB for the tables to hold it and some
   programs.
+- **A `TLBI`** looks only at the sets of tables that it is for, and in each table only at groups of 32 entries that have ever had something: the CPU leaves bits of a table's descriptor to software, and 16 of them say which.
+  Looking at all of every set took 17 % of the time in which programs start and end.
 - **A system call** is two exceptions, `SVC` and `ERET`, and each goes by the monitor, which changes the tables and hands it on. In Linux with 4 KiB pages, 1 vCPU, on a Cortex-A72 at 1.8 GHz, `dist`, 2026-12-28, beside an ordinary
   machine of KVM with the same kernel and image; the programs are busybox's:
 
@@ -365,7 +367,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   | `cp` of 64 MiB, eight times | 0.61 s | 0.65 s |
   | A pipe between three programs, 100 MB by 512 bytes | 1.30 s | 2.14 s |
   | The same, 400 MB by 4 KiB | 4.06 s | 6.10 s |
-  | 300 programs started and ended | 0.10 s | 0.39 s |
+  | 300 programs started and ended | 0.10 s | 0.32 s |
 
 - **What still traps** at half a microsecond or more: exceptions and `ERET`, `TLBI`, `IC`, the interrupt controller's registers, writes of FPCR and of what changes page tables.
 
