@@ -225,7 +225,7 @@ In the order in which it counts:
 3. **Windows as a host** (below).
 4. **The accelerator for QEMU** in a form that others can build.
 5. **Debuggers in the guest**: breakpoints, watchpoints and single steps.
-6. **Other CPUs.** Zen 2 and 3 first: the guest is promised that 8 bytes anywhere inside 16 aligned ones are read and written at once, and AMD promises it for 8 aligned bytes only. `cargo xtask vm bare` and `WHOLE_MS=5000 cargo nextest run -p xlate --test whole` tell whether a CPU does it.
+6. **Other CPUs.** Zen 2 first: the guest is promised that 8 bytes anywhere inside 16 aligned ones are read and written at once, and AMD promises it for 8 aligned bytes only. Zen 3 does it (interfaces.md, rule 9). `cargo xtask vm bare` and `WHOLE_MS=5000 cargo nextest run -p xlate --test whole` tell whether a CPU does it.
 7. **Intel programs in macOS, by Rosetta.** The kernel uses a register of Apple's, S3_6_C15_C8_3, for each thread of such a program and doesn't ask whether it is there, so the first one stops the kernel. By measurement it holds two of Intel's flags that ARM has no place for.
    How arithmetic sets them has to be found out first.
 8. **A host that sleeps** (2.6).

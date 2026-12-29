@@ -33,11 +33,15 @@ It is tested on these CPUs:
 | CPU | What has run there |
 |---|---|
 | AMD Zen 4 | Every test, Linux, macOS 26 and 27 |
+| AMD Zen 3 (EPYC 7763) | Every test that starts virtual machines, small Linux systems among them, inside a cloud host's own virtual machine. No macOS |
 | Intel Core, 13th generation | Every test, Linux, macOS 26 and 27 |
 | Intel Core Ultra 9 | Programs in a process. No virtual machine |
 | ARM Cortex-A72 (Raspberry Pi 4) | The arm64 tests, and Linux with every pointer signed |
 
 Other CPUs may work or not: nobody has tried.
+
+On AMD's CPUs Rootstock needs one thing that AMD doesn't promise: that 8 bytes anywhere inside 16 aligned ones are read and written
+at once. Zen 3 and Zen 4 did so in every test.
 
 A virtual machine on x86-64 needs an Intel Core of the 5th generation or later, or an AMD Zen. A Pentium, Celeron or Atom will do
 only if it has the same instructions, AVX2 among them, which many of them don't. It also needs Linux on the host, the right to use
