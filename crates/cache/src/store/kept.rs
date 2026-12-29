@@ -23,6 +23,7 @@ use super::{
     Miss, Opened, PageDigest, Profile, Record, Region, Store, Written, bit, regions, wanted,
 };
 use crate::lock::{Guard, Lock, Waits};
+use crate::look::look;
 use crate::{Image, REGION_PAGES};
 use image::{block, join};
 
@@ -570,20 +571,21 @@ impl<T: List> Halves<T> {
     /// when it no longer has the lock. If there is no memory to tell its size, it goes, and so does one that is too large for a
     /// half by itself.
     fn get(&mut self, page: &Page, gone: &mut Vec<Half<T>>) -> Option<&mut T> {
-        // It is in one of them at most, and mostly in the first.
-        if !self.of[0].contains_key(page) {
-            let (page, list) = self.of[1].remove_entry(page)?;
-            let size = list.size()?;
-            if size > self.most / 2 {
-                self.gone += 1;
-                self.tell([(&page, &list)]);
-                gone.push(BTreeMap::from([(page, list)]));
-                return None;
-            }
-            self.grow(size, gone);
-            self.of[0].insert(page, list);
+        // It is in one of them at most, and mostly in the first. All vCPUs want the lock that this is under, so that one is looked through once.
+        let halves = match look(self, |halves| halves.of[0].get_mut(page)) {
+            Ok(list) => return Some(list),
+            Err(halves) => halves,
+        };
+        let (page, list) = halves.of[1].remove_entry(page)?;
+        let size = list.size()?;
+        if size > halves.most / 2 {
+            halves.gone += 1;
+            halves.tell([(&page, &list)]);
+            gone.push(BTreeMap::from([(page, list)]));
+            return None;
         }
-        self.of[0].get_mut(page)
+        halves.grow(size, gone);
+        Some(halves.of[0].entry(page).or_insert(list))
     }
 
     /// Makes room for that many bytes more in the first half.

@@ -36,6 +36,7 @@ mod leads;
 mod lines;
 mod links;
 mod lock;
+mod look;
 mod marks;
 // Its room for notes is so small that chunks of another size leave it nothing to do.
 #[cfg(all(test, not(feature = "orders")))]
@@ -1502,11 +1503,14 @@ impl Cache {
             return Err(PlaceError::Overtaken);
         }
         self.free_some(&mut inner, &mut frees);
-        if inner.is_crowded(&key, 0) {
-            self.cut(&mut inner, key, None, Why::Notes);
-        }
         // Looked up once, as this has the lock. Nothing below takes this page away.
-        let page = inner.pages.get(&key).map(Page::numbers);
+        let page = inner.pages.get(&key);
+        let is_crowded = page.is_some_and(|page| page.starts.len() >= MOST_STARTS);
+        let mut page = page.map(Page::numbers);
+        if is_crowded {
+            self.cut(&mut inner, key, None, Why::Notes);
+            page = inner.pages.get(&key).map(Page::numbers);
+        }
         // Before it is there, as it may be the only one awake.
         if page.is_none() {
             self.tire(&mut inner, level);
@@ -1647,26 +1651,30 @@ impl Cache {
         let mut inner = self.inner.lock();
         self.reclaim(&mut inner);
         let mut starts: Vec<Start> = Vec::new();
+        // `place` may have made room for others meanwhile. With the lock nobody does, nor changes the page, so this is asked once for all units.
+        let is_overtaken =
+            inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, since);
         for (ready, written) in all {
-            // `place` may have made room for others meanwhile.
-            let page = inner.pages.get(&key).filter(|page| !page.asleep);
-            let page = page.map(Page::numbers);
-            let stays = page.is_some()
-                && !inner.changed.contains_key(&key.frame)
-                && !inner.recent.overtook(&key, since);
+            let page = inner.pages.get(&key);
+            let Some(page) = page.filter(|page| !page.asleep && !is_overtaken) else {
+                has_room = false;
+                break;
+            };
             let notes = inner.noted() - inner.waiting();
             let is_much = notes >= inner.most_notes / 4 * 3;
-            if !stays || is_much || inner.is_crowded(&key, starts.len()) {
+            if is_much || starts.len() + page.starts.len() >= MOST_STARTS {
                 has_room = false;
                 break;
             }
+            let entries = page.starts.entries();
             let is_there = |entry: EntryPoint| {
                 let is_it = |start: &Start| start.word == entry.word;
-                inner.start(&key, entry.word).is_some() || starts.iter().any(is_it)
+                entries.of(entry.word).next().is_some() || starts.iter().any(is_it)
             };
             if ready.view.entries().all(is_there) {
                 continue;
             }
+            let page = Some(page.numbers());
             if let Some((unit, ..)) = inner.place((key, page), ready, written, &mut starts) {
                 inner.placed.of(unit.slot).is_right(since);
             }
@@ -3032,12 +3040,6 @@ impl Inner {
             }
         });
         found
-    }
-
-    /// Whether a page has [`MOST_STARTS`], with so many that are still to come.
-    fn is_crowded(&self, key: &Key, more: usize) -> bool {
-        let page = self.pages.get(key);
-        page.is_some_and(|page| more + page.starts.len() >= MOST_STARTS)
     }
 
     /// Notes a unit that is written, and adds its entries to `starts`, for [`Inner::lead_to`]. `page` is what its page has, if it is
