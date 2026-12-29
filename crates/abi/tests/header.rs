@@ -92,6 +92,7 @@ fn the_header_has_the_same_numbers() {
         ("MONITOR_CALL_READY", abi::Call::Ready),
         ("MONITOR_CALL_SAVE", abi::Call::Save),
         ("MONITOR_CALL_NO_STATE", abi::Call::NoState),
+        ("MONITOR_CALL_REFUSED", abi::Call::Refused),
         ("MONITOR_CALL_READ", abi::Call::Read),
     ] {
         assert_eq!(number(name), call as u64);

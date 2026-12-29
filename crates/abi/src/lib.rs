@@ -375,6 +375,9 @@ pub enum Call {
     Save = 7,
     /// The machine can't go on from [`Boot::state`], and the log says why. Nothing of the ARM system's memory has changed. It does not return.
     NoState = 8,
+    /// The ARM system asks for something that this machine doesn't have, and a line of the log that begins with
+    /// "monitor: this kernel" says what. That is no fault of the monitor's. It does not return.
+    Refused = 9,
     /// The thread that runs this vCPU is to do the reads at some of the places at `Shared::reads_at` before it goes on: those from the one in bits
     /// 8 to 15 of what is written to the port on, and as many as bits 16 to 23 say. It never waits for a disk, nor for a lock that somebody may
     /// hold who does. So it asks the host first what that has in its memory, without what is still on its way there (`mincore` or

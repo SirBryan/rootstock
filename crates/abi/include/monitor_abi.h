@@ -157,6 +157,7 @@ enum MonitorCall {
     MONITOR_CALL_READY = 6,
     MONITOR_CALL_SAVE = 7,
     MONITOR_CALL_NO_STATE = 8,
+    MONITOR_CALL_REFUSED = 9,
     /* place << 8 | count << 16 | this */
     MONITOR_CALL_READ = 10,
 };
