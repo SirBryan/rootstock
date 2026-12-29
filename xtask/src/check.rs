@@ -56,8 +56,8 @@ impl Wanted {
     }
 }
 
-/// A part of the check, so that machines can share it: each has a share of the workspace's tests, by the hash of their names, and of the
-/// other steps. All N together are the check.
+/// A part of the check, so that machines can share it: each has a share of the workspace's tests, every Nth of their list, and of the
+/// other steps. All N together are the check. The long tests stand side by side in that list, so each part has as many of them.
 ///
 /// The tests are most of the work, so no part is without some: the slowest one says when a commit can land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,9 +91,9 @@ impl Part {
         step.name == TESTS || before.len() % self.of == self.number - 1
     }
 
-    /// nextest's share of the tests.
+    /// nextest's share of the tests. By `hash`, one of eight parts had five of the longest tests and took twice as long as others.
     fn share(self) -> String {
-        format!("--partition=hash:{}/{}", self.number, self.of)
+        format!("--partition=slice:{}/{}", self.number, self.of)
     }
 }
 
@@ -571,7 +571,7 @@ mod tests {
             }
             let shares: Vec<String> = parts.iter().map(|part| part.share()).collect();
             let all: Vec<String> = (1..=of)
-                .map(|share| format!("--partition=hash:{share}/{of}"))
+                .map(|share| format!("--partition=slice:{share}/{of}"))
                 .collect();
             assert_eq!(shares, all);
         }
