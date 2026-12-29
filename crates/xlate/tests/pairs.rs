@@ -209,6 +209,52 @@ fn any_lane(random: &mut Random) -> Vec<u32> {
     program
 }
 
+/// Two shifts that mostly make a rotation: SHL and SRI, or USHR and SLI, with what may come behind.
+fn rotations(random: &mut Random) -> Vec<u32> {
+    let size = 1 + random.below(3);
+    let bits = 8 << size;
+    let left = match random.below(3) {
+        0 => bits / 2,
+        _ => random.below(bits),
+    };
+    let full = if size == 3 {
+        UPPER
+    } else {
+        random.below(2) * UPPER
+    };
+    let [d, n] = [0; 2].map(|_| random.register());
+    let right = |by: u32| (2 * bits - by) << 16;
+    let mut register = |usual: u32| match random.below(16) {
+        0 => random.register(),
+        _ => usual,
+    };
+    let [other, from] = [d, n].map(&mut register);
+    let missing = match random.below(16) {
+        0 => 1 + random.below(bits),
+        _ => bits - left,
+    };
+    let words = if random.below(2) == 0 {
+        // SHL, SRI
+        [
+            0x0f00_5400 | (bits + left) << 16,
+            0x2f00_4400 | right(missing),
+        ]
+    } else {
+        // USHR, SLI
+        let by = missing.min(bits - 1);
+        [
+            0x2f00_0400 | right(bits - left),
+            0x2f00_5400 | (bits + bits - by) << 16,
+        ]
+    };
+    vec![
+        words[0] | full | n << 5 | d,
+        words[1] | full | from << 5 | other,
+        // EOR of both
+        0x6e20_1c00 | n << 16 | d << 5 | random.register(),
+    ]
+}
+
 /// Instructions of SHA-1 and SHA-256 between loads and stores of two registers each. On an x86 CPU those are of
 /// 256 bits, and what clears the upper halves for the CPU's own instructions comes between.
 fn hashes_between_pairs(random: &mut Random) -> Vec<u32> {
@@ -562,6 +608,11 @@ fn rounds_of_sha256_do_together_what_they_do_alone() {
 #[test]
 fn a_comparison_and_whether_any_lane_has_it_do_together_what_they_do_alone() {
     together_as_alone(any_lane, 6_000, Features::default()).unwrap();
+}
+
+#[test]
+fn two_shifts_that_rotate_do_together_what_they_do_alone() {
+    together_as_alone(rotations, 6_000, Features::default()).unwrap();
 }
 
 #[test]

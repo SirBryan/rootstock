@@ -180,6 +180,10 @@ impl Emitter<'_> {
             round: matches!(op, Srshr | Urshr | Srsra | Ursra),
         };
         match op {
+            Shl | Ushr if let Some(left) = self.rest_of_rotation(op, esz, lanes, [d, n], by) => {
+                self.fuse();
+                self.rotate_left(esz, to, n, left);
+            }
             Sshr | Ushr | Srshr | Urshr => {
                 let from = self.vector_read(n, t0);
                 self.shift_right(right, esz, to, from, by);
@@ -199,6 +203,51 @@ impl Emitter<'_> {
         }
         self.vector_finish(d, lanes, esz, to);
         Ok(())
+    }
+
+    /// By how much a shift and the one behind it that fills what it leaves empty rotate to the left: SHL and SRI, or USHR and SLI.
+    fn rest_of_rotation(
+        &self,
+        op: VShiftOp,
+        esz: Size,
+        lanes: Lanes,
+        [d, n]: [V; 2],
+        by: u8,
+    ) -> Option<u8> {
+        let bits = esz.bits() as u8;
+        let rest = Inst::VShift {
+            op: if op == VShiftOp::Shl {
+                VShiftOp::Sri
+            } else {
+                VShiftOp::Sli
+            },
+            esz,
+            lanes,
+            vd: d,
+            vn: n,
+            amount: bits.checked_sub(by)?,
+        };
+        let is_one = esz != Size::B && lanes != Lanes::One && d != n && (1..bits).contains(&by);
+        let left = if op == VShiftOp::Shl { by } else { bits - by };
+        (is_one && self.next() == Some(rest)).then_some(left)
+    }
+
+    fn rotate_left(&mut self, esz: Size, to: Xmm, n: V, by: u8) {
+        let [t0, t1, _] = self.vector_scratch();
+        let from = self.vector_read(n, t0);
+        if self.avx512() && esz >= Size::S {
+            let rotate = if esz == Size::S { VPROLD_1 } else { VPROLQ_1 };
+            return self.vector_shift(ByImmediate(rotate, 1), to, from, by);
+        }
+        let bytes = esz.bytes() as u8;
+        if by % 8 == 0 {
+            let whole = shuffle(|i| i / bytes * bytes + (i + bytes - by / 8) % bytes);
+            let whole = self.asm.constant(whole);
+            return self.asm.vector(VPSHUFB, to, from, whole);
+        }
+        self.vector_shift(of(PSRL, esz), t1, from, esz.bits() as u8 - by);
+        self.vector_shift(of(PSLL, esz), t0, from, by);
+        self.asm.vector(VPOR, to, t0, t1);
     }
 
     /// SRI and SLI: the bits of `d` that the shift leaves empty stay.
