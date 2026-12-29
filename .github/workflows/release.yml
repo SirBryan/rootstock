@@ -1,11 +1,15 @@
 # Publishes what `.github/release.sh` builds: nightlies each day that master has a new commit, and weeklies on Mondays.
-# Started by hand on master, it publishes the nightly of a commit that has none. A push to public/release-rehearsal publishes a pre-release, reads it back and deletes it.
+# Started by hand on master, it publishes the version that it is given, or without one the nightly of a commit that has none. A push to public/release-rehearsal publishes a pre-release, reads it back and deletes it.
 name: Release
 
 on:
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Such as 0.1.0-beta.1, which CHANGELOG.md has a section for. Empty: a nightly"
+        type: string
   push:
     branches: [public/release-rehearsal]
 
@@ -26,6 +30,7 @@ jobs:
       nightly: ${{ steps.due.outputs.nightly }}
       weekly: ${{ steps.due.outputs.weekly }}
       rehearsal: ${{ steps.due.outputs.rehearsal }}
+      versioned: ${{ steps.due.outputs.versioned }}
       any: ${{ steps.due.outputs.any }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,6 +43,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           REHEARSAL: ${{ github.event_name == 'push' }}
           BY_HAND: ${{ github.event_name == 'workflow_dispatch' }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           version=$(.github/release.sh version)
           # A schedule runs on the default branch, whichever that is, and only what is on master is released.
@@ -45,22 +51,25 @@ jobs:
             identical | ahead) published=true ;;
             *) published=$REHEARSAL ;;
           esac
-          if [ "$REHEARSAL" = true ]; then
+          versioned=false
+          if [ -n "$RELEASE_VERSION" ]; then versioned=true; fi
+          if [ "$REHEARSAL$versioned" != falsefalse ]; then
             due=$(printf 'nightly=false\nweekly=false')
           else
             listing=$(gh release list --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt)
             due=$(.github/release.sh due "$(date -u +%s)" "$version" <<< "$listing")
             if [ "$BY_HAND" = true ]; then due=${due/weekly=true/weekly=false}; fi
           fi
-          if [ "$published" = false ]; then echo "$GITHUB_SHA isn't on master"; due=${due//=true/=false}; fi
+          if [ "$published" = false ]; then echo "$GITHUB_SHA isn't on master"; due=${due//=true/=false} versioned=false; fi
           any=$REHEARSAL
+          if [ "$versioned" = true ]; then any=true; fi
           case $due in *=true*) any=true ;; esac
-          printf '%s\n' "version=$version" "$due" "rehearsal=$REHEARSAL" "any=$any" | tee -a "$GITHUB_OUTPUT"
+          printf '%s\n' "version=$version" "$due" "versioned=$versioned" "rehearsal=$REHEARSAL" "any=$any" | tee -a "$GITHUB_OUTPUT"
 
-  # Nothing is released of a commit that the whole check has not passed on.
+  # Nothing is released of a commit that the whole check has not passed on. A rehearsal, which goes away at once, does without.
   check:
     needs: due
-    if: needs.due.outputs.any == 'true'
+    if: needs.due.outputs.any == 'true' && github.event_name != 'push'
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -70,6 +79,8 @@ jobs:
     if: needs.due.outputs.any == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,6 +115,9 @@ jobs:
 
   publish:
     needs: [due, check, build, arm64]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && needs.arm64.result == 'success'
+      && (needs.check.result == 'success' || (needs.check.result == 'skipped' && github.event_name == 'push')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     # The one job that may write.
@@ -125,6 +139,8 @@ jobs:
         run: .github/release.sh publish nightly "$VERSION" "$GITHUB_SHA" out
       - if: needs.due.outputs.weekly == 'true'
         run: .github/release.sh publish weekly "$VERSION" "$GITHUB_SHA" out
+      - if: needs.due.outputs.versioned == 'true'
+        run: .github/release.sh publish versioned "$VERSION" "$GITHUB_SHA" out
       - if: github.event_name == 'schedule'
         run: .github/release.sh prune
       - if: needs.due.outputs.rehearsal == 'true'

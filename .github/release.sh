@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The steps of .github/workflows/release.yml. All but the last group run on any x86-64 Linux with a C compiler, rustup, jq and binutils.
 #
-#   release.sh version               DATE.SHORTCOMMIT of what lies here: of git's HEAD, or of the file VERSION in a release's source
+#   release.sh version               DATE.SHORTCOMMIT of what lies here: of git's HEAD, or of the file VERSION in a release's source.
+#                                    RELEASE_VERSION=0.1.0-beta.1 gives it a version that CHANGELOG.md has a section for
 #   release.sh programs OUT          builds the programs and writes OUT/rootstock-VERSION-x86_64.tar.gz and -arm64.tar.gz.
 #                                    With vendor/ here, as in a release's source, without the network
 #   release.sh source OUT            writes OUT/rootstock-VERSION-source.tar.gz: git's HEAD, its dependencies' sources, and VERSION
@@ -12,8 +13,9 @@
 #   release.sh due NOW VERSION       from `gh release list --json tagName,isPrerelease,isDraft,publishedAt`: which releases VERSION is to have
 #   release.sh selftest              what `due` and `prune` choose, on listings made up for it
 #
-#   release.sh publish nightly|weekly|rehearsal VERSION COMMIT DIR
-#   release.sh prune                 deletes nightlies older than 7 days, but never the newest
+#   release.sh publish nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
+#   release.sh prune                 deletes nightlies older than 14 days, but never the newest, and nothing else. One that somebody still
+#                                    needs stays if its page no longer calls it a pre-release
 #   release.sh unrehearse VERSION    deletes the rehearsal
 #
 # The last three change GitHub's releases in the workflow's own runs only. Anywhere else they say what they would do.
@@ -32,6 +34,9 @@ x86_64 bin/run-user                run-user      --bin run-user       x86_64-unk
 arm64  monitor/monitor-arm64       monitor-arm64 --bin monitor-arm64  aarch64-unknown-none-softfloat
 arm64  bin/run-user                run-user      --bin run-user       aarch64-unknown-linux-musl
 '
+
+# What can load the monitor for x86-64 today. For the README in the archive and for the release's text.
+loaded_by="QEMU can't load the monitor for x86-64 yet, and macOS needs a QEMU of our own that isn't published."
 
 die() {
   echo "release.sh: $*" >&2
@@ -52,10 +57,20 @@ known() {
   fi
   read -r commit time < <(git -C "$root" show -s --no-show-signature --format='%H %ct' HEAD)
   case $1 in
-    version) echo "$(date -u -d "@$time" +%F).${commit:0:7}" ;;
+    version) [[ -z ${RELEASE_VERSION:-} ]] || { changes "$RELEASE_VERSION" >/dev/null && echo "$RELEASE_VERSION"; return; }
+      echo "$(date -u -d "@$time" +%F).${commit:0:7}" ;;
     commit) echo "$commit" ;;
     time) echo "$time" ;;
   esac
+}
+
+# changes VERSION: what CHANGELOG.md has below that version's own line, `## VERSION`, with or without a date behind it.
+changes() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$ ]] || die "\"$1\" is no version such as 0.1.0-beta.1"
+  awk -v version="$1" '
+    /^## / { name = $2; gsub(/[][v]/, "", name); ours = name == version; next }
+    ours { print; if (NF) some = 1 }
+    END { exit !some }' "$root/CHANGELOG.md" || die "CHANGELOG.md has nothing on $1"
 }
 
 version_file() {
@@ -73,13 +88,17 @@ pack() {
 
 # --- Building ---
 
+# The dependencies' sources lie in the same place in both builds, as that is what debug information calls them.
+vendored() {
+  [[ ! -d $root/vendor ]] || return 0
+  trap 'rm -rf "$scratch" "$root/vendor"' EXIT
+  (cd "$root" && cargo vendor -q --locked --versioned-dirs vendor >/dev/null)
+}
+
 # cargo without what the user or the machine has set, and without the paths of this machine in what it makes.
 # trim-paths and not a flag of rustc's: made-of takes the flags into the number by which a translation file is known.
 in_tree() {
-  local sources=(--locked)
-  if [[ -d $root/vendor ]]; then
-    sources+=(--offline --config 'source.crates-io.replace-with="vendored"' --config "source.vendored.directory=\"$root/vendor\"")
-  fi
+  local sources=(--locked --offline --config 'source.crates-io.replace-with="vendored"' --config "source.vendored.directory=\"$root/vendor\"")
   (cd "$root" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_BUILD_TARGET \
     RUSTC_WRAPPER='' CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$scratch/target" \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
@@ -137,7 +156,7 @@ third_party() {
     if grep -qx 'crate libc' "$2"; then
       crate=$(in_tree metadata --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name == "libc") | "\(.version) \(.manifest_path)"')
       echo "The crate libc ${crate%% *} (MIT or Apache-2.0)"
-      echo "  In bin/. Notice: third-party/libc-crate.txt. Source: vendor/libc in Rootstock's source file"
+      echo "  In bin/. Notice: third-party/libc-crate.txt. Source: vendor/ in Rootstock's source file"
       /bin/cp "$(dirname "${crate#* }")/LICENSE-MIT" "$1/third-party/libc-crate.txt"
     fi
   } >"$1/THIRD-PARTY.txt"
@@ -157,8 +176,7 @@ EOF
     cat <<EOF
 monitor/monitor.bin
   Runs a whole arm64 system in a KVM virtual machine. It is the file that a virtual machine monitor loads, by the rules in
-  include/monitor_abi.h. QEMU has no support for it yet, and macOS needs a QEMU of our own that isn't published. So this file is for
-  whoever writes the other side.
+  include/monitor_abi.h. $loaded_by
 monitor/monitor.elf
   The same with its symbols. The monitor's log has addresses such as +0x1234 when something is wrong:
   llvm-symbolizer -i -C -f -e monitor/monitor.elf 0x1234
@@ -193,6 +211,7 @@ same_bytes() {
 programs() { # OUT
   local out version arch file package kind name target dir made
   mkdir -p "$1" && out=$(cd "$1" && pwd) && version=$(known version)
+  vendored
   (cd "$root" && rustup target add x86_64-unknown-linux-musl) # The others are in rust-toolchain.toml.
   # The script of monitor-arm64 has the linker write a flat file. The same call once more writes the ELF file.
   cat >"$scratch/link-twice" <<EOF
@@ -322,7 +341,7 @@ old() {
   jq -r --argjson now "$1" --arg re "^nightly-$version_re\$" '
     map(select(.isPrerelease and (.isDraft | not) and (.tagName | test($re))))
     | sort_by(.publishedAt) | .[:-1][]
-    | select((.publishedAt | fromdateiso8601) < $now - 7 * 86400) | .tagName'
+    | select((.publishedAt | fromdateiso8601) < $now - 14 * 86400) | .tagName'
 }
 
 last_weekly() {
@@ -349,10 +368,13 @@ selftest() {
     release nightly-by-hand true false 2026-11-01T08:10:00Z
     release rehearsal-2026-11-01.5555555 true false 2026-11-01T08:10:00Z
     release first-try false false 2026-12-14T08:10:00Z
+    release v0.1.0-beta.1 true false 2026-11-01T08:10:00Z
+    release v0.1.0 false false 2026-12-14T08:10:00Z
   } | jq -s .)
   idle=$(jq '[.[] | select(.tagName | endswith("aaaaaaa") or endswith("bbbbbbb"))]' <<<"$all")
   # 1797321600 is Tuesday 2026-12-15, 08:00 UTC.
-  same "what goes" "$(old 1797321600 <<<"$all" | xargs)" 'nightly-2026-12-01.aaaaaaa nightly-2026-12-02.bbbbbbb'
+  same "what goes" "$(old 1797926400 <<<"$all" | xargs)" 'nightly-2026-12-01.aaaaaaa nightly-2026-12-02.bbbbbbb'
+  same "what goes a week before" "$(old 1797321600 <<<"$all")" ''
   same "what goes after an idle month" "$(old 1799321600 <<<"$idle")" nightly-2026-12-01.aaaaaaa
   same "what goes of none" "$(old 1797321600 <<<'[]')" ''
   same "the last weekly" "$(last_weekly <<<"$all")" 2026-12-01.2222222
@@ -379,6 +401,7 @@ EOF
 ours() {
   case $1 in
     rehearsal) [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/public/release-rehearsal ]] ;;
+    versioned) [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/master ]] ;;
     nightly) [[ ${GITHUB_EVENT_NAME:-} =~ ^(schedule|workflow_dispatch)$ && ${GITHUB_REF:-} =~ ^refs/heads/(master|development)$ ]] ;;
     *) [[ ${GITHUB_EVENT_NAME:-} == schedule && ${GITHUB_REF:-} =~ ^refs/heads/(master|development)$ ]] ;;
   esac
@@ -397,14 +420,15 @@ listing() {
   gh release list --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt
 }
 
-notes() { # nightly|weekly|rehearsal VERSION COMMIT
+notes() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
   local tree=https://github.com/steelbrain/rootstock/blob/$3
   echo "Rootstock runs arm64 and arm64e software, unmodified, on CPUs that can't run it by themselves. **It is in beta.**"
   echo "[The README]($tree/README.md) says what it can run, which CPUs it was tested on, and its limits."
   echo
   case $1 in
-    nightly) echo "This is a nightly build of commit $3. It goes away after a week." ;;
-    weekly) echo "This is the weekly build, of commit $3." ;;
+    nightly) echo "This is a nightly build of commit $3. It goes away after two weeks." ;;
+    weekly) echo "This is the weekly build, of commit $3. Weekly builds stay." ;;
+    versioned) changes "$2" && echo && echo "Built from commit $3." ;;
     rehearsal) echo "This is a test of how releases are made. It goes away at once." ;;
   esac
   cat <<EOF
@@ -423,7 +447,7 @@ tar xzf rootstock-$2-x86_64.tar.gz
 ./rootstock-$2-x86_64/bin/run-user PROGRAM [ARGS...]
 \`\`\`
 
-**macOS doesn't run with what is here.** It needs a QEMU with an accelerator for Rootstock, which isn't published yet.
+**macOS doesn't run with these files alone.** $loaded_by
 
 These files are built on GitHub's machines from the commit above, after \`cargo xtask check\` has passed on it. The virtual
 machine tests aren't part of that: they run on machines of our own.
@@ -432,14 +456,29 @@ License: GPL-2.0-or-later OR LGPL-3.0-or-later. \`THIRD-PARTY.txt\` in each arch
 EOF
 }
 
-publish() { # nightly|weekly|rehearsal VERSION COMMIT DIR
-  local kind=$1 version=$2 commit=$3 tag args last want got
+# page TREE: text as a release's page has to have it. There a line's end is a line's end, and a link has no place to begin from.
+page() {
+  sed -E "s#\\]\\(([^):]+)\\)#](${1//&/\\&}/\\1)#g" | awk '
+    /^```/ { code = !code }
+    code || /^```/ || /^ *$/ || /^[-#|]/ { if (NR > 1) print ""; printf "%s", $0; whole = code || /^```/ || /^ *$/ || /^[#|]/; next }
+    whole { print ""; printf "%s", $0; whole = 0; next }
+    { sub(/^ */, ""); printf "%s%s", (NR > 1) ? " " : "", $0 }
+    END { print "" }'
+}
+
+publish() { # nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
+  local kind=$1 version=$2 commit=$3 tag title args last want got
   local files=("$4"/rootstock-*.tar.gz "$4/SHA256SUMS")
   (cd "$4" && sha256sum --quiet -c SHA256SUMS) && [[ ${#files[@]} == 4 ]] || die "$4 doesn't have the three archives and their sums"
-  notes "$kind" "$version" "$commit" >"$scratch/notes"
+  notes "$kind" "$version" "$commit" >"$scratch/words"
+  page "https://github.com/steelbrain/rootstock/blob/$commit" <"$scratch/words" >"$scratch/notes"
   args=(--target "$commit" --notes-file "$scratch/notes")
   case $kind in
     nightly | rehearsal) tag=$kind-$version args+=(--prerelease --latest=false) ;;
+    versioned)
+      tag=v$version title="Rootstock $version"
+      if [[ $version == *-* ]]; then args+=(--prerelease --latest=false); else args+=(--latest); fi
+      ;;
     weekly)
       tag=$version args+=(--latest)
       # GitHub adds what has changed since. The first one would list all of history.
@@ -448,12 +487,12 @@ publish() { # nightly|weekly|rehearsal VERSION COMMIT DIR
       ;;
     *) die "$kind is no kind of release" ;;
   esac
-  does "$kind" gh release create "$tag" "${files[@]}" --title "$tag" "${args[@]}"
+  does "$kind" gh release create "$tag" "${files[@]}" --title "${title:-$tag}" "${args[@]}"
   if ! ours "$kind"; then
     cat "$scratch/notes"
     return
   fi
-  want=$({ [[ $kind == weekly ]] && echo false || echo true; stat -c '%n %s' "${files[@]}" | sed 's|.*/||' | sort; })
+  want=$({ [[ ${args[*]} == *--prerelease* ]] && echo true || echo false; stat -c '%n %s' "${files[@]}" | sed 's|.*/||' | sort; })
   got=$(gh release view "$tag" --json isPrerelease,assets --jq '.isPrerelease, (.assets | sort_by(.name)[] | "\(.name) \(.size)")')
   [[ $(sort <<<"$got") == "$(sort <<<"$want")" ]] || die "$tag is out, but GitHub has of it: $got"
   gh release download "$tag" --dir "$scratch/back"
