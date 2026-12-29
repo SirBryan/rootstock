@@ -30,13 +30,13 @@ All of it on one PC, on 29 December 2026: an i7-8700B with 12 threads, Intel's U
 - **macOS 27.3** under QEMU, with the graphics device of Reims vGPU: to the desktop, programs opened, and shut down in order, in ten starts. One of them opened Safari, Calculator, System Settings, Maps and Notes. With nothing else on the PC, 6 vCPUs and 6 GiB, the
   desktop came after 119 s without a translation file, after 83 s with an empty one, and after 61 s with the file of the start before; one start each. The first of them read macOS's image from its disk, which is slow there, and the others found it in Windows' cache.
 - **Linux** 6.18 with 16 KiB pages under QEMU, to a shell that answers, with 1 and 4 vCPUs.
-- **The monitor's own tests** (`crates/run-vm/tests/machinery.rs`), 18 of them. Two are left out, as they need a Linux host.
+- **The monitor's own tests** (`crates/run-vm/tests/machinery.rs`), 19 of them. Two are left out, as they need a Linux host.
 - **All 42 ARM programs of `bare`** saw there what they see on an Apple chip. This CPU has no SHA instructions, as no other of our x86-64 hosts.
 
-The last two run by [`run-vm`](../crates/run-vm/README.md), a program of its own without QEMU, which can't start Linux there. By Microsoft's documentation all functions that it calls are there from Windows 10, version 1903, on; for x2APIC mode and the clock's rate it names no version, and nothing older than Windows 11 was tried.
+The last two run by [`run-vm`](../crates/run-vm/README.md), a program of its own without QEMU, which can't start Linux there. By Microsoft's documentation all functions that the accelerator calls are there from Windows 10, version 1903, on; for x2APIC mode and the clock's rate it names no version, and nothing older than Windows 11 was tried.
 
 **Known gap: a write can be lost while a program hands its own memory to the graphics card.** Windows writes the first byte of each 4 KiB page back as the driver imports the page, so a write to that byte by another thread, or by QEMU, in that moment is gone.
-It happens in a test that is made for it, by Vulkan and by Direct3D 12. No program in macOS has shown it. The card's own memory, which the guest gets mapped, isn't imported. The way out is to keep all vCPUs out of the guest during an import. In the test no write was lost then. Without other work on the PC such a stop took 0.09 ms in the middle of 4,600, and 41 ms once,
+It happens in a test that is made for it, by Vulkan and by Direct3D 12. No program in macOS has shown it. The card's own memory, which the guest gets mapped, isn't imported. The way out is to keep all vCPUs out of the guest during an import. In the test no write was lost then. The accelerator can do that, and has the machine's clocks stand meanwhile, so the guest doesn't see a long one. Without other work on the PC such a stop took 0.09 ms in the middle of 4,600, and 41 ms once,
 as the driver's call took that long. With all CPUs in use by other programs the longest was 645 ms. macOS had 2 imports in a minute at rest, and some 30 while a program opened. The graphics device doesn't ask for it yet.
 
 ## What the monitor is promised

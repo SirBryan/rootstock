@@ -1,1 +1,3 @@
+# On Windows too: build scripts and tests read the sources, and count each byte.
+* text=auto eol=lf
 Cargo.lock filter=lockfile

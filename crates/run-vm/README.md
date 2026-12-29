@@ -122,9 +122,10 @@ fails for a test that says neither. Users run QEMU, so prefer the first: a part 
 
 `Machine` also runs under the Windows Hypervisor Platform, a feature of Windows that has to be on. It has what the monitor's own tests and
 the programs of `bare` need: no Linux, no translation file, no suspending. The monitor and the programs are built as for Linux, and the same tests take
-them from the environment:
+them from the environment. In Git Bash, which comes with Git for Windows:
 
 ```sh
+export RUSTC_WRAPPER=    # else cargo starts scripts/rustc-wrapper, which is for a Unix shell
 cargo build --release -p monitor --features selftest --target x86_64-unknown-none
 cargo build --release -p bare --target aarch64-unknown-none-softfloat
 export ROOTSTOCK_MONITOR=$PWD/target/x86_64-unknown-none/release/monitor
@@ -132,6 +133,10 @@ export ROOTSTOCK_BARE=$PWD/target/aarch64-unknown-none-softfloat/release/bare
 cargo test -p run-vm --test machinery -- --ignored --test-threads=1
 BARE_ONLY=exclusives cargo test -p run-vm --test windows -- --ignored
 ```
+
+Without `BARE_ONLY` the last one runs all programs, in under a minute. Virtualization has to be on in the PC's firmware as well. Where other programs keep all CPUs busy, a test may fail for
+want of time: run it once more by itself, with its name at the end of the command. Rust needs a linker for programs of Windows, and rustup's installer offers Microsoft's. These commands were
+tried in a fresh clone with the toolchain `x86_64-pc-windows-gnullvm`, which has clang's.
 
 What has passed there: [docs/windows.md](../../docs/windows.md).
 
