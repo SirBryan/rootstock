@@ -57,8 +57,8 @@ and so does one that was suspended under this version.
 
 ### Known limits
 
-- On a busy host macOS can stand still for moments, as single virtual processors wait for the translation file or do work that the monitor has put off. The longest that we saw: 0.7 s in beta.4,
-  soon after a suspended machine went on, and 0.3 s in this version, in a start.
+- macOS can stand still for moments, as single virtual processors wait for the translation file or do work that the monitor has put off. The longest that we saw in this version: 1.4 s, while
+  an iOS simulator started for the first time. In beta.4: 0.7 s, soon after a suspended machine went on.
 - Pairs that take the first node off a list still stop the others, for some microseconds each: there STXR has to fail if the list has changed meanwhile.
 - A program can go wrong if it reads a number at a fixed place between the two, writes something that hangs on it, and relies on STXR to fail if that number has changed. By ARM's rules it may rely on that. We know of
   no such program. Where a compiler makes such a pair of C or Swift, the same source built for a newer CPU goes wrong on every CPU. [plan.md](docs/plan.md#6-known-differences-from-an-arm-cpu) says it in full.
