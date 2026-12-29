@@ -10,7 +10,9 @@ QEMU, must have the same one.
 
 ## 0.1.0-beta.2 - 2026-12-29
 
-Monitor ABI 8, as in 0.1.0-beta.1. A machine that was suspended under that one can go on with this one, though nobody has tried it.
+Monitor ABI 8, as in 0.1.0-beta.1. A machine that was suspended under that one can go on with this one: tried once, with macOS
+27.3 on an AMD CPU. But reims-vgpu's `reims-ctl` resumes it with the monitor that saved it. There the mends below begin once macOS has been shut down and
+started again.
 
 ### New
 
