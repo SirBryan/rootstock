@@ -495,8 +495,8 @@ fn vectors(l: &mut Listing) {
     }
 }
 
-/// Whether there is GNU's `objdump` to ask.
-const OBJDUMP: bool = cfg!(target_os = "linux");
+/// Whether there is GNU's `objdump` to ask. That of another CPU's Linux reads its own code alone.
+const OBJDUMP: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 
 /// What a disassembler makes of code: where each instruction starts, and its text.
 fn disassembled(name: &str, code: Vec<u8>) -> Vec<(u32, String)> {
