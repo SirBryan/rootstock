@@ -15,7 +15,7 @@
 #
 #   release.sh publish nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
 #   release.sh prune                 deletes nightlies older than 14 days, but never the newest or one in .github/kept-nightlies, and nothing else
-#   release.sh text VERSION          gives the page of a version that is out what CHANGELOG.md says of it now
+#   release.sh text VERSION          writes the page of a version that is out anew, from CHANGELOG.md and the words here
 #   release.sh unrehearse VERSION    deletes the rehearsal
 #
 # The last four change GitHub's releases in the workflow's own runs only. Anywhere else they say what they would do.
@@ -432,9 +432,11 @@ listing() {
 }
 
 notes() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
-  local tree=https://github.com/steelbrain/rootstock/blob/$3
+  local linux=''
+  # The script of that commit says what is in its archives.
+  ! grep -q '^x86_64 bin/linux ' "${script:-$0}" || linux=" \`linux\`, which starts an arm64 Linux in a virtual machine,"
   echo "Rootstock runs arm64 and arm64e software, unmodified, on CPUs that can't run it by themselves. **It is in beta.**"
-  echo "[The README]($tree/README.md) says what it can run, which CPUs it was tested on, and its limits."
+  echo "[The README](https://github.com/steelbrain/rootstock#readme) says what it can run, which CPUs it was tested on, and its limits."
   echo
   case $1 in
     nightly) echo "This is a nightly build of commit $3. It goes away after two weeks." ;;
@@ -446,7 +448,7 @@ notes() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
 
 | File | What it is | What it needs |
 |---|---|---|
-| \`rootstock-$2-x86_64.tar.gz\` | \`run-user\`, which runs static arm64 Linux programs as commands, \`linux\`, which starts an arm64 Linux in a virtual machine, and the monitor for whole systems, macOS among them | Linux on x86-64. Virtual machines need KVM |
+| \`rootstock-$2-x86_64.tar.gz\` | \`run-user\`, which runs static arm64 Linux programs as commands,$linux and the monitor for whole systems, macOS among them | Linux on x86-64. Virtual machines need KVM |
 | \`rootstock-$2-arm64.tar.gz\` | \`run-user\` and the monitor for plain arm64, which run arm64e software there | Linux on arm64. The monitor needs KVM and QEMU |
 | \`rootstock-$2-source.tar.gz\` | The complete source of both, dependencies included, and how to build them | |
 | \`SHA256SUMS\` | The sums of these | |
@@ -517,19 +519,12 @@ prune() {
 }
 
 text() { # VERSION
-  local commit
+  local commit script=$scratch/then
   gh release view "v$1" --json body --jq .body | tr -d '\r' >"$scratch/page"
   commit=$(gh release view "v$1" --json targetCommitish --jq .targetCommitish)
-  changes "$1" >"$scratch/words"
-  # The rest says what is in the archives, which this script's own words may no longer fit.
-  {
-    sed '/^$/,$d' "$scratch/page"
-    echo
-    page "https://github.com/steelbrain/rootstock/blob/$commit" <"$scratch/words"
-    echo
-    sed -n '/^Built from commit /,$p' "$scratch/page"
-  } >"$scratch/new"
-  grep -q '^Built from commit ' "$scratch/new" || die "the page of v$1 has no line that says what it was built from"
+  gh api "repos/$GH_REPO/contents/.github/release.sh?ref=$commit" -H 'Accept: application/vnd.github.raw' >"$script"
+  notes versioned "$1" "$commit" >"$scratch/words"
+  page "https://github.com/steelbrain/rootstock/blob/$commit" <"$scratch/words" >"$scratch/new"
   diff "$scratch/page" "$scratch/new" || true
   does versioned gh release edit "v$1" --notes-file "$scratch/new"
 }
