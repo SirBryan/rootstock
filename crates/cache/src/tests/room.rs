@@ -196,15 +196,25 @@ fn a_large_unit_throws_out_little_more_than_it_needs() {
 }
 
 /// To make room all vCPUs have to let go, and whoever needs it waits for them. What old pages leave is mostly too short for a unit
-/// that is a little longer than most.
+/// that is a little longer than most. But of what lies in the way much is still in use.
 #[test]
-fn room_that_is_made_for_one_unit_is_enough_for_those_behind_it() {
-    const UNITS: u32 = 200;
+fn room_is_made_for_several_units_while_somebody_waits_for_some_and_else_for_one() {
+    const LEN: u32 = 6 << 10;
     let full = Full::new();
-    let waits: u32 = (0..UNITS).map(|_| full.large(0, 3 << 10).for_code).sum();
-    std::println!("{waits} waits for room for {UNITS} units");
-    assert!(waits > 0, "there was room for all");
-    assert!(waits < UNITS / 4, "{waits} waits for {UNITS} units");
+    let cache = &full.b.cache;
+    while full.large(0, LEN as usize / 2).for_code == 0 {}
+    // The one before may have left enough.
+    let went = |n: u64| {
+        let before = cache.inner.lock().swept[0];
+        let free = cache.make_room(&page(1 << 20 | n), LEN, 0);
+        (cache.inner.lock().swept[0].abs_diff(before), free)
+    };
+    let (alone, free) = went(0);
+    assert!(!cache.passed(free));
+    let (beside, _) = went(1);
+    std::println!("{alone} bytes for a unit, and {beside} while it waits");
+    assert!((LEN..16 << 10).contains(&alone));
+    assert!(beside >= 32 << 10);
 }
 
 /// Others wait for the lock each time, and what lies in the way of one unit is of nearly as many pages as units.

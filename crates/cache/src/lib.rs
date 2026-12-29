@@ -501,6 +501,8 @@ struct Inner {
     swept: [u32; 2],
     /// As [`Tally::largest_go`].
     largest_go: [u64; 2],
+    /// When what went for the last stretch gets free.
+    last_stretch: Moment,
     /// Where the last access by hand for a tag was, at a place by its ARM physical address.
     met: Box<[u64]>,
     lookups: Vec<Lookup>,
@@ -1051,6 +1053,7 @@ impl Cache {
                 splits,
                 swept: [0; 2],
                 largest_go: [0; 2],
+                last_stretch: Moment::PAST,
                 changed,
                 compared: Vec::new(),
                 met: alloc::vec![0; MET].into(),
