@@ -292,6 +292,15 @@ pub(crate) unsafe fn leaves_guest(at: u64, as_intel: bool) -> bool {
     CALLERS.fetch_add(1, SeqCst);
     // SAFETY: the register is there, and any number but 0 will do.
     unsafe { wrmsr(GUEST_IS, 1) };
+    #[cfg(feature = "selftest")]
+    {
+        // In tests every 16th call comes too late, as if another caller had ended right before it.
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        if CALLS.fetch_add(1, SeqCst) % 16 == 15 {
+            // SAFETY: as at the end.
+            unsafe { wrmsr(GUEST_IS, 0) };
+        }
+    }
     // SAFETY: the call reads what the caller has put at `at`, and changes RAX alone.
     unsafe {
         asm!("test r9d, r9d", "jz 2f", "vmcall", "jmp 3f", "2:", "vmmcall", "3:",

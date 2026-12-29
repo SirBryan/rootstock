@@ -220,21 +220,35 @@ pub(crate) fn make(root: u64, area: u64, number: u32) -> Result<(), paging::Erro
 /// Where this vCPU has the byte at guest-physical `at`, until the next call.
 pub(crate) fn window(at: u64) -> *mut u8 {
     let me = me();
-    let page = layout::get().percpu + u64::from(me.number) * STRIDE + WINDOW;
-    let shown = at & paging::ADDRESS | 1;
+    let (page, shown) = (window_of(me.number), at & paging::ADDRESS | 1);
     if me.shown.replace(shown) == shown {
         // Many accesses in a row are of one device.
         return (page + at % PAGE) as *mut u8;
     }
+    show(page, at);
+    invlpg(page);
+    (page + at % PAGE) as *mut u8
+}
+
+fn window_of(number: u32) -> u64 {
+    layout::get().percpu + u64::from(number) * STRIDE + WINDOW
+}
+
+/// Has the entry for a vCPU's window lead to guest-physical `at`.
+fn show(page: u64, at: u64) {
     let mut table = start::bare();
     for level in (2..=4).rev() {
         // SAFETY: a table of the monitor's own, which `make` has made for this address.
         table = unsafe { paging::entry(table, page, level).read() } & paging::ADDRESS;
     }
-    // SAFETY: the entry is this vCPU's alone.
+    // SAFETY: the entry is that vCPU's alone.
     unsafe { paging::entry(table, page, 1).write(at & paging::ADDRESS | DATA | paging::UNCACHED) };
-    invlpg(page);
-    (page + at % PAGE) as *mut u8
+}
+
+/// Changes what the window of vCPU `cpu` shows behind its back, whose TLB still has what it showed before.
+#[cfg(feature = "selftest")]
+pub(crate) fn shows(cpu: u32, at: u64) {
+    show(window_of(cpu), at);
 }
 
 /// Logs how much of each stack was used since the start, by the vCPU that used the most, and crashes where that leaves

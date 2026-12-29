@@ -158,12 +158,71 @@ fn machinery(number: u32) -> ! {
         crate::alone::selftest(0);
     }
     meet();
+    throws_out(number);
+    meet();
     crumbs(number);
     meet();
     spares(number);
     meet();
     from_the_vmm(number);
     end(number)
+}
+
+/// Whoever hears that another vCPU [was out of the guest](patience::is_out) can rely on it, also while others ask for others. As the host then
+/// empties that one's TLB too, it finds what an entry of its tables says by now, which nobody has told it. Had it been in the guest all the
+/// time, it would go by the old one.
+///
+/// Every second vCPU asks for the one behind it.
+fn throws_out(number: u32) {
+    /// The rounds for which one has looked at its page, the other has changed the entry, and the first has looked again. And what it saw then.
+    static WORDS: [[AtomicU64; 4]; abi::MAX_CPUS as usize] =
+        [const { [const { AtomicU64::new(0) }; 4] }; abi::MAX_CPUS as usize];
+    let its = number | 1;
+    if its >= start::boot().cpus || !patience::can_throw_out() {
+        return;
+    }
+    let [looked, changed, again, saw] = &WORDS[its as usize];
+    let until = |word: &AtomicU64, round| {
+        while word.load(Acquire) < round {
+            core::hint::spin_loop();
+        }
+    };
+    let frame = |mark: u64| {
+        let frame = heap::zeroed(0).unwrap_or(0);
+        assert!(frame != 0, "no frames");
+        // SAFETY: the frame is new.
+        unsafe { heap::reach(frame).cast::<u64>().write(mark) };
+        frame
+    };
+    let rounds = rounds(500);
+    if number == its {
+        let page = percpu::window(frame(0)).cast::<u64>();
+        for round in 1..=rounds {
+            // SAFETY: a page of this vCPU's own window, and nobody writes to what it shows.
+            let _ = unsafe { page.read_volatile() };
+            looked.store(round, Release);
+            until(changed, round);
+            // SAFETY: as above.
+            saw.store(unsafe { page.read_volatile() }, Relaxed);
+            again.store(round, Release);
+        }
+        // What it is known to show isn't what it shows.
+        percpu::window(frame(0));
+        return;
+    }
+    let frames = [1, 2].map(|mark| (frame(mark), mark));
+    for (round, (frame, mark)) in (1..=rounds).zip(frames.into_iter().cycle()) {
+        until(looked, round);
+        percpu::shows(its, frame);
+        let mut turns = 0;
+        while !patience::is_out(its as usize, turns) {
+            turns += 1;
+            core::hint::spin_loop();
+        }
+        changed.store(round, Release);
+        until(again, round);
+        same!(saw.load(Relaxed), mark);
+    }
 }
 
 /// A heap without any block of two frames gives lists that grow all the same. And what one vCPU writes to a large piece the others read, also

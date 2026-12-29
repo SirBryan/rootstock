@@ -217,7 +217,7 @@ pub(crate) static THROWN_OUT: AtomicU64 = AtomicU64::new(0);
 /// out](x86::leaves_guest), which doesn't wait for such a one either. From then on it is where a marked one is: the interrupt was there before
 /// it was out, so it comes before anything of a unit runs. That its TLB is emptied too isn't needed. So this is for no vCPU that wasn't sent
 /// the interrupt, and not for an access that a vCPU does by hand, which goes on behind it.
-fn is_out(cpu: usize, turns: u32) -> bool {
+pub(crate) fn is_out(cpu: usize, turns: u32) -> bool {
     // In microseconds. An answer takes a few, but the host may have more to do than to run this vCPU. Tests do it at once, as nobody is late there.
     const UNANSWERED: u64 = if cfg!(feature = "checks") { 0 } else { 100 };
     // Where one was late a moment ago the next is likely to be.
@@ -254,6 +254,12 @@ fn is_out(cpu: usize, turns: u32) -> bool {
         own.early.store(now + 1000 * us, Relaxed);
     }
     is_out
+}
+
+/// Whether KVM does that here.
+#[cfg(feature = "selftest")]
+pub(crate) fn can_throw_out() -> bool {
+    THROWS_OUT.load(Relaxed) != 0
 }
 
 /// How often a `dsb` left a vCPU behind that [had no CPU](is_held) and might be in old code.
