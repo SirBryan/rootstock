@@ -20,7 +20,7 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::moments::{Moment, Moments};
-use crate::orders::{self, step};
+use crate::orders::{self, room, step};
 use crate::placed::Chunked;
 use crate::{Asked, Look, PAGE, Walks};
 
@@ -104,8 +104,8 @@ impl Wider {
 impl Default for Parts {
     fn default() -> Parts {
         Parts(Arc::new(Counts {
-            parts: (0..PLACES).map(|_| AtomicU32::new(0)).collect(),
-            pages: Chunked::new(PAGES, || AtomicU32::new(0)),
+            parts: (0..room(PLACES)).map(|_| AtomicU32::new(0)).collect(),
+            pages: Chunked::new(room(PAGES), || AtomicU32::new(0)),
             bytes: AtomicUsize::new(0),
         }))
     }
@@ -117,13 +117,13 @@ const fn place(of: u64, places: usize) -> u64 {
 }
 
 /// That of a page's address.
-const fn page(va: u64) -> u32 {
-    place(va / PAGE, PAGES) as u32
+fn page(va: u64) -> u32 {
+    place(va / PAGE, room(PAGES)) as u32
 }
 
 impl Parts {
     fn of(&self, part: u64) -> &AtomicU32 {
-        &self.0.parts[place(part, PLACES) as usize]
+        &self.0.parts[place(part, self.0.parts.len()) as usize]
     }
 
     /// One more at this address, under the lock.

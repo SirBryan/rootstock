@@ -43,7 +43,7 @@ use crate::links::Link;
 use crate::lock::{Guard, Lock, Waits};
 use crate::marks::{MARKS, Marks, Numbers};
 use crate::moments::{Dropped, Moments};
-use crate::orders::{self, step};
+use crate::orders::{self, room, step};
 use crate::parts::{PART, Wider, is_wide};
 use crate::placed::Chunked;
 use crate::x86::ask_for;
@@ -1064,7 +1064,7 @@ impl Vcpu {
 impl Runs {
     fn new(marks: Marks, waits: Waits) -> Runs {
         Runs {
-            all: Chunked::new(MARKS, || Lock::new(Run::new())),
+            all: Chunked::new(room(MARKS), || Lock::new(Run::new())),
             vcpus: (0..marks.cpus()).map(|_| Lock::new(Vcpu::new())).collect(),
             wider: Wider::new(marks.cpus()),
             marks,
@@ -1951,7 +1951,7 @@ impl Names {
     pub(crate) fn new(marks: Marks, waits: Waits) -> Names {
         Names {
             runs: Arc::new(Runs::new(marks, waits)),
-            numbers: Numbers::new(MARKS),
+            numbers: Numbers::new(room(MARKS)),
             at: BTreeMap::new(),
             common: BTreeSet::new(),
             mixed: BTreeSet::new(),

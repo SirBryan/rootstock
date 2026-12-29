@@ -9,7 +9,7 @@ use core::ops::Deref;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::PAGE;
-use crate::orders::step;
+use crate::orders::{room, step};
 
 const PLACES: usize = 1 << 13;
 
@@ -18,8 +18,8 @@ struct Counts(Box<[AtomicU32]>);
 
 impl Counts {
     fn of(&self, frame: u64) -> &AtomicU32 {
-        let place =
-            (frame / PAGE).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - PLACES.ilog2());
+        let place = (frame / PAGE).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            >> (u64::BITS - self.0.len().ilog2());
         &self.0[place as usize]
     }
 
@@ -52,7 +52,7 @@ impl Absent {
 
 impl<V> Frames<V> {
     pub(crate) fn new() -> Frames<V> {
-        let counts = (0..PLACES).map(|_| AtomicU32::new(0)).collect();
+        let counts = (0..room(PLACES)).map(|_| AtomicU32::new(0)).collect();
         Frames {
             of: BTreeMap::new(),
             counts: Arc::new(Counts(counts)),

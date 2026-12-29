@@ -21,7 +21,7 @@ use unit::Ctx;
 use crate::chunks::CHUNK;
 use crate::lock::Lock;
 use crate::marks::Numbers;
-use crate::orders::step;
+use crate::orders::{room, step};
 use crate::placed::Chunked;
 use crate::{Key, PAGE};
 
@@ -54,10 +54,10 @@ impl Pages {
     /// For so many bytes of code.
     pub(crate) fn new(code: u32) -> Pages {
         Pages {
-            records: Chunked::new(Number::MOST as usize, Code::new),
+            records: Chunked::new(room(Number::MOST as usize), Code::new),
             frames: Index::new(code),
             addresses: Index::new(code),
-            numbers: Lock::new(Numbers::new(Number::MOST as usize)),
+            numbers: Lock::new(Numbers::new(room(Number::MOST as usize))),
             end: AtomicU32::new(0),
         }
     }

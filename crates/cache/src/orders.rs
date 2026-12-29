@@ -32,6 +32,16 @@ mod asked {
         !ASKED.load(Ordering::Relaxed).is_null()
     }
 
+    /// How many places a table gets that has `usual` of them: enough for any history. A new cache is made for each of some million orders, and
+    /// to clear and give back the usual tables took a sixth of an order's time.
+    pub(crate) fn room(usual: usize) -> usize {
+        if is_asked() {
+            usual.min(1 << 10)
+        } else {
+            usual
+        }
+    }
+
     pub(crate) fn step() {
         let whom = ASKED.load(Ordering::Relaxed);
         if !whom.is_null() {
@@ -45,7 +55,7 @@ mod asked {
 #[cfg(feature = "orders")]
 pub use asked::ask;
 #[cfg(feature = "orders")]
-pub(crate) use asked::{few, is_asked, step};
+pub(crate) use asked::{few, is_asked, room, step};
 
 #[cfg(not(feature = "orders"))]
 #[inline(always)]
@@ -61,5 +71,11 @@ pub(crate) const fn is_asked() -> bool {
 /// So many are few.
 #[cfg(not(feature = "orders"))]
 pub(crate) const fn few(usual: usize) -> usize {
+    usual
+}
+
+/// How many places a table gets that has `usual` of them.
+#[cfg(not(feature = "orders"))]
+pub(crate) const fn room(usual: usize) -> usize {
     usual
 }

@@ -525,6 +525,9 @@ fn is_length(before: &str, after: &str) -> bool {
         "with_capacity(",
         ".min(",
         ".take(",
+        // `cache`'s own, which has less room in the tests of orders.
+        "0..room(",
+        "new(room(",
     ];
     is_array
         || is_compared
