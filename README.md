@@ -108,8 +108,19 @@ cargo run --release -p run-user -- PROGRAM [ARGS...]
 ```
 
 [crates/run-user](crates/run-user/README.md) says what such a program can and can't do, and how a whole set of real programs is built and compared
-with an ARM CPU. How a Linux is started in a virtual machine is in [crates/run-vm](crates/run-vm/README.md#tests) for x86-64
-and in [crates/monitor-arm64](crates/monitor-arm64/README.md) for arm64.
+with an ARM CPU.
+
+Start Alpine Linux for arm64 in a virtual machine, on an x86-64 Linux host whose `/dev/kvm` you may use:
+
+```sh
+curl -O https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/vmlinuz-rpi
+curl -O https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/initramfs-rpi
+cargo run --release -p run-vm --example linux -- vmlinuz-rpi initramfs-rpi --append quiet
+```
+
+Its console is on your terminal, and after some five seconds it gives a shell. There `uname -m` says `aarch64`, `poweroff -f` switches it off, and Ctrl-] ends it
+at any time. The machine has no disk and no network. [crates/run-vm](crates/run-vm/README.md#linux-from-a-distribution) says which other kernels
+start. On an arm64 host it goes by QEMU: [crates/monitor-arm64](crates/monitor-arm64/README.md).
 
 ### macOS
 
