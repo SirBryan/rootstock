@@ -89,37 +89,62 @@ struct Row {
     longest: AtomicU64,
 }
 
-/// More pairs than have been met. What finds no row is in the last one.
+/// More pairs than have been met: 1,024 rows were full in each counted start of macOS that had some use.
 #[cfg(any(test, feature = "counts"))]
-static ROWS: [Row; 1024] = [const {
-    Row {
-        name: AtomicU64::new(0),
-        here: AtomicPtr::new(null_mut()),
-        holder: AtomicPtr::new(null_mut()),
-        times: AtomicU64::new(0),
-        cycles: AtomicU64::new(0),
-        longest: AtomicU64::new(0),
+static ROWS: [Row; 1 << 12] = [const { Row::new() }; 1 << 12];
+
+/// So many rows are looked at for a pair, as whoever notes a wait mostly has the lock by then: others wait for this.
+#[cfg(any(test, feature = "counts"))]
+const LOOKS: usize = 16;
+
+#[cfg(any(test, feature = "counts"))]
+impl Row {
+    const fn new() -> Row {
+        Row {
+            name: AtomicU64::new(0),
+            here: AtomicPtr::new(null_mut()),
+            holder: AtomicPtr::new(null_mut()),
+            times: AtomicU64::new(0),
+            cycles: AtomicU64::new(0),
+            longest: AtomicU64::new(0),
+        }
     }
-}; 1024];
+
+    fn is_for(&self, name: u64, wait: &Wait) -> bool {
+        // Nearly always it is there, and then the row's line isn't taken from the other CPUs for this.
+        let its = self.name.load(Relaxed);
+        if its != 0 {
+            return its == name;
+        }
+        match self.name.compare_exchange(0, name, Relaxed, Relaxed) {
+            Ok(_) => {
+                self.here
+                    .store(core::ptr::from_ref(wait.here).cast_mut(), Relaxed);
+                self.holder.store(wait.holder, Relaxed);
+                true
+            }
+            Err(its) => its == name,
+        }
+    }
+}
 
 #[cfg(any(test, feature = "counts"))]
 fn note(wait: &Wait, cycles: u64) {
-    let here = core::ptr::from_ref(wait.here).cast_mut();
-    let name = crate::hash(&[here.addr() as u64, wait.holder.addr() as u64]) | 1;
-    let (last, first) = (ROWS.len() - 1, name as usize % ROWS.len());
-    let mut rows = (first..last).chain(0..first);
-    let is_its = |row: &Row| match row.name.compare_exchange(0, name, Relaxed, Relaxed) {
-        Ok(_) => {
-            row.here.store(here, Relaxed);
-            row.holder.store(wait.holder, Relaxed);
-            true
-        }
-        Err(its) => its == name,
-    };
-    let row = &ROWS[rows.find(|&n| is_its(&ROWS[n])).unwrap_or(last)];
+    let row = row_for(&ROWS, wait);
     row.times.fetch_add(1, Relaxed);
     row.cycles.fetch_add(cycles, Relaxed);
     row.longest.fetch_max(cycles, Relaxed);
+}
+
+#[cfg(any(test, feature = "counts"))]
+fn row_for<'a>(rows: &'a [Row], wait: &Wait) -> &'a Row {
+    let here = core::ptr::from_ref(wait.here).addr();
+    let name = crate::hash(&[here as u64, wait.holder.addr() as u64]) | 1;
+    let last = rows.len() - 1;
+    let first = name as usize % last;
+    let mut some = rows[first..last].iter().chain(&rows[..first]).take(LOOKS);
+    some.find(|row| row.is_for(name, wait))
+        .unwrap_or(&rows[last])
 }
 
 /// What the waits of one place for another one came to, in cycles of the CPU's clock.
@@ -208,5 +233,23 @@ mod tests {
         let its = told().find(is_its).unwrap();
         assert!(its.holder.is_none(), "{its:?}");
         assert_eq!(its.times, 1);
+    }
+
+    /// A table that was full had each wait go through all of it, by whoever had the lock then.
+    #[test]
+    fn a_wait_that_finds_no_row_soon_goes_to_the_last_one() {
+        let lock = Holder::new();
+        let rows = [const { Row::new() }; 4 * LOOKS];
+        let is_last = |row: &Row| core::ptr::eq(row, &rows[rows.len() - 1]);
+        let wait = lock.waits();
+        let first = row_for(&rows, &wait);
+        assert!(!is_last(first));
+        assert!(core::ptr::eq(row_for(&rows, &wait), first), "it has one");
+        // All that are near are others' now, and most of the table is free.
+        let name = first.name.load(Relaxed);
+        let at = rows.iter().position(|row| core::ptr::eq(row, first));
+        let near = (0..LOOKS).map(|n| (at.unwrap() + n) % (rows.len() - 1));
+        near.for_each(|n| rows[n].name.store(name ^ 2, Relaxed));
+        assert!(is_last(row_for(&rows, &wait)));
     }
 }
