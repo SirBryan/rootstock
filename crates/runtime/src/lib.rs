@@ -84,9 +84,9 @@ pub struct Runtime<'a> {
     gets_code: Option<u64>,
     /// The same for room.
     room_since: Option<u64>,
-    /// The address for which it was making room as it was called, how often it had, and how often it had given some of the notes back. So
-    /// it goes on there when it asks again behind that.
-    tried: Option<(u64, u32, u32)>,
+    /// The address for which it was making room as it was called, and what it had done for that. So it goes on there when it asks again
+    /// behind that.
+    tried: Option<(u64, Tried)>,
     /// What it waited for last, for which it has asked all others to let go.
     asked: Option<Moment>,
     float_traps: u64,
@@ -140,8 +140,21 @@ impl Known {
 /// everything has gone several times.
 /// Fewer would do for a single vCPU; others may fill the room first.
 const TRIES: u32 = 32;
-/// So many of these stop as soon as the vCPU is called.
+/// So often it stops as soon as the vCPU is called, and comes back to it. Then it hears nothing until it has some room, and as many times it
+/// goes on with little. What was stopped is none of the tries for which more goes each time: a vCPU that is called all the time, as others
+/// call it that want room too, would throw out an eighth of everything for one unit.
 const STOPS: u32 = 8;
+
+/// What a vCPU has done for one unit that finds no room.
+#[derive(Clone, Copy, Default)]
+struct Tried {
+    /// How often it made room and waited until that was free.
+    tries: u32,
+    /// How often it was called meanwhile, so that it did so in part.
+    stopped: u32,
+    /// How often it gave some of the notes back.
+    gave: u32,
+}
 /// So many jumps go by the second lookup table until one comes here, for the first one to get its address: a hundredth of the
 /// time that this takes is not much, and what is jumped to again and again is there soon.
 pub const SECONDS: u32 = 128;
@@ -498,8 +511,8 @@ impl<'a> Runtime<'a> {
     ) -> Result<Result<Start, Fault>, Stopped> {
         /// So often it finds its page changed again. Then the vCPU takes the interrupts that came, and asks anew.
         const LATE: u32 = 8;
-        let again = self.tried.take_if(|(pc, ..)| *pc == vcpu.cpu.pc);
-        let (mut tries, mut gave) = again.map_or((0, 0), |(_, tries, gave)| (tries, gave));
+        let again = self.tried.take_if(|(pc, _)| *pc == vcpu.cpu.pc);
+        let mut tried = again.map(|(_, tried)| tried).unwrap_or_default();
         let mut late = 0;
         (self.gets_code, self.room_since) = (None, None);
         // What came too late, as somebody wrote to its page meanwhile, which a program does for as long as it likes if it makes code beside
@@ -598,12 +611,12 @@ impl<'a> Runtime<'a> {
             self.gets_code.get_or_insert_with(locks::clock);
             // Nothing that follows can do with less than it asks for. After so many times an eighth of the notes has gone, which is
             // more than one unit takes.
-            if gave < 8 && self.kept.is_some_and(|kept| !kept.has_room()) {
-                gave += 1;
+            if tried.gave < 8 && self.kept.is_some_and(|kept| !kept.has_room()) {
+                tried.gave += 1;
                 *exit = None;
                 let moment = self.cache.give_back(&mut || host.is_called());
                 if !self.waits_for(moment, vcpu, host) {
-                    self.tried = Some((vcpu.cpu.pc, tries, gave));
+                    self.tried = Some((vcpu.cpu.pc, tried));
                     self.has_code();
                     return Ok(Ok(Start::Later));
                 }
@@ -633,7 +646,7 @@ impl<'a> Runtime<'a> {
             // What a program writes itself is other code in each start, so a look in the file finds nothing, and nobody would find what is added.
             let is_written = self.cache.is_written(frame);
             // Those of the file are larger than what is translated now, and there may be too little room for one.
-            let served = kept.filter(|_| tries < TRIES && !is_written);
+            let served = kept.filter(|_| tried.tries < TRIES && !is_written);
             let ends = &mut *self.ends;
             *ends = Words::NONE;
             let again = made_late
@@ -743,11 +756,13 @@ impl<'a> Runtime<'a> {
                 Ok(false) => return Err(Stopped::Unit(None)),
                 Err(PlaceError::Overtaken) => late += 1,
                 Err(PlaceError::Later) => return Ok(Ok(Start::Later)),
-                Err(PlaceError::Full(len)) if tries < 2 * TRIES => {
-                    tries += 1;
+                Err(PlaceError::Full(len)) if tried.tries < 2 * TRIES => {
                     *exit = None;
-                    if !self.makes_room(&key, (len, tries - 1), vcpu, host) {
-                        self.tried = Some((vcpu.cpu.pc, tries, gave));
+                    if self.makes_room(&key, (len, tried), vcpu, host) {
+                        tried.tries += 1;
+                    } else {
+                        tried.stopped += 1;
+                        self.tried = Some((vcpu.cpu.pc, tried));
                         self.has_code();
                         return Ok(Ok(Start::Later));
                     }
@@ -893,14 +908,21 @@ impl<'a> Runtime<'a> {
     fn makes_room(
         &mut self,
         key: &Key,
-        (len, tries): (u32, u32),
+        (len, tried): (u32, Tried),
         vcpu: &Vcpu,
         host: &mut impl Host,
     ) -> bool {
         let since = *self.room_since.get_or_insert_with(locks::clock);
-        let may_stop = tries < STOPS;
-        let is_called = &mut || may_stop && host.is_called();
-        let moment = self.cache.make_room(key, len, tries, is_called);
+        let may_stop = tried.stopped < STOPS;
+        let is_little = len == 0 && tried.tries < STOPS;
+        let is_called = &mut || {
+            if may_stop {
+                host.is_called()
+            } else {
+                is_little
+            }
+        };
+        let moment = (self.cache).make_room(key, len, tried.tries, is_called);
         let is_done = if may_stop {
             self.waits_for(moment, vcpu, host)
         } else {
