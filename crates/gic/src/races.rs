@@ -263,6 +263,90 @@ fn no_order_of_steps_about_one_interrupt_loses_a_wake_up_or_its_line() {
     races(true);
 }
 
+/// Two devices whose threads pulse the same edge-triggered SPI, and two vCPUs that handle it, each looking at both devices. Whoever
+/// has given a device work before its pulse finds that a handler has begun after it, in every order of their steps. `level`: a pulse
+/// is the line's rise and its fall, and else only the note of a rise, as `Shared` allows for either.
+fn pulses(seed: u64, level: bool) {
+    let mut random = Random(seed);
+    let (cpus, spis) = memory(CPUS, 64);
+    let gic = Gic::new(&cpus, &spis).unwrap();
+    gic.start();
+    let _ = gic.poke(DIST, 0xc08, 0b10 << 16);
+    // For vCPU 0, or for any
+    let _ = gic.poke(DIST, 0x6000 + 8 * 40, random.of(&[0, 1 << 31]));
+    let looks: [Look; CPUS] = Default::default();
+    let [high, raised, told] = [const { AtomicU64::new(0) }; 3];
+    let work = [const { AtomicU64::new(0) }; 2];
+    let seen = [const { Count::new(0) }; 2];
+    let bit = 1 << 8;
+    let device = |device: usize| {
+        work[device].fetch_add(1, SeqCst);
+        if level {
+            high.fetch_or(bit, SeqCst);
+        }
+        if raised.fetch_or(bit, SeqCst) == 0 {
+            told.store(1, SeqCst);
+        }
+        if level && high.fetch_and(!bit, SeqCst) & bit != 0 && raised.load(SeqCst) == 0 {
+            told.store(1, SeqCst);
+        }
+    };
+    let vcpu = |cpu: usize| {
+        // The VMM always tells the same one.
+        if cpu == 0 && told.swap(0, SeqCst) != 0 {
+            deliver(&looks, gic.move_lines(0, &high, &raised));
+        }
+        if !looks[cpu].look.swap(false, SeqCst) || gic.signal(cpu).is_none() {
+            return;
+        }
+        looks[cpu].look.store(true, SeqCst);
+        let intid = gic.mrs(cpu, IAR1);
+        if intid == 40 {
+            for (work, seen) in work.iter().zip(&seen) {
+                seen.fetch_max(work.load(SeqCst) as u32, SeqCst);
+            }
+        }
+        deliver(&looks, gic.msr(cpu, EOIR1, intid));
+    };
+    let times: Vec<usize> = (0..2).map(|_| 1 + random.below(2)).collect();
+    Turns::run(random.next(), 2 + CPUS, |me| {
+        if let Some(times) = times.get(me) {
+            (0..*times).for_each(|_| device(me));
+        } else {
+            (0..6).for_each(|_| vcpu(me - 2));
+        }
+    });
+    for _ in 0..8 {
+        (0..CPUS).for_each(&vcpu);
+    }
+    for (work, seen) in work.iter().zip(&seen) {
+        assert_eq!(
+            u64::from(seen.load(SeqCst)),
+            work.load(SeqCst),
+            "seed {seed}: no handler has begun after a pulse"
+        );
+    }
+}
+
+#[test]
+fn no_order_of_two_devices_pulses_on_one_interrupt_loses_either() {
+    const RUNS: u64 = 20_000;
+    let next = core::sync::atomic::AtomicU64::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, SeqCst);
+                    if seed >= RUNS {
+                        break;
+                    }
+                    pulses(seed, seed % 2 == 0);
+                }
+            });
+        }
+    });
+}
+
 /// vCPUs send each other SGIs and wait until each was handled, handling others meanwhile, while a
 /// thread switches things off and on again. A lost wake-up leaves one waiting for ever.
 #[test]

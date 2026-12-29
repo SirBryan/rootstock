@@ -1,5 +1,6 @@
 //! What systems rely on, one by one, and long random runs against the plain model.
 
+use core::sync::atomic::Ordering::SeqCst;
 use std::vec::Vec;
 
 use crate::atomic::AtomicU64;
@@ -257,6 +258,28 @@ fn an_edge_that_is_over_is_not_lost_and_a_level_is() {
     assert_eq!(gic.apply(pulse), Ok((0, CPU0)));
     assert_eq!(gic.mrs(0, IAR1), 40);
     assert_eq!(gic.msr(0, EOIR1, 40), Kicks::NONE);
+}
+
+/// Two devices share an interrupt, and the second one's rise comes while the first one's line is still high and its interrupt is
+/// being handled. The handler may have looked at the second device before that, so it has to run again.
+#[test]
+fn a_rise_of_a_line_that_is_high_already_is_an_edge_of_its_own() {
+    let (cpus, spis) = memory(1, 64);
+    let gic = Gic::new(&cpus, &spis).unwrap();
+    gic.start();
+    let _ = gic.poke(DIST, 0xc08, 0b10 << 16);
+    let [level, raised] = [1 << 8; 2].map(AtomicU64::new);
+    let _ = gic.move_lines(0, &level, &raised);
+    gic.take(0, 40);
+    raised.fetch_or(1 << 8, SeqCst);
+    let _ = gic.move_lines(0, &level, &raised);
+    // Both have pulsed, and the one line goes down once.
+    level.store(0, SeqCst);
+    let _ = gic.move_lines(0, &level, &raised);
+    let _ = gic.msr(0, EOIR1, 40);
+    gic.take(0, 40);
+    let _ = gic.msr(0, EOIR1, 40);
+    assert_eq!(gic.signal(0), None);
 }
 
 #[test]
