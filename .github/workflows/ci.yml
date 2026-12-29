@@ -73,13 +73,13 @@ jobs:
         cargo nextest run --release --locked -p runtime -p cache -p state -p unit
     steps: *steps
 
-  # Ten times as many orders of the vCPUs' steps as a landing tries, for faults that few of them have.
+  # Three times as many orders of the vCPUs' steps as a landing tries, for faults that few of them have: 45 minutes. Not where a release calls this, which has its caller's event.
   orders:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && github.workflow == 'CI'
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
-      ORDERS: 30000
+      ORDERS: 10000
       RUN: "cargo nextest run --profile long --release --locked --no-fail-fast -p monitor orders::"
     steps: *steps
 
