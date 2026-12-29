@@ -59,9 +59,10 @@ that CPU. Programs that mostly make system calls or start others run at 30 % to 
   machine's.
 - On an Intel CPU with the fault called Meltdown, a program in the guest may be able to read the guest's kernel. The
   monitor's log says so unless the CPU reports that it is free of it.
-- On x86-64 a guest's kernel may use 47 bits of address. Many distributions build their standard arm64 kernel for 48 bits, and
-  the monitor refuses it as it starts: so it was with Debian's installer and OpenWrt's. Alpine's `vmlinuz-rpi` and Debian's kernel with
-  16 KiB pages start, unmodified.
+- On x86-64 a guest's kernel may use 47 bits of address, and the monitor refuses one that uses 48 as it starts. Many distributions
+  build their standard arm64 kernel for 4 KiB pages and 48 bits. Of those that we tried, Debian's installer and OpenWrt's were
+  refused. Alpine's `vmlinuz-virt` and `vmlinuz-lts` have 48 bits in their configuration, and we have not started them. Alpine's `vmlinuz-rpi`, with 39 bits, and
+  Debian's kernel with 16 KiB pages start, unmodified.
 - When other programs keep the PC busy, the guest waits noticeably for its turn.
 - Debuggers in a guest have no breakpoints.
 - In macOS, programs for Intel Macs don't run, as they need Rosetta.
