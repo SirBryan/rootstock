@@ -36,6 +36,8 @@ pub(super) struct Quick {
     live: u8,
     /// The registers that it needs for itself, beside `rax`.
     scratch: Vec<Gpr>,
+    /// The scratch words of the vCPU that its code writes: [`Asm::scratch_words`].
+    words: u8,
 }
 
 /// Where the code is to run.
@@ -139,7 +141,7 @@ impl Trace<'_> {
         });
         let homes: Vec<(u8, Gpr)> = members(uses.x | defs.x).zip((8..).map(Gpr)).collect();
         let mut some = self.together(inst);
-        let (sets_flags, live, made, scratch) = loop {
+        let (sets_flags, live, made, scratch, words) = loop {
             let sets_flags = some.iter().any(|inst| inst.defs().nzcv != 0);
             let behind = self.word + some.len() as u32;
             let (live, relied_on) = if sets_flags {
@@ -155,6 +157,7 @@ impl Trace<'_> {
             let (trial, made) = emit(self.place, trial, self.zeros, self.word, some_of, &homes);
             let made = made.ok_or(Unknown)?;
             let scratch: Vec<Gpr> = others_written(&trial, &homes).collect();
+            let words = trial.scratch_words();
             self.trial = Some(trial);
             let is_all = some.len() == made.count;
             some.truncate(made.count);
@@ -162,7 +165,7 @@ impl Trace<'_> {
             if is_all || !sets_flags {
                 // The way may end before it comes to them.
                 self.looked_at.extend(behind..behind + relied_on);
-                break (sets_flags, live, made, scratch);
+                break (sets_flags, live, made, scratch, words);
             }
         };
         if scratch.contains(&RSP) || scratch.contains(&RBP) {
@@ -186,6 +189,7 @@ impl Trace<'_> {
             sets_flags,
             live,
             scratch,
+            words,
         })));
         if sets_flags {
             self.flags = Flags::Saved;
@@ -321,6 +325,8 @@ impl Code<'_> {
         if quick.reads_flags {
             self.save_flags();
         }
+        // Vector instructions without one of x86's keep parts of their work there.
+        let promised = self.clear_words(quick.words);
         // No other instruction's results go there, so that whatever is written there is the code's own.
         let mut keep = Vec::from([RCX, RDX]);
         keep.extend(&quick.scratch);
@@ -378,7 +384,10 @@ impl Code<'_> {
             self.now.lose_compared();
         }
         let more = others_written(&self.asm, &homes).any(|host| !quick.scratch.contains(&host));
-        self.fail_if(more);
+        let is_lost = self.waits_in(self.asm.scratch_words());
+        debug_assert!(!is_lost, "a value waits where {:?} works", quick.words);
+        self.fail_if(more || is_lost);
+        self.promised = promised;
         if let Some(changed) = made.changed {
             self.commit_at(start, changed);
         }

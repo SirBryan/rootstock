@@ -73,6 +73,14 @@ impl Mem {
         Mem::at(RBP, offset as i32 - BIAS as i32)
     }
 
+    /// Which word of [`Cpu::scratch`] is there, if one is.
+    fn scratch_word(self) -> Option<u32> {
+        let first = Mem::state(offset_of!(Cpu, scratch)).disp;
+        let word = u32::try_from(self.disp.checked_sub(first)?).ok()? / 8;
+        let is_one = self.base == RBP && self.index.is_none();
+        (is_one && (word as usize) < Cpu::RESET.scratch.len()).then_some(word)
+    }
+
     /// Whether a store there changes nothing the ARM side can see: the return stack, whose pairs only
     /// say what a register says too, and the scratch words.
     fn is_private(self) -> bool {
@@ -308,6 +316,8 @@ pub(crate) struct Asm {
     started: u32,
     /// The general registers that were written since.
     written: u32,
+    /// [`Asm::scratch_words`].
+    scratch_words: u8,
 }
 
 /// What an [`Asm`] works with, kept from one unit to the next.
@@ -468,6 +478,7 @@ impl Asm {
             halves_writes: 0,
             started: 0,
             written: 0,
+            scratch_words: 0,
         }
     }
 
@@ -485,7 +496,7 @@ impl Asm {
         (self.halves, self.unkept) = (0, None);
         (self.scratch, self.vector_free) = (SCRATCH, 0);
         self.started = self.position();
-        self.written = 0;
+        (self.written, self.scratch_words) = (0, 0);
         Mark {
             code: self.code.len(),
             to_constants: self.to_constants.len(),
@@ -593,6 +604,11 @@ impl Asm {
         self.written >> register.0 & 1 != 0
     }
 
+    /// The words of [`Cpu::scratch`] that were written since then, a bit for each: those of 16 bytes for any store that is no longer.
+    pub(crate) fn scratch_words(&self) -> u8 {
+        self.scratch_words
+    }
+
     fn wrote(&mut self, register: Gpr) {
         self.written |= 1 << register.0;
         if self.scratch & 1 << register.0 == 0 {
@@ -616,6 +632,14 @@ impl Asm {
     }
 
     fn wrote_memory(&mut self, memory: Mem) {
+        self.wrote_words(memory, 0b11);
+    }
+
+    /// As many words of 8 bytes as these bits, the lowest of them there.
+    fn wrote_words(&mut self, memory: Mem, bits: u8) {
+        if let Some(word) = memory.scratch_word() {
+            self.scratch_words |= bits << word;
+        }
         if !memory.is_private() {
             self.change();
         }
@@ -1378,7 +1402,7 @@ impl Asm {
     pub(crate) fn vector_store(&mut self, op: Vop, to: Mem, from: Xmm) {
         self.beyond(op, None, [Some(from), None]);
         self.vex(op, from.0, 0, to.into(), 0);
-        self.wrote_memory(to);
+        self.wrote_words(to, if op.wide { 0b1111 } else { 0b11 });
     }
 
     /// The same for a store that says in an immediate which part.
@@ -1386,7 +1410,7 @@ impl Asm {
         self.beyond(op, None, [Some(from), None]);
         self.vex(op, from.0, 0, to.into(), 1);
         self.byte(value);
-        self.wrote_memory(to);
+        self.wrote_words(to, if op.wide { 0b1111 } else { 0b11 });
     }
 
     /// The same between registers, for an instruction whose destination is where others have a source.

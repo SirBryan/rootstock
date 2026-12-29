@@ -770,7 +770,11 @@ fn check(body: &[u32], change: impl Fn(&mut State)) -> Result<(), Box<dyn Error>
         let mut tester = Tester::new(twice, plan)?;
         assert_eq!(wrong(&mut tester, &wish, &case, 3), None);
         let wish = wish.borrow();
-        assert_ne!(wish.made[0], 0, "no region was made: {:?}", wish.no);
+        assert_ne!(
+            wish.made[0], 0,
+            "no region was made for {body:x?}: {:?}",
+            wish.no
+        );
     }
     Ok(())
 }
@@ -781,6 +785,36 @@ fn an_interrupt_finds_the_registers_where_a_sum_has_its_bytes_turned_round()
     // ldr x4, [x0]; add x4, x4, #8; rev x4, x4; add x5, x5, x4
     let body = [0xf940_0004, 0x9100_2084, 0xdac0_0c84, 0x8b04_00a5];
     check(&body, |_| ())
+}
+
+/// The code for some vector instructions has parts of its work in the vCPU's scratch words, where a region has the values that find no
+/// register. The flags are among them: a store whose page is away comes between an ANDS and the branch on its carry.
+#[test]
+fn values_that_find_no_register_are_not_where_a_vector_instruction_works()
+-> Result<(), Box<dyn Error>> {
+    /// So many values: all find a register, some, and as many as there may be beside this code for a region to be made.
+    const VALUES: [u32; 3] = [2, 6, 11];
+    let hash = [0x5e02_4020, 0x5e02_5023]; // sha256h q0, q1, v2; sha256h2 q3, q1, v2
+    let older = [0x5e02_0020, 0x5e02_1023]; // sha1c q0, s1, v2; sha1p q3, s1, v2
+    let sha512 = [0xce62_8020, 0xce60_8423]; // sha512h q0, q1, v2; sha512h2 q3, q1, v0
+    let structures = [0x4c00_0000, 0x4c40_0000]; // st4 and ld4 of v0 to v3.16b, [x0]
+    let halves = [0x4e42_0c20, 0x4ec2_0c23]; // fmla v0.8h, v1.8h, v2.8h; fmls v3.8h, v1.8h, v2.8h
+    for some in [hash, older, sha512, structures, halves] {
+        for count in VALUES {
+            // add x4, x4, x5 and so on: each has another value in each turn.
+            let add = |n: u32| 0x8b00_0000 | (4 + (n + 1) % count) << 16 | (4 + n) << 5 | (4 + n);
+            let mut body: Vec<u32> = (0..count).map(add).collect();
+            body.push(0xea05_00c5); // ands x5, x6, x5
+            body.extend(some);
+            body.extend([
+                0xf900_0404, // str x4, [x0, #8]
+                0x5400_0043, // b.lo, over the next
+                0x9100_0484, // add x4, x4, #1
+            ]);
+            check(&body, |_| ())?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -209,10 +209,12 @@ impl Translate for Twice {
     }
 }
 
-/// macOS's is the one that counts, on this CPU and on an older one.
-fn plans() -> [Plan; 3] {
+/// macOS's is the one that counts, on this CPU, on one that has no more than its vector registers, and on an older one: what x86 has no
+/// instruction for takes other code.
+fn plans() -> [Plan; 4] {
     [
         Plan::for_macos(features()),
+        Plan::for_macos(Features(features().0 & Features::AVX512.0)),
         Plan::for_macos(Features::default()),
         Plan::new(features()),
     ]
@@ -287,6 +289,25 @@ const OTHERS: &[(u32, &[Field])] = {
         (0x1e60_0c00, &[Vd, Vn, Vm]),     // fcsel d, eq
         (0x9e62_0000, &[Vd, N]),          // scvtf d, x
         (0x9e78_0000, &[D, Vn]),          // fcvtzs x, d
+        // Of these the code is long on some CPUs, and works in memory.
+        (0x5e00_4000, &[Vd, Vn, Vm]), // sha256h
+        (0x5e00_5000, &[Vd, Vn, Vm]), // sha256h2
+        (0x5e28_2800, &[Vd, Vn]),     // sha256su0
+        (0x5e00_6000, &[Vd, Vn, Vm]), // sha256su1
+        (0x5e00_0000, &[Vd, Vn, Vm]), // sha1c
+        (0x5e00_2000, &[Vd, Vn, Vm]), // sha1m
+        (0xce60_8000, &[Vd, Vn, Vm]), // sha512h
+        (0xce60_8400, &[Vd, Vn, Vm]), // sha512h2
+        (0xce60_8800, &[Vd, Vn, Vm]), // sha512su1
+        (0x0ee0_e000, &[Vd, Vn, Vm]), // pmull, 1q
+        (0x4e20_e000, &[Vd, Vn, Vm]), // pmull2, 8h
+        (0x4e80_9400, &[Vd, Vn, Vm]), // sdot
+        (0x4e40_0c00, &[Vd, Vn, Vm]), // fmla 8h
+        (0x0e21_d800, &[Vd, Vn]),     // scvtf 2s
+        (0x4ea1_d800, &[Vd, Vn]),     // frecpe 4s
+        (0x4c00_0000, &[Vd, Base]),   // st4
+        (0x4c40_0000, &[Vd, Base]),   // ld4
+        (0x4c40_4000, &[Vd, Base]),   // ld3
     ]
 };
 

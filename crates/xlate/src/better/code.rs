@@ -168,7 +168,7 @@ pub(super) struct Code<'a> {
     /// A value had to go for another one.
     pub(super) is_full: bool,
     /// The scratch words from `SPARE` on that are to have something else already.
-    promised: [bool; PLACES - SPARE],
+    pub(super) promised: [bool; PLACES - SPARE],
     /// What the rows say while registers go where they are wanted, all at once.
     moving: Option<Homes>,
     last: Option<(u32, u32, Homes, FlagsAt)>,
@@ -702,6 +702,31 @@ impl<'a> Code<'a> {
             value.is_some_and(|value| self.register_of(value).is_none() && self.relies(value))
         };
         (SPARE..PLACES).find(|&place| !self.promised[place - SPARE] && !relied(place))
+    }
+
+    /// Takes what is needed out of these scratch words, a bit for each, to registers, and has nothing else come there. Gives what
+    /// `promised` was before.
+    pub(super) fn clear_words(&mut self, words: u8) -> [bool; PLACES - SPARE] {
+        let before = self.promised;
+        let all = (SPARE..PLACES).filter(|place| words >> (place - 32) & 1 != 0);
+        for place in all.clone() {
+            self.promised[place - SPARE] = true;
+        }
+        for place in all {
+            let value = self.now.places[place].and_then(|there| there.of);
+            if let Some(value) = value.filter(|&value| self.relies(value)) {
+                // If no register is free, another value goes to its place.
+                self.hold(value, &[]);
+            }
+            self.now.places[place] = None;
+        }
+        before
+    }
+
+    /// Whether something is said to be in one of these scratch words, a bit for each.
+    pub(super) fn waits_in(&self, words: u8) -> bool {
+        let mut all = (0..).zip(&self.now.places[32..]);
+        all.any(|(word, there)| words >> word & 1 != 0 && there.is_some())
     }
 
     /// Whether code or a row may take a value from a scratch word.
