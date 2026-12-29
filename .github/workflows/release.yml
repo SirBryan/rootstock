@@ -105,6 +105,46 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
+  # GitHub gives few Macs at a time, to who asked first, and a release stood 11 minutes behind a commit on master that a newer one had followed.
+  # So its check takes them from master's runs. No release fails by this.
+  macs:
+    needs: due
+    if: needs.due.outputs.any == 'true' && needs.due.outputs.checked != 'true' && github.event_name != 'push'
+    continue-on-error: true
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    outputs:
+      newest: ${{ steps.take.outputs.newest }}
+    steps:
+      - id: take
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          runs=$(gh run list --workflow ci.yml --branch master --limit 30 --json databaseId,status --jq '.[] | select(.status != "completed") | .databaseId')
+          for run in $runs; do gh run cancel "$run" || true; done
+          echo "newest=${runs%%$'\n'*}" | tee -a "$GITHUB_OUTPUT"
+
+  # What was ended of master's newest commit runs again. Where a newer one has come, that one's run says as much.
+  macs-back:
+    needs: [macs, check]
+    if: ${{ always() && needs.macs.outputs.newest }}
+    continue-on-error: true
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ENDED: ${{ needs.macs.outputs.newest }}
+        run: |
+          newest=$(gh run list --workflow ci.yml --branch master --limit 1 --json databaseId --jq '.[].databaseId')
+          if [ "$newest" = "$ENDED" ]; then gh run rerun "$ENDED" --failed; fi
+
   build:
     needs: due
     if: needs.due.outputs.any == 'true'
