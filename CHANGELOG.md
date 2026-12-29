@@ -18,18 +18,21 @@ QEMU, must have the same one.
 
 Monitor ABI 8, as in 0.1.0-beta.4. The state of a suspended machine has the same form as in beta.4, so one that was suspended under
 beta.3 or beta.4 can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the monitor that saved it. There what is new below begins once macOS has been shut down and started again. The first
-start after the update translates everything anew.
+start after the update translates everything anew. Tried on an AMD and an Intel CPU, with macOS 27.3: a machine that was suspended under beta.3 goes on,
+and so does one that was suspended under this version.
 
 ### Fixed
 
 - A program that loads something between LDXR and STXR no longer stops the other virtual processors, unless the address of that load comes from what LDXR has read. In an iOS
   simulator the runtime does this whenever it gives an object another class, and that still slowed the whole guest down in 0.1.0-beta.4. While a simulator with iOS 26.5 started in macOS 27.3.1, with
   8 virtual processors, 5,234 such pairs a minute kept the others out, for 0.08 s of that minute in all. With beta.4 it was 0.3 to 2 million, for 2.3 to 12.5 s.
+  A new iPhone 17 with iOS 26.5 took 1:47 to start in one try and 3:21 in another, by `simctl bootstatus`, and we don't know yet what the slower one waited for. With beta.4 it took 4:20 and with beta.3 9:46,
+  one try each. That was in macOS 27.3.1 on a Ryzen 7 8745H with 8 virtual processors.
 
 ### Known limits
 
-- Shortly after a suspended machine goes on, macOS can stand still for moments: single virtual processors wait for the translation file. Seen once, in beta.4, 20 to 30 seconds after
-  it went on, on a host whose disk was busy: 0.7 s at the longest.
+- On a busy host macOS can stand still for moments, as single virtual processors wait for the translation file or do work that the monitor has put off. The longest that we saw: 0.7 s in beta.4,
+  soon after a suspended machine went on, and 0.3 s in this version, in a start.
 - Pairs that take the first node off a list still stop the others, for some microseconds each: there STXR has to fail if the list has changed meanwhile.
 - A program can go wrong if it reads a number at a fixed place between the two, writes something that hangs on it, and relies on STXR to fail if that number has changed. By ARM's rules it may rely on that. We know of
   no such program. Where a compiler makes such a pair of C or Swift, the same source built for a newer CPU goes wrong on every CPU. [plan.md](docs/plan.md#6-known-differences-from-an-arm-cpu) says it in full.
@@ -38,7 +41,7 @@ start after the update translates everything anew.
 
 ## 0.1.0-beta.4 - 2026-12-29
 
-Monitor ABI 8, as in 0.1.0-beta.3. A machine that was suspended under that one can go on with this one: tried once, with macOS 27.3 on an Intel CPU. But
+Monitor ABI 8, as in 0.1.0-beta.3. A machine that was suspended under that one can go on with this one: tried once each on an AMD and an Intel CPU, with macOS 27.3. But
 reims-vgpu's `reims-ctl` resumes it with the monitor that saved it. There what is new below begins once macOS has been shut down and started again. The first
 start after the update translates everything anew.
 
