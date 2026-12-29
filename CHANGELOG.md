@@ -29,6 +29,8 @@ QEMU, must have the same one.
 - Pictures and video that a program decodes by itself, as there is no video hardware in the machine, take less time: the arithmetic that saturates,
   which such code is made of, no longer waits for itself. An inverse transform of 16 by 8 numbers takes 70 % less on a Ryzen 7 7840HS, and 42 to 49 % less on a Core i9-13900H.
 - SHA-512 takes about half the time on CPUs with instructions for it, which are Intel's Arrow Lake, Lunar Lake and Panther Lake. That was measured on an Arrow Lake laptop.
+- On Intel's 12th to 14th generation, table lookups over two to four registers take 16 to 43 % less time, shifts that round 20 to 50 %, and loads of three
+  registers at once 29 to 50 % on the small cores. Dot products of bytes take half the time, by an instruction that these CPUs have and that nothing had looked for. Measured one by one on a Core i9-13900H.
 - Cryptography with large numbers, as RSA and elliptic curves have them. In Debian on an AMD EPYC 9V74, OpenSSL signs
   with RSA of 2,048 bits 650 times a second, where it did 496 times, and with P-256 32,800 times, where it did 25,600.
 - Rounding a number that no integer of 32 or 64 bits is near enough to, such as a time in milliseconds, took 0.6 us each time, and takes 1 ns. JavaScriptCore does
