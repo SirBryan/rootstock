@@ -381,6 +381,53 @@ fn by_the_store(pieces: u32, piece: usize) {
         kept.with_lock(|| ());
     }
     meet();
+    rests_by_the_store(kept);
+}
+
+/// The holder of the store's lock stands still, as while the host reads a page of the monitor's from its disk. A vCPU without work, which hands
+/// some of the store over before it sleeps, hears its timer all the same.
+#[cfg(feature = "checks")]
+fn rests_by_the_store(kept: &cache::store::Kept<'_>) {
+    static STANDS: AtomicU32 = AtomicU32::new(0);
+    const HOLDS: u32 = 1;
+    const HEARD: u32 = 2;
+    let ms = start::boot().tsc_hz / 1000;
+    let number = me().number;
+    if number == 0 && start::boot().cpus > 1 {
+        let has_heard = kept.with_lock(|| {
+            STANDS.store(HOLDS, Release);
+            // Far longer than a full host keeps the other one from its CPU.
+            let end = x86::rdtsc() + 300 * ms;
+            while STANDS.load(Acquire) != HEARD && x86::rdtsc() < end {
+                apart::pass();
+                core::hint::spin_loop();
+            }
+            STANDS.load(Acquire) == HEARD
+        });
+        assert!(has_heard, "a timer waited for the store's lock");
+    } else if number == 1 {
+        while STANDS.load(Acquire) != HOLDS {
+            apart::pass();
+            core::hint::spin_loop();
+        }
+        let due = x86::rdtsc() + ms;
+        let look = || {
+            if x86::rdtsc() >= due {
+                Ok(())
+            } else {
+                Err(due)
+            }
+        };
+        patience::rest(look, || store::rest(kept));
+        let late = (x86::rdtsc() - due) / (ms / 1000);
+        STANDS.store(HEARD, Release);
+        log::log!("beside a lock that stands still a timer came {late} us late");
+        apic::deadline(0);
+        x86::interrupts_for_a_moment();
+        me().way.take_noted();
+        me().marks.set(0);
+    }
+    meet();
 }
 
 /// However many vCPUs have memory for reads of the file at once, what is to be free stays so. Once all is had, one piece is given back again and
