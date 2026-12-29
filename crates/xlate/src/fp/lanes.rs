@@ -394,7 +394,7 @@ impl Emitter<'_> {
             return self.vector_read_low(from, esz, u);
         }
         // Mostly several instructions in a row have the same factor.
-        let spread = Spread {
+        let spread = Spread::Lane {
             from,
             lane,
             esz,
