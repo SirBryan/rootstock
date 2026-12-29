@@ -16,6 +16,9 @@
 #   release.sh may nightly|weekly|versioned|rehearsal VERSION COMMIT
 #                                    ends with 1 and says why, if `publish` would refuse that. The workflow asks before it builds anything
 #
+#   release.sh word COMMIT           waits until the branch public/publish is at COMMIT, five hours at most. A run that was told to wait asks right before it publishes,
+#                                    so whoever still tests its files gives the word by a push of that branch, and takes it back by deleting it
+#
 #   release.sh publish nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
 #   release.sh prune                 deletes nightlies older than 14 days, but never the newest or one in .github/kept-nightlies, and nothing else
 #   release.sh text VERSION          writes the page of a version that is out anew, from CHANGELOG.md and the words here
@@ -470,6 +473,17 @@ may() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
   [[ -z $(git -C "$root" ls-remote --tags "https://github.com/$GH_REPO" "refs/tags/$tag") ]] || die "$tag is there already"
 }
 
+word() { # COMMIT
+  local now
+  for _ in $(seq 900); do
+    # Without an answer it waits too.
+    now=$(git ls-remote "https://github.com/$GH_REPO" refs/heads/public/publish | cut -f1) || now=
+    [[ $now != "$1" ]] || { echo "public/publish is at $1"; return; }
+    sleep 20
+  done
+  die "nobody gave the word for $1: public/publish is at ${now:-nothing}"
+}
+
 listing() {
   gh release list --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt
 }
@@ -592,6 +606,7 @@ case "${1:-} $#" in
   'due 3') due "$2" "$3" ;;
   'selftest 1') selftest ;;
   'may 4') may "$2" "$3" "$4" ;;
+  'word 2') word "$2" ;;
   'publish 5') publish "$2" "$3" "$4" "$5" ;;
   'prune 1') prune ;;
   'text 2') text "$2" ;;

@@ -13,6 +13,9 @@ on:
       text:
         description: "That version is out: only bring its page up to what CHANGELOG.md says now"
         type: boolean
+      wait:
+        description: "Build and check at once, but publish only once the branch public/publish is at this commit"
+        type: boolean
   push:
     branches: [public/release-rehearsal]
 
@@ -191,7 +194,7 @@ jobs:
       && (needs.check.result == 'success' || (needs.check.result == 'skipped'
       && (needs.due.outputs.checked == 'true' || github.event_name == 'push'))) }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.wait && 330 || 20 }}
     # This one and `text` may write.
     permissions:
       contents: write
@@ -207,6 +210,8 @@ jobs:
         with:
           name: release
           path: out
+      - if: inputs.wait
+        run: .github/release.sh word "$GITHUB_SHA"
       - if: needs.due.outputs.nightly == 'true'
         run: .github/release.sh publish nightly "$VERSION" "$GITHUB_SHA" out
       - if: needs.due.outputs.weekly == 'true'
