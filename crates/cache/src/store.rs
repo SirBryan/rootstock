@@ -457,6 +457,15 @@ impl Batch {
         (HEADER + self.records * INDEX_ROW + self.len).next_multiple_of(ALIGN)
     }
 
+    /// How many units it has, and pages of which something is known.
+    fn count(&self) -> u64 {
+        let of = |its: &OfPage| {
+            let units = its.quick.len() + its.optimized.len() + its.regions.len();
+            units + usize::from(its.profile.is_some())
+        };
+        self.pages_with.values().map(of).sum::<usize>() as u64
+    }
+
     /// What the start with this number writes. None: there is no memory for it.
     fn written(&self, identity: &[u8; IDENTITY], start: u32) -> Option<Written> {
         let mut bytes = Vec::new();

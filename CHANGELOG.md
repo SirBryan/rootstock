@@ -8,6 +8,12 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+### Fixed
+
+- In all betas before this one, up to 900 KB of what was translated last before a machine shut down could be missing from the translation file, once the
+  monitor's memory was in small pieces. The next start translated it again. Now it is written, and the monitor's log says so if anything on its way to the
+  file is not in it.
+
 ## 0.1.0-beta.5 - 2026-12-29
 
 Monitor ABI 8, as in 0.1.0-beta.4. The state of a suspended machine has the same form as in beta.4, so one that was suspended under

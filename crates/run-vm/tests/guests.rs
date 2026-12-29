@@ -530,6 +530,7 @@ mod tests {
             let file = file.lines().next().unwrap();
             let (_, why) = file.split_once("why: ").unwrap();
             let [made, library, program] = ["made: ", far, own].map(|what| behind(&log, what));
+            assert_eq!(behind(file, " dropped: "), 0, "{file}");
             let told = [made, library, program, behind(why, "late: ")];
             println!("units made, far stubs of libraries and of programs, late: {told:?} {file}");
             // A second start that lacks the first one's last units lacks what this says.

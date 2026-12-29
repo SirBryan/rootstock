@@ -26,16 +26,51 @@ static FILE: Fetched<Disk> = Fetched::new(Disk, patience::WAITS);
 /// The one it has now, which stays until it is done with it.
 static LIST: Lock<List> = Lock::new(List {
     items: Vec::new(),
+    next: Vec::new(),
     writes: Vec::new(),
-    is_whole: true,
+    took: true,
 });
+/// There are items for one more list.
+static HAS_NEXT: AtomicBool = AtomicBool::new(false);
 
 struct List {
     items: Vec<Item>,
-    /// The bytes that they name.
+    /// Those that go once these are done, the last one first: bytes that lie in many places take more than [`ITEMS`].
+    next: Vec<Item>,
+    /// The bytes that all of them name.
     writes: Vec<Vec<u8>>,
-    /// Every write is among them.
-    is_whole: bool,
+    /// Every write of the lists before this one is in the file.
+    took: bool,
+}
+
+impl List {
+    /// Whether every write of this list is in the file, and of those before it.
+    fn took(&self) -> bool {
+        let mut writes = (self.items.iter()).filter(|item| item.what == Do::Write as u32);
+        self.took && writes.all(|item| item.done.load(Relaxed) == 1)
+    }
+
+    /// Gives the VMM the next items, once it is through with the ones before.
+    fn give(&mut self) {
+        self.took = self.took();
+        self.items.clear();
+        let count = self.next.len().min(ITEMS as usize);
+        self.items
+            .extend(self.next.drain(self.next.len() - count..).rev());
+        HAS_NEXT.store(!self.next.is_empty(), Relaxed);
+        let shared = log::shared();
+        let at = heap::physical(self.items.as_ptr().cast());
+        shared.save_at.store(at, Relaxed);
+        shared.save_len.store(count as u64, Release);
+        shared.given.fetch_add(1, SeqCst);
+        x86::call_vmm(abi::Call::Save);
+    }
+}
+
+/// Whether the VMM is through with the last list.
+fn is_through() -> bool {
+    let shared = log::shared();
+    shared.saved.load(Acquire) == shared.given.load(Relaxed)
 }
 
 /// The [`ITEMS`] places for reads, in the heap for ever, and those of them that a vCPU has just now.
@@ -196,15 +231,30 @@ pub(crate) fn finish(kept: &Kept<'_>) {
         // What it needs of the file may be on its way.
         Disk.pause(Disk.now() + 1000);
     };
-    if !all {
+    let (counts, tally) = (FILE.counts(), kept.tally());
+    if !all || tally.dropped != 0 {
         log::log!("monitor: NOT ALL units are in the translation file");
     }
-    let (counts, tally) = (FILE.counts(), kept.tally());
     log::log!("monitor: of the translation file: {counts:?}, {tally:?}");
     let [own, shared] = FAR.each_ref().map(|count| count.load(Relaxed));
     log::log!(
         "monitor: stubs that lead over 2 GiB away: {shared} in libraries, which go straight there, {own} in programs, which ask"
     );
+}
+
+/// Has so many words written to the file's first bytes, each with its number, from more places than two lists have.
+#[cfg(feature = "selftest")]
+pub(crate) fn writes(words: u64) {
+    let mut bytes = Vec::with_capacity(words as usize * 8);
+    (0..words).for_each(|word| bytes.extend(word.to_le_bytes()));
+    let parts = heap::parts(bytes.as_ptr(), bytes.len() as u64).count();
+    assert!(parts as u64 > 2 * ITEMS, "it lies in {parts} places");
+    FILE.hand(Vec::from([Act::Write { to: 0, bytes }]));
+    #[expect(clippy::disallowed_methods, reason = "nobody else wants anything")]
+    while !FILE.ready() {
+        core::hint::spin_loop();
+    }
+    assert!(FILE.took(), "some of it is not in the file");
 }
 
 /// What came of what was looked for in the file.
@@ -359,29 +409,29 @@ impl Host for Disk {
     }
 
     fn ready(&self) -> bool {
-        let shared = log::shared();
-        shared.saved.load(Acquire) == shared.given.load(Relaxed)
+        if !is_through() {
+            return false;
+        }
+        if !HAS_NEXT.load(Relaxed) {
+            return true;
+        }
+        let mut list = LIST.lock();
+        // Another vCPU may have been here meanwhile.
+        if is_through() && !list.next.is_empty() {
+            list.give();
+        }
+        false
     }
 
     fn took(&self) -> bool {
-        let list = LIST.lock();
-        let mut writes = list
-            .items
-            .iter()
-            .filter(|item| item.what == Do::Write as u32);
-        list.is_whole && writes.all(|item| item.done.load(Relaxed) == 1)
+        LIST.lock().took()
     }
 
     fn hand(&self, acts: Vec<Act>) {
         let mut list = LIST.lock();
-        let List {
-            items,
-            writes,
-            is_whole,
-        } = &mut *list;
-        items.clear();
-        writes.clear();
-        *is_whole = true;
+        list.items.clear();
+        list.writes.clear();
+        list.took = true;
         let item = |what: Do, at, to, len| Item {
             what: what as u32,
             at,
@@ -389,41 +439,27 @@ impl Host for Disk {
             len,
             ..Item::default()
         };
-        let mut left = acts.len();
         for act in acts {
-            left -= 1;
             let (what, range) = match act {
                 Act::Write { to, bytes } => {
-                    let parts = || heap::parts(bytes.as_ptr(), bytes.len() as u64);
-                    // Its frames may lie apart. If there is no room to name them all it isn't written, as if the disk had failed.
-                    if (items.len() + parts().count() + left) as u64 > ITEMS {
-                        *is_whole = false;
-                        continue;
-                    }
                     let mut to = to as u64;
-                    for (at, len) in parts() {
-                        items.push(item(Do::Write, at, to, len));
+                    for (at, len) in heap::parts(bytes.as_ptr(), bytes.len() as u64) {
+                        list.next.push(item(Do::Write, at, to, len));
                         to += len;
                     }
-                    writes.push(bytes);
+                    list.writes.push(bytes);
                     continue;
                 }
                 Act::GiveBack(range) => (Do::GiveBack, range),
                 Act::ReadAhead(range) => (Do::ReadAhead, range),
             };
-            items.push(item(what, 0, range.start as u64, range.len() as u64));
+            let item = item(what, 0, range.start as u64, range.len() as u64);
+            list.next.push(item);
         }
-        assert!(items.len() as u64 <= ITEMS);
-        if items.is_empty() {
-            return;
+        list.next.reverse();
+        if !list.next.is_empty() {
+            list.give();
         }
-        let shared = log::shared();
-        shared
-            .save_at
-            .store(heap::physical(items.as_ptr().cast()), Relaxed);
-        shared.save_len.store(items.len() as u64, Release);
-        shared.given.fetch_add(1, SeqCst);
-        x86::call_vmm(abi::Call::Save);
     }
 
     fn room(&self) -> bool {

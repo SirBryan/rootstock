@@ -271,6 +271,9 @@ pub struct Tally {
     pub lost: u64,
     /// Why units did not go there as they were made. Some of those go later, so these may be more than `lost`.
     pub why: Why,
+    /// Units that were on their way to the file and are not in it, and pages of which something is known: the disk is full or fails, or there was
+    /// no memory for what was to be written.
+    pub dropped: u64,
     /// How often what is known of a page did not go there, as too much waited.
     pub unnoted: u64,
     /// How often what the oldest batch had of a page was of use and left the file with it, as too much waited, or there was no memory
@@ -1007,6 +1010,8 @@ impl New {
             self.note(&leaving.records, most);
             let records = leaving.records.iter();
             records.for_each(|record| self.unlisted.add(record));
+        } else {
+            self.tally.dropped += leaving.batch.count();
         }
         leaving.records = Vec::new();
         Some(leaving)
@@ -2667,8 +2672,9 @@ impl<'a> Kept<'a> {
             }
             (_, Err(Miss::Late)) => {
                 new.leaving = None;
-                // Nobody else has it any more.
-                if let Some(mut part) = Arc::into_inner(batch) {
+                let part = Arc::into_inner(batch);
+                debug_assert!(part.is_some(), "somebody else has the batch");
+                if let Some(mut part) = part {
                     for page in &new.unplaced {
                         let words = new.outdated.get(page).into_iter().flatten();
                         let words = words.filter(|its| its.1 == u64::MAX);
@@ -2677,7 +2683,10 @@ impl<'a> Kept<'a> {
                     new.batch_of(which).join(part);
                 }
             }
-            _ => new.leaving = None,
+            _ => {
+                new.leaving = None;
+                new.tally.dropped += batch.count();
+            }
         }
         let end = new.ring.end();
         new.settle_outdated(end);
@@ -4741,7 +4750,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_that_the_disk_did_not_take_is_as_if_it_had_never_been_written() {
+    fn a_batch_that_the_disk_did_not_take_is_as_if_it_had_never_been_written_and_is_counted() {
         let disk = Disk::default();
         let kept = Kept::open(&disk, IDENTITY, ROOM);
         let page = PageDigest;
@@ -4752,6 +4761,15 @@ mod tests {
         assert!(kept.save() && kept.save());
         kept.new.lock().settle(&disk, usize::MAX);
         disk.fails.store(false, Ordering::Relaxed);
+        assert_eq!(kept.tally().dropped, 1);
+        // Nor is one that there is no memory for as it is to be written.
+        let known = Profile::new(&[1; 8]).unwrap();
+        kept.put(page(4), Ctx(0), 3, &full(0), &WORDS);
+        kept.profiled(page(4), Ctx(0), &known);
+        disk.no_room.store(true, Ordering::Relaxed);
+        assert!(kept.save() && kept.save());
+        disk.no_room.store(false, Ordering::Relaxed);
+        assert_eq!(kept.tally().dropped, 3);
         let [first, _] = kept.store.salted((page(1), Ctx(0)));
         assert!(kept.new.lock().newest.keys().eq([&first]));
         let disk = Disk::default();

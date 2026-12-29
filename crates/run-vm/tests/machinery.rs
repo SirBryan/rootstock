@@ -240,6 +240,24 @@ mod tests {
         }
     }
 
+    /// A batch of units is some 900 KiB, and once the heap is in pieces its frames lie apart. One that lay in more than 64 places was left out, and
+    /// nobody said so: the next start made those units once more.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
+    fn what_lies_in_many_places_of_memory_is_whole_in_the_translation_file() {
+        let path = std::env::temp_dir().join(format!("in-places-{}", std::process::id()));
+        let mut machine = selftest(19, 1);
+        machine.store = Some(path.clone());
+        machine.store_len = 64 << 20;
+        let outcome = machine.run().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        ends(&outcome, &End::Off);
+        let words = &file.as_chunks::<8>().0[..100 << 10];
+        let mut words = (0_u64..).zip(words);
+        assert!(words.all(|(number, word)| *word == number.to_le_bytes()));
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_vcpu_of_the_monitors_own_works_beside_busy_ones_and_crashes_with_a_message() {
