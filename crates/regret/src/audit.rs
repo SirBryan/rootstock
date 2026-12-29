@@ -325,6 +325,10 @@ const OTHERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "No cache has as many units: what is kept about them takes more than the room for it at its largest, so some go before",
+        &["cache/placed.rs MOST_SLOTS"],
+    ),
+    (
         "Whoever makes a region ends it there, and goes on from it by a jump",
         &["image/lib.rs REGION_PAGES"],
     ),

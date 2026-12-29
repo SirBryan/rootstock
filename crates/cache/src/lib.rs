@@ -1605,9 +1605,8 @@ impl Cache {
                 room.copy(shut, &end);
                 front = Some((number, entry.word as u16));
             }
-            room = room.behind(FRONT);
         }
-        let room = self.fill(key, ready, room, addresses)?;
+        let room = self.fill(key, ready, room.behind(FRONT), addresses)?;
         Some(Written { room, gates, front })
     }
 
@@ -3832,7 +3831,8 @@ impl Inner {
         };
         let (block, before, n) = if n == Block::GATES {
             let block = space.take(Block::LEN, None)?.keep();
-            self.placed.lend(level, block, start.slot);
+            self.placed
+                .lend(level, block..block + Block::LEN, start.slot);
             (block, *last, 0)
         } else {
             (*last, before, n)
@@ -4197,7 +4197,7 @@ impl<'a> Ready<'a> {
 
     /// `None` if it is too long.
     fn new(image: &'a Image, has_gates: bool) -> Option<Ready<'a>> {
-        Ready::beside(image, if has_gates { FRONT + SHUT_LEN } else { 0 })
+        Ready::beside(image, FRONT + if has_gates { SHUT_LEN } else { 0 })
     }
 
     /// The same for a region.

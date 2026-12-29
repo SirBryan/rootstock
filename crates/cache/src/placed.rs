@@ -13,12 +13,12 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, Range};
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use regret::Bound;
 use unit::{Ctx, Row};
 
-use crate::area::{Entry, load_16, store_16};
+use crate::area::{Entries, Entry, load_16, store_16};
 use crate::chunks::CHUNK;
 use crate::orders::step;
 use crate::regions::Region;
@@ -44,7 +44,7 @@ pub(crate) struct Placed {
     pub(crate) image: crate::Image,
     /// Its page's words were its own in a copy that was begun behind this moment.
     #[cfg(feature = "checks")]
-    pub(crate) since: core::sync::atomic::AtomicU64,
+    pub(crate) since: AtomicU64,
 }
 
 // There may be a million of them. What a monitor with `checks` has beside is for that alone.
@@ -295,20 +295,81 @@ unsafe impl Sync for Shared {}
 // SAFETY: nothing in it has a tie to a thread.
 unsafe impl Send for Shared {}
 
+/// Whose a place in an area is.
+///
+/// What a unit has there is one piece, or some: its own memory, and what is [lent](Units::lend) to it. Each begins with a [`GRAIN`] of its
+/// own, whose first line has the number of its slot in bytes that no code takes. So there is a bit for each grain, and not a number. A
+/// place in the middle looks back to where its piece begins, by 4 KiB at a time.
 struct Grains {
-    run: u64,
-    len: u32,
-    /// The slot of the unit that last had each [`GRAIN`]. It may be gone.
-    slots: Chunked<AtomicU32>,
+    area: Entries,
+    /// Whether a piece begins at each [`GRAIN`]. It may be gone. Written by whoever holds the lock.
+    begins: Chunked<AtomicU64>,
 }
+
+/// More slots than this have no number in their pieces: half of a cache of the largest size may be units of one grain.
+const MOST_SLOTS: u32 = 1 << 23;
 
 impl Grains {
     fn new(area: &Area) -> Grains {
+        let words = (area.len() / GRAIN).div_ceil(u64::BITS);
         Grains {
-            run: area.start(),
-            len: area.len(),
-            slots: Chunked::new((area.len() / GRAIN) as usize, || AtomicU32::new(NONE)),
+            area: area.entries(),
+            begins: Chunked::new(words as usize, || AtomicU64::new(0)),
         }
+    }
+
+    /// Where the number is in the first line of a piece. The lowest bit of the first byte says which of the two it is.
+    const fn number_at(is_lent: bool) -> [u32; 3] {
+        if is_lent { [0, 58, 59] } else { [0, 1, 2] }
+    }
+
+    /// Notes that these bytes are a piece of a slot's unit. Nobody reads or runs them yet. Returns the bytes that took.
+    fn begin(&self, piece: Range<u32>, slot: u32, is_lent: bool) -> usize {
+        let [first, second, third, _] = (slot << 1 | u32::from(is_lent)).to_le_bytes();
+        let places = Grains::number_at(is_lent);
+        for (at, byte) in places.into_iter().zip([first, second, third]) {
+            self.area.set_unread(piece.start + at, byte);
+        }
+        let grains = piece.start / GRAIN..piece.end.div_ceil(GRAIN);
+        let words = grains.start / u64::BITS..grains.end.div_ceil(u64::BITS);
+        let (mut bytes, mut word) = (0, words.start);
+        bytes += self.begins.each(words, |its| {
+            let first = word * u64::BITS;
+            word += 1;
+            let bits = grains.start.saturating_sub(first)..(grains.end - first).min(u64::BITS);
+            let all = u64::MAX >> (u64::BITS - bits.len() as u32) << bits.start;
+            let begins = if first <= grains.start {
+                1 << bits.start
+            } else {
+                0
+            };
+            let old = its.load(Ordering::Relaxed);
+            let new = old & !all | begins;
+            if new != old {
+                its.store(new, Ordering::Release);
+            }
+        });
+        bytes
+    }
+
+    /// The slot of the unit whose piece last began in front of a place, or there.
+    fn slot(&self, at: u32) -> Option<u32> {
+        let grain = at / GRAIN;
+        let mut word = grain / u64::BITS;
+        let mut begins = self.begins(word)? & u64::MAX >> (u64::BITS - 1 - grain % u64::BITS);
+        while begins == 0 {
+            word = word.checked_sub(1)?;
+            begins = self.begins(word)?;
+        }
+        let piece = (word * u64::BITS + begins.ilog2()) * GRAIN;
+        let first = self.area.byte(piece);
+        let [_, second, third] = Grains::number_at(first & 1 != 0);
+        let [second, third] = [second, third].map(|at| self.area.byte(piece + at));
+        Some(u32::from_le_bytes([first, second, third, 0]) >> 1)
+    }
+
+    fn begins(&self, word: u32) -> Option<u64> {
+        Some(self.begins.get(word)?.load(Ordering::Acquire))
     }
 }
 
@@ -324,8 +385,8 @@ impl Shared {
     /// As for [`Left::origin`].
     unsafe fn at(&self, host: u64) -> Option<(u32, &Placed, u32)> {
         self.areas.iter().find_map(|area| {
-            let offset = u32::try_from(host.checked_sub(area.run)?).ok()?;
-            if offset >= area.len {
+            let offset = u32::try_from(host.checked_sub(area.area.run(0))?).ok()?;
+            if offset >= area.area.len() {
                 return None;
             }
             // SAFETY: the caller's word.
@@ -341,7 +402,7 @@ impl Shared {
     ///
     /// Nobody takes the unit out while the reference is there.
     unsafe fn of_grain(&self, area: &Grains, at: u32) -> Option<(u32, &Placed)> {
-        let slot = area.slots.get(at / GRAIN)?.load(Ordering::Acquire);
+        let slot = area.slot(at)?;
         let unit = self.slot(slot)?.unit.get();
         // SAFETY: by the caller's word nobody writes it before the reference is gone.
         Some((slot, unsafe { &*unit }.as_ref()?))
@@ -377,7 +438,7 @@ impl Shared {
             },
             key,
             row,
-            start: self.areas[level(unit.ctx)].run + u64::from(unit.at + row.host),
+            start: self.areas[level(unit.ctx)].area.run(unit.at + row.host),
             map,
             low: notes.low.at(row.host),
             region: made.map(|made| InRegion {
@@ -429,6 +490,9 @@ impl Units {
 
     /// Whether there is, or now is, a slot of this number.
     pub(crate) fn make(&mut self, slot: u32) -> bool {
+        if slot >= MOST_SLOTS {
+            return false;
+        }
         self.bytes += self.shared.slots.make(slot);
         self.shared.slot(slot).is_some()
     }
@@ -456,32 +520,25 @@ impl Units {
     pub(crate) fn put(&mut self, slot: u32, memory: Range<u32>, number: Option<u32>, unit: Placed) {
         assert!(self.get(slot).is_none(), "a slot has two units");
         let area = &self.shared.areas[level(unit.ctx)];
-        let grains = memory.start / GRAIN..memory.end.div_ceil(GRAIN);
         if let Some(slot) = self.shared.slot(slot) {
             slot.number.store(number.unwrap_or(NONE), Ordering::Relaxed);
             // SAFETY: this is the only `Units`, and it is borrowed mutably. No vCPU is in the unit yet, so none
             // reads it.
             unsafe { *slot.unit.get() = Some(unit) };
         }
-        self.bytes += area
-            .slots
-            .each(grains, |its| its.store(slot, Ordering::Release));
+        self.bytes += area.begin(memory, slot, false);
     }
 
-    /// Notes that a grain outside of a slot's unit goes with it: whoever asks for an address there finds no other's unit,
-    /// which might be written meanwhile.
-    pub(crate) fn lend(&mut self, level: usize, at: u32, slot: u32) {
-        let area = &self.shared.areas[level];
-        self.bytes += area.slots.make(at / GRAIN);
-        if let Some(its) = area.slots.get(at / GRAIN) {
-            its.store(slot, Ordering::Release);
-        }
+    /// Notes that a piece of an area outside of a slot's unit goes with it: whoever asks for an address there finds no other's unit,
+    /// which might be written meanwhile. Nobody runs it yet.
+    pub(crate) fn lend(&mut self, level: usize, piece: Range<u32>, slot: u32) {
+        self.bytes += self.shared.areas[level].begin(piece, slot, true);
     }
 
-    /// The slot of the unit that last had a grain of a level's area. It may be gone.
+    /// The slot of the unit that last had a piece of a level's area in front of a place, or there. It may be gone, and where somebody
+    /// is about to place something the number may be any.
     pub(crate) fn last_at(&self, level: usize, at: u32) -> Option<u32> {
-        let slot = self.shared.areas[level].slots.get(at / GRAIN)?;
-        Some(slot.load(Ordering::Relaxed)).filter(|&slot| slot != NONE)
+        self.shared.areas[level].slot(at)
     }
 
     /// Takes a unit out, that no vCPU is in any more.
@@ -534,7 +591,7 @@ impl Units {
     pub(crate) fn whose(&self, host: u64) -> Option<(usize, u32)> {
         let areas = self.shared.areas.iter().enumerate();
         areas.into_iter().find_map(|(level, area)| {
-            let at = u32::try_from(host.checked_sub(area.run)?).ok()?;
+            let at = u32::try_from(host.checked_sub(area.area.run(0))?).ok()?;
             // SAFETY: only this `Units` takes units out, and it is borrowed.
             let of = unsafe { self.shared.of_grain(area, at) };
             of.map(|(slot, _)| (level, slot))
@@ -768,6 +825,41 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    /// Pieces of all lengths come one in the place of others or of parts of them. Those that are whole are found from everywhere in them.
+    #[test]
+    fn each_place_of_a_piece_finds_its_unit() {
+        const LEN: u32 = 1 << 20;
+        let mut memory = std::vec![0_u128; LEN as usize / 16 + 4];
+        let from = memory.as_mut_ptr().cast::<u8>();
+        let from = NonNull::new(from.wrapping_add(from.align_offset(64))).unwrap();
+        // SAFETY: the vector is longer by that, outlives the area, and is written by nothing else.
+        let area = unsafe { Area::new(from, 1 << 30, LEN as usize) }.unwrap();
+        let grains = Grains::new(&area);
+        assert_eq!(grains.slot(LEN / 2), None);
+        let mut whole: std::vec::Vec<(Range<u32>, u32)> = std::vec![];
+        let mut state = 1_u64;
+        let mut chance = || {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        for turn in 0..4000 {
+            // From one grain up to 128 KiB.
+            let most = GRAIN << (chance() % 12);
+            let len = Guesses::LEN + chance() % most;
+            let start = chance() % ((LEN - len) / GRAIN) * GRAIN;
+            let slot = turn * 2_097 % MOST_SLOTS;
+            grains.begin(start..start + len, slot, turn % 3 == 0);
+            let end = (start + len).next_multiple_of(GRAIN);
+            whole.retain(|(its, _)| its.end <= start || end <= its.start);
+            whole.push((start..end, slot));
+            for _ in 0..20 {
+                let (its, slot) = &whole[chance() as usize % whole.len()];
+                let at = its.start + chance() % its.len() as u32;
+                assert_eq!(grains.slot(at), Some(*slot), "{at:#x} in {its:x?}");
+            }
+        }
+    }
 
     #[test]
     fn several_that_need_a_chunk_at_once_get_the_same_one() {

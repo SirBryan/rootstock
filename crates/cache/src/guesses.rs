@@ -13,7 +13,6 @@
 
 use alloc::vec::Vec;
 
-use image::GRAIN;
 use unit::{Ctx, Stub};
 
 use crate::chunks::Chunks;
@@ -209,9 +208,7 @@ impl Inner {
                     displacement(room.run(at), link)?;
                 }
                 let block = room.keep();
-                for grain in (block..block + Guesses::LEN).step_by(GRAIN as usize) {
-                    self.placed.lend(level, grain, slot);
-                }
+                self.placed.lend(level, block..block + Guesses::LEN, slot);
                 self.sites.all[id].blocks[index] = block;
                 block
             }

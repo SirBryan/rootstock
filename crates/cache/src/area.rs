@@ -356,7 +356,7 @@ impl Drop for Room<'_> {
     }
 }
 
-/// The memory of an [`Area`] of tables, to read entries of while the area's holder and other CPUs write
+/// The memory of an [`Area`], to read entries and bytes of while the area's holder and other CPUs write
 /// them.
 pub(crate) struct Entries {
     from: NonNull<u8>,
@@ -388,6 +388,11 @@ impl Entries {
     pub(crate) fn store_byte(&self, at: u32, byte: u8) {
         step();
         self.shared(at).store(byte, Ordering::Release);
+    }
+
+    /// Writes one that nobody reads or runs yet: whoever does learns of it by a store behind this.
+    pub(crate) fn set_unread(&self, at: u32, byte: u8) {
+        self.shared(at).store(byte, Ordering::Relaxed);
     }
 
     fn shared(&self, at: u32) -> &AtomicU8 {
