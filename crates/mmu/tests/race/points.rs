@@ -69,6 +69,9 @@ impl Hardware for Watched<'_> {
     fn pause(&self) {
         (self.before)(true);
     }
+    fn is_held(&self, cpu: usize, _: u32) -> bool {
+        self.on.machine.world().cpus[cpu].is_off()
+    }
     fn guest_physical(&self, pa: u64) -> u64 {
         self.on.guest_physical(pa)
     }
@@ -378,27 +381,42 @@ fn while_one_that_has_it_wakes() {
 
 #[test]
 fn while_it_is_read_by_hand() {
-    let counts = at_every_point(
-        (0, NEAR),
-        24,
-        |v| v.enter(0),
-        |v| {
-            let regime = v.h.on.machine.world().guest.spaces[0].regime;
-            let gone = v.gone;
-            v.shadow.by_hand(&v.h, |h| {
-                let was_gone = gone.get();
-                let found = walk(h, &regime, NEAR, false).is_ok();
-                // The access itself, and a moment before it.
-                h.is_memory(0);
-                (h.before)(false);
-                assert!(
-                    !found || was_gone == gone.get(),
-                    "a page went under an access"
-                );
-            });
-        },
-    );
-    assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
+    // One that has it in its tables too is asked by an interrupt. If the host has taken its CPU away amid the access, it still ends that before it
+    // takes the interrupt.
+    for holds in [false, true] {
+        let counts = at_every_point(
+            (0, NEAR),
+            24,
+            |v| {
+                v.enter(0);
+                if holds {
+                    hold(v, 0, NEAR);
+                }
+            },
+            |v| {
+                let regime = v.h.on.machine.world().guest.spaces[0].regime;
+                let gone = v.gone;
+                v.shadow.by_hand(&v.h, |h| {
+                    h.on.goes_off(holds);
+                    let was_gone = gone.get();
+                    let found = walk(h, &regime, NEAR, false).is_ok();
+                    // The access itself, and a moment before it.
+                    h.is_memory(0);
+                    (h.before)(false);
+                    assert!(
+                        !found || was_gone == gone.get(),
+                        "a page went under an access"
+                    );
+                    h.on.goes_off(false);
+                });
+            },
+        );
+        // Whoever drops it always waits for one that has it.
+        assert!(
+            (counts.0 > 0 || holds) && counts.1 > 0,
+            "{holds}: {counts:?}"
+        );
+    }
 }
 
 /// The page as a device's.

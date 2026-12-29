@@ -127,7 +127,7 @@ pub(crate) struct Cpu {
     root: Option<u64>,
     tag: u16,
     pub(crate) interrupt: bool,
-    /// It is off its CPU, between two ARM instructions.
+    /// It is off its CPU, between two ARM instructions if nobody says [otherwise](On::goes_off).
     held: bool,
     /// It is in the monitor, on its way to the next ARM instruction. An interrupt that waits comes before that one.
     inside: bool,
@@ -143,6 +143,13 @@ pub(crate) struct Cpu {
     pub(crate) away: bool,
     /// The line of `shadow` that waited last.
     waits_at: u32,
+}
+
+impl Cpu {
+    /// It has no CPU and an interrupt to take.
+    pub(crate) fn is_off(&self) -> bool {
+        self.held && self.interrupt
+    }
 }
 
 /// Where the monitor's words are in physical memory.
@@ -672,6 +679,11 @@ impl<'a> On<'a> {
             }
         }
         machine.go_on(w)
+    }
+
+    /// The host takes its CPU away, or gives it one.
+    pub(crate) fn goes_off(&self, is_off: bool) {
+        self.machine.world().cpus[self.cpu].held = is_off;
     }
 
     /// Whether an interrupt arrives now, between two ARM instructions.
