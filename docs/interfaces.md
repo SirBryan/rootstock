@@ -502,11 +502,14 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
   CLREX does. So no store of another vCPU needs to know of a monitor. If others change the value and change it back in between, that STXR succeeds, where ARM's would fail. Nobody can tell where the vCPU accessed nothing
   else in between: it is as if LDXR came right before STXR, behind all that the others did. Where something was loaded in between it can be a wrong answer: whoever takes the first node off a list loads the node's `next` between the two, and that is out
   of date once others have taken two nodes and put the first one back.
-  - **What is left as the store comes decides.** A pair is *strict* if a register or a flag then hangs on something that was loaded in between, whether anybody reads it or not, or if a branch on such a value had two ways that both lead to a
-    store-exclusive. It is too if a store or a call comes between, and wherever the translator can't follow. All others go by the value, also one with a load that only decides whether to go on to the store: programs count an object's users
-    so, and look at a flag of its class in between. That flag can be out of date then, and so the guard may choose wrongly whether this store is done: "take the last one if there is no next" may take it though there is a next by now.
-    [plan.md](plan.md) has it among the differences from an ARM CPU. A source that is right with a load, a look and a CAS is right here too, as that goes by the value on every CPU. A way out of the unit counts as one that leads to no
-    store-exclusive, though one may be behind it: that one is strict, and the one in the unit goes by the value. To count it otherwise would make a pair strict or not by where units happen to end.
+  - **A pair is *strict* if something is left of a load by way of the value**: a load whose address hangs on what LDXR has read, as the `next` of a list's first node does, or a ring's entry whose number LDXR has read. An address
+    hangs on it by way of registers, flags, and memory that the pair itself has stored to. Something is left if a register or a flag hangs on such a load as the store comes, whether anybody reads it or not, if it was stored or is the
+    address of a store, or if a branch on it had two ways that both lead to a store-exclusive. A pair is strict too if an atomic or a call comes between, and wherever the translator can't follow.
+  - **All others go by the value**: those that load at any other address, whatever they do with it, and those that store in between. Compilers make them of a loop that updates a word: for a CPU with LSE they make a load, the
+    same work and a compare-and-exchange of the same source, and that goes by the value on every CPU. So do those with a load by way of the value that only decides whether to go on to the store: programs count an object's users so, and
+    look at a flag of its class in between. That flag can be out of date then, and so the guard may choose wrongly whether this store is done: "take the last one if there is no next" may take it though there is a next by now.
+    [plan.md](plan.md) has both among the differences from an ARM CPU. A way out of the unit counts as one that leads to no store-exclusive, though one may be behind it: that one is strict, and the one in the unit goes by the
+    value. To count it otherwise would make a pair strict or not by where units happen to end.
 
   For strict pairs, and only for them:
   - **A unit notes that something came between.** At the latest before the STXR it stores a byte into `excl_addr` that makes it no address (`Cpu::BETWEEN`), and so it does before a call or a return and on every other way out
