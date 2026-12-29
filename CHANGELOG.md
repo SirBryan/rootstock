@@ -15,6 +15,11 @@ QEMU, must have the same one.
   of day is there on Linux hosts whose clock is the CPU's counter, as nearly all are. It also says how full the monitor's store of translated code is, how much went to make
   room there, and the longest that a vCPU was at getting new code and at making room for it.
 
+### Faster
+
+- A vCPU that is busy some seconds after a start no longer loses a whole picture's time at once. The monitor asked all known code in one go which
+  ways its branches take, which cost up to 16.5 ms. Now it asks in small parts, and that is lost in the noise of our test.
+
 ### Changed
 
 - The translation file gives the disk back what older versions left in it, a minute after a start, but for the last version before this one. A copy of

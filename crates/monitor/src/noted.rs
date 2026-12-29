@@ -4,14 +4,18 @@
 //! A page's units say it by [stops](Cache::stop_at_ways). They get them at one time, and at a later one somebody looks what has become of
 //! them. So it is asked of code that runs again, and what runs once pays nothing.
 //!
-//! The pages have their turn, some at a time. Once all have had it, it begins again, after longer and longer pauses. A machine that is busy,
-//! or off soon, never gets to the end of one, so each [begins at another page](cache::Round).
+//! The pages have their turn, and only so many get stops [at a time](AT_ONCE): a vCPU that goes round in known code comes to all the new
+//! ones within milliseconds, and each costs it 200 to 400 ns. With all of half a million at once a desktop was late with a whole picture.
+//! Once all have had their turn it begins again, after longer and longer pauses. A machine that is busy, or off soon, never gets to the end of
+//! one, so each [begins at another page](cache::Round).
+//!
 //! With what is new of a page its quick units in the file are made [once more](runtime::renew), so that what never runs is out of the way
 //! at the next start. Those of this run stay as they are.
 //!
 //! None of it is needed, so it stands back where the heap is nearly full. An allocation that fails ends the monitor.
 //!
 //! It is all on the stack of [`idle`], which [breathes](idle::breathe) in front of whatever takes long, with no lock held.
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -33,6 +37,9 @@ const FIRST: u64 = 2;
 const MOST: u64 = 1024;
 /// No more pages get stops while there are so many: they take some 5 MiB.
 const STOPS: usize = 1 << 20;
+/// So many new ones at a time, and so often: one or two milliseconds of a picture for a vCPU that comes to all of them.
+const AT_ONCE: usize = 5000;
+const TIMES_A_SECOND: u64 = 60;
 
 /// So many times a page's units are asked for again while they come from the disk, a millisecond apart. A vCPU that waits for code asks for
 /// a third of one at most, and a disk that others use may take longer.
@@ -48,8 +55,8 @@ struct Own {
     translator: Option<Translator>,
     words: Vec<u32>,
     tagged: Vec<u16>,
-    /// The pages that have stops.
-    stopped: Vec<Key>,
+    /// The pages that have stops, and since when.
+    stopped: VecDeque<(Key, u64)>,
     turn: Round,
     /// In seconds.
     pause: u64,
@@ -61,7 +68,7 @@ static OWN: Place = Place(UnsafeCell::new(Own {
     translator: None,
     words: Vec::new(),
     tagged: Vec::new(),
-    stopped: Vec::new(),
+    stopped: VecDeque::new(),
     turn: Round::new(),
     pause: FIRST,
 }));
@@ -83,28 +90,43 @@ pub(crate) fn due() -> Option<u64> {
     (due != NEVER).then_some(due)
 }
 
-/// Looks at all pages that have stops, and then others get some. The work's alone.
+/// Looks at the pages that have had stops for long enough, and then a few others get some. The work's alone.
 pub(crate) fn go_over() {
     // SAFETY: one vCPU at a time does the work, goes on with it only where it was, and calls this nowhere in it.
     let own = unsafe { &mut *OWN.0.get() };
-    SINCE.from.store(x86::rdtsc(), Relaxed);
-    for key in core::mem::take(&mut own.stopped) {
+    let (from, second) = (x86::rdtsc(), start::boot().tsc_hz);
+    while let Some(&(key, since)) = own.stopped.front()
+        && since + FIRST * second <= from
+    {
+        own.stopped.pop_front();
         idle::breathe();
         own.look_at(&key);
         host::cache().go_by(&key, &mut idle::breathe);
     }
-    tell();
-    let mut pause = FIRST;
-    if own.stop_at_others() {
-        own.pause = (2 * own.pause).min(MOST);
-        pause = own.pause;
+    let looked = x86::rdtsc();
+    let took = SINCE.took.fetch_add(looked - from, Relaxed) + looked - from;
+    if own.stopped.is_empty() || took > second {
+        tell();
     }
-    DUE.store(x86::rdtsc() + pause * start::boot().tsc_hz, Relaxed);
+    let is_over = own.stop_at_others();
+    let now = x86::rdtsc();
+    SINCE.took.fetch_add(now - looked, Relaxed);
+    let due = match own.stopped.front() {
+        // The last ones keep their stops until the next turn.
+        _ if is_over => {
+            own.pause = (2 * own.pause).min(MOST);
+            now + own.pause * second
+        }
+        Some(&(_, since)) if host::cache().stops() >= STOPS => since + FIRST * second,
+        _ => now + second / TIMES_A_SECOND,
+    };
+    DUE.store(due, Relaxed);
 }
 
 /// What came of the pages that were looked at since it was told last.
 struct Since {
-    from: AtomicU64,
+    /// In cycles.
+    took: AtomicU64,
     looked: AtomicU64,
     /// Of so many more is known now.
     new: AtomicU64,
@@ -118,7 +140,7 @@ struct Since {
     late: AtomicU64,
 }
 static SINCE: Since = Since {
-    from: AtomicU64::new(0),
+    took: AtomicU64::new(0),
     looked: AtomicU64::new(0),
     new: AtomicU64::new(0),
     first: AtomicU64::new(0),
@@ -141,7 +163,8 @@ fn came(what: Renewed, is_first: bool) {
     add(&SINCE.late, is_late);
 }
 
-/// Tells it: once all have been looked at, and when the machine ends, as that may come earlier and what is known by then is in the file.
+/// Tells it: once all with stops have been looked at, or that has taken a second, and when the machine ends, as that may come earlier and what is known
+/// by then is in the file.
 pub(crate) fn tell() {
     let Since {
         looked,
@@ -155,10 +178,11 @@ pub(crate) fn tell() {
     } = &SINCE;
     let all = [looked, new, first, anew, none, full, late];
     let [looked, new, first, anew, none, full, late] = all.map(|of| of.swap(0, Relaxed));
+    let took = SINCE.took.swap(0, Relaxed);
     if new + full + late != 0 {
         log::log!(
             "monitor: more is known of how {new} of {looked} pages run, {first} for the first time, units of {anew} made anew, {none} have none to make anew, no room for {full}, {late} came too late, in {} ms, until {} ms after the start; vCPUs have come to {} stops",
-            (x86::rdtsc() - SINCE.from.load(Relaxed)) * 1000 / start::boot().tsc_hz,
+            took * 1000 / start::boot().tsc_hz,
             hearing::since_start(),
             host::cache().stops_passed()
         );
@@ -173,9 +197,10 @@ pub(crate) fn look_at(key: &Key) -> Option<[Words; 2]> {
 }
 
 impl Own {
-    /// Pages get stops until there are enough of them. True if that was the last page, or the heap has no room for this.
+    /// Pages get stops until that is enough for now. True if that was the last page, or the heap has no room for this.
     fn stop_at_others(&mut self) -> bool {
-        while host::cache().stops() < STOPS {
+        let most = STOPS.min(host::cache().stops() + AT_ONCE);
+        while host::cache().stops() < most {
             idle::breathe();
             if !store::has_room_to_spare() {
                 return true;
@@ -199,7 +224,7 @@ impl Own {
         };
         let [on, jumped] = &known.all_ways(words);
         if host::cache().stop_at_ways(key, words, [on, jumped], &mut idle::breathe) {
-            self.stopped.push(*key);
+            self.stopped.push_back((*key, x86::rdtsc()));
         }
     }
 
