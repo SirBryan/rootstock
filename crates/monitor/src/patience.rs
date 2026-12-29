@@ -414,6 +414,12 @@ pub(crate) fn lacks_a_cpu() -> bool {
 static YIELDS: AtomicU8 = AtomicU8::new(0);
 const INTEL: u8 = 1;
 const AMD: u8 = 2;
+/// Whether it does that here.
+#[cfg(feature = "selftest")]
+pub(crate) fn can_yield() -> bool {
+    YIELDS.load(Relaxed) != 0
+}
+
 /// Until when it counts that a vCPU which was [woken](woken) had no CPU at first.
 static LATE: AtomicU64 = AtomicU64::new(0);
 

@@ -156,6 +156,7 @@ fn machinery(number: u32) -> ! {
         deaf();
         listens();
         crate::alone::selftest(0);
+        keeps_rbx();
     }
     meet();
     throws_out(number);
@@ -223,6 +224,24 @@ fn throws_out(number: u32) {
         until(again, round);
         same!(saw.load(Relaxed), mark);
     }
+}
+
+/// Asking the host to run another vCPU needs a value in RBX, which the compiler may have one of its own in, though it doesn't say so.
+fn keeps_rbx() {
+    extern "sysv64" fn asks() {
+        x86::yield_to(0, x86::calls_as_intel());
+    }
+    if !patience::can_yield() {
+        return;
+    }
+    const OWN: u64 = 0x1234_5678;
+    let after: u64;
+    // SAFETY: a call by the rules of its ABI, but that RBX has a value of ours meanwhile.
+    unsafe {
+        asm!("mov r12, rbx", "mov ebx, {OWN}", "call {asks}", "xchg r12, rbx",
+            asks = sym asks, OWN = const OWN, out("r12") after, clobber_abi("sysv64"));
+    }
+    same!(after, OWN);
 }
 
 /// A heap without any block of two frames gives lists that grow all the same. And what one vCPU writes to a large piece the others read, also
