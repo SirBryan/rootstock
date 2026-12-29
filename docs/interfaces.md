@@ -151,7 +151,7 @@ goes on in a row whose map says so.
 - **On the way to ring 3 by `sysretq`**, which leaves its own value in SP's home. The host stores SP in its place before, and the code that `sysretq` goes to loads it from there. An interrupt may stop the vCPU in between.
 - **In a stub that a unit calls with a register in its place**, as the map of the call's row says.
 
-**A unit's own registers.** What a unit puts into them it takes from the vCPU and gives back there itself. For each part of the unit (all of it, or a loop) `xlate::maps` picks the
+**A unit's own registers.** What a unit puts into them it takes from the vCPU and gives back there itself. For each part of the unit (all of it, a loop, or 16 instructions or more between two borders) `xlate::maps` picks the
 registers that have a home in it. A home that the plan gave to another register may be taken as well, if that pays for the two moves at each border. Then, at each place in the code:
 - **A register is loaded where it is read before it is written**, and not at a border because the unit may want it later. A register that is written first is never loaded.
 - **It is stored at a border if it may have changed since the last one**, or on the way into a loop that only reads it, so that it is not stored there each time round. A border is a call, a return, a branch out of the unit, a branch through a register that the

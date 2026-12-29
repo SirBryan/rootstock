@@ -5,7 +5,8 @@
 //! it needs more. A part is the whole region, or a loop in it: all from the target of a branch backwards to
 //! that branch, if the one leads to the other. Many compilers put a loop's condition behind the rest and enter it
 //! there. Then it is all between the first and the last instruction of a way round. If a loop is more than that, or
-//! not a loop at all, that costs time and nothing else.
+//! not a loop at all, that costs time and nothing else. What lies between two borders is a part too, as other homes cost
+//! nothing there.
 //!
 //! A register that the plan has elsewhere or nowhere is loaded where it is read first, and not before: at the
 //! **borders**, which are calls, returns and whatever else leaves the unit, everything is as the plan has it.
@@ -45,6 +46,9 @@ const SHORT: usize = 2;
 const MOST: u32 = ONCE << 9;
 /// A region with fewer instructions, and without a loop, is left in the plan.
 const SMALL: usize = 6;
+/// Fewer instructions between two borders are left in the homes around them. With 6 here Go's code gets 0.6 % shorter, others' no
+/// shorter, and a unit takes 2 % longer to make.
+const FEW: usize = 16;
 /// So many registers are stored or loaded before a branch, and more on the way to its target.
 const LEAN: u32 = 2;
 
@@ -116,6 +120,11 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    /// Those in a register of the host.
+    const fn all(&self) -> Set {
+        self.own | self.plan
+    }
+
     /// Those whose place in the vCPU may have an old value.
     const fn stale(&self) -> Set {
         self.plan | self.own & self.changed
@@ -164,6 +173,8 @@ pub(crate) struct Maps {
     /// [`IDS`] of them, each at a place that [`Held`] says. One that has lost its place gets another number. Not in here, as this is moved
     /// several times while an emitter is made.
     ids: Vec<(Held, MapId)>,
+    /// What [`Maps::id`] named last, and its place in `named`.
+    last: Option<(Held, usize)>,
 }
 
 /// The number of the plan's homes, and of its state.
@@ -180,15 +191,19 @@ const NOWHERE: RegisterMap = RegisterMap {
     made: Vec::new(),
 };
 
-/// Puts into a map that has none yet the registers that are held.
-fn put(held: &Held, homes: &[Homes], map: &mut RegisterMap) {
+/// Puts into a map, where it says of `others` something else, where the registers are.
+fn put(held: &Held, others: Set, homes: &[Homes], map: &mut RegisterMap) {
     let homes = &homes[usize::from(held.part)];
-    for at in members(held.own | held.plan) {
+    for at in members(others) {
         let home = match at.checked_sub(32) {
             None => &mut map.x[at],
             Some(at) => &mut map.v[at],
         };
-        *home = Home::Reg(homes.of[at]);
+        *home = if held.all() >> at & 1 != 0 {
+            Home::Reg(homes.of[at])
+        } else {
+            Home::Slot
+        };
     }
 }
 
@@ -212,6 +227,7 @@ impl Maps {
             leans: take(&mut buffers.leans),
             named: Vec::new(),
             ids: take(&mut buffers.ids),
+            last: None,
         };
         maps.ids.resize(IDS, (held, MapId::PLAN));
         maps.homes.push(homes);
@@ -390,12 +406,17 @@ impl Maps {
         let id = if held.own == 0 && held.plan == self.plan().plan {
             MapId::PLAN
         } else {
-            // In its place at once, as it is large.
-            self.named.push(NOWHERE);
-            if let Some(map) = self.named.last_mut() {
-                put(held, &self.homes, map);
-            }
-            MapId(self.named.len() as u16)
+            // It differs in few registers from the one before.
+            let last = self.last.filter(|(last, _)| last.part == held.part);
+            let near = last.and_then(|(last, at)| Some((last, self.named.get(at)?)));
+            let (mut map, others) = near.map_or((NOWHERE, held.all()), |(last, map)| {
+                let (x, v) = (map.x, map.v);
+                let made = Vec::new();
+                (RegisterMap { x, v, made }, last.all() ^ held.all())
+            });
+            put(held, others, &self.homes, &mut map);
+            self.last = Some((*held, self.named.len()));
+            self.name(map)
         };
         self.ids[place] = (*held, id);
         id
@@ -404,7 +425,7 @@ impl Maps {
     /// The same as rows have it.
     pub(crate) fn map(&self, held: &Held) -> RegisterMap {
         let mut map = NOWHERE;
-        put(held, &self.homes, &mut map);
+        put(held, held.all(), &self.homes, &mut map);
         map
     }
 
@@ -431,12 +452,12 @@ impl Maps {
     }
 }
 
-/// The whole region, or a loop.
+/// The whole region, a loop, or what lies between two borders.
 #[derive(Clone, Debug)]
 struct Part {
     start: usize,
     end: usize,
-    /// The number of the block that a loop is entered at.
+    /// The number of the block that a loop is entered at, or [`NO_LOOP`].
     head: usize,
     /// The one around it, which comes before it.
     parent: usize,
@@ -444,6 +465,8 @@ struct Part {
     uses: [u32; 64],
     /// How often it is loaded or stored, if it has a home in the part that the plan doesn't give it.
     moves: [u32; 64],
+    /// How often it is stored or loaded on the ways into the part and out of it, if it has a home on one side only.
+    crosses: [u32; 64],
     /// Those that are read or written at all.
     used: Set,
     /// How often control comes from the part around it or goes there.
@@ -456,6 +479,9 @@ struct Part {
     writes: Set,
 }
 
+/// In [`Part::head`]: this is none.
+const NO_LOOP: usize = usize::MAX;
+
 impl Part {
     fn new(start: usize, end: usize, head: usize, parent: usize) -> Part {
         Part {
@@ -465,6 +491,7 @@ impl Part {
             parent,
             uses: [0; 64],
             moves: [0; 64],
+            crosses: [0; 64],
             used: 0,
             ways: 0,
             plan: 0,
@@ -473,8 +500,21 @@ impl Part {
         }
     }
 
+    const fn is_loop(&self) -> bool {
+        self.head != NO_LOOP
+    }
+
     fn has(&self, step: usize) -> bool {
         (self.start..self.end).contains(&step)
+    }
+
+    /// These are loaded or stored so often more.
+    fn moves(&mut self, registers: Set, often: u32) {
+        if often != 0 {
+            for at in members(registers) {
+                self.moves[at] += often;
+            }
+        }
     }
 
     /// What it uses and moves more, from the sums of a block that runs so often. `loads` and `stores` are moves.
@@ -535,6 +575,8 @@ struct Block {
     went: u8,
     /// It ends the program, or leads only to what does, or stands aside: so it hardly ever runs.
     dies: bool,
+    /// The innermost loop around it is entered here.
+    goes_round: bool,
     /// How often it runs.
     often: u32,
     /// How often it leaves the region at its end.
@@ -646,6 +688,10 @@ pub(crate) struct Buffers {
     way: Vec<(u16, u16)>,
     /// Of each loop, the first and the last block, and the one where it is entered.
     loops: Vec<(u16, u16, u16)>,
+    /// Where each part begins and ends, and its [`Part::head`].
+    ranges: Vec<(usize, usize, usize)>,
+    /// Where parts between two borders may begin and end.
+    cuts: Vec<usize>,
     parts: Vec<Part>,
     gains: Vec<u64>,
     /// The plan's homes, once they were asked for. All units that these are for have one plan.
@@ -678,6 +724,8 @@ impl Buffers {
         empty(&mut self.way);
         empty(&mut self.parts);
         empty(&mut self.loops);
+        empty(&mut self.ranges);
+        empty(&mut self.cuts);
         empty(&mut self.gains);
     }
 }
@@ -709,7 +757,7 @@ pub(crate) fn choose(
     frequencies(blocks, order, first, parts);
     scan(blocks, parts, steps);
     flow(blocks, order, parts, back);
-    count(steps, blocks, parts);
+    count(blocks, parts);
     for at in 0..parts.len() {
         let around = parts[parts[at].parent].homes;
         parts[at].homes = own(&parts[at], around, &mut maps.homes, gains);
@@ -757,7 +805,6 @@ fn scan(blocks: &mut Blocks, parts: &mut [Part], steps: &[Step]) {
                 parts[block.part].add(sums, [0; 2], block.often);
             }
         }
-        block.border = own.last().is_some_and(is_border);
         debug_assert!(own.iter().rev().skip(1).all(|step| !is_border(step)));
     }
 }
@@ -775,7 +822,12 @@ fn flow(blocks: &mut Blocks, order: &[u16], parts: &mut [Part], back: &[(u16, u1
         backwards(blocks, &order[loops]);
     }
     let mut at = 0;
-    for part in &mut parts[1..] {
+    for number in 1..parts.len() {
+        if !parts[number].is_loop() {
+            parts[number].writes = parts[parts[number].parent].writes;
+            continue;
+        }
+        let part = &mut parts[number];
         while blocks.all[at].start != part.start {
             at += 1;
         }
@@ -923,6 +975,7 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
                 Inst::Undefined(_) | Inst::Exc { op: ExcOp::Brk, .. }
             );
         // A call that nothing comes behind doesn't come back.
+        block.border = is_border(last);
         block.dies = brk || calls(last) && !is_next || last.aside;
         // Where a branch with known targets goes to another one is not worth a guess.
         let all = u32::from(last.next) + u32::from(last.jumps());
@@ -1029,7 +1082,7 @@ fn order(first: usize, buffers: &mut Buffers) {
     order.reverse();
 }
 
-/// Finds the parts, which are the region and its loops, each behind the one around it, by their starts.
+/// Finds the parts, each behind the one around it, by their starts.
 fn parts(len: usize, buffers: &mut Buffers) {
     let Buffers {
         blocks,
@@ -1038,7 +1091,7 @@ fn parts(len: usize, buffers: &mut Buffers) {
         ..
     } = buffers;
     parts.clear();
-    parts.push(Part::new(0, len, usize::MAX, 0));
+    parts.push(Part::new(0, len, NO_LOOP, 0));
     loops.sort_unstable_by_key(|&(first, last, _)| (first, Reverse(last)));
     let mut inner = 0;
     for &mut (first, last, head) in loops {
@@ -1057,6 +1110,65 @@ fn parts(len: usize, buffers: &mut Buffers) {
             parts[around].end = end;
             around = parts[around].parent;
         }
+        parts.push(Part::new(start, end, head, inner));
+        inner = parts.len() - 1;
+    }
+    between_borders(len, buffers);
+}
+
+/// Adds what lies between two borders. Of a loop with a border in it, the start and the end divide it as borders do, so each part is inside
+/// another or beside it.
+fn between_borders(len: usize, buffers: &mut Buffers) {
+    let Buffers {
+        blocks,
+        parts,
+        ranges,
+        cuts,
+        ..
+    } = buffers;
+    cuts.clear();
+    let borders = blocks.real().iter().filter(|block| block.border);
+    cuts.extend(borders.map(|block| block.end));
+    let borders = cuts.len();
+    ranges.clear();
+    for part in &parts[1..] {
+        ranges.push((part.start, part.end, part.head));
+        // The first border behind its start.
+        let first = cuts[..borders].partition_point(|&border| border <= part.start);
+        if cuts[..borders]
+            .get(first)
+            .is_some_and(|&border| border <= part.end)
+        {
+            cuts.extend([part.start, part.end]);
+        }
+    }
+    cuts.extend([0, len]);
+    cuts.sort_unstable();
+    let loops = ranges.len();
+    for ends in cuts.windows(2) {
+        let own = (ends[0], ends[1]);
+        let is_known = own == (0, len)
+            || ranges[..loops]
+                .iter()
+                .any(|&(start, end, _)| (start, end) == own);
+        if own.1 - own.0 >= FEW && !is_known {
+            ranges.push((own.0, own.1, NO_LOOP));
+        }
+    }
+    if ranges.len() == loops {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(start, end, _)| (start, Reverse(end)));
+    parts.truncate(1);
+    let mut inner = 0;
+    for &mut (start, end, head) in ranges {
+        while parts[inner].end <= start {
+            inner = parts[inner].parent;
+        }
+        debug_assert!(
+            end <= parts[inner].end,
+            "a part that ends behind the one around it"
+        );
         parts.push(Part::new(start, end, head, inner));
         inner = parts.len() - 1;
     }
@@ -1081,6 +1193,14 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
             }
             block.part = part;
         }
+        for (number, part) in parts.iter().enumerate().filter(|(_, part)| part.is_loop()) {
+            let head = &mut blocks.all[part.head];
+            let mut around = head.part;
+            while around != 0 && !parts[around].is_loop() {
+                around = parts[around].parent;
+            }
+            head.goes_round = around == number;
+        }
     }
     for &at in order.iter().rev() {
         let at = usize::from(at);
@@ -1088,7 +1208,7 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
         blocks.all[at].dies = dies || out == 0 && blocks.to(at).all(|to| blocks.all[to].dies);
     }
     (blocks.all[first].often, blocks.all[first].most) = (ONCE, ONCE);
-    parts[0].plan = ONCE;
+    parts[blocks.all[first].part].plan = ONCE;
     for &number in order {
         let at = usize::from(number);
         // From here on, that it is done.
@@ -1100,10 +1220,8 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
             to: two,
             ..
         } = blocks.all[at];
-        if part != 0 && parts[part].head == at {
-            blocks.all[at].often *= TURNS;
-        }
-        let often = blocks.all[at].often.clamp(1, MOST);
+        let turns = if blocks.all[at].goes_round { TURNS } else { 1 };
+        let often = (blocks.all[at].often * turns).clamp(1, MOST);
         blocks.all[at].often = often;
         // Of the ways that it has, one that was seen to be taken when the other was not is the only one.
         let Block { cond, went, .. } = blocks.all[at];
@@ -1130,9 +1248,11 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
         } else {
             [often / (out + lives).max(1); 2]
         };
-        parts[part].plan += out * often;
+        parts[part].plan += out * each;
         blocks.all[at].leaves = out * each;
         let more = blocks.all[at].more.clone();
+        // Behind a border everything is as the plan has it, whatever part comes.
+        let moves = !blocks.all[at].border;
         let mut take = |to: u16| {
             let to = &mut blocks.all[usize::from(to)];
             // Each time round takes one of the ways, but a way out only the last.
@@ -1141,16 +1261,18 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
                 (_, true) => rare,
                 (_, false) => each,
             };
-            if has_loops && share != 0 {
+            if to.part != part && share != 0 {
                 let mut inner = part;
                 while !parts[inner].has(to.start) {
-                    share = (often / TURNS).min(share);
-                    parts[inner].ways += share;
+                    if parts[inner].is_loop() {
+                        share = (often / TURNS).min(share);
+                    }
+                    parts[inner].ways += if moves { share } else { 0 };
                     inner = parts[inner].parent;
                 }
                 let mut into = to.part;
                 while into != inner && !parts[into].has(start) {
-                    parts[into].ways += share;
+                    parts[into].ways += if moves { share } else { 0 };
                     into = parts[into].parent;
                 }
             }
@@ -1177,10 +1299,29 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
     }
 }
 
+/// Counts for the parts that this way leaves what has to be stored, and for those that it enters what has to be loaded.
+fn cross(parts: &mut [Part], from: &Block, to: &Block, share: u32) {
+    let (stores, loads) = (from.changes() & to.changed, to.comes & from.has());
+    let mut add = |part: usize, registers: Set| {
+        for at in members(registers) {
+            parts[part].crosses[at] += share;
+        }
+        parts[part].parent
+    };
+    let (mut out, mut into) = (from.part, to.part);
+    // Parts have the numbers of those around them before their own.
+    while out != into {
+        if out > into {
+            out = add(out, stores);
+        } else {
+            into = add(into, loads);
+        }
+    }
+}
+
 /// Counts what depends on the ways to each block, and adds to each part what the ones inside it have.
-fn count(steps: &[Step], blocks: &Blocks, parts: &mut [Part]) {
+fn count(blocks: &Blocks, parts: &mut [Part]) {
     for block in blocks.real() {
-        let part = &mut parts[block.part];
         let (has, changed) = (block.has(), block.changes());
         // At a border it goes to the vCPU, wherever it was written.
         let stores = if block.border {
@@ -1189,29 +1330,31 @@ fn count(steps: &[Step], blocks: &Blocks, parts: &mut [Part]) {
             0
         };
         let loads = block.reads & !block.comes;
+        let part = &mut parts[block.part];
         part.add(block.sums, [loads, stores], block.often);
-        let mut take = |registers: Set, often: u32| {
-            if often != 0 {
-                for at in members(registers) {
-                    part.moves[at] += often;
-                }
+        part.moves(changed, block.leaves);
+        let mut lead = |to: u16, share: u32| {
+            if share == 0 {
+                return;
+            }
+            let to = &blocks.all[usize::from(to)];
+            let moves = to.comes & !has | changed & !to.changed;
+            parts[block.part].moves(moves, share);
+            if to.part != block.part && !block.border {
+                cross(parts, block, to, share);
             }
         };
-        take(changed, block.leaves);
-        let mut lead = |to: u16, share: u32| {
-            let to = &blocks.all[usize::from(to)];
-            take(to.comes & !has | changed & !to.changed, share);
-        };
-        for (to, share) in block.to.into_iter().zip(block.shares) {
-            lead(to, share);
-        }
+        lead(block.to[0], block.shares[0]);
+        lead(block.to[1], block.shares[1]);
         for way in block.more.clone() {
             let way = way as usize;
             lead(blocks.ways[way], blocks.shares[way]);
         }
-        if calls(&steps[block.end - 1]) {
-            // It is left and entered again.
-            part.plan += 2 * block.often;
+        let next = usize::from(block.to[0]);
+        if block.border && next < blocks.real().len() {
+            // It is left, and what comes behind it entered.
+            parts[block.part].plan += block.often;
+            parts[blocks.all[next].part].plan += block.often;
         }
     }
     for at in (1..parts.len()).rev() {
@@ -1230,7 +1373,11 @@ fn count(steps: &[Step], blocks: &Blocks, parts: &mut [Part]) {
 
 /// The number of the homes for a part, from those around it.
 fn own(part: &Part, around: u16, homes: &mut Vec<Homes>, gains: &mut Vec<u64>) -> u16 {
-    let mut own = homes[usize::from(around)].clone();
+    let from = &homes[usize::from(around)];
+    if part.used & !(from.own | from.plan) == 0 {
+        return around;
+    }
+    let mut own = from.clone();
     let plan = &homes[usize::from(PLAN)];
     let mut any = false;
     for class in [!VECTORS, VECTORS] {
@@ -1268,6 +1415,8 @@ impl Hosts {
 /// Gives host registers to those of a class that gain most. False: to none.
 fn exchange(part: &Part, own: &mut Homes, plan: &Homes, class: Set, gains: &mut Vec<u64>) -> bool {
     let gain = |at: usize| part.uses[at].saturating_sub(part.moves[at]);
+    // One that has none around the part comes in and goes out besides.
+    let gain_alone = |at: usize| gain(at).saturating_sub(part.crosses[at]);
     // What one that has a home loses without it: its uses, and the moves out and in at each border, or at
     // the ways in and out of the part.
     let loss = |at: usize, in_plan: bool| {
@@ -1276,7 +1425,7 @@ fn exchange(part: &Part, own: &mut Homes, plan: &Homes, class: Set, gains: &mut 
                 .saturating_add(part.ways)
                 .saturating_add(part.plan)
         } else {
-            gain(at).saturating_add(part.ways)
+            gain(at).saturating_add(part.crosses[at])
         }
     };
     let held = (own.own | own.plan) & class;
@@ -1286,7 +1435,7 @@ fn exchange(part: &Part, own: &mut Homes, plan: &Homes, class: Set, gains: &mut 
         let gain = if plan.host(at).is_some() {
             part.uses[at]
         } else {
-            gain(at)
+            gain_alone(at)
         };
         if gain != 0 {
             gains.push(u64::from(gain) << 6 | (63 - at as u64));
@@ -1438,7 +1587,6 @@ mod tests {
         const fn hs(words: u32) -> u32 {
             0x5400_0002 | words << 5
         }
-        const CALL: u32 = 0x9400_1000;
         const LOOP: [u32; 18] = [
             0x2b06_00aa, // adds w10, w5, w6
             vs(17),
@@ -1558,6 +1706,53 @@ mod tests {
             found(&[ADD, cbnz(4), ADD, ADD, RET, ADD, b(-4)]),
             [(0, 7, 0)]
         );
+    }
+
+    /// `add x9, x10, x11`, and `bl` far away.
+    const OTHER: u32 = 0x8b0b_0149;
+    const CALL: u32 = 0x9400_1000;
+
+    #[test]
+    fn what_lies_between_two_calls_has_homes_of_its_own() {
+        let mut code = [[ADD; 15], [OTHER; 15], [ADD; 15]]
+            .map(|few| [&few[..], &[CALL]].concat())
+            .concat();
+        code.push(RET);
+        assert_eq!(
+            found(&code),
+            [(0, 49, 0), (0, 16, 0), (16, 32, 0), (32, 48, 0)]
+        );
+        let plan = Plan::new(Features::default()).map;
+        let maps = choose(&reach(&code), 0, &plan, &mut Buffers::default());
+        for (from, registers) in [(0, [4, 5, 6]), (16, [9, 10, 11]), (32, [4, 5, 6])] {
+            for register in registers {
+                assert!(
+                    maps.own_host(from, register).is_some(),
+                    "x{register} at {from}"
+                );
+            }
+        }
+        // Nothing is moved from one to the next: a call finds all where the plan has it.
+        for from in [16, 32] {
+            assert_eq!(maps.fixed(from).unwrap().own, 0);
+        }
+    }
+
+    #[test]
+    fn a_loop_with_a_call_is_divided_and_one_without_is_not() {
+        let around = [cbnz(-8), RET];
+        let code =
+            |inside: u32| [&[ADD, ADD, ADD, ADD][..], &[inside], &[ADD; 3], &around].concat();
+        assert_eq!(found(&code(ADD)), [(0, 10, 0), (0, 9, 0)]);
+        // What is left of it behind the call is too little for a part.
+        assert_eq!(found(&code(CALL)), [(0, 10, 0), (0, 9, 0)]);
+        let long = [&[ADD; 15][..], &[CALL], &[OTHER; 16], &[cbnz(-32), RET]].concat();
+        assert_eq!(
+            found(&long),
+            [(0, 34, 0), (0, 33, 0), (0, 16, 1), (16, 33, 1)]
+        );
+        // The loop goes round twice, though a part begins with it.
+        assert_eq!(often(&long)[0], (0, TURNS * ONCE));
     }
 
     #[test]
