@@ -1222,3 +1222,88 @@ fn whoever_is_to_be_alone_waits_for_code_and_for_what_is_done_by_hand() {
     });
     assert!(free > 0 && waited > 0, "by hand: {free} {waited}");
 }
+
+/// A look at a program's tables, with something changed at two of its steps, for each two that there are. `before` comes before it, `then` changes
+/// something at the first of the two, or at the second, and `after` comes behind the look.
+fn with_a_moment(
+    before: impl Fn(&mut Vcpu<'_>, u64),
+    then: impl Fn(&Machine, u64, bool),
+    after: impl Fn(&mut Vcpu<'_>, u64, (usize, usize)),
+) {
+    // How many steps the look has, once that is known.
+    let mut steps = usize::MAX;
+    for from in 0.. {
+        if from >= steps {
+            break;
+        }
+        for to in from + 1.. {
+            if to > steps {
+                break;
+            }
+            let (machine, shape) = machine_of(1, true, 40, 1);
+            let entry = machine.world().guest.entry_of(0, NEAR);
+            let step = Cell::new(None);
+            let at_a_step = |_| {
+                if let Some(now) = step.get() {
+                    step.set(Some(now + 1));
+                    if now == from || now == to {
+                        then(&machine, entry, now == from);
+                    }
+                }
+            };
+            let h = Watched {
+                on: On {
+                    machine: &machine,
+                    cpu: 0,
+                },
+                before: &at_a_step,
+            };
+            let shadow = Shadow::new(&h, shape, 0, Some(RESERVED));
+            let gone = Cell::new(false);
+            let mut v = Vcpu {
+                h,
+                shadow,
+                gone: &gone,
+            };
+            v.enter(0);
+            before(&mut v, entry);
+            step.set(Some(0));
+            v.look();
+            steps = steps.min(step.take().unwrap_or_default());
+            after(&mut v, entry, (from, to));
+        }
+    }
+    assert!(steps > 10);
+}
+
+/// Writes one of ARM's entries by hand.
+fn write_by_hand(v: &mut Vcpu<'_>, at: u64, value: u64) {
+    v.shadow
+        .by_hand_with(&v.h, |shadow, h| shadow.writes(h, at));
+    v.h.on.machine.world().tables.insert(at, value);
+}
+
+/// What an entry says for a moment does not say what another one means that looks so: nobody may write to that page any more.
+#[test]
+fn what_a_table_said_for_a_moment_does_not_speak_for_a_page_beside() {
+    const READ_ONLY: u64 = 1 << 7;
+    let page = |n: u64| (MEMORY + n * PAGE) | OPEN | NOT_GLOBAL;
+    with_a_moment(
+        |v, entry| {
+            for n in [0, 8] {
+                map(v.h.on.machine, 0, NEAR + n * PAGE, page(n));
+                assert!(v.fill(0, NEAR + n * PAGE));
+            }
+            write_by_hand(v, entry + 8 * 8, page(8) | READ_ONLY);
+        },
+        |machine, entry, is_first| {
+            let more = if is_first { READ_ONLY } else { 0 };
+            machine.world().tables.insert(entry, page(0) | more);
+        },
+        |v, _, steps| {
+            let mut w = v.h.on.machine.world();
+            let written = w.translate(0, NEAR + 8 * PAGE, true, false, true);
+            assert_eq!(written, None, "{steps:?}");
+        },
+    );
+}

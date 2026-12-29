@@ -322,6 +322,19 @@ impl<'a, T: Tables> Walker<'a, T> {
         }
     }
 
+    /// Another one that goes on from the tables that this one has found, and reads by `tables` from there on.
+    pub(crate) fn through<'b, U: Tables>(&self, tables: &'b U) -> Walker<'b, U>
+    where
+        'a: 'b,
+    {
+        Walker {
+            tables,
+            regime: self.regime,
+            last: self.last,
+            above: self.above,
+        }
+    }
+
     /// As [`walk`].
     ///
     /// # Errors

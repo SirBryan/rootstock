@@ -204,6 +204,8 @@ const STATE: usize = 3;
 const ABOUT: usize = 4;
 /// Entries that lie in one cache line.
 const LINE: usize = 8;
+/// Pages in 2 MiB.
+const PAGES: usize = 1 << (LARGE_BITS - PAGE_BITS);
 /// The bits of [`FILLED`] for a table's upper half.
 const UPPER: u64 = !0 << 32;
 
@@ -369,6 +371,23 @@ fn is_device<H: Hardware>(h: &H, part: &Leaf) -> bool {
     part.allows.device && !h.is_plain(part.pa, 1 << part.bits)
 }
 
+/// ARM's tables with one word as it was.
+struct One<'a, T> {
+    tables: &'a T,
+    at: u64,
+    says: u64,
+}
+
+impl<T: Tables> Tables for One<'_, T> {
+    fn read(&self, at: u64) -> Option<u64> {
+        if at == self.at {
+            Some(self.says)
+        } else {
+            self.tables.read(at)
+        }
+    }
+}
+
 /// Whether ARM's tables no longer say what an entry does, by the entry and its address, for addresses in order.
 fn differs<H: Hardware>(
     h: &H,
@@ -381,7 +400,10 @@ fn differs<H: Hardware>(
 
 /// What ARM's tables say now of the page of so many address bits at an address, as the entry for it, if they have one that large or larger
 /// there. For addresses in order.
-fn now<H: Hardware>(h: &H, walker: &mut Walker<'_, H>) -> impl FnMut(u64, u32) -> Option<u64> {
+fn now<H: Hardware, T: Tables>(
+    h: &H,
+    walker: &mut Walker<'_, T>,
+) -> impl FnMut(u64, u32) -> Option<u64> {
     // The last mapping found: x86's entries for one lie side by side.
     let mut known: Option<Leaf> = None;
     move |at, own| {
@@ -1947,6 +1969,23 @@ impl View {
         *others = table as u64;
     }
 
+    /// Whether an entry of ours for `at` is as this word of ARM's table says, `place` being its number there. What is there by now is no matter: whoever
+    /// asks goes on by the word.
+    fn is_right<H: Hardware>(
+        &self,
+        h: &H,
+        walker: &Walker<'_, H>,
+        (of, place, arm): (&LastTable, u16, u64),
+        (entry, at): (u64, u64),
+    ) -> bool {
+        let word = One {
+            tables: h,
+            at: of.place(place),
+            says: arm,
+        };
+        now(h, &mut walker.through(&word))(at, PAGE_BITS) == Some(self.allowed(h, entry))
+    }
+
     /// Whether the entries of a table of the last level that touch a range, of its own addresses, are what ARM's
     /// tables say now. False also where that takes a closer look.
     fn is_same<H: Hardware>(
@@ -1956,7 +1995,6 @@ impl View {
         table: usize,
         (va, last): (u64, u64),
     ) -> bool {
-        const PAGES: usize = 1 << (LARGE_BITS - PAGE_BITS);
         let Some(of) = walker.last_table(va, false) else {
             return false;
         };
@@ -1969,7 +2007,6 @@ impl View {
         // What is not the address in an entry and in ARM's, in the last pair that was looked at closely. The next ones
         // are most often of the same kind.
         let mut kinds = (0, 0);
-        let mut differs = differs(h, self, walker);
         for line in ones(h.load(self.about + ABOUT * table + FILLED) & lines) {
             let end = (line + 1) * LINE;
             let mut next = (line * LINE + step - 1) & !(step - 1);
@@ -1989,7 +2026,7 @@ impl View {
                 if other & (entry & PRESENT).wrapping_neg() == 0 {
                     continue;
                 }
-                if differs(entry, at) {
+                if !self.is_right(h, walker, (&of, of.index(at), arm), (entry, at)) {
                     return false;
                 }
                 // How large one of a run counts as is not said by its kind.
