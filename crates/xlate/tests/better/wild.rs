@@ -794,6 +794,7 @@ fn values_that_find_no_register_are_not_where_a_vector_instruction_works()
 -> Result<(), Box<dyn Error>> {
     /// So many values: all find a register, some, and as many as there may be beside this code for a region to be made.
     const VALUES: [u32; 3] = [2, 6, 11];
+    const NUMBERS: [u32; 3] = [2, 3, 4];
     let hash = [0x5e02_4020, 0x5e02_5023]; // sha256h q0, q1, v2; sha256h2 q3, q1, v2
     let older = [0x5e02_0020, 0x5e02_1023]; // sha1c q0, s1, v2; sha1p q3, s1, v2
     let sha512 = [0xce62_8020, 0xce60_8423]; // sha512h q0, q1, v2; sha512h2 q3, q1, v0
@@ -813,6 +814,18 @@ fn values_that_find_no_register_are_not_where_a_vector_instruction_works()
             ]);
             check(&body, |_| ())?;
         }
+    }
+    // Numbers that two of ARM's registers have, with something added, and the one that they came from no more. So they wait in scratch
+    // words, and fill several.
+    for count in NUMBERS {
+        let add = |n: u32| 0x8b00_0000 | (4 + (n + 1) % 14) << 16 | (4 + n) << 5 | (4 + n);
+        let more = |n: u32, by: u32| 0x9100_0000 | by << 10 | (4 + n) << 5 | (18 + 2 * n + by);
+        let other = |n: u32| 0xca11_0000 | (4 + n) << 5 | (4 + n); // eor x4, x4, x17 and so on
+        let mut body: Vec<u32> = (0..14).map(add).collect();
+        body.extend((0..count).flat_map(|n| [more(n, 1), more(n, 2), other(n)]));
+        body.extend(halves);
+        body.push(0xf900_0404); // str x4, [x0, #8]
+        check(&body, |_| ())?;
     }
     Ok(())
 }
