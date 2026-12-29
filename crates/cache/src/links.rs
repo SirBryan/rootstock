@@ -5,22 +5,26 @@
 //!
 //! An exit is named by the place of its data in the area of its level.
 
+use alloc::vec::Vec;
+
 use regret::Bound;
 
-use crate::chunks::Chunks;
+use crate::chunks::CHUNK;
 use crate::x86::{
     CAME, EXIT_BACK, EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD, LINKED, NO_LINK, displacement,
 };
 use crate::{Area, Found, Inner, Key, NONE, Placed, UnitId, level, slots_of};
 
-/// Of an exit that jumps to another unit, or to its own. One that is free has only `after`: the next free one.
+/// Of an exit that jumps to another unit, or to its own.
+#[derive(Clone, Copy)]
 pub(crate) struct Link {
+    /// [`NONE`] if this is a hole, of which only `after` counts: the next hole of its [`Part`].
     pub(crate) exit: u32,
     /// The slot of the unit, and [`STRAIGHT`].
     to: u32,
     /// The exits that are linked to one slot are two lists, as thousands may be linked to one function: this one's neighbours in
     /// its list, or [`NONE`].
-    before: u32,
+    pub(crate) before: u32,
     pub(crate) after: u32,
 }
 
@@ -44,10 +48,25 @@ impl Link {
     }
 }
 
+/// A piece of memory with links, that comes and goes.
+struct Part {
+    /// Room for [`Links::EACH`].
+    links: Vec<Link>,
+    /// The first hole, as its place in `links`, or [`NONE`]. They are lists of their own, so that a part can go with its holes.
+    hole: u32,
+    holes: u32,
+}
+
+/// The links, by numbers. After a time with more of them there are holes, and whoever has the lock [moves](Inner::gather_links) some of
+/// the last links there, so that their memory goes back.
 pub(crate) struct Links {
-    all: Chunks<Link>,
-    /// The first of those that are free, or [`NONE`].
-    free: u32,
+    parts: Vec<Part>,
+    /// The first part that may have a hole.
+    open: usize,
+    /// All of them.
+    holes: usize,
+    /// The last part's links below this have been moved away. There is no part behind it that has.
+    moved: u32,
     /// How often one was looked at.
     #[cfg(test)]
     pub(crate) looks: core::cell::Cell<usize>,
@@ -62,38 +81,158 @@ pub(crate) enum Straightened {
     From { slot: u32, exits: usize },
 }
 
+/// The bytes of a [`Part`]. Small ones in tests, so that they come and go there too.
+const PART: usize = if cfg!(any(test, feature = "orders")) {
+    1 << 8
+} else {
+    CHUNK
+};
+
 impl Links {
+    const EACH: usize = PART / size_of::<Link>();
+
     pub(crate) const fn new() -> Links {
         Links {
-            all: Chunks::new(),
-            free: NONE,
+            parts: Vec::new(),
+            open: 0,
+            holes: 0,
+            moved: 0,
             #[cfg(test)]
             looks: core::cell::Cell::new(0),
         }
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.all.bytes()
+        self.parts.len() * PART
     }
 
-    #[cfg(test)]
+    /// How many there are, with the holes.
     pub(crate) fn len(&self) -> usize {
-        self.all.len()
+        let last = self.parts.last().map_or(0, |last| last.links.len());
+        self.parts.len().saturating_sub(1) * Links::EACH + last
     }
 
     pub(crate) fn get(&self, link: u32) -> &Link {
         #[cfg(test)]
         self.looks.set(self.looks.get() + 1);
-        &self.all[link]
+        &self.parts[link as usize / Links::EACH].links[link as usize % Links::EACH]
+    }
+
+    fn at(&mut self, link: u32) -> &mut Link {
+        &mut self.parts[link as usize / Links::EACH].links[link as usize % Links::EACH]
+    }
+
+    /// The number of the first hole in the first of `parts` that has one, which is none any more.
+    fn fill(&mut self, parts: usize) -> Option<u32> {
+        while self.open < parts {
+            let part = &mut self.parts[self.open];
+            if part.hole != NONE {
+                let hole = part.hole;
+                part.hole = part.links[hole as usize].after;
+                part.holes -= 1;
+                self.holes -= 1;
+                return Some((self.open * Links::EACH) as u32 + hole);
+            }
+            self.open += 1;
+        }
+        None
     }
 
     fn add(&mut self, link: Link) -> u32 {
-        let index = self.free;
-        if index == NONE {
-            return self.all.push(link);
+        if let Some(hole) = self.fill(self.parts.len()) {
+            *self.at(hole) = link;
+            return hole;
         }
-        self.free = core::mem::replace(&mut self.all[index], link).after;
-        index
+        let number = self.len() as u32;
+        match self.parts.last_mut() {
+            Some(last) if last.links.len() < Links::EACH => last.links.push(link),
+            _ => {
+                let mut links = Vec::with_capacity(Links::EACH);
+                links.push(link);
+                self.parts.push(Part {
+                    links,
+                    hole: NONE,
+                    holes: 0,
+                });
+                self.moved = 0;
+            }
+        }
+        number
+    }
+
+    /// Makes a hole of one that is in no list any more.
+    fn take(&mut self, link: u32) {
+        let (part, inside) = (link as usize / Links::EACH, link % Links::EACH as u32);
+        self.open = self.open.min(part);
+        let part = &mut self.parts[part];
+        part.links[inside as usize] = Link {
+            exit: NONE,
+            to: 0,
+            before: NONE,
+            after: core::mem::replace(&mut part.hole, inside),
+        };
+        part.holes += 1;
+        self.holes += 1;
+    }
+
+    /// All that there are, with their numbers. Panics if the holes aren't what is said of them.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn all(&self) -> Vec<(u32, Link)> {
+        let (mut all, mut holes) = (Vec::new(), 0);
+        for (n, part) in self.parts.iter().enumerate() {
+            let its = (0..).zip(&part.links);
+            let first = (n * Links::EACH) as u32;
+            let there = its.filter(|(_, link)| link.exit != NONE);
+            all.extend(there.map(|(inside, link)| (first + inside, *link)));
+            let hole = |&at: &u32| Some(part.links[at as usize].after).filter(|&at| at != NONE);
+            let listed = core::iter::successors(Some(part.hole).filter(|&at| at != NONE), hole);
+            let listed: Vec<_> = listed.take(part.links.len() + 1).collect();
+            assert!(
+                listed
+                    .iter()
+                    .all(|&at| part.links[at as usize].exit == NONE),
+                "a link is a hole"
+            );
+            assert_eq!(listed.len(), part.holes as usize, "holes of part {n}");
+            assert!(
+                n >= self.open || listed.is_empty(),
+                "nobody finds a hole of part {n}"
+            );
+            holes += listed.len();
+        }
+        assert_eq!(
+            (holes, all.len() + holes),
+            (self.holes, self.len()),
+            "holes"
+        );
+        all
+    }
+
+    /// Whether more than an eighth are holes, and so many are in front of the last part that all of its links have room there.
+    fn is_thin(&self) -> bool {
+        self.holes > self.len() / 8 + Links::EACH
+    }
+
+    /// The next link of the last part that is no hole, after at most so many places, of which it takes those that it looked at. `None` if
+    /// there are none in as many. The part goes once it has none at all.
+    fn last(&mut self, places: &mut usize) -> Option<u32> {
+        let part = self.parts.last()?;
+        while *places > 0 && (self.moved as usize) < part.links.len() {
+            *places -= 1;
+            if part.links[self.moved as usize].exit != NONE {
+                return Some(((self.parts.len() - 1) * Links::EACH) as u32 + self.moved);
+            }
+            self.moved += 1;
+        }
+        if self.moved as usize == part.links.len() {
+            // Since then others may have come to places that were passed.
+            self.moved = 0;
+            if part.holes as usize == part.links.len() {
+                self.holes -= part.links.len();
+                self.parts.pop();
+            }
+        }
+        None
     }
 }
 
@@ -176,10 +315,10 @@ impl Inner {
     fn attach(&mut self, link: u32) {
         let (to, list) = (self.links.get(link).to(), self.links.get(link).list());
         let after = core::mem::replace(&mut self.slots[to].linked_here[list], link);
-        let its = &mut self.links.all[link];
+        let its = self.links.at(link);
         (its.before, its.after) = (NONE, after);
         if after != NONE {
-            self.links.all[after].before = link;
+            self.links.at(after).before = link;
         }
     }
 
@@ -193,12 +332,12 @@ impl Inner {
             *next = after;
         }
         if after != NONE {
-            self.links.all[after].before = before;
+            self.links.at(after).before = before;
         }
         if before == NONE {
             self.slots[to].linked_here[list] = after;
         } else {
-            self.links.all[before].after = after;
+            self.links.at(before).after = after;
         }
     }
 
@@ -220,7 +359,7 @@ impl Inner {
         };
         if self.links.get(link).is_straight() != is_straight {
             self.detach(link);
-            self.links.all[link].to ^= STRAIGHT;
+            self.links.at(link).to ^= STRAIGHT;
             self.attach(link);
         }
         self.code[level].area.store(at, distance);
@@ -263,8 +402,38 @@ impl Inner {
         };
         self.name_link(level, exit, NO_LINK, 0);
         self.detach(link);
-        self.links.all[link].after = self.links.free;
-        self.links.free = link;
+        self.links.take(link);
+    }
+
+    /// Has some of the last links go to where holes are, if there are many, and looks at so many `places` at most for them. A link has
+    /// its number in its exit, in its neighbours and in its unit's slot, and only whoever has the lock reads these.
+    pub(crate) fn gather_links(&mut self, mut places: usize) {
+        while places > 0 && self.links.is_thin() {
+            let Some(from) = self.links.last(&mut places) else {
+                continue;
+            };
+            let Some(to) = self.links.fill(self.links.parts.len() - 1) else {
+                return;
+            };
+            let its = *self.links.at(from);
+            *self.links.at(to) = its;
+            let slot = its.to();
+            if its.before == NONE {
+                self.slots[slot].linked_here[its.list()] = to;
+            } else {
+                self.links.at(its.before).after = to;
+            }
+            if its.after != NONE {
+                self.links.at(its.after).before = to;
+            }
+            self.name_link(level(self.placed.of(slot).ctx), its.exit, to, 0);
+            if let Some(Straightened::To { link: next, .. }) = &mut self.straightened
+                && *next == from
+            {
+                *next = to;
+            }
+            self.links.take(from);
+        }
     }
 
     /// Cuts one link: the exit jumps to its stub.

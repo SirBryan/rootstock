@@ -11,7 +11,7 @@ use image::GRAIN;
 use crate::area::Entry;
 use crate::links::displacement_of;
 use crate::moments::{Moment, Moments};
-use crate::x86::Guesses;
+use crate::x86::{EXIT_LINK, Guesses, NO_LINK};
 use crate::{Addresses, Block, Cache, Inner, NONE, Old, PAGE_NOTES, Retired, level};
 
 /// Whose a range of an area is.
@@ -81,6 +81,7 @@ impl Cache {
         }
         inner.assert_lists();
         inner.assert_numbers();
+        inner.assert_links();
         drop(inner);
         #[cfg(feature = "checks")]
         assert_eq!(self.look_over_all(addresses), None);
@@ -302,5 +303,37 @@ impl Inner {
         let sites = self.units_there().map(|slot| self.asked(slot).count());
         let taken = sites.sum::<usize>() + self.sites.free();
         assert_eq!(taken, self.sites.len(), "sites that asked");
+    }
+
+    /// Each link is that of one exit, and in the list of the unit that it leads to.
+    fn assert_links(&self) {
+        let all: BTreeMap<_, _> = self.links.all().into_iter().collect();
+        let exits: Vec<_> = self
+            .units_there()
+            .flat_map(|slot| {
+                let level = level(self.placed.of(slot).ctx);
+                self.exits_of(slot).map(move |exit| (level, exit))
+            })
+            .filter(|&(level, exit)| self.link_of(level, exit).is_some())
+            .collect();
+        assert_eq!(exits.len(), all.len(), "linked exits");
+        for (level, exit) in exits {
+            let number = self.code[level].area.load(exit + EXIT_LINK) & NO_LINK;
+            assert_eq!(all[&number].exit, exit, "link {number}");
+        }
+        let mut listed = 0;
+        for slot in self.units_there() {
+            for (list, first) in self.linked_to(slot).into_iter().enumerate() {
+                let (mut before, mut link) = (NONE, first);
+                while link != NONE {
+                    let its = all[&link];
+                    assert_eq!((its.to(), its.before), (slot, before), "link {link}");
+                    assert_eq!(usize::from(its.is_straight()), list, "link {link}");
+                    (before, link) = (link, its.after);
+                    listed += 1;
+                }
+            }
+        }
+        assert_eq!(listed, all.len(), "links in lists");
     }
 }

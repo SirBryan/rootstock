@@ -119,6 +119,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/lines.rs LINE",
             "cache/lines.rs LINES",
             "cache/pages/record.rs ASLEEP",
+            "cache/links.rs EACH",
             "cache/placed.rs EACH",
             "cache/queue.rs BLOCK",
             "cache/queue.rs EACH",
@@ -347,6 +348,8 @@ const OTHERS: &[(&str, &[&str])] = &[
     (
         "From so much on something is worth its work, or is due. Until then it waits or stays as it is, and nothing goes",
         &[
+            "cache/lib.rs most_notes",
+            "cache/links.rs len",
             "cache/store/kept.rs held",
             "cache/store/kept.rs held",
             "cache/store/kept.rs held",

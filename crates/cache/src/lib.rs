@@ -1010,6 +1010,9 @@ enum Freed {
 
 /// How many units `drop_changed` compares at one taking of the lock.
 const COMPARED_AT_ONCE: usize = 64;
+/// So many places of [links](Links) are looked at for others to move, each time that somebody has the lock and frees something: some
+/// microseconds at most.
+const GATHERED: usize = 16;
 /// So many slots of units that changed are gathered, to cut off those of a page together.
 const CHANGED_AT_ONCE: usize = 1 << 12;
 
@@ -2679,6 +2682,9 @@ impl Cache {
             }
         }
         is_through &= is_old_through;
+        if cfg!(test) || inner.noted() > inner.most_notes / 4 * 3 {
+            inner.gather_links(GATHERED);
+        }
         if !is_through {
             self.is_short.store(true, Ordering::Relaxed);
         }

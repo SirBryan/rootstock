@@ -5974,6 +5974,40 @@ fn slots_and_exits_are_used_again() {
     assert!(inner.links.len() <= 8, "{}", inner.links.len());
 }
 
+/// A browser that ends leaves a third of the units, and with them of the links, all over their numbers.
+#[cfg(not(feature = "orders"))]
+#[test]
+fn links_that_are_left_go_together_and_give_their_memory_back() {
+    let b = bench_of(1 << 20);
+    let to = b.place(key(1, A), &piece(0, 0)).unwrap();
+    let exits: Vec<_> = (0..200)
+        .map(|n| {
+            let page = B + n * PAGE;
+            let by = A.wrapping_sub(page) as i64;
+            let exit = b.asked(b.place(key(2 + n, page), &piece(0, by)).unwrap());
+            assert!(b.cache.link(exit, to));
+            exit
+        })
+        .collect();
+    let most = b.cache.inner.lock().links.bytes();
+    let goes = |n: u64| n * 7 % 10 < 8;
+    (0..200).filter(|&n| goes(n)).for_each(|n| b.change(2 + n));
+    b.cache.assert_books(&b.at);
+    // Whoever places something moves a few of them.
+    for n in 0..100 {
+        b.place(key(300, A + PAGE * (1 + n)), &piece(0, 0)).unwrap();
+    }
+    b.cache.assert_books(&b.at);
+    let bytes = b.cache.inner.lock().links.bytes();
+    assert!(bytes <= most / 2, "{bytes} of {most}");
+    for (n, exit) in (0..).zip(exits).filter(|&(n, _)| !goes(n)) {
+        let (level, exit) = b.cache.place_of(exit).unwrap();
+        let inner = b.cache.inner.lock();
+        let link = inner.link_of(level, exit).unwrap();
+        assert_eq!((link.exit, link.to()), (exit, to.unit.slot), "{n}");
+    }
+}
+
 /// It may be from before other code came to the place.
 #[test]
 fn no_place_but_that_of_an_exit_is_linked() {
