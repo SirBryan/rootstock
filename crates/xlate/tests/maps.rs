@@ -2,7 +2,7 @@
 //! instruction at a time, which never does. Each is also interrupted after every host instruction.
 #![cfg(target_arch = "x86_64")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use a64_tests::case::Case;
@@ -17,7 +17,7 @@ use unit::{Ctx, Unit};
 use xlate::{Request, translate};
 
 /// Translates as [`Translator`], or one instruction at a time where the last word is [`MARK`], which no
-/// program reaches.
+/// program reaches, or in units as short as [`MOST`] says.
 struct Either {
     translator: Translator,
     plan: Plan,
@@ -42,6 +42,8 @@ thread_local! {
     static TABLES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// The words that units were asked for at, but for one instruction at a time.
     static ENTRIES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// How many instructions a unit has at most, if that is less than otherwise.
+    static MOST: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 impl Translate for Either {
@@ -54,7 +56,8 @@ impl Translate for Either {
         _: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
-        if words.contains(&MARK) {
+        let marked = words.contains(&MARK).then_some(1);
+        if let Some(limit) = marked.or_else(|| MOST.get()) {
             let request = Request {
                 words,
                 entry,
@@ -64,7 +67,7 @@ impl Translate for Either {
                 splits: &unit::Words::NONE,
                 ways: hints.ways,
                 plan: &self.plan,
-                limit: 1,
+                limit,
             };
             translate(&request, &mut NoPeek, out);
         } else {
@@ -698,6 +701,64 @@ fn a_branch_whose_target_wants_a_register_moved_is_one_jump() {
             let wrong = compare_program(&mut tester, &program);
             assert!(wrong.is_none(), "ways {ways}: {}", wrong.unwrap());
         }
+    }
+}
+
+/// A branch by flags that both ways overwrite, the one straight on after it has read them once more. Three registers without a host
+/// register in the plan have changed before it: more than are stored in front of a branch.
+const LEAVES: [u32; 16] = [
+    0x9100_418c, // add x12, x12, #16
+    0x9100_41ad, // add x13, x13, #16
+    0x9100_41ce, // add x14, x14, #16
+    0x8b0d_018c, // add x12, x12, x13
+    0x8b0e_01ad, // add x13, x13, x14
+    0x8b0c_01ce, // add x14, x14, x12
+    0xeb04_007f, // cmp x3, x4
+    0x5400_00cb, // b.lt, over five
+    0x8b0d_0183, // add x3, x12, x13
+    0x9a9f_b7e5, // cset x5, ge
+    0x8b05_01c6, // add x6, x14, x5
+    0xeb05_019f, // cmp x12, x5
+    0x1400_0003, // b, to the end
+    0xeb06_00bf, // cmp x5, x6
+    0x8b0c_00a5, // add x5, x5, x12
+    0xd503_201f, // nop
+];
+
+/// Where the unit ends in front of the branch's target, they are stored in a piece behind all other code. Until that is left the branch
+/// is still to come, so whoever stops the program there has to find the flags that it goes by.
+#[test]
+fn a_branch_that_leaves_by_a_piece_has_its_flags_until_then() {
+    const BRANCH: u32 = 7;
+    for plan in plans() {
+        let mut pieces = 0;
+        for limit in 1..=LEAVES.len() as u32 {
+            MOST.set(Some(limit));
+            let mut either = Either {
+                translator: Translator::new(plan.clone()),
+                plan: plan.clone(),
+            };
+            let mut unit = Unit::default();
+            let (hints, peek) = (Hints::NONE, &mut NoPeek);
+            either.translate(&LEAVES, 0, Ctx(0), &hints, peek, &mut unit);
+            // The flags, the registers and the jump.
+            let rows = unit.side.iter().rev();
+            let its = rows.take_while(|row| row.word == BRANCH).count();
+            pieces += u32::from(its >= 3 && limit > BRANCH + 1);
+            let mut tester = Tester::new(either, plan.clone()).unwrap();
+            for less in [false, true] {
+                let (mut state, memory) = start(1);
+                (state.x[3], state.x[4]) = (2 - u64::from(less), 2);
+                let program = Case {
+                    words: LEAVES.to_vec(),
+                    state,
+                    memory,
+                };
+                let wrong = compare_program(&mut tester, &program);
+                assert!(wrong.is_none(), "{limit}, {less}: {}", wrong.unwrap());
+            }
+        }
+        assert!(pieces > 0, "no unit leaves by a piece at its end");
     }
 }
 
