@@ -8,6 +8,10 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+### Fixed
+
+- When `bin/linux` refuses a kernel, it gives the address of the page that says which start. It named a file that only the source has.
+
 ## 0.1.0-beta.2 - 2026-12-29
 
 Monitor ABI 8, as in 0.1.0-beta.1. A machine that was suspended under that one can go on with this one: tried once, with macOS

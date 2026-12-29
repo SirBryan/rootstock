@@ -20,6 +20,8 @@ mod on_kvm {
     const USAGE: &str =
         "usage: linux KERNEL [INITRAMFS] [--cpus N] [--memory MIB] [--append WORDS] [--store FILE]";
     const MIB: u64 = 1 << 20;
+    /// Who has this from a release has none of the source's files.
+    const KERNELS: &str = "https://github.com/steelbrain/rootstock/tree/master/crates/run-vm#linux-from-a-distribution";
     /// Ctrl-], as telnet has it. All others are the ARM system's.
     const LEAVE: u8 = 0x1d;
 
@@ -189,7 +191,7 @@ mod on_kvm {
                 let mut why = outcome.log.lines();
                 let why = why.rfind(|line| line.starts_with("monitor: this kernel"));
                 let why = why.unwrap_or(&outcome.log);
-                eprintln!("{why}\nlinux: crates/run-vm/README.md says which kernels start");
+                eprintln!("{why}\nlinux: {KERNELS} says which kernels start");
                 return Ok(ExitCode::FAILURE);
             }
             end => {
