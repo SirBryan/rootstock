@@ -1,15 +1,14 @@
 # Working on Rootstock
 
-Rules for every agent in this repository. The owner's instructions override them.
+Rules for whoever changes this repository, people and AI agents alike. The maintainer's word overrides them.
 
-Rootstock runs original, unmodified arm64 macOS (26, 27 and later), Apple's kernel and libraries
-included, on ordinary x86-64 PCs, through an arm64 to x86-64 translator of its own. A small program,
-the monitor, is the only program in a KVM virtual machine: it runs in ring 0, holds the translator,
-and fills the CPU's real page tables from macOS's own. QEMU stays outside, for the devices. The
-target is 45 to 60 % of native speed for programs, and 25 to 40 % for the desktop and compiles.
+Rootstock runs arm64 and arm64e software, unmodified, where the CPU can't run it by itself: on x86-64 PCs, through an arm64 to
+x86-64 translator of its own, and arm64e on plain arm64 hosts, whose CPUs lack what Apple's have. Linux and macOS (26, 27 and
+later), Apple's kernel and libraries included, are the systems it is tested with.
 
-It is also to run arm64e code on plain arm64 hosts, whose CPUs lack what Apple's have: docs/plan.md,
-section 4.
+For a whole system a small program, the monitor, is the only program in a KVM virtual machine: on x86-64 it runs in ring 0, holds the
+translator, and fills the CPU's real page tables from the guest's own. QEMU stays outside, for the devices. The target is
+native speed: as fast as the same program built for the host's CPU.
 
 Read these before you change code:
 
@@ -107,9 +106,9 @@ how to use and test it, and where things are. The workspace takes every director
 
 ## Git
 
-- Branch off `development`. Never commit to, merge into or push `master` unless the owner asks.
+- Branch off `development`. Never commit to, merge into or push `master` unless the maintainer asks.
 - Land by rebasing onto `development` and fast-forwarding it: no merge commits.
-- Stage explicit paths. Whoever lands a branch on `development` pushes it; the repository is private.
+- Stage explicit paths. The repository is public: what lands is read by strangers, messages included.
 - A subject is an emoji code and an imperative line of at most 72 characters (`:new:` a feature,
   `:bug:` a fix, `:racehorse:` speed, `:memo:` docs, `:white_check_mark:` tests, `:art:` structure,
   `:arrow_up:` a dependency). The body says why.

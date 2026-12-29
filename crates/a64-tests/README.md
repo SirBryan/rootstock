@@ -12,6 +12,9 @@ let scores = compare(&mut machine, recording(Group::Integer), &Table::new(), |_n
 Each `Score` says how many cases of an encoding ended as on the chip, how many the machine calls undefined, and the
 first that differs, in words. [`xlate`'s test](../xlate/tests/chip.rs) does this with the translator.
 
+The instructions, registers and memory of all recordings are made up from Arm's table of encodings and a seed: no code of Apple's or anybody
+else's ran for them, and the files hold what the CPU answered, some with the names of Arm's encodings, and nothing else.
+
 Three more kinds of recording have a hash of each answer, and no more:
 
 - **Forms** (`forms-*.bin`): every immediate and operation of each encoding that can be counted out, 1.63 million

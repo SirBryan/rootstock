@@ -175,7 +175,7 @@ says both times, with it and without. A difference stands only beside them and i
 
 ## Recordings
 
-`answers/NAME.txt` is what an M3 wrote under Apple's hypervisor. On an ARM Mac:
+`answers/NAME.txt` is what a program of `src/programs/` wrote on an M3 under Apple's hypervisor, with nothing of macOS in the machine. On an ARM Mac:
 
 ```sh
 cargo xtask referee                     # run all and compare

@@ -100,6 +100,7 @@ cargo xtask check                                         # format, lints, docs 
 This needs [cargo-nextest](https://nexte.st) as well. `cargo xtask vm` runs the tests in virtual machines, on Linux with `/dev/kvm`.
 
 - [docs/plan.md](docs/plan.md): what is built, what is proven, and what is open
+- [docs/measurements.md](docs/measurements.md): what was measured and tried, also what didn't work
 - [docs/interfaces.md](docs/interfaces.md): how the parts meet, and the rules that keep the translation correct
 - [docs/arm64-host.md](docs/arm64-host.md): how it works on an arm64 host
 - [AGENTS.md](AGENTS.md): the rules for changing the code, for people and AI agents alike

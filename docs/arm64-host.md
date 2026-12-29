@@ -284,8 +284,7 @@ our tests. So a program that counts on that, beyond what ARM promises, can go wr
 one step. x86-64 hosts do the same (rule 9 of [interfaces.md](interfaces.md)). Such stores are most of all pairs, and with them `awk` would take more than twice as long.
 
 **Known differences.** A branch to an address with a tag, where TBID says that code has none, goes on without the tag instead of faulting; an `ERET` there faults as it should. A guest that reads or runs an address of a region of stubs (section 2) may not get its translation fault. And `LDRSB` and `LDRSH` of a device's register
-give it without its sign, zeros above. The serial port's page is mapped (section 1 has what a trap costs), so such a load is between the CPU, the host's KVM and QEMU, and it is KVM's to extend it.
-Linux 6.18.65 on a Cortex-A72 doesn't: a VMM of 40 lines that answers the load itself sees the same, with neither QEMU nor the monitor there. No system tried so far loads a device's register so.
+give it without its sign, zeros above. The serial port's page is mapped (section 1 has what a trap costs), so the host answers such a load and not the monitor. No system tried so far loads a device's register so.
 
 **What traps is done in Rust.** `inplace::operate` has the instructions on registers and falls back on the one that `by-hand` has for x86. `by_hand::access` has the loads and stores, also for one that faults here
 and not on Apple's CPUs: ordered, exclusive and atomic accesses at an address that is no multiple of their size. An exclusive load done that way leaves its reservation in `Cpu::excl_addr`, which the CPU
