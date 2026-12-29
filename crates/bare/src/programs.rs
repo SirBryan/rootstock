@@ -11,6 +11,7 @@ mod handoff;
 mod hot;
 mod interrupts;
 mod keys;
+mod messages;
 mod order;
 mod paging;
 mod pieces;
@@ -76,6 +77,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "wakes" => wakes::run(),
         "whole" => whole::run(),
         "keys" => keys::run(),
+        "messages" => messages::run(),
         "pieces" => pieces::run(),
         "wide" => wide::run(),
         "handoff" => handoff::run(),
@@ -113,6 +115,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "interrupts-smp" => interrupts::other(number),
         "wakes" => wakes::other(),
         "handoff" => handoff::other(number),
+        "messages" => messages::other(number),
         "threads" => threads::other(number),
         "pointers" => pointers::other(),
         "keys" => keys::other(),

@@ -1,0 +1,84 @@
+a queue whose tail is swapped, 2 at el1: 0 missing, 0 wrong
+# 45000 rounds, 130 ns each, 333 interrupts, moved 0 times
+a queue whose tail is swapped, 4 at el1: 0 missing, 0 wrong
+# 45000 rounds, 394 ns each, 2149 interrupts, moved 0 times
+a queue whose tail is swapped, 2 at el0: 0 missing, 0 wrong
+# 45000 rounds, 102 ns each, 338 interrupts, moved 0 times
+a queue whose tail is swapped, 4 at el0: 0 missing, 0 wrong
+# 45000 rounds, 195 ns each, 1186 interrupts, moved 0 times
+a queue whose tail is swapped, 2 at el0 and moved: 0 missing, 0 wrong
+# 45000 rounds, 111 ns each, 483 interrupts, moved 291 times
+a queue whose tail is swapped, 4 at el0 and moved: 0 missing, 0 wrong
+# 45000 rounds, 172 ns each, 1067 interrupts, moved 252 times
+a port, 2 at el1: 0 missing, 0 wrong
+# 4500 rounds, 6016 ns each, 391 interrupts, moved 0 times
+a port, 4 at el1: 0 missing, 0 wrong
+# 4500 rounds, 9823 ns each, 935 interrupts, moved 0 times
+a port, 2 at el0: 0 missing, 0 wrong
+# 4500 rounds, 634 ns each, 52 interrupts, moved 0 times
+a port, 4 at el0: 0 missing, 0 wrong
+# 4500 rounds, 3771 ns each, 483 interrupts, moved 0 times
+a port, 2 at el0 and moved: 0 missing, 0 wrong
+# 4500 rounds, 998 ns each, 103 interrupts, moved 85 times
+a port, 4 at el0 and moved: 0 missing, 0 wrong
+# 4500 rounds, 6090 ns each, 839 interrupts, moved 245 times
+a lock whose waiters sleep, 2 at el1: 0 missing, 0 wrong
+# 13500 rounds, 1238 ns each, 310 interrupts, moved 0 times
+a lock whose waiters sleep, 4 at el1: 0 missing, 0 wrong
+# 13500 rounds, 2754 ns each, 970 interrupts, moved 0 times
+a lock whose waiters sleep, 2 at el0: 0 missing, 0 wrong
+# 13500 rounds, 1064 ns each, 346 interrupts, moved 0 times
+a lock whose waiters sleep, 4 at el0: 0 missing, 0 wrong
+# 13500 rounds, 2390 ns each, 1212 interrupts, moved 0 times
+a lock whose waiters sleep, 2 at el0 and moved: 0 missing, 0 wrong
+# 13500 rounds, 875 ns each, 552 interrupts, moved 313 times
+a lock whose waiters sleep, 4 at el0 and moved: 0 missing, 0 wrong
+# 13500 rounds, 2339 ns each, 1162 interrupts, moved 242 times
+semaphores, 2 at el1: 0 missing, 0 wrong
+# 4500 rounds, 3258 ns each, 121 interrupts, moved 0 times
+semaphores, 4 at el1: 0 missing, 0 wrong
+# 4500 rounds, 5760 ns each, 568 interrupts, moved 0 times
+semaphores, 2 at el0: 0 missing, 0 wrong
+# 4500 rounds, 3391 ns each, 116 interrupts, moved 0 times
+semaphores, 4 at el0: 0 missing, 0 wrong
+# 4500 rounds, 5745 ns each, 582 interrupts, moved 0 times
+semaphores, 2 at el0 and moved: 0 missing, 0 wrong
+# 4500 rounds, 3345 ns each, 183 interrupts, moved 149 times
+semaphores, 4 at el0 and moved: 0 missing, 0 wrong
+# 4500 rounds, 5169 ns each, 528 interrupts, moved 169 times
+a list with a count, 2 at el1: 0 missing, 0 wrong
+# 45000 rounds, 38 ns each, 73 interrupts, moved 0 times
+a list with a count, 4 at el1: 0 missing, 0 wrong
+# 45000 rounds, 406 ns each, 2687 interrupts, moved 0 times
+a list with a count, 2 at el0: 0 missing, 0 wrong
+# 45000 rounds, 84 ns each, 240 interrupts, moved 0 times
+a list with a count, 4 at el0: 0 missing, 0 wrong
+# 45000 rounds, 392 ns each, 2582 interrupts, moved 0 times
+a list with a count, 2 at el0 and moved: 0 missing, 0 wrong
+# 45000 rounds, 49 ns each, 136 interrupts, moved 118 times
+a list with a count, 4 at el0 and moved: 0 missing, 0 wrong
+# 45000 rounds, 360 ns each, 2421 interrupts, moved 358 times
+sums by all forms, 2 at el1: 0 missing, 0 wrong
+# 13500 rounds, 441 ns each, 453 interrupts, moved 0 times
+sums by all forms, 4 at el1: 0 missing, 0 wrong
+# 13500 rounds, 1996 ns each, 3971 interrupts, moved 0 times
+sums by all forms, 2 at el0: 0 missing, 0 wrong
+# 13500 rounds, 590 ns each, 572 interrupts, moved 0 times
+sums by all forms, 4 at el0: 0 missing, 0 wrong
+# 13500 rounds, 2056 ns each, 4114 interrupts, moved 0 times
+sums by all forms, 2 at el0 and moved: 0 missing, 0 wrong
+# 13500 rounds, 488 ns each, 632 interrupts, moved 328 times
+sums by all forms, 4 at el0 and moved: 0 missing, 0 wrong
+# 13500 rounds, 2214 ns each, 4648 interrupts, moved 470 times
+turns waited for by wfe, 2 at el1: 0 missing, 0 wrong
+# 4500 rounds, 1173 ns each, 0 interrupts, moved 0 times
+turns waited for by wfe, 4 at el1: 0 missing, 0 wrong
+# 4500 rounds, 2689 ns each, 0 interrupts, moved 0 times
+turns waited for by wfe, 2 at el0: 0 missing, 0 wrong
+# 4500 rounds, 1360 ns each, 0 interrupts, moved 0 times
+turns waited for by wfe, 4 at el0: 0 missing, 0 wrong
+# 4500 rounds, 2650 ns each, 0 interrupts, moved 0 times
+turns waited for by wfe, 2 at el0 and moved: 0 missing, 0 wrong
+# 4500 rounds, 1285 ns each, 586 interrupts, moved 329 times
+turns waited for by wfe, 4 at el0 and moved: 0 missing, 0 wrong
+# 4500 rounds, 2779 ns each, 1918 interrupts, moved 209 times
