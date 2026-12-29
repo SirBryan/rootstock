@@ -25,11 +25,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use cache::Image;
 use cache::store::{
     ALIGN, Act, Begins, Fetched, File, Host, Identity, Kept, MAGIC, PageDigest, Part, Profile,
     Room, Sink,
 };
+use cache::{Image, Waits};
 use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit, Words};
 
 const ROOM: Room = Room::of(256 << 20);
@@ -559,7 +559,7 @@ fn cold(gib: usize) -> Result<(), &'static str> {
     let pages = (disk.size / unit.bytes().len()) as u64 * 8 / 10;
     {
         // Its note is none for the logins.
-        let kept = Kept::open_for(Begins::FromAState, &disk, IDENTITY, ROOM);
+        let kept = Kept::open_for(Begins::FromAState, &disk, IDENTITY, ROOM, Waits::SPINNING);
         for number in 0..pages {
             kept.add(page(number), Ctx(0), 0, &unit);
             while kept.rest(number, 1_000) {}
@@ -585,7 +585,7 @@ fn cold(gib: usize) -> Result<(), &'static str> {
         })
     };
     for table in [16, 32, 64, 128] {
-        let file = Fetched::new(Quick(&disk));
+        let file = Fetched::new(Quick(&disk), Waits::SPINNING);
         let room = Room {
             table: table << 20,
             ..ROOM
@@ -607,7 +607,7 @@ fn cold(gib: usize) -> Result<(), &'static str> {
         );
     }
     for start in 0..3 {
-        let file = Fetched::new(Cold::new(&disk));
+        let file = Fetched::new(Cold::new(&disk), Waits::SPINNING);
         let since = Instant::now();
         let kept = Kept::open(&file, IDENTITY, ROOM);
         let opened = since.elapsed().as_secs_f64() * 1e3;
@@ -682,7 +682,7 @@ fn start() -> Result<(), &'static str> {
         ..ROOM
     };
     for room in [ROOM, at_hand(32), at_hand(64), at_hand(128)] {
-        let file = Fetched::new(Quick(&disk));
+        let file = Fetched::new(Quick(&disk), Waits::SPINNING);
         let kept = Kept::open(&file, IDENTITY, room);
         let (since, mut missing) = (used(), 0);
         for (_, number, again) in &looks {
@@ -746,7 +746,7 @@ fn first() -> Result<(), &'static str> {
             has: 1,
             ..Sparse::default()
         };
-        let file = Fetched::new(Quick(&disk));
+        let file = Fetched::new(Quick(&disk), Waits::SPINNING);
         let kept = Kept::open(&file, IDENTITY, room);
         let (mut spent, mut made, mut hinted) = (0.0, 0_u64, 0_u64);
         for (now, &(_, number, time)) in times.iter().enumerate() {
@@ -814,7 +814,7 @@ fn notes() -> Result<(), &'static str> {
         }
         while !kept.save() {}
         for mib in [8, 12, 16, 20, 24, 32] {
-            let file = Fetched::new(Quick(&disk));
+            let file = Fetched::new(Quick(&disk), Waits::SPINNING);
             let profiles = mib << 20;
             let kept = Kept::open(&file, IDENTITY, Room { profiles, ..ROOM });
             let pages: Vec<u64> = (0..PAGES).collect();

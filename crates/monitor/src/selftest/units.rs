@@ -7,7 +7,7 @@ use unit::{Ctx, EntryPoint, FlagsAt, JMP, MapId, Reloc, Row, Stub, Unit};
 use crate::lock::Once;
 use crate::percpu::me;
 use crate::vcpus::{self, El};
-use crate::{code, log, start};
+use crate::{code, log, patience, start};
 
 pub(super) const NOP: u8 = 0x90;
 /// `mov eax, 7`
@@ -67,7 +67,7 @@ pub(super) fn make_cache() {
     };
     let cpus = start::boot().cpus as usize;
     let marks = (0..cpus as u32).map(vcpus::marks).collect();
-    CACHE.set(Cache::new(user, kernel, cpus, 4096).marking(marks));
+    CACHE.set(Cache::new_for(user, kernel, cpus, 4096, patience::WAITS).marking(marks));
 }
 
 pub(super) fn cache() -> &'static Cache {

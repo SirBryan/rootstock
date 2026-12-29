@@ -993,20 +993,27 @@ fn level(ctx: Ctx) -> usize {
 }
 
 impl Cache {
-    /// A cache for vCPUs 0 to `cpus` less one, each of them away, with lookup tables of
-    /// `entries`, rounded up to a power of two.
+    /// As [`Cache::new_for`], for threads that have a CPU each.
+    #[cfg(not(target_os = "none"))]
     #[must_use]
     pub fn new(user: Level, kernel: Level, cpus: usize, entries: u32) -> Cache {
+        Cache::new_for(user, kernel, cpus, entries, Waits::SPINNING)
+    }
+
+    /// A cache for vCPUs 0 to `cpus` less one, each of them away, with lookup tables of
+    /// `entries`, rounded up to a power of two. They wait for each other by `waits`.
+    #[must_use]
+    pub fn new_for(user: Level, kernel: Level, cpus: usize, entries: u32, waits: Waits) -> Cache {
         let table_len = entries.clamp(4, 1 << 24).next_power_of_two() * size_of::<Entry>() as u32;
         let placed = Units::new([&user.code, &kernel.code]);
         let places = Places::default();
         let (tagged, changed, made_room) = (Frames::new(), Frames::new(), Frames::new());
         // Few frames are in either.
         let (splits, written) = (changed.beside(), made_room.beside());
-        let records = Arc::new(Pages::new(user.code.len() + kernel.code.len()));
+        let records = Arc::new(Pages::new(user.code.len() + kernel.code.len(), waits));
         let codes = [user.code.entries(), kernel.code.entries()];
-        let code = [user.code, kernel.code].map(|area| Pool::new(area, Waits::SPINNING));
-        let stops = Arc::new(Stops::new(Waits::SPINNING));
+        let code = [user.code, kernel.code].map(|area| Pool::new(area, waits));
+        let stops = Arc::new(Stops::new(waits));
         let fresh = Arc::new(Fresh::new(cpus));
         let entries_of = [user.tables.entries(), kernel.tables.entries()];
         Cache {
@@ -1031,58 +1038,61 @@ impl Cache {
             returns: [const { AtomicU64::new(0) }; 4],
             runs: None,
             parts: places.parts.clone(),
-            inner: Box::new(Lock::new(Inner {
-                code,
-                tables: [user.tables, kernel.tables].map(|area| Pool::new(area, Waits::SPINNING)),
-                table_len,
-                second_len: 0,
-                making: [None; 2],
-                stops,
-                fresh,
-                placed,
-                slots: Chunks::new(),
-                gates: [None; 2],
-                free_slots: NONE,
-                links: Links::new(),
-                sites: Sites::new(),
-                pages: BTreeMap::new(),
-                places,
-                records,
-                replaced: Vec::new(),
-                old: Queue::new(),
-                old_bytes: 0,
-                cut_regions: Vec::new(),
-                gone: [0; 6],
-                slept: 0,
-                taken_over: 0,
-                linking: [0; 4],
-                copies: [0; 3],
-                by_age: Default::default(),
-                ages: 1,
-                trials: Default::default(),
-                made_room,
-                written,
-                runs: None,
-                tagged,
-                splits,
-                swept: [0; 2],
-                largest_go: [0; 2],
-                last_stretch: Moment::PAST,
-                changed,
-                compared: Vec::new(),
-                met: alloc::vec![0; MET].into(),
-                lookups: Vec::new(),
-                asked: 0,
-                retired: Queue::new(),
-                straightened: (0, 0),
-                unfreed: [0; 2],
-                units: 0,
-                notes: 0,
-                unfreed_notes: 0,
-                parts: [0; image::PARTS.len()],
-                most_notes: usize::MAX,
-                recent: Recent::new(),
-            })),
+            inner: Box::new(Lock::new(
+                Inner {
+                    code,
+                    tables: [user.tables, kernel.tables].map(|area| Pool::new(area, waits)),
+                    table_len,
+                    second_len: 0,
+                    making: [None; 2],
+                    stops,
+                    fresh,
+                    placed,
+                    slots: Chunks::new(),
+                    gates: [None; 2],
+                    free_slots: NONE,
+                    links: Links::new(),
+                    sites: Sites::new(),
+                    pages: BTreeMap::new(),
+                    places,
+                    records,
+                    replaced: Vec::new(),
+                    old: Queue::new(),
+                    old_bytes: 0,
+                    cut_regions: Vec::new(),
+                    gone: [0; 6],
+                    slept: 0,
+                    taken_over: 0,
+                    linking: [0; 4],
+                    copies: [0; 3],
+                    by_age: Default::default(),
+                    ages: 1,
+                    trials: Default::default(),
+                    made_room,
+                    written,
+                    runs: None,
+                    tagged,
+                    splits,
+                    swept: [0; 2],
+                    largest_go: [0; 2],
+                    last_stretch: Moment::PAST,
+                    changed,
+                    compared: Vec::new(),
+                    met: alloc::vec![0; MET].into(),
+                    lookups: Vec::new(),
+                    asked: 0,
+                    retired: Queue::new(),
+                    straightened: (0, 0),
+                    unfreed: [0; 2],
+                    units: 0,
+                    notes: 0,
+                    unfreed_notes: 0,
+                    parts: [0; image::PARTS.len()],
+                    most_notes: usize::MAX,
+                    recent: Recent::new(),
+                },
+                waits,
+            )),
         }
     }
 
@@ -1120,27 +1130,6 @@ impl Cache {
         self.runs = Some(names.runs.clone());
         self.inner.lock().runs = Some(names);
         self
-    }
-
-    /// The same cache, for vCPUs that the host may put off their CPUs: one that waits for others may leave its CPU to them.
-    #[must_use]
-    pub fn waiting_by(mut self, waits: Waits) -> Cache {
-        self.inner.wait_by(waits);
-        {
-            let mut inner = self.inner.lock();
-            for (space, pool) in self.spaces.iter_mut().zip(&mut inner.code) {
-                assert!(pool.taken() == 0, "somebody has some of it");
-                // SAFETY: nobody has anything of it yet, and the pool lives as long as the cache.
-                *space = unsafe { pool.area.space(waits) };
-                pool.space = space.clone();
-            }
-            self.stops = Arc::new(Stops::new(waits));
-            inner.stops = self.stops.clone();
-        }
-        match self.runs.as_ref().map(|runs| runs.marks.clone()) {
-            Some(marks) => self.with(marks),
-            None => self,
-        }
     }
 
     /// One turn of a loop that waits for other vCPUs, for [`Cache::passed`] say.

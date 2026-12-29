@@ -1315,6 +1315,13 @@ fn resume(way: &Way, f: &mut traps::Frame, el: El) -> Back {
     }
 }
 
+/// Goes on behind a stop that a test's own handler has dealt with. That may have waited for a lock, and an interrupt come meanwhile.
+#[cfg(feature = "selftest")]
+pub(crate) fn passed(f: &mut traps::Frame) -> Back {
+    let way = &percpu::me().way;
+    in_code(way, f).map_or(Back::Any, |el| resume(way, f, el))
+}
+
 /// The vector of `int3`, which stands in units at [`cache::Cache::stop_at_ways`].
 pub(crate) const BREAK: u64 = 3;
 

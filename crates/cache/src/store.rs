@@ -30,6 +30,7 @@
 mod fetch;
 mod kept;
 mod last;
+#[cfg(not(target_os = "none"))]
 mod memory;
 mod regions;
 mod ring;
@@ -57,6 +58,7 @@ use image::join;
 use image::reader::{Reader, Short};
 pub use kept::{Act, All, Kept, Room, Sink, Tally};
 pub use last::Begins;
+#[cfg(not(target_os = "none"))]
 pub use memory::InMemory;
 pub use regions::Region;
 use ring::{Blocks, Ring};

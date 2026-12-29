@@ -1413,12 +1413,12 @@ fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared
         tables: area(kernel_lookup, table),
     };
     let sets = marks.iter().map(|marks| marks.0).collect();
-    let cache = Cache::new(user, kernel, marks.len(), ENTRIES).backed(ENTRIES);
-    let cache = cache.marking(sets).waiting_by(cache::Waits {
+    let waits = cache::Waits {
         name: || 1,
         pause: |_| wait(),
-    });
-    (Shared::new(cache), link)
+    };
+    let cache = Cache::new_for(user, kernel, marks.len(), ENTRIES, waits);
+    (Shared::new(cache.backed(ENTRIES).marking(sets)), link)
 }
 
 /// Runs a history in one order, as [`turns::run`] does. It panics where a vCPU runs what it may not.

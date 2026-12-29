@@ -347,6 +347,36 @@ fn stands(number: u32) {
         THROUGH.fetch_add(1, AcqRel);
     }
     meet();
+    #[cfg(feature = "checks")]
+    by_the_store(PIECES, PIECE);
+}
+
+/// One vCPU has the store's lock and uses up the addresses under it, while the others wait for that lock: they empty their TLBs all the same.
+#[cfg(feature = "checks")]
+fn by_the_store(pieces: u32, piece: usize) {
+    static KEPT: crate::lock::Once<cache::store::Kept> = crate::lock::Once::new();
+    static HELD: AtomicU32 = AtomicU32::new(0);
+    let is_first = me().number == 0;
+    if is_first {
+        KEPT.set(store::empty());
+    }
+    meet();
+    let kept = KEPT.get();
+    if is_first {
+        kept.with_lock(|| {
+            HELD.store(1, Release);
+            for _ in 0..pieces {
+                drop(core::hint::black_box(Vec::<u8>::with_capacity(piece)));
+            }
+        });
+    } else {
+        while HELD.load(Acquire) == 0 {
+            apart::pass();
+            core::hint::spin_loop();
+        }
+        kept.with_lock(|| ());
+    }
+    meet();
 }
 
 /// However many vCPUs have memory for reads of the file at once, what is to be free stays so. Once all is had, one piece is given back again and

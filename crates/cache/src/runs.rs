@@ -179,8 +179,6 @@ pub(crate) struct Runs {
     noted: AtomicU64,
     /// Which vCPUs go by a mapping of more than a table.
     pub(crate) wider: Wider,
-    /// How vCPUs wait for one of these locks.
-    waits: Waits,
     /// How many `TLBI`s have begun, of all vCPUs.
     #[cfg(feature = "checks")]
     tlbis: AtomicU64,
@@ -1093,8 +1091,10 @@ impl Vcpu {
 impl Runs {
     fn new(marks: Marks, waits: Waits) -> Runs {
         Runs {
-            all: Chunked::new(room(MARKS), || Lock::new(Run::new())),
-            vcpus: (0..marks.cpus()).map(|_| Lock::new(Vcpu::new())).collect(),
+            all: Chunked::new(room(MARKS), move || Lock::new(Run::new(), waits)),
+            vcpus: (0..marks.cpus())
+                .map(|_| Lock::new(Vcpu::new(), waits))
+                .collect(),
             wider: Wider::new(marks.cpus()),
             marks,
             unmarked: AtomicU64::new(0),
@@ -1102,7 +1102,6 @@ impl Runs {
             named: [const { AtomicU64::new(0) }; 2],
             aged: [const { AtomicU64::new(0) }; 2],
             noted: AtomicU64::new(0),
-            waits,
             #[cfg(feature = "checks")]
             tlbis: AtomicU64::new(0),
         }
@@ -1142,7 +1141,7 @@ impl Runs {
     fn have<'a, T>(&self, lock: &'a Lock<T>) -> Guard<'a, T> {
         #[cfg(test)]
         crate::tests::LOCKED.with(|locked| locked.set(locked.get() + 1));
-        lock.lock_by(self.waits)
+        lock.lock()
     }
 
     /// `None`: there never was one with that number.

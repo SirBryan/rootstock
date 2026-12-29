@@ -21,9 +21,12 @@ pub struct Waits {
     pub pause: fn(u32),
 }
 
+/// On the bare CPU there is none that one could take without a thought: whoever waits there empties its TLB for others meanwhile, which may wait
+/// for that with this very lock held.
+#[cfg(not(target_os = "none"))]
 impl Waits {
     /// As if each had a CPU of its own.
-    pub(crate) const SPINNING: Waits = Waits {
+    pub const SPINNING: Waits = Waits {
         name: || 1,
         pause: |_| core::hint::spin_loop(),
     };
@@ -128,12 +131,12 @@ unsafe impl<T: Send> Sync for Lock<T> {}
 pub(crate) struct Guard<'a, T>(&'a Lock<T>);
 
 impl<T> Lock<T> {
-    pub(crate) const fn new(value: T) -> Lock<T> {
+    pub(crate) const fn new(value: T, waits: Waits) -> Lock<T> {
         Lock {
             held: Line(AtomicU32::new(0)),
             waiting: Line(AtomicU32::new(0)),
             had: AtomicU32::new(0),
-            waits: Waits::SPINNING,
+            waits,
             holder: Holder::new(),
             #[cfg(test)]
             watch: watch::Watch::new(),
@@ -141,18 +144,13 @@ impl<T> Lock<T> {
         }
     }
 
-    /// From now on it is for vCPUs that wait so.
-    pub(crate) fn wait_by(&mut self, waits: Waits) {
-        self.waits = waits;
-    }
-
     /// How its vCPUs wait.
     pub(crate) fn waits(&self) -> Waits {
         self.waits
     }
 
-    fn take(&self, waits: Waits) -> bool {
-        let (name, done) = ((waits.name)(), Ordering::Acquire);
+    fn take(&self) -> bool {
+        let (name, done) = ((self.waits.name)(), Ordering::Acquire);
         let taken = self
             .held
             .0
@@ -165,7 +163,7 @@ impl<T> Lock<T> {
     pub(crate) fn try_lock(&self) -> Option<Guard<'_, T>> {
         step();
         let free = self.held.0.load(Ordering::Relaxed) == 0;
-        if !free || !self.take(self.waits) {
+        if !free || !self.take() {
             return None;
         }
         self.holder.takes();
@@ -200,18 +198,12 @@ impl<T> Lock<T> {
 
     #[cfg_attr(any(test, feature = "counts"), track_caller)]
     pub(crate) fn lock(&self) -> Guard<'_, T> {
-        self.lock_by(self.waits)
-    }
-
-    /// The same for whoever knows better than the lock how vCPUs wait.
-    #[cfg_attr(any(test, feature = "counts"), track_caller)]
-    pub(crate) fn lock_by(&self, waits: Waits) -> Guard<'_, T> {
         step();
-        if !self.take(waits) {
+        if !self.take() {
             #[cfg(test)]
             let since = std::time::Instant::now();
             let wait = self.holder.waits();
-            self.wait(waits);
+            self.wait();
             wait.ends();
             #[cfg(test)]
             self.watch.waited(since);
@@ -238,13 +230,13 @@ impl<T> Lock<T> {
         self.holder.waits()
     }
 
-    fn wait(&self, waits: Waits) {
+    fn wait(&self) {
         self.waiting.0.fetch_add(1, Ordering::Relaxed);
         loop {
             match self.held.0.load(Ordering::Relaxed) {
-                0 if self.take(waits) => break,
+                0 if self.take() => break,
                 0 => core::hint::spin_loop(),
-                holder => (waits.pause)(holder),
+                holder => (self.waits.pause)(holder),
             }
         }
         self.waiting.0.fetch_sub(1, Ordering::Relaxed);
@@ -337,8 +329,7 @@ mod tests {
                 yield_now();
             }
         }
-        let mut lock = Lock::new(0);
-        lock.wait_by(Waits {
+        let waits = Waits {
             name: || NAME.get(),
             pause: |_| {
                 if NAME.get() == WAITER {
@@ -349,7 +340,8 @@ mod tests {
                     until(&HAD);
                 }
             },
-        });
+        };
+        let lock = Lock::new(0, waits);
         scope(|scope| {
             let mut held = lock.lock();
             scope.spawn(|| {
@@ -374,8 +366,7 @@ mod tests {
             name: || 1,
             pause: |holder| _ = PAUSES.fetch_add(holder, Ordering::Relaxed),
         };
-        let mut lock = Lock::new(5);
-        lock.wait_by(waits);
+        let lock = Lock::new(5, waits);
         let held = lock.lock();
         assert!(lock.lock_soon().is_none());
         assert_eq!(PAUSES.load(Ordering::Relaxed), 1000);
@@ -395,8 +386,7 @@ mod tests {
                 yield_now();
             },
         };
-        let mut lock = Lock::new(());
-        lock.wait_by(waits);
+        let lock = Lock::new((), waits);
         scope(|scope| {
             let held = lock.lock();
             let waiter = scope.spawn(|| {
@@ -416,11 +406,11 @@ mod tests {
     #[test]
     fn who_waits_is_told_who_has_the_lock() {
         static HOLDER: AtomicU32 = AtomicU32::new(0);
-        let mut lock = Lock::new(());
-        lock.wait_by(Waits {
+        let waits = Waits {
             name: || NAME.get(),
             pause: |holder| HOLDER.store(holder, Ordering::Relaxed),
-        });
+        };
+        let lock = Lock::new((), waits);
         NAME.set(7);
         let held = lock.lock();
         scope(|scope| {

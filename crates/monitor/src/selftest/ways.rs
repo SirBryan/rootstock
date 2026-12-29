@@ -73,6 +73,7 @@ impl Bench {
         // Towards zero, flushing, with all exceptions noted.
         frame.mxcsr = 0xffff;
         frame.rip = place(self.el, self.next, bytes).host;
+        have_waited();
         self.next += ARM_PAGE;
         frame
     }
@@ -200,6 +201,9 @@ pub(super) fn run(number: u32) -> ! {
             ("interruptions", interruptions),
             ("interruptions everywhere", interruptions_everywhere),
             ("stops", stops),
+            ("interruption at a stop", |b| {
+                in_turn(b, interruption_at_a_stop);
+            }),
             ("stops from elsewhere", stops_from_elsewhere),
         ] {
             meet();
@@ -357,6 +361,7 @@ fn jump_by_register(b: &mut Bench) {
             None,
             "it was never there"
         );
+        have_waited();
         asked += 1;
         assert!(asked < 1_000_000, "it asks for ever");
     }
@@ -374,6 +379,12 @@ fn jump_by_register(b: &mut Bench) {
     b.no_table();
 }
 
+/// Forgets the timer that ended a nap of this vCPU, if it has just waited for one of the cache's locks. That is not what a test looks for,
+/// but `enter` would tell of it and go nowhere.
+fn have_waited() {
+    me().way.take_noted();
+}
+
 /// The way into a unit from elsewhere.
 fn gate_of(b: &Bench, found: Found) -> u64 {
     let gate = cache().table(b.vcpu.private.ctx).and_then(|table| {
@@ -388,6 +399,7 @@ fn gate_of(b: &Bench, found: Found) -> u64 {
         log::crash(format_args!("a unit has no gate"))
     };
     assert_ne!(gate, found.host);
+    have_waited();
     gate
 }
 
@@ -863,6 +875,7 @@ fn stop(b: &Bench, page: u64) {
     let key = key(b.el, page);
     cache().go_by(&key, &mut || ());
     cache().stop_at_ways(&key, &WORDS, [&Words::NONE; 2], &mut || ());
+    have_waited();
 }
 
 /// What the monitor does with an `int3` when it has the machine's cache.
@@ -915,6 +928,39 @@ fn stops(b: &mut Bench) {
         assert_eq!((frame.gpr[8], frame.gpr[9]), (1, 1));
         assert!(!steps || done >= 3, "{done}");
     }
+    me().hook.set(None);
+}
+
+/// What deals with a stop may wait for a lock, and let interrupts in there. One that comes then is told of before the unit goes on.
+fn interruption_at_a_stop(b: &mut Bench) {
+    let page = b.next;
+    // inc r8; inc r9
+    let mut frame = b.frame(
+        Bytes::of(&[0x49, 0xff, 0xc0])
+            .then(&[0x49, 0xff, 0xc1])
+            .begins([3, 6])
+            .call(Stub::DsbIsh),
+    );
+    let start = frame.rip;
+    (frame.gpr[8], frame.gpr[9]) = (0, 0);
+    stop(b, page);
+    me().hook.set(Some(|f| {
+        let passes = pass(f);
+        if passes {
+            apic::timer_waits();
+            x86::interrupts_for_a_moment();
+        }
+        passes
+    }));
+    let before = taken(apic::TIMER);
+    assert_eq!(b.enter(&mut frame), Left::Interrupted);
+    assert_eq!(taken(apic::TIMER) - before, 1);
+    assert!([0, 3].contains(&(frame.rip - start)));
+    me().hook.set(Some(pass));
+    // The next `enter` would tell of it once more, and that does no harm.
+    assert!(me().way.take_noted());
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::DsbIsh));
+    assert_eq!((frame.gpr[8], frame.gpr[9]), (1, 1));
     me().hook.set(None);
 }
 

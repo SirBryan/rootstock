@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::{Act, File, Miss, Sink};
-use crate::lock::Lock;
+use crate::lock::{Lock, Waits};
 
 /// Whoever looks for something asks for so many microseconds at most. A disk takes some 100, and to translate what a page needs some hundreds.
 const PATIENCE: u64 = 300;
@@ -180,7 +180,7 @@ impl Notes {
 }
 
 impl<H: Host> Fetched<H> {
-    pub const fn new(host: H) -> Fetched<H> {
+    pub const fn new(host: H, waits: Waits) -> Fetched<H> {
         let has = Notes {
             lists: 0,
             writes: Vec::new(),
@@ -202,7 +202,7 @@ impl<H: Host> Fetched<H> {
         };
         Fetched {
             host,
-            has: Lock::new(has),
+            has: Lock::new(has, waits),
         }
     }
 
@@ -475,10 +475,11 @@ mod tests {
 
     fn slow() -> Fetched<Slow> {
         let block = |n: usize| [n as u8 | 1; ALIGN];
-        Fetched::new(Slow {
+        let slow = Slow {
             file: Mutex::new((0..SIZE / ALIGN).flat_map(block).collect()),
             ..Slow::default()
-        })
+        };
+        Fetched::new(slow, Waits::SPINNING)
     }
 
     /// Whether these bytes are there, and right.
@@ -493,7 +494,7 @@ mod tests {
 
     #[test]
     fn what_there_is_no_memory_for_is_counted_by_itself() {
-        let file = Fetched::new(Slow::default());
+        let file = Fetched::new(Slow::default(), Waits::SPINNING);
         assert!(file.memory(ALIGN).is_some());
         file.host.is_short.store(true, Relaxed);
         assert!(file.memory(ALIGN).is_none());

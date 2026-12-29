@@ -86,13 +86,11 @@ impl Area {
     ///
     /// The area lives as long as the last clone of this, and nothing of it has been given out by another.
     pub(crate) unsafe fn space(&self, waits: Waits) -> Space {
-        let mut free = Lock::new(Extents::new(self.len));
-        free.wait_by(waits);
         Space {
             write: self.write,
             run: self.run,
             free: Arc::new(Free {
-                extents: free,
+                extents: Lock::new(Extents::new(self.len), waits),
                 ranges: AtomicUsize::new(1),
                 held: AtomicUsize::new(0),
             }),

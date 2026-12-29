@@ -14,14 +14,14 @@ use crate::counts::{self, What};
 use crate::layout::PAGE;
 use crate::lock::Lock;
 use crate::shares::Shares;
-use crate::{apart, better, heap, hearing, log, noted, start, x86};
+use crate::{apart, better, heap, hearing, log, noted, patience, start, x86};
 
 /// Of the file no more than this is used.
 const STORE_MAX: u64 = 64 << 30;
 
 struct Disk;
 
-static FILE: Fetched<Disk> = Fetched::new(Disk);
+static FILE: Fetched<Disk> = Fetched::new(Disk, patience::WAITS);
 
 /// The one it has now, which stays until it is done with it.
 static LIST: Lock<List> = Lock::new(List {
@@ -101,12 +101,31 @@ fn made(plan: &Plan, shares: Shares, begins: Begins) -> Kept<'static> {
             guest: 0,
         },
         room,
+        patience::WAITS,
     );
     log::log!(
         "monitor: units are made by {sources:016x}; the translation file: {}",
         kept.found()
     );
     kept
+}
+
+/// One of a machine without a file.
+#[cfg(all(feature = "selftest", feature = "checks"))]
+pub(crate) fn empty() -> Kept<'static> {
+    let nobodys = Identity {
+        units: 0,
+        settings: 0,
+        cpu: 0,
+        guest: 0,
+    };
+    Kept::open_for(
+        Begins::Anew,
+        &FILE,
+        nobodys,
+        Room::of(1 << 20),
+        patience::WAITS,
+    )
 }
 
 /// Gives the VMM a little of what is not in the file yet, if its page got nothing more for a while. For a vCPU before it sleeps.

@@ -22,7 +22,7 @@ use super::{
     ALIGN, Batch, File, Found, Given, IDENTITY, Identity, Index, Kind, Late, Listing, MOST_RECORDS,
     Miss, Opened, PageDigest, Profile, Record, Region, Store, Written, bit, regions, wanted,
 };
-use crate::lock::{Guard, Lock};
+use crate::lock::{Guard, Lock, Waits};
 use crate::{Image, REGION_PAGES};
 use image::{block, join};
 
@@ -186,10 +186,10 @@ struct Going<T> {
 }
 
 impl<T> Going<T> {
-    const fn new() -> Going<T> {
+    const fn new(waits: Waits) -> Going<T> {
         Going {
             any: AtomicBool::new(false),
-            lists: Lock::new(Vec::new()),
+            lists: Lock::new(Vec::new(), waits),
         }
     }
 
@@ -1181,19 +1181,21 @@ impl New {
 }
 
 impl<'a> Kept<'a> {
-    /// Reads the file's indexes.
+    /// As [`Kept::open_for`], for threads that have a CPU each.
+    #[cfg(not(target_os = "none"))]
     #[must_use]
     pub fn open(file: &'a dyn Sink, identity: Identity, room: Room) -> Kept<'a> {
-        Kept::open_for(Begins::Anew, file, identity, room)
+        Kept::open_for(Begins::Anew, file, identity, room, Waits::SPINNING)
     }
 
-    /// The same, for a run that begins like this.
+    /// Reads the file's indexes, for a run that begins like this. vCPUs wait for each other by `waits`.
     #[must_use]
     pub fn open_for(
         begins: Begins,
         file: &'a dyn Sink,
         identity: Identity,
         room: Room,
+        waits: Waits,
     ) -> Kept<'a> {
         let identities = wanted(&identity);
         let (ring, is_known) = Ring::open(file);
@@ -1226,7 +1228,7 @@ impl<'a> Kept<'a> {
         let kept = Kept {
             file,
             store,
-            table: Rows::new(ring.shape(), room.table),
+            table: Rows::new(ring.shape(), room.table, waits),
             blocks: ring.blocks(),
             identities,
             begins,
@@ -1246,56 +1248,66 @@ impl<'a> Kept<'a> {
             hurries: AtomicBool::new(false),
             rows,
             most_rows,
-            new: Lock::new(New {
-                batch: Batch::default(),
-                known: Batch::default(),
-                newest: BTreeMap::new(),
-                rows: 0,
-                unnoted,
-                unlisted,
-                merging: Arc::default(),
-                leaves: 0,
-                merge: None,
-                merges: false,
-                stuck: false,
-                turn: false,
-                filter,
-                ring,
-                outdated: BTreeMap::new(),
-                unplaced: BTreeSet::new(),
-                age: NEW,
-                old: [0; 2],
-                mark: (0, [0; 2]),
-                busy: false,
-                leaving: None,
-                oldest: None,
-                freed: false,
-                refused: BTreeMap::new(),
-                unsure: BTreeSet::new(),
-                again: [const { BTreeSet::new() }; 2],
-                at_hand: Halves::new(Bound::AtHand, room.at_hand),
-                profiles: Halves::new(Bound::Profiles, room.profiles),
-                regions: Halves::new(Bound::Regions, room.regions),
-                entries: Halves::new(Bound::Entries, room.entries),
-                partly: BTreeSet::new(),
-                most_waiting: room.waiting,
-                owed: 0,
-                tally: Tally {
-                    again: (room.waiting != 0).then_some(0),
-                    ..Tally::default()
+            new: Lock::new(
+                New {
+                    batch: Batch::default(),
+                    known: Batch::default(),
+                    newest: BTreeMap::new(),
+                    rows: 0,
+                    unnoted,
+                    unlisted,
+                    merging: Arc::default(),
+                    leaves: 0,
+                    merge: None,
+                    merges: false,
+                    stuck: false,
+                    turn: false,
+                    filter,
+                    ring,
+                    outdated: BTreeMap::new(),
+                    unplaced: BTreeSet::new(),
+                    age: NEW,
+                    old: [0; 2],
+                    mark: (0, [0; 2]),
+                    busy: false,
+                    leaving: None,
+                    oldest: None,
+                    freed: false,
+                    refused: BTreeMap::new(),
+                    unsure: BTreeSet::new(),
+                    again: [const { BTreeSet::new() }; 2],
+                    at_hand: Halves::new(Bound::AtHand, room.at_hand),
+                    profiles: Halves::new(Bound::Profiles, room.profiles),
+                    regions: Halves::new(Bound::Regions, room.regions),
+                    entries: Halves::new(Bound::Entries, room.entries),
+                    partly: BTreeSet::new(),
+                    most_waiting: room.waiting,
+                    owed: 0,
+                    tally: Tally {
+                        again: (room.waiting != 0).then_some(0),
+                        ..Tally::default()
+                    },
                 },
-            }),
-            going: Going::new(),
-            forgotten: Going::new(),
-            unknown: Going::new(),
-            parted: Going::new(),
-            left: Going::new(),
+                waits,
+            ),
+            going: Going::new(waits),
+            forgotten: Going::new(waits),
+            unknown: Going::new(waits),
+            parted: Going::new(waits),
+            left: Going::new(waits),
         };
         kept.new.lock().note(&newest, usize::MAX);
         if is_known {
             kept.read_ahead();
         }
         kept
+    }
+
+    /// Does `run` with the lock held that all of these take, for a test of how others wait for it.
+    #[cfg(feature = "checks")]
+    pub fn with_lock<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _new = self.new.lock();
+        run()
     }
 
     /// Has the host read ahead what the last run that began like this one wanted of the file at first, and what came to it since. A machine
@@ -3200,7 +3212,7 @@ mod tests {
         ];
         for (number, (begins, its, others, wanted)) in runs.into_iter().enumerate() {
             disk = disk.restarted();
-            let kept = Kept::open_for(begins, &disk, IDENTITY, ROOM);
+            let kept = Kept::open_for(begins, &disk, IDENTITY, ROOM, Waits::SPINNING);
             let pieces = take(&mut *disk.ahead.lock().unwrap());
             let pieces = pieces
                 .iter()
@@ -3216,7 +3228,7 @@ mod tests {
             }
             disk.is_slow.store(false, Ordering::Relaxed);
             drop(kept);
-            let kept = Kept::open_for(begins, &disk, IDENTITY, ROOM);
+            let kept = Kept::open_for(begins, &disk, IDENTITY, ROOM, Waits::SPINNING);
             for page in wanted.clone() {
                 kept.get(PageDigest(page), Ctx(0), 3, &WORDS).unwrap();
             }
@@ -3598,7 +3610,7 @@ mod tests {
     fn a_block_of_the_table_that_went_and_is_read_again_is_told() {
         let file = InMemory::new(ALIGN << 20);
         let shape = Shape::new(0, 1 << 20);
-        let [none, all] = [0, usize::MAX].map(|most| Rows::new(shape, most));
+        let [none, all] = [0, usize::MAX].map(|most| Rows::new(shape, most, Waits::SPINNING));
         let look = |rows: &Rows, slot: u64| {
             let page = (PageDigest(slot.reverse_bits()), Ctx(0));
             assert!(rows.of(&file, 16, &page, 0).is_ok_and(|its| its.is_empty()));
@@ -4464,6 +4476,31 @@ mod tests {
         assert!(kept.rest(2 * AGE, AGE));
         assert!(kept.rested.load(Ordering::Relaxed));
         assert_eq!(units_of(&disk.restarted()), 1);
+    }
+
+    /// One that only spins never empties its TLB for a holder that needs addresses, and both stand for ever.
+    #[test]
+    fn who_waits_for_the_store_waits_as_the_monitor_does() {
+        static PAUSES: AtomicU64 = AtomicU64::new(0);
+        const WAITS: Waits = Waits {
+            name: || 7,
+            pause: |holder| {
+                PAUSES.fetch_add(holder.into(), Ordering::Relaxed);
+                std::thread::yield_now();
+            },
+        };
+        let disk = Disk::default();
+        let kept = Kept::open_for(Begins::Anew, &disk, IDENTITY, ROOM, WAITS);
+        std::thread::scope(|scope| {
+            let held = kept.new.lock();
+            scope.spawn(|| kept.put(PageDigest(0), Ctx(0), 3, &full(0), &WORDS));
+            while PAUSES.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            drop(held);
+        });
+        // By the name of who has it.
+        assert_eq!(PAUSES.load(Ordering::Relaxed) % 7, 0);
     }
 
     /// The page does not go back to the old unit whenever it is read again, and the new one is in the file once.

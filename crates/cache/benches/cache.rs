@@ -1757,12 +1757,17 @@ fn full_store() {
         },
     );
     let b = Bench {
-        cache: Cache::new(user, kernel, CPUS, TABLE_ENTRIES)
-            .taking(FIT * 1250)
-            .waiting_by(Waits {
+        cache: Cache::new_for(
+            user,
+            kernel,
+            CPUS,
+            TABLE_ENTRIES,
+            Waits {
                 name: || 1,
                 pause: |_| std::thread::yield_now(),
-            }),
+            },
+        )
+        .taking(FIT * 1250),
         at: At(stub),
     };
     // What a vCPU waits for that needs room: the others leave their units, as if interrupted.

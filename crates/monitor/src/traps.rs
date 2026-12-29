@@ -232,7 +232,11 @@ extern "C" fn trap(f: &mut Frame) -> Back {
             if let Some(hook) = me.hook.get()
                 && hook(f)
             {
-                return Back::Any;
+                return if f.vector == way::BREAK {
+                    way::passed(f)
+                } else {
+                    Back::Any
+                };
             }
             if waits::refused(f) {
                 return Back::Any;

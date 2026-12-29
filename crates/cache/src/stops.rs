@@ -55,10 +55,8 @@ pub(crate) struct Stops {
 impl Stops {
     /// None, for vCPUs that wait for each other so.
     pub(crate) fn new(waits: Waits) -> Stops {
-        let mut of = Lock::new(BTreeMap::new());
-        of.wait_by(waits);
         Stops {
-            of,
+            of: Lock::new(BTreeMap::new(), waits),
             count: AtomicUsize::new(0),
             passed: AtomicUsize::new(0),
         }

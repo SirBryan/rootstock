@@ -29,7 +29,7 @@ use regret::Bound as Kind;
 use super::kept::{Half, NODE, Page, named};
 use super::sums::sum;
 use super::{ALIGN, Act, File, Late, Miss, PageDigest, Record};
-use crate::lock::Lock;
+use crate::lock::{Lock, Waits};
 use crate::queue::Queue;
 use image::reader::{Reader, Short};
 
@@ -198,7 +198,7 @@ struct Blocks {
 }
 
 impl Rows {
-    pub(super) const fn new(shape: Shape, most: usize) -> Rows {
+    pub(super) const fn new(shape: Shape, most: usize, waits: Waits) -> Rows {
         let has = Blocks {
             of: BTreeMap::new(),
             order: Queue::new(),
@@ -210,7 +210,7 @@ impl Rows {
         Rows {
             shape,
             most,
-            has: Lock::new(has),
+            has: Lock::new(has, waits),
         }
     }
 

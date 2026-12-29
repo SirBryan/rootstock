@@ -123,11 +123,10 @@ pub(crate) fn make() {
     let second = shares::second_entries(user.tables.len().into());
     MACHINE.set(Machine {
         codes: Shared::new(
-            Cache::new(user, kernel, cpus, LOOKUP_ENTRIES)
+            Cache::new_for(user, kernel, cpus, LOOKUP_ENTRIES, patience::WAITS)
                 .backed(second)
                 .taking(shares.notes as usize)
-                .marking((0..cpus as u32).map(vcpus::marks).collect())
-                .waiting_by(patience::WAITS),
+                .marking((0..cpus as u32).map(vcpus::marks).collect()),
         ),
         kept: store::open(&plan, shares, begins),
         homes: cache::Homes::of(&plan.map),

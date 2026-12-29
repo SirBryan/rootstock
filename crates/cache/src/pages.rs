@@ -19,7 +19,7 @@ pub(crate) use starts::{Entries, Gate, Start, Starts};
 use unit::Ctx;
 
 use crate::chunks::CHUNK;
-use crate::lock::Lock;
+use crate::lock::{Lock, Waits};
 use crate::marks::Numbers;
 use crate::orders::{room, step};
 use crate::placed::Chunked;
@@ -51,13 +51,13 @@ const fn of_page(at: u64) -> u64 {
 }
 
 impl Pages {
-    /// For so many bytes of code.
-    pub(crate) fn new(code: u32) -> Pages {
+    /// For so many bytes of code, and vCPUs that wait for each other so.
+    pub(crate) fn new(code: u32, waits: Waits) -> Pages {
         Pages {
             records: Chunked::new(room(Number::MOST as usize), Code::new),
             frames: Index::new(code),
             addresses: Index::new(code),
-            numbers: Lock::new(Numbers::new(room(Number::MOST as usize))),
+            numbers: Lock::new(Numbers::new(room(Number::MOST as usize)), waits),
             end: AtomicU32::new(0),
         }
     }
@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_place_has_one_page_whoever_asks_for_it() {
-        let pages = Pages::new(1 << 24);
+        let pages = Pages::new(1 << 24, Waits::SPINNING);
         let at = place(PAGE, 7 * PAGE, EL0);
         assert_eq!(pages.at_place(&at), None);
         let (one, new) = pages.enter(&at).unwrap();
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_page_that_goes_makes_place_for_another_and_keeps_its_number_until_it_is_free() {
-        let pages = Pages::new(1 << 24);
+        let pages = Pages::new(1 << 24, Waits::SPINNING);
         let at = place(PAGE, 7 * PAGE, EL0);
         let (number, _) = pages.enter(&at).unwrap();
         pages.code(number).unwrap().go();
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn the_indexes_say_what_a_plain_map_says() {
-        let pages = Pages::new(1 << 24);
+        let pages = Pages::new(1 << 24, Waits::SPINNING);
         let mut plain = BTreeMap::new();
         let mut random = 1u64;
         let mut next = |below: u64| {

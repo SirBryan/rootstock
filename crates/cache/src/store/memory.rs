@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use super::{ALIGN, Act, File, Sink};
-use crate::lock::Lock;
+use crate::lock::{Lock, Waits};
 
 /// Does all that it is asked for at once.
 pub struct InMemory {
@@ -18,7 +18,7 @@ impl InMemory {
     pub const fn new(size: usize) -> InMemory {
         InMemory {
             size: size - size % ALIGN,
-            bytes: Lock::new(Vec::new()),
+            bytes: Lock::new(Vec::new(), Waits::SPINNING),
         }
     }
 
@@ -33,7 +33,7 @@ impl InMemory {
     pub(super) fn copy(&self) -> InMemory {
         InMemory {
             size: self.size,
-            bytes: Lock::new(self.bytes.lock().clone()),
+            bytes: Lock::new(self.bytes.lock().clone(), Waits::SPINNING),
         }
     }
 

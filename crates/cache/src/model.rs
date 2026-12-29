@@ -1297,10 +1297,16 @@ fn round(world: &World, number: u64) -> (Did, [u64; 4]) {
     let (user, kernel) = (level(), level());
     let link = user.code.run(0);
     // There may be fewer CPUs than threads. One that only spins keeps the CPU from whoever has the lock.
-    let cache = Cache::new(user, kernel, world.vcpus, world.entries).waiting_by(Waits {
-        name: || 1,
-        pause: |_| std::thread::yield_now(),
-    });
+    let cache = Cache::new_for(
+        user,
+        kernel,
+        world.vcpus,
+        world.entries,
+        Waits {
+            name: || 1,
+            pause: |_| std::thread::yield_now(),
+        },
+    );
     let mut cache = cache.taking(world.notes);
     let marks: Vec<_> = (0..world.vcpus).map(|_| marks()).collect();
     if is_marking {
