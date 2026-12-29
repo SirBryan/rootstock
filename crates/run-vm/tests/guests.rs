@@ -862,6 +862,8 @@ mod tests {
     struct Rest {
         /// A CPU without PCID and without SHA, as the older ones of PCs are.
         is_old: bool,
+        /// A host whose KVM can't throw a vCPU out for another one, as before Linux 5.17: each answer to a TLBI is waited for.
+        is_host_old: bool,
         /// A translation file, and no vCPU of the monitor's own, so that the others do its work.
         is_kept: bool,
     }
@@ -870,6 +872,8 @@ mod tests {
         fn of(part: usize) -> Rest {
             Rest {
                 is_old: has_other_machines() && part.is_multiple_of(4),
+                // With the checks the others are thrown out at once, so all parts are to have that there.
+                is_host_old: has_other_machines() && !has_checks() && part % 4 == 3,
                 // The parts that have none here have one with the checks.
                 is_kept: (part / 2 + usize::from(has_checks())).is_multiple_of(2),
             }
@@ -877,6 +881,7 @@ mod tests {
 
         fn set(self, machine: &mut Machine<'_>, path: &Path) {
             (machine.without_sha, machine.without_pcid) = (self.is_old, self.is_old);
+            machine.without_hyperv = self.is_host_old;
             if self.is_kept {
                 machine.own_cpu = false;
                 machine.store = Some(path.to_path_buf());
