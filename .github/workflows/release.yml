@@ -1,0 +1,133 @@
+# Publishes what `.github/release.sh` builds: nightlies each day that master has a new commit, and weeklies on Mondays.
+# Started by hand on master, it publishes the nightly of a commit that has none. A push to public/release-rehearsal publishes a pre-release, reads it back and deletes it.
+name: Release
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [public/release-rehearsal]
+
+permissions:
+  contents: read
+
+# Not the group of ci.yml, which this calls: each would wait for the other.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  due:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.due.outputs.version }}
+      nightly: ${{ steps.due.outputs.nightly }}
+      weekly: ${{ steps.due.outputs.weekly }}
+      rehearsal: ${{ steps.due.outputs.rehearsal }}
+      any: ${{ steps.due.outputs.any }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/release.sh selftest
+      - id: due
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REHEARSAL: ${{ github.event_name == 'push' }}
+          BY_HAND: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          version=$(.github/release.sh version)
+          # A schedule runs on the default branch, whichever that is, and only what is on master is released.
+          case $(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...master" --jq .status) in
+            identical | ahead) published=true ;;
+            *) published=$REHEARSAL ;;
+          esac
+          if [ "$REHEARSAL" = true ]; then
+            due=$(printf 'nightly=false\nweekly=false')
+          else
+            listing=$(gh release list --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt)
+            due=$(.github/release.sh due "$(date -u +%s)" "$version" <<< "$listing")
+            if [ "$BY_HAND" = true ]; then due=${due/weekly=true/weekly=false}; fi
+          fi
+          if [ "$published" = false ]; then echo "$GITHUB_SHA isn't on master"; due=${due//=true/=false}; fi
+          any=$REHEARSAL
+          case $due in *=true*) any=true ;; esac
+          printf '%s\n' "version=$version" "$due" "rehearsal=$REHEARSAL" "any=$any" | tee -a "$GITHUB_OUTPUT"
+
+  # Nothing is released of a commit that the whole check has not passed on.
+  check:
+    needs: due
+    if: needs.due.outputs.any == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: due
+    if: needs.due.outputs.any == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: .github/release.sh programs out
+      - run: .github/release.sh source out
+      # Builds all of it a second time, from the source file.
+      - run: .github/release.sh check out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  arm64:
+    needs: build
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      # An upload keeps no file's right to run.
+      - run: chmod +x out/hello && .github/release.sh try out/rootstock-*-arm64.tar.gz out/hello
+
+  publish:
+    needs: [due, check, build, arm64]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    # The one job that may write.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.due.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - if: needs.due.outputs.nightly == 'true'
+        run: .github/release.sh publish nightly "$VERSION" "$GITHUB_SHA" out
+      - if: needs.due.outputs.weekly == 'true'
+        run: .github/release.sh publish weekly "$VERSION" "$GITHUB_SHA" out
+      - if: github.event_name == 'schedule'
+        run: .github/release.sh prune
+      - if: needs.due.outputs.rehearsal == 'true'
+        run: .github/release.sh publish rehearsal "$VERSION" "$GITHUB_SHA" out
+      - if: always() && needs.due.outputs.rehearsal == 'true'
+        run: .github/release.sh unrehearse "$VERSION"

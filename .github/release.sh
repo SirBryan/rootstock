@@ -1,0 +1,494 @@
+#!/usr/bin/env bash
+# The steps of .github/workflows/release.yml. All but the last group run on any x86-64 Linux with a C compiler, rustup, jq and binutils.
+#
+#   release.sh version               DATE.SHORTCOMMIT of what lies here: of git's HEAD, or of the file VERSION in a release's source
+#   release.sh programs OUT          builds the programs and writes OUT/rootstock-VERSION-x86_64.tar.gz and -arm64.tar.gz.
+#                                    With vendor/ here, as in a release's source, without the network
+#   release.sh source OUT            writes OUT/rootstock-VERSION-source.tar.gz: git's HEAD, its dependencies' sources, and VERSION
+#   release.sh check OUT             unpacks what lies there. Says whether anything names this machine, builds it all again from the source
+#                                    file in another directory and says which files differ, runs run-user, and writes OUT/SHA256SUMS
+#   release.sh try ARCHIVE HELLO     runs HELLO, a static arm64 program that says hello, with the archive's run-user on this CPU
+#
+#   release.sh due NOW VERSION       from `gh release list --json tagName,isPrerelease,isDraft,publishedAt`: which releases VERSION is to have
+#   release.sh selftest              what `due` and `prune` choose, on listings made up for it
+#
+#   release.sh publish nightly|weekly|rehearsal VERSION COMMIT DIR
+#   release.sh prune                 deletes nightlies older than 7 days, but never the newest
+#   release.sh unrehearse VERSION    deletes the rehearsal
+#
+# The last three change GitHub's releases in the workflow's own runs only. Anywhere else they say what they would do.
+#
+# A shell script, as it only puts other programs in a row.
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+version_re='[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9a-f]{7}'
+
+# What is released, a program a line: the archive, the file in it, the package, --bin or --example with its name, the target.
+# A monitor is written twice, as the flat file that a VMM loads and as ELF, in which the addresses of its log can be looked up.
+programs='
+x86_64 monitor/monitor             monitor       --bin monitor        x86_64-unknown-none
+x86_64 bin/run-user                run-user      --bin run-user       x86_64-unknown-linux-musl
+arm64  monitor/monitor-arm64       monitor-arm64 --bin monitor-arm64  aarch64-unknown-none-softfloat
+arm64  bin/run-user                run-user      --bin run-user       aarch64-unknown-linux-musl
+'
+
+die() {
+  echo "release.sh: $*" >&2
+  exit 1
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+# --- What it is ---
+
+# known FIELD: version, commit, time (of the commit, in seconds since 1970).
+known() {
+  local commit time
+  if [[ -f $root/VERSION ]]; then
+    sed -n "s/^$1: //p" "$root/VERSION"
+    return
+  fi
+  read -r commit time < <(git -C "$root" show -s --no-show-signature --format='%H %ct' HEAD)
+  case $1 in
+    version) echo "$(date -u -d "@$time" +%F).${commit:0:7}" ;;
+    commit) echo "$commit" ;;
+    time) echo "$time" ;;
+  esac
+}
+
+version_file() {
+  echo "version: $(known version)"
+  echo "commit: $(known commit)"
+  echo "time: $(known time)"
+  echo "compiler: $(cd "$root" && rustc --version)"
+}
+
+# pack DIR FILE: the same bytes for the same content, whoever packs it and when.
+pack() {
+  tar -C "$(dirname "$1")" --sort=name --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX --mtime="@$(known time)" --format=gnu -cf - "$(basename "$1")" |
+    gzip -9n >"$2"
+}
+
+# --- Building ---
+
+# cargo without what the user or the machine has set, and without the paths of this machine in what it makes.
+# trim-paths and not a flag of rustc's: made-of takes the flags into the number by which a translation file is known.
+in_tree() {
+  local sources=(--locked)
+  if [[ -d $root/vendor ]]; then
+    sources+=(--offline --config 'source.crates-io.replace-with="vendored"' --config "source.vendored.directory=\"$root/vendor\"")
+  fi
+  (cd "$root" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_BUILD_TARGET \
+    RUSTC_WRAPPER='' CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$scratch/target" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    CARGO_TARGET_AARCH64_UNKNOWN_NONE_SOFTFLOAT_LINKER="$scratch/link-twice" \
+    cargo "$1" "${sources[@]}" --config 'profile.dist.trim-paths="all"' "${@:2}")
+}
+
+# linked CARGO'S_OUTPUT: every file and library not our own that went into a program. What is on no list here needs a notice first.
+linked() {
+  local name crates files
+  crates=$(sed -n '/^{/p' "$1" | jq -r 'select(.reason == "compiler-artifact") | .package_id | select(startswith("path+file://") | not)' | sed -E 's/.*[#/]([^#/@]+)@.*/\1/' | sort -u)
+  for name in $crates; do
+    case $name in
+      libc) echo "crate $name" ;;
+      *) die "the crate $name is linked into a program, and THIRD-PARTY.txt has no notice of it" ;;
+    esac
+  done
+  # rustc says how it calls the linker. Its own temporary files have the objects of our code and a list of symbols.
+  files=$(grep -v '^{' "$1" | grep -oE '"[^"]+\.(o|a|rlib|so)"|"-l[^"]+"' | tr -d '"' | sort -u) || die "rustc didn't say what it linked"
+  while read -r name; do
+    case $name in
+      "$scratch"/target/* | */rustc??????/*.o) ;;
+      */self-contained/*crt1.o | */self-contained/crt[in].o | */self-contained/libc.a | -lc) echo "musl" ;;
+      */self-contained/crtbegin*.o | */self-contained/crtend*.o | */self-contained/libunwind.a | -lunwind) echo "llvm" ;;
+      */lib/rustlib/*/lib/lib*.rlib) echo "rust" ;;
+      *) die "$name is linked into a program, and THIRD-PARTY.txt has no notice of it" ;;
+    esac
+  done <<<"$files"
+}
+
+# third_party DIR LINKED: THIRD-PARTY.txt and the longer texts beside it.
+third_party() {
+  local rust crate
+  rust=$(cd "$root" && rustc --print sysroot)/share/doc/rust
+  mkdir "$1/third-party"
+  {
+    echo "What is linked into the programs of this archive and isn't Rootstock's own. All of it may be passed on in this form, with these notices."
+    echo
+    echo "Arm's machine-readable architecture (BSD-3-Clause)"
+    echo "  Tables made from it are compiled into every program. Notice: spec/LICENSE-ARM"
+    echo "Rust's standard library and compiler-builtins, with the crates they use (MIT or Apache-2.0, and others)"
+    echo "  $(cd "$root" && rustc --version). Notices: third-party/rust-library.html. Source: https://github.com/rust-lang/rust"
+    /bin/cp "$rust/COPYRIGHT-library.html" "$1/third-party/rust-library.html"
+    /bin/cp "$rust/licenses/Apache-2.0.txt" "$rust/licenses/MIT.txt" "$1/third-party/"
+    if grep -qx llvm "$2"; then
+      echo "LLVM's libunwind and the start and end of a program from its compiler-rt (Apache-2.0 WITH LLVM-exception)"
+      echo "  In bin/. Licence: third-party/Apache-2.0.txt with third-party/LLVM-exception.txt. Source: https://github.com/rust-lang/llvm-project"
+      /bin/cp "$rust/licenses/LLVM-exception.txt" "$1/third-party/"
+    fi
+    if grep -qx musl "$2"; then
+      echo "musl, the C library (MIT)"
+      echo "  In bin/. Notice: third-party/musl.txt. Source: https://musl.libc.org"
+      /bin/cp "$root/.github/notices/musl.txt" "$1/third-party/"
+    fi
+    if grep -qx 'crate libc' "$2"; then
+      crate=$(in_tree metadata --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name == "libc") | "\(.version) \(.manifest_path)"')
+      echo "The crate libc ${crate%% *} (MIT or Apache-2.0)"
+      echo "  In bin/. Notice: third-party/libc-crate.txt. Source: vendor/libc in Rootstock's source file"
+      /bin/cp "$(dirname "${crate#* }")/LICENSE-MIT" "$1/third-party/libc-crate.txt"
+    fi
+  } >"$1/THIRD-PARTY.txt"
+}
+
+readme() { # x86_64|arm64
+  cat <<EOF
+Rootstock $(known version) for Linux on $([[ $1 == arm64 ]] && echo "plain arm64: arm64e software" || echo "x86-64: arm64 and arm64e software")
+
+Rootstock is in beta. https://github.com/steelbrain/rootstock says what it can run, on which CPUs, and what its limits are.
+
+bin/run-user PROGRAM [ARGS...]
+  Runs a static arm64 Linux program as a command. It needs nothing else, and no special rights.
+
+EOF
+  if [[ $1 == x86_64 ]]; then
+    cat <<EOF
+monitor/monitor.bin
+  Runs a whole arm64 system in a KVM virtual machine. It is the file that a virtual machine monitor loads, by the rules in
+  include/monitor_abi.h. QEMU has no support for it yet, and macOS needs a QEMU of our own that isn't published. So this file is for
+  whoever writes the other side.
+monitor/monitor.elf
+  The same with its symbols. The monitor's log has addresses such as +0x1234 when something is wrong:
+  llvm-symbolizer -i -C -f -e monitor/monitor.elf 0x1234
+EOF
+  else
+    cat <<EOF
+monitor/monitor-arm64.bin
+  Runs a whole arm64e Linux in a KVM virtual machine. QEMU starts it on its machine "virt" with a GICv2, in place of a kernel:
+  crates/monitor-arm64 in the source says how the memory has to look.
+monitor/monitor-arm64.elf
+  The same with its symbols.
+EOF
+  fi
+  cat <<EOF
+
+Rootstock's licence is GPL-2.0-or-later OR LGPL-3.0-or-later, at your choice: LICENSE and LICENSES/. What else is in the programs is in
+THIRD-PARTY.txt. The complete source is rootstock-$(known version)-source.tar.gz in the same release. VERSION names the commit and the compiler.
+EOF
+}
+
+# same_bytes ELF FLAT: whether the file that was linked flat is what the ELF file has in memory.
+same_bytes() {
+  local offset address size first='' end=0
+  while read -r offset address size; do
+    first=${first:-$address}
+    cmp -n "$((size))" -i "$((offset)):$((address - first))" "$1" "$2" || return 1
+    end=$((address - first + size))
+  done < <(readelf -lW "$1" | awk '$1 == "LOAD" && $5 != "0x000000" { print $2, $3, $5 }')
+  [[ $end != 0 && $(stat -c %s "$2") == "$end" ]]
+}
+
+programs() { # OUT
+  local out version arch file package kind name target dir made
+  mkdir -p "$1" && out=$(cd "$1" && pwd) && version=$(known version)
+  (cd "$root" && rustup target add x86_64-unknown-linux-musl) # The others are in rust-toolchain.toml.
+  # The script of monitor-arm64 has the linker write a flat file. The same call once more writes the ELF file.
+  cat >"$scratch/link-twice" <<EOF
+#!/bin/sh
+rust-lld "\$@" && exec rust-lld "\$@" --oformat=elf -o "$scratch/twin.elf"
+EOF
+  chmod +x "$scratch/link-twice"
+  while read -r arch file package kind name target; do
+    [[ -n $arch ]] || continue
+    dir=$scratch/rootstock-$version-$arch
+    mkdir -p "$(dirname "$dir/$file")"
+    in_tree rustc -p "$package" "$kind" "$name" --profile dist --target "$target" --message-format=json-render-diagnostics -- --print link-args >"$scratch/said"
+    linked "$scratch/said" >"$scratch/linked"
+    cat "$scratch/linked" >>"$scratch/linked-$arch"
+    made=$(sed -n '/^{/p' "$scratch/said" | jq -r 'select(.reason == "compiler-artifact") | .executable // empty')
+    case $target in
+      x86_64-unknown-none)
+        /bin/cp "$made" "$dir/$file.elf"
+        in_tree run -q -p run-vm --example flat -- "$dir/$file.elf" "$dir/$file.bin"
+        ;;
+      aarch64-unknown-none-softfloat)
+        /bin/cp "$made" "$dir/$file.bin"
+        /bin/cp "$scratch/twin.elf" "$dir/$file.elf"
+        same_bytes "$dir/$file.elf" "$dir/$file.bin" || die "$file.elf isn't $file.bin with symbols"
+        ;;
+      *) /bin/cp "$made" "$dir/$file" ;;
+    esac
+  done <<<"$programs"
+  mkdir "$scratch/rootstock-$version-x86_64/include"
+  /bin/cp "$root/crates/abi/include/monitor_abi.h" "$scratch/rootstock-$version-x86_64/include/"
+  for arch in x86_64 arm64; do
+    dir=$scratch/rootstock-$version-$arch
+    /bin/cp -R "$root/LICENSE" "$root/LICENSES" "$dir/"
+    mkdir "$dir/spec"
+    /bin/cp "$root/spec/LICENSE-ARM" "$dir/spec/"
+    readme "$arch" >"$dir/README.txt"
+    version_file >"$dir/VERSION"
+    third_party "$dir" "$scratch/linked-$arch"
+    pack "$dir" "$out/rootstock-$version-$arch.tar.gz"
+  done
+}
+
+source_file() { # OUT
+  local out dir
+  mkdir -p "$1" && out=$(cd "$1" && pwd)
+  dir=$scratch/source/rootstock-$(known version)
+  mkdir -p "$dir"
+  git -C "$root" archive HEAD | tar -x -C "$dir"
+  (cd "$dir" && cargo vendor -q --locked --versioned-dirs vendor >/dev/null)
+  {
+    version_file
+    echo
+    echo "This is the complete source of the programs in this release, with their dependencies in vendor/. On x86-64 Linux with a C compiler,"
+    echo "rustup, jq and binutils, this builds them, without the network once rustup has the compiler:"
+    echo
+    echo "  .github/release.sh programs OUT"
+  } >"$dir/VERSION"
+  pack "$dir" "$out/$(basename "$dir")-source.tar.gz"
+}
+
+# --- Checking ---
+
+try() { # ARCHIVE HELLO
+  local dir said
+  dir=$(mktemp -d "$scratch/try.XXXXXX")
+  tar -xzf "$1" -C "$dir" --strip-components=1
+  said=$("$dir/bin/run-user" "$2")
+  [[ $said == 'hello from aarch64' ]] || die "$1: run-user ran $2, which said \"$said\""
+  echo "$(basename "$1"): $said"
+}
+
+check() { # OUT
+  local out version arch dir name words found again
+  out=$(cd "$1" && pwd) version=$(known version)
+  mkdir "$scratch/unpacked" "$scratch/again"
+  for arch in x86_64 arm64 source; do
+    tar -xzf "$out/rootstock-$version-$arch.tar.gz" -C "$scratch/unpacked"
+  done
+  words=("$HOME/" "$root/" "$(dirname "$scratch")/tmp." "${CARGO_HOME:-$HOME/.cargo}/" "${RUSTUP_HOME:-$HOME/.rustup}/" "$(uname -n)" /home/)
+  for arch in x86_64 arm64; do
+    dir=$scratch/unpacked/rootstock-$version-$arch
+    for name in LICENSE LICENSES/GPL-2.0-or-later.txt LICENSES/LGPL-3.0-or-later.txt spec/LICENSE-ARM THIRD-PARTY.txt third-party/rust-library.html \
+      third-party/musl.txt third-party/libc-crate.txt third-party/LLVM-exception.txt VERSION README.txt; do
+      [[ -s $dir/$name ]] || die "the archive for $arch has no $name"
+    done
+    found=$(grep -raoF "${words[@]/#/-e}" "$dir/bin" "$dir/monitor" | sort | uniq -c | head -20) || true
+    [[ -z $found ]] || die "the programs for $arch name the machine that built them: $found"
+    while read -r name; do
+      ! readelf -lW "$name" | grep -q INTERP || die "$name isn't static"
+    done < <(find "$dir/bin" -type f)
+  done
+  # In a directory of another name, with nothing that cargo has kept here.
+  again=$scratch/unpacked/rootstock-$version
+  CARGO_HOME="$scratch/cargo" "$again/.github/release.sh" programs "$scratch/again"
+  mkdir "$scratch/second"
+  for arch in x86_64 arm64; do
+    tar -xzf "$scratch/again/rootstock-$version-$arch.tar.gz" -C "$scratch/second"
+    dir=rootstock-$version-$arch
+    # The source is complete, as this was built from it. That the bytes are the same is more than a release has to have.
+    found=$(diff -rq "$scratch/unpacked/$dir" "$scratch/second/$dir" | sed "s|$scratch/||g") || true
+    if [[ -z $found ]]; then echo "$dir: the same, byte for byte, when it is built from the source file"; else
+      while read -r name; do echo "::warning::the second build: $name"; done <<<"$found"
+    fi
+  done
+  # The README's first program.
+  echo 'fn main() { println!("hello from {}", std::env::consts::ARCH) }' >"$scratch/hello.rs"
+  (cd "$root" && rustc --target aarch64-unknown-linux-musl -C linker=rust-lld -o "$out/hello" "$scratch/hello.rs")
+  try "$out/rootstock-$version-x86_64.tar.gz" "$out/hello"
+  (cd "$out" && sha256sum rootstock-*.tar.gz >SHA256SUMS && cat SHA256SUMS)
+}
+
+# --- When, and what goes ---
+
+# due NOW VERSION: a nightly if this commit has none, and a weekly on Mondays (UTC) or when the newest is over 7 days old or there is none.
+due() {
+  jq -r --argjson now "$1" --arg version "$2" --arg re "^$version_re\$" '
+    map(select(.isDraft | not)) as $out
+    | ($out | map(select((.isPrerelease | not) and (.tagName | test($re))))) as $weeklies
+    | ($weeklies | map(.publishedAt | fromdateiso8601) | max) as $last
+    | "nightly=\($out | any(.tagName == "nightly-" + $version) | not)",
+      "weekly=\(($weeklies | any(.tagName == $version) | not)
+        and (($now | gmtime | .[6]) == 1 or $last == null or $last < $now - 7 * 86400))"'
+}
+
+# old NOW: the nightlies that go.
+old() {
+  jq -r --argjson now "$1" --arg re "^nightly-$version_re\$" '
+    map(select(.isPrerelease and (.isDraft | not) and (.tagName | test($re))))
+    | sort_by(.publishedAt) | .[:-1][]
+    | select((.publishedAt | fromdateiso8601) < $now - 7 * 86400) | .tagName'
+}
+
+last_weekly() {
+  jq -r --arg re "^$version_re\$" '
+    map(select((.isPrerelease or .isDraft | not) and (.tagName | test($re)))) | sort_by(.publishedAt) | last | .tagName // empty'
+}
+
+selftest() {
+  local all idle at version of want got
+  release() { jq -nc --arg tag "$1" --argjson pre "$2" --argjson draft "$3" --arg at "$4" '{tagName: $tag, isPrerelease: $pre, isDraft: $draft, publishedAt: (if $at == "" then null else $at end)}'; }
+  same() { [[ $2 == "$3" ]] || die "selftest: $1: \"$2\" and not \"$3\""; }
+  # The newest weekly came out on Tuesday 2026-12-01. Nothing below it is a weekly or a nightly, whatever it is called.
+  all=$({
+    release 2026-11-24.1111111 false false 2026-11-24T08:10:00Z
+    release 2026-12-01.2222222 false false 2026-12-01T08:10:00Z
+    release nightly-2026-12-01.aaaaaaa true false 2026-12-01T08:10:00Z
+    release nightly-2026-12-02.bbbbbbb true false 2026-12-02T08:10:00Z
+    release nightly-2026-12-08.ccccccc true false 2026-12-08T08:30:00Z
+    release nightly-2026-12-14.ddddddd true false 2026-12-14T08:10:00Z
+    release 2026-12-13.3333333 true false 2026-12-13T08:10:00Z
+    release 2026-12-12.4444444 false true ''
+    release nightly-2026-11-02.eeeeeee true true ''
+    release nightly-2026-11-03.fffffff false false 2026-11-03T08:10:00Z
+    release nightly-by-hand true false 2026-11-01T08:10:00Z
+    release rehearsal-2026-11-01.5555555 true false 2026-11-01T08:10:00Z
+    release first-try false false 2026-12-14T08:10:00Z
+  } | jq -s .)
+  idle=$(jq '[.[] | select(.tagName | endswith("aaaaaaa") or endswith("bbbbbbb"))]' <<<"$all")
+  # 1797321600 is Tuesday 2026-12-15, 08:00 UTC.
+  same "what goes" "$(old 1797321600 <<<"$all" | xargs)" 'nightly-2026-12-01.aaaaaaa nightly-2026-12-02.bbbbbbb'
+  same "what goes after an idle month" "$(old 1799321600 <<<"$idle")" nightly-2026-12-01.aaaaaaa
+  same "what goes of none" "$(old 1797321600 <<<'[]')" ''
+  same "the last weekly" "$(last_weekly <<<"$all")" 2026-12-01.2222222
+  same "the last weekly of none" "$(last_weekly <<<'[]')" ''
+  while read -r at version of want; do
+    case $of in all) got=$all ;; idle) got=$idle ;; none) got='[]' ;; esac
+    same "due at $(date -u -d "@$at" '+%a %F %R') for $version of $of" "$(due "$at" "$version" <<<"$got" | sed 's/.*=//' | xargs | tr ' ' ,)" "$want"
+  done <<'EOF'
+1796198400 2026-12-02.9999999 all true,false
+1796630400 2026-12-06.9999999 all true,true
+1796630400 2026-12-01.2222222 all true,false
+1796717100 2026-12-08.9999999 all true,false
+1796717700 2026-12-08.9999999 all true,true
+1797321600 2026-12-14.ddddddd all false,true
+1797321600 2026-12-02.bbbbbbb idle false,true
+1797321600 2026-12-15.9999999 none true,true
+EOF
+  echo "selftest: passed"
+}
+
+# --- GitHub ---
+
+# ours WHAT: whether this run of the workflow may do that. Else it is only said.
+ours() {
+  case $1 in
+    rehearsal) [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/public/release-rehearsal ]] ;;
+    nightly) [[ ${GITHUB_EVENT_NAME:-} =~ ^(schedule|workflow_dispatch)$ && ${GITHUB_REF:-} =~ ^refs/heads/(master|development)$ ]] ;;
+    *) [[ ${GITHUB_EVENT_NAME:-} == schedule && ${GITHUB_REF:-} =~ ^refs/heads/(master|development)$ ]] ;;
+  esac
+}
+
+# does WHAT COMMAND...: the command, or how it reads.
+does() {
+  if ours "$1"; then "${@:2}"; else
+    printf 'would run:'
+    printf ' %q' "${@:2}"
+    echo
+  fi
+}
+
+listing() {
+  gh release list --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt
+}
+
+notes() { # nightly|weekly|rehearsal VERSION COMMIT
+  local tree=https://github.com/steelbrain/rootstock/blob/$3
+  echo "Rootstock runs arm64 and arm64e software, unmodified, on CPUs that can't run it by themselves. **It is in beta.**"
+  echo "[The README]($tree/README.md) says what it can run, which CPUs it was tested on, and its limits."
+  echo
+  case $1 in
+    nightly) echo "This is a nightly build of commit $3. It goes away after a week." ;;
+    weekly) echo "This is the weekly build, of commit $3." ;;
+    rehearsal) echo "This is a test of how releases are made. It goes away at once." ;;
+  esac
+  cat <<EOF
+
+| File | What it is | What it needs |
+|---|---|---|
+| \`rootstock-$2-x86_64.tar.gz\` | \`run-user\`, which runs static arm64 Linux programs as commands, and the monitor, which runs whole arm64 systems in a virtual machine | Linux on x86-64. The monitor needs KVM and a program that loads it |
+| \`rootstock-$2-arm64.tar.gz\` | The same for arm64e software on plain arm64 | Linux on arm64. The monitor needs KVM and QEMU |
+| \`rootstock-$2-source.tar.gz\` | The complete source of both, dependencies included, and how to build them | |
+| \`SHA256SUMS\` | The sums of these | |
+
+To try it on an x86-64 PC, unpack the first and give it any static arm64 Linux program:
+
+\`\`\`sh
+tar xzf rootstock-$2-x86_64.tar.gz
+./rootstock-$2-x86_64/bin/run-user PROGRAM [ARGS...]
+\`\`\`
+
+**macOS doesn't run with what is here.** It needs a QEMU with an accelerator for Rootstock, which isn't published yet.
+
+These files are built on GitHub's machines from the commit above, after \`cargo xtask check\` has passed on it. The virtual
+machine tests aren't part of that: they run on machines of our own.
+
+License: GPL-2.0-or-later OR LGPL-3.0-or-later. \`THIRD-PARTY.txt\` in each archive names what else is in the programs.
+EOF
+}
+
+publish() { # nightly|weekly|rehearsal VERSION COMMIT DIR
+  local kind=$1 version=$2 commit=$3 tag args last want got
+  local files=("$4"/rootstock-*.tar.gz "$4/SHA256SUMS")
+  (cd "$4" && sha256sum --quiet -c SHA256SUMS) && [[ ${#files[@]} == 4 ]] || die "$4 doesn't have the three archives and their sums"
+  notes "$kind" "$version" "$commit" >"$scratch/notes"
+  args=(--target "$commit" --notes-file "$scratch/notes")
+  case $kind in
+    nightly | rehearsal) tag=$kind-$version args+=(--prerelease --latest=false) ;;
+    weekly)
+      tag=$version args+=(--latest)
+      # GitHub adds what has changed since. The first one would list all of history.
+      last=$(listing | last_weekly)
+      [[ -z $last ]] || args+=(--generate-notes --notes-start-tag "$last")
+      ;;
+    *) die "$kind is no kind of release" ;;
+  esac
+  does "$kind" gh release create "$tag" "${files[@]}" --title "$tag" "${args[@]}"
+  if ! ours "$kind"; then
+    cat "$scratch/notes"
+    return
+  fi
+  want=$({ [[ $kind == weekly ]] && echo false || echo true; stat -c '%n %s' "${files[@]}" | sed 's|.*/||' | sort; })
+  got=$(gh release view "$tag" --json isPrerelease,assets --jq '.isPrerelease, (.assets | sort_by(.name)[] | "\(.name) \(.size)")')
+  [[ $(sort <<<"$got") == "$(sort <<<"$want")" ]] || die "$tag is out, but GitHub has of it: $got"
+  gh release download "$tag" --dir "$scratch/back"
+  (cd "$scratch/back" && sha256sum --quiet -c SHA256SUMS) || die "$tag is out, but its files come back otherwise"
+  echo "$tag is out, and its files come back as they were"
+}
+
+prune() {
+  local tag
+  for tag in $(listing | old "$(date -u +%s)"); do
+    does nightly gh release delete "$tag" --yes --cleanup-tag
+  done
+}
+
+unrehearse() { # VERSION
+  local tag=rehearsal-$1
+  does rehearsal gh release delete "$tag" --yes --cleanup-tag
+  ! ours rehearsal || [[ -z $(git -C "$root" ls-remote --tags origin "refs/tags/$tag") ]] || die "the tag $tag is still there"
+}
+
+usage() {
+  sed -n '2,/^set -/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+case "${1:-} $#" in
+  'version 1') known version ;;
+  'programs 2') programs "$2" ;;
+  'source 2') source_file "$2" ;;
+  'check 2') check "$2" ;;
+  'try 3') try "$2" "$3" ;;
+  'due 3') due "$2" "$3" ;;
+  'selftest 1') selftest ;;
+  'publish 5') publish "$2" "$3" "$4" "$5" ;;
+  'prune 1') prune ;;
+  'unrehearse 2') unrehearse "$2" ;;
+  *) usage ;;
+esac
