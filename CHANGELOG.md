@@ -8,8 +8,26 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+## 0.1.0-beta.2 - 2026-12-29
+
+Monitor ABI 8, as in 0.1.0-beta.1. A machine that was suspended under that one can go on with this one, though nobody has tried it.
+
+### New
+
+- `bin/linux` in the archive for x86-64 starts an arm64 Linux in a virtual machine, with its console on your terminal.
+  [crates/run-vm](crates/run-vm/README.md#linux-from-a-distribution) says which kernels start.
+
+### Fixed
+
+- A guest's program could, very seldom, run code of a page that its page tables no longer led to. It took two pages at one address, of which one had left and
+  come back. We found it by reading the code. No guest is known to have met it.
+- A kernel with 48 bits of address is refused with a sentence that says so, where the log had a crash before.
+- `run-user` gives a program the name of its thread. Static busybox programs of some distributions began with "unsupported: system call 167".
+
+### Changed
+
 - macOS can be run with what is public: [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s `reims-ctl` starts it on Rootstock, and its QEMU has the accelerator
-  that 0.1.0-beta.1 needs. [docs/qemu.md](docs/qemu.md) says how to build and use it by hand.
+  that both releases need. [docs/qemu.md](docs/qemu.md) says how to build and use it by hand.
 - The monitor's log begins with its version and the CPU's features, so that a log from somebody else's PC can be read.
 
 ## 0.1.0-beta.1 - 2026-12-29
