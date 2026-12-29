@@ -38,6 +38,8 @@ again.
 
 ### Fixed
 
+- Code that keeps running while the guest's kernel changes mappings was slower in both betas than it had been before them. Most of that is mended, not all:
+  in our test on a Zen 4 one round of such code takes 157 ns, where the betas took 270 and what was before them 127. It is this case alone that is quicker.
 - A program could see half of what another virtual processor had written with one LDP or STP of two 32-bit registers, where ARM promises both halves at
   once. It took an access that the monitor does by itself, as it seldom does. A test found it; no guest is known to have met it.
 - When `bin/linux` refuses a kernel, it gives the address of the page that says which start. It named a file that only the source has.
