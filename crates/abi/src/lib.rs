@@ -202,7 +202,8 @@ pub struct Shared {
     /// Not 0: every vCPU is to stop between two ARM instructions, write its [`Registers`] with this number in `parked`, and make the call
     /// [`Call::Parked`]. The VMM sets it, sends each vCPU [`VECTOR`], and makes it 0 once it has seen enough, or doesn't want to wait
     /// any longer: some may not have called by then. Each time it is one more than the last time, and it comes round to 1.
-    /// Not before `registers_at` is there. All are parked once each has called with this number.
+    /// Not before `registers_at` is there. All are parked once each has called with this number. The VMM lets a vCPU that has called go on
+    /// only once this is 0 or another number.
     ///
     /// That holds for vCPUs that sleep or are switched off as well. One that waits for another, for its answer to a `dsb`, still gets it:
     /// whoever parks has let go of all that others may wait for.
@@ -234,10 +235,10 @@ pub struct Shared {
     /// How many lists the monitor has given since this start or reset, `saved` or one more. It counts up once the list is there, and then
     /// the monitor makes the call [`Call::Save`].
     pub given: AtomicU64,
-    /// Where the places for reads are, whole and inside `Boot::heap`: [`ITEMS`] items, each for a [`Do::Read`]. Written before the first
+    /// Where the places for reads are, whole and inside `Boot::heap` or `Boot::cache`: [`ITEMS`] items, each for a [`Do::Read`]. Written before the first
     /// is asked for, and never again until a reset.
     pub reads_at: AtomicU64,
-    /// Where a number for each vCPU is, whole and inside `Boot::heap`: a `u64` in the order of the vCPUs, the monitor's own one last,
+    /// Where a number for each vCPU is, whole and inside `Boot::heap` or `Boot::cache`: a `u64` in the order of the vCPUs, the monitor's own one last,
     /// [`ALIVE_STEP`] bytes from one to the next. Written once, before the first `Ready`. 0: the monitor has none.
     ///
     /// A vCPU adds 1 to its number whenever it takes an interrupt, and nobody else writes it. So it may stand still while the vCPU sleeps, or runs
