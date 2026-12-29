@@ -1532,7 +1532,7 @@ fn run_loop(common: &Common, number: u32, vcpu: &Fd, page: *mut u8) -> Result<()
             std::thread::sleep(long);
         }
         // SAFETY: a plain call on a vCPU that only this thread runs.
-        let answer = unsafe { libc::ioctl(vcpu.raw(), kvm::RUN, 0) };
+        let answer = unsafe { libc::ioctl(vcpu.raw(), kvm::RUN as libc::Ioctl, 0) };
         if answer < 0 {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {

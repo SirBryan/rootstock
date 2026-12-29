@@ -2,12 +2,13 @@
 //! user-space API.
 use crate::Error;
 use crate::exits::Counts;
-use libc::c_int;
+use libc::{Ioctl, c_int};
 use std::ffi::c_ulong;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+// The system takes 32 bits of these, and C libraries disagree whether they are an `int`: a call converts them to the `Ioctl` of the one at hand.
 pub(crate) const CREATE_VM: c_ulong = 0xae01;
 pub(crate) const CHECK_EXTENSION: c_ulong = 0xae03;
 pub(crate) const GET_VCPU_MMAP_SIZE: c_ulong = 0xae04;
@@ -328,7 +329,7 @@ impl Fd {
     /// A call whose argument is a number. Gives what the kernel answers.
     pub(crate) fn call(&self, name: &str, request: c_ulong, n: c_ulong) -> Result<c_int, Error> {
         // SAFETY: none of the requests that take a number touch our memory.
-        let answer = unsafe { libc::ioctl(self.raw(), request, n) };
+        let answer = unsafe { libc::ioctl(self.raw(), request as Ioctl, n) };
         if answer < 0 {
             Err(failed(name))
         } else {
@@ -368,7 +369,7 @@ impl Fd {
     /// `T` is what the request reads and writes.
     unsafe fn with_answer<T>(&self, request: c_ulong, what: &mut T) -> c_int {
         // SAFETY: the caller's; the pointer is good for the call.
-        unsafe { libc::ioctl(self.raw(), request, &raw mut *what) }
+        unsafe { libc::ioctl(self.raw(), request as Ioctl, &raw mut *what) }
     }
 
     pub(crate) fn supported_cpuid(&self) -> Result<Box<Cpuid>, Error> {

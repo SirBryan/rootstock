@@ -3,7 +3,8 @@
 //!
 //! KERNEL is a flat `Image`: [the README](../README.md) says which kernels can start and how to get one from what a
 //! distribution has. INITRAMFS is a cpio archive, compressed or not, as the kernel can read it. FILE keeps the translated code
-//! for the next start. The monitor is built from this directory, but for one that `ROOTSTOCK_MONITOR` names.
+//! for the next start. The monitor is the one that `ROOTSTOCK_MONITOR` names, or lies beside this program as in a release, and
+//! `cargo run` builds it from this directory.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod on_kvm {
     use std::error::Error;
@@ -61,12 +62,28 @@ mod on_kvm {
         }
     }
 
-    /// The monitor's flat file, from the one that the variable names, flat already or as the linker made it, or built here as users get it.
+    /// Where a release has the monitor, seen from the directory of its programs.
+    fn released() -> Option<PathBuf> {
+        let file = std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("../monitor/monitor.bin");
+        file.exists().then_some(file)
+    }
+
+    /// The monitor's flat file, from the one that the variable names, flat already or as the linker made it, or the one that was released
+    /// with this program, or built here as users get it.
     fn monitor() -> Result<Vec<u8>, Box<dyn Error>> {
-        let file = match std::env::var_os("ROOTSTOCK_MONITOR") {
-            Some(file) => file.into(),
+        let file = match std::env::var_os("ROOTSTOCK_MONITOR")
+            .map(PathBuf::from)
+            .or_else(released)
+        {
+            Some(file) => file,
             None => {
-                let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+                // Cargo says it to what it runs. As a part of this program it would name the directory where a release was built.
+                let here = std::env::var_os("CARGO_MANIFEST_DIR")
+                    .ok_or("there is no ../monitor/monitor.bin beside this program, and ROOTSTOCK_MONITOR names none")?;
+                let root = Path::new(&here).join("../..");
                 let target = root.join("target");
                 eprintln!("linux: building the monitor");
                 let status = Command::new("cargo")
