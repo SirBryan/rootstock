@@ -8,11 +8,27 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+## 0.1.0-beta.5 - 2026-12-29
+
+Monitor ABI 8, as in 0.1.0-beta.4. The state of a suspended machine has the same form as in beta.4, so one that was suspended under
+beta.3 or beta.4 can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the monitor that saved it. There what is new below begins once macOS has been shut down and started again. The first
+start after the update translates everything anew.
+
 ### Fixed
 
-- Pairs of LDXR and STXR that load something in between no longer stop the other virtual processors, unless its address comes from what LDXR has read. In an iOS simulator objects whose
-  class changes have such pairs, and still slowed the whole guest down in 0.1.0-beta.4. Those that remain are lists whose first node is taken off by such a pair. [plan.md](docs/plan.md#6-known-differences-from-an-arm-cpu) says which
-  programs could go wrong by it: hand-written ones that read a number at a fixed place between the two, and rely on STXR to fail if that has changed.
+- A program that loads something between LDXR and STXR no longer stops the other virtual processors, unless the address of that load comes from what LDXR has read. In an iOS
+  simulator the runtime does this whenever it gives an object another class, and that still slowed the whole guest down in 0.1.0-beta.4. While a simulator with iOS 26.5 started in macOS 27.3.1, with
+  8 virtual processors, 5,234 such pairs a minute kept the others out, for 0.08 s of that minute in all. With beta.4 it was 0.3 to 2 million, for 2.3 to 12.5 s.
+
+### Known limits
+
+- Shortly after a suspended machine goes on, macOS can stand still for moments: single virtual processors wait for the translation file. Seen once, in beta.4, 20 to 30 seconds after
+  it went on, on a host whose disk was busy: 0.7 s at the longest.
+- Pairs that take the first node off a list still stop the others, for some microseconds each: there STXR has to fail if the list has changed meanwhile.
+- A program can go wrong if it reads a number at a fixed place between the two, writes something that hangs on it, and relies on STXR to fail if that number has changed. By ARM's rules it may rely on that. We know of
+  no such program. Where a compiler makes such a pair of C or Swift, the same source built for a newer CPU goes wrong on every CPU. [plan.md](docs/plan.md#6-known-differences-from-an-arm-cpu) says it in full.
+
+[README.md](README.md#known-limits) has the whole list.
 
 ## 0.1.0-beta.4 - 2026-12-29
 
