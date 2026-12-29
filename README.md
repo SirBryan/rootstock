@@ -16,7 +16,7 @@ For example:
 
 - a static arm64 Linux program on an x86-64 PC, as a command: SQLite, Python, Lua, a C compiler
 - arm64 Linux in a virtual machine on an x86-64 PC
-- arm64e macOS, 26 and 27, in a virtual machine on an x86-64 PC, to its desktop
+- arm64e macOS, 14, 15, 26 and 27, in a virtual machine on an x86-64 PC, to its desktop
 - programs with every pointer signed, as arm64e has them, on a Raspberry Pi 4, whose CPU knows no such instructions, in a process or
   in a Linux virtual machine
 
@@ -32,7 +32,7 @@ It is tested on these CPUs:
 
 | CPU | What has run there |
 |---|---|
-| AMD Zen 4 | Every test, Linux, macOS 26 and 27 |
+| AMD Zen 4 | Every test, Linux, macOS 26 and 27. macOS 14.6.1 and 15.6.1: installed or started, a few programs, shut down and started again |
 | AMD Zen 3 (EPYC 7763) | Every test that starts virtual machines, small Linux systems among them, inside a cloud host's own virtual machine. No macOS |
 | Intel Core, 13th generation | Every test, Linux, macOS 26 and 27 |
 | Intel Core Ultra 9 | Programs in a process. No virtual machine |
