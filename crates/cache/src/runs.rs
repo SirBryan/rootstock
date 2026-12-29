@@ -100,9 +100,58 @@ const TOGETHER: usize = 64;
 /// for nothing takes 0.1 to 0.5 us, and to be asked for it at a gate 4 to 11: with eight chances neither costs much more than the other.
 pub(crate) const CHANCES: usize = 8;
 
-/// The same, or fewer where a test asks for that.
-fn chances() -> u8 {
-    orders::few(CHANCES) as u8
+/// A run that is asked for in the first [`CHANCES`] looks that pass it by gets twice as many as the last time, up to so many.
+pub(crate) const MOST_CHANCES: usize = 128;
+
+/// In how many looks a run is [given back](Runs::give_back), if nobody asks for it. Whoever has it back uses it by its mark, which tells
+/// nobody. So one that is used all the time is passed by as well. What tells is how soon it is asked for then: if that takes more than
+/// [`CHANCES`] looks, it has cost more to give it back than a gate does. A look that finds other tables in place counts as any other.
+#[derive(Clone, Copy)]
+struct Chances {
+    left: u8,
+    /// So many it got.
+    of: u8,
+    /// How many looks have passed it by since.
+    passed: u8,
+}
+
+impl Chances {
+    /// [`CHANCES`], or fewer where a test asks for that.
+    fn new() -> Chances {
+        let of = orders::few(CHANCES) as u8;
+        Chances {
+            left: of,
+            of,
+            passed: 0,
+        }
+    }
+
+    /// Whether the next look is to give it back.
+    fn next(&mut self) -> bool {
+        let left = self.left.checked_sub(1);
+        if left.is_none() {
+            self.passed = self.passed.saturating_add(1);
+        }
+        self.left = left.unwrap_or(0);
+        left.is_some()
+    }
+
+    /// Somebody has asked for it.
+    fn asked(self) -> Chances {
+        let of = match self.passed {
+            0 => self.of,
+            passed if usize::from(passed) <= orders::few(CHANCES) => self
+                .of
+                .saturating_mul(2)
+                .min(orders::few(MOST_CHANCES) as u8),
+            _ => return Chances::new(),
+        };
+        Chances {
+            left: of,
+            of,
+            passed: 0,
+        }
+    }
 }
 
 /// How often a vCPU walks to a run's pages without a lock, before it keeps others from changing it meanwhile.
@@ -618,8 +667,7 @@ struct Seen {
     known: Option<(u64, Arc<Says>)>,
     /// Some page of it was found by a mapping of more than a table.
     is_wide: bool,
-    /// In how many looks it is [given back](Runs::give_back), if nobody asks for it.
-    chances: u8,
+    chances: Chances,
 }
 
 /// The vCPU that does a `TLBI`, in the space of the tables that it uses at that moment.
@@ -1304,14 +1352,15 @@ impl Runs {
         let end = run.end();
         run.read = end;
         let known = known.or_else(|| run.says_now().next().cloned());
+        let its = (run.whose.1, number);
+        let before = vcpu.seen(space, its).map(|seen| seen.chances);
         let seen = Seen {
             to: Some(run.end()),
             has: true,
             known: known.map(|says| (end, says)),
             is_wide,
-            chances: chances(),
+            chances: before.map_or_else(Chances::new, Chances::asked),
         };
-        let its = (run.whose.1, number);
         if is_wide {
             vcpu.wide.insert((space, its));
         }
@@ -1656,12 +1705,13 @@ impl Runs {
                 return Asking::In;
             }
             // What it has walked to stands, but more has come.
+            let before = vcpu.seen(space, its).map(|seen| seen.chances);
             let seen = Seen {
                 to: Some(end),
                 has: false,
                 known: None,
                 is_wide,
-                chances: chances(),
+                chances: before.map_or_else(Chances::new, Chances::asked),
             };
             if is_wide {
                 vcpu.wide.insert((space, its));
@@ -1723,12 +1773,11 @@ impl Runs {
                         if seen.has || seen.to.is_some() {
                             continue;
                         }
-                        let Some(left) = seen.chances.checked_sub(1) else {
+                        if !seen.chances.next() {
                             vcpu.given_back[3] += 1;
                             continue;
-                        };
-                        seen.chances = left;
-                        lost.push((its, *end, left));
+                        }
+                        lost.push((its, *end, seen.chances));
                         looks.push(Look::new(says));
                         if lost.len() == TOGETHER {
                             goes_on = true;
@@ -1750,7 +1799,7 @@ impl Runs {
                     }
                 }
                 let (mut back, mut others) = (0, 0);
-                for (&(its, end, left), look) in lost.iter().zip(&looks) {
+                for (&(its, end, chances), look) in lost.iter().zip(&looks) {
                     let Some(is_same) = look.is_same else {
                         // It stays for the way back.
                         others += 1;
@@ -1759,7 +1808,7 @@ impl Runs {
                     let run = self.run(its.1).filter(|_| is_same);
                     let (who, says) = ((cpu, times, begun), &look.says);
                     let is_back =
-                        |run| self.has_as_before(who, (space, its, left), (run, end), says);
+                        |run| self.has_as_before(who, (space, its, chances), (run, end), says);
                     if run.is_some_and(is_back) {
                         back += 1;
                     } else {
@@ -1813,7 +1862,7 @@ impl Runs {
     /// A page is found by its entry, by the rights that the tables above leave, and by what the registers say of tables. All three are
     /// compared, so it doesn't matter whose walks they were.
     fn has_again(&self, cpu: usize, number: u32, walks: &mut dyn Walks) -> bool {
-        let (space, its, (times, begun), end, all) = {
+        let (space, its, chances, (times, begun), end, all) = {
             let Some(run) = self.run(number) else {
                 return false;
             };
@@ -1835,7 +1884,15 @@ impl Runs {
             let others = others.filter(|says| own.is_none_or(|own| !Arc::ptr_eq(own, says)));
             let mut says = own.into_iter().chain(others).cloned();
             let all: [_; TABLES + 1] = core::array::from_fn(|_| says.next());
-            (space, its, (vcpu.times, self.begun()), run.end(), all)
+            let chances = seen.map_or_else(Chances::new, |seen| seen.chances.asked());
+            (
+                space,
+                its,
+                chances,
+                (vcpu.times, self.begun()),
+                run.end(),
+                all,
+            )
         };
         step();
         let it = all.iter().flatten().find(|says| {
@@ -1851,12 +1908,7 @@ impl Runs {
             return false;
         };
         // Somebody uses it.
-        self.has_as_before(
-            (cpu, times, begun),
-            (space, its, chances()),
-            (run, end),
-            says,
-        )
+        self.has_as_before((cpu, times, begun), (space, its, chances), (run, end), says)
     }
 
     /// Whoever's tables say this finds every page of the run, up to this end of its log: each by a walk. If the tables have changed since
@@ -1898,7 +1950,7 @@ impl Runs {
     fn has_as_before(
         &self,
         (cpu, times, begun): (usize, u64, u64),
-        (space, its, chances): (SpaceId, Its, u8),
+        (space, its, chances): (SpaceId, Its, Chances),
         (mut run, end): (Guard<'_, Run>, u64),
         says: &Arc<Says>,
     ) -> bool {

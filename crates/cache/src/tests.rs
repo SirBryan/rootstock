@@ -1885,9 +1885,20 @@ fn a_run_that_nobody_comes_to_is_given_back_no_more_until_somebody_does() {
     // What a table said of it is known still.
     assert_eq!(comes(&keys[4]), 0);
     assert_eq!(has(), 2);
-    forget();
-    comes(&keys[0]);
-    assert_eq!(has(), 2, "somebody uses it again");
+    let looks = |comes: &mut dyn FnMut(&Key) -> usize, times: usize, many: u64| {
+        for time in 0..times {
+            forget();
+            comes(&keys[0]);
+            assert_eq!(has(), many, "time {time} of {times}");
+        }
+    };
+    // It was asked for as soon as it was passed by, so it is used. The first one is asked for by whoever comes to it each time.
+    looks(&mut comes, 2 * runs::CHANCES, 2);
+    // Now nobody wants it for longer than it takes to be worth that.
+    looks(&mut comes, runs::CHANCES + 1, 1);
+    comes(&keys[4]);
+    looks(&mut comes, runs::CHANCES, 2);
+    looks(&mut comes, 1, 1);
 }
 
 #[test]
