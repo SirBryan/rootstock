@@ -25,6 +25,8 @@ Monitor ABI 8, as before.
 - SB, which a kernel puts where the CPU must not run ahead, by a guess, into what a program may not see, did nothing, though the guest was told that it is there. Now it
   holds the CPU back. Linux has it in the programs that others give it to run in the kernel (BPF).
 - A loop that takes roots of negative numbers no longer stops the virtual processor for each of them. Compilers make such loops of `sqrt(d > 0 ? d : 0)`, as in a ray tracer.
+- If the monitor had no memory left just as it was to write code to the translation file, that code was left out of it. Now it goes there once there is some, or a
+  little at a time as the machine shuts down.
 
 ### Faster
 

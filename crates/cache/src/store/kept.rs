@@ -272,7 +272,7 @@ pub struct Tally {
     /// Why units did not go there as they were made. Some of those go later, so these may be more than `lost`.
     pub why: Why,
     /// Units that were on their way to the file and are not in it, and pages of which something is known: the disk is full or fails, or there was
-    /// no memory for what was to be written.
+    /// no memory for what was to be written even as the machine ended.
     pub dropped: u64,
     /// How often what is known of a page did not go there, as too much waited.
     pub unnoted: u64,
@@ -2636,6 +2636,15 @@ impl<'a> Kept<'a> {
         if !due || new.busy || is_away || !self.file.ready() {
             return false;
         }
+        let has_room = self.file.room();
+        if !has_room && !self.hurries() {
+            drop(new);
+            drop(settled);
+            // What can be had again goes first. If that isn't enough, this waits until others have given some back.
+            return self.has_room();
+        }
+        // As the machine ends nobody else needs what is always left free, and so little at a time takes a small part of that.
+        let most = if has_room { most } else { most.min(PIECE) };
         new.busy = true;
         if who == Who::Works {
             self.rested.store(false, Ordering::Relaxed);
@@ -2662,8 +2671,12 @@ impl<'a> Kept<'a> {
         let identity = &self.identities[which];
         // To make one unit of a page's and the sums take long, so others have the lock meanwhile. It takes memory that can't
         // be refused, too.
-        let written = (self.file.room()).then(|| batch.written(identity, self.start));
-        let handed = written.flatten().ok_or(Miss::Gone).and_then(|written| {
+        let written = batch.written(identity, self.start);
+        // Mostly it lacks a large block, and a piece needs none.
+        let is_last = most <= PIECE && self.hurries();
+        let is_too_large = written.is_none() && !is_last;
+        let why = if is_last { Miss::Gone } else { Miss::Late };
+        let handed = written.ok_or(why).and_then(|written| {
             let placed = self.place(written.blocks())?;
             let place = placed.place;
             Ok((place, self.hand(which, &placed, written)))
@@ -2697,7 +2710,7 @@ impl<'a> Kept<'a> {
         }
         let end = new.ring.end();
         new.settle_outdated(end);
-        true
+        !is_too_large || most > PIECE && self.hand_over(which, least, age, PIECE, who)
     }
 
     /// Has a batch of units, or of what is known of pages, written to its place. Returns its records as the table knows them.
@@ -4769,14 +4782,6 @@ mod tests {
         kept.new.lock().settle(&disk, usize::MAX);
         disk.fails.store(false, Ordering::Relaxed);
         assert_eq!(kept.tally().dropped, 1);
-        // Nor is one that there is no memory for as it is to be written.
-        let known = Profile::new(&[1; 8]).unwrap();
-        kept.put(page(4), Ctx(0), 3, &full(0), &WORDS);
-        kept.profiled(page(4), Ctx(0), &known);
-        disk.no_room.store(true, Ordering::Relaxed);
-        assert!(kept.save() && kept.save());
-        disk.no_room.store(false, Ordering::Relaxed);
-        assert_eq!(kept.tally().dropped, 3);
         let [first, _] = kept.store.salted((page(1), Ctx(0)));
         assert!(kept.new.lock().newest.keys().eq([&first]));
         let disk = Disk::default();
@@ -4785,6 +4790,40 @@ mod tests {
         assert!(kept.save() && kept.save());
         drop(kept);
         assert_eq!(units_of(&disk.restarted()), 1);
+    }
+
+    #[test]
+    fn units_that_there_is_no_memory_to_write_wait_for_it_and_as_the_machine_ends_go_without_waiting()
+     {
+        const PAGES: u64 = 4;
+        for comes in [true, false] {
+            let disk = Disk::default();
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            for page in 0..PAGES {
+                kept.put(PageDigest(page), Ctx(0), 3, &full(0), &WORDS);
+            }
+            let known = Profile::new(&[1; 8]).unwrap();
+            kept.profiled(PageDigest(0), Ctx(0), &known);
+            disk.no_room.store(true, Ordering::Relaxed);
+            for _ in 0..3 {
+                assert!(!kept.save());
+            }
+            if comes {
+                disk.no_room.store(false, Ordering::Relaxed);
+            } else {
+                kept.wait_no_more();
+            }
+            assert!(kept.save() && kept.save());
+            assert_eq!(kept.tally().dropped, 0);
+            drop(kept);
+            let disk = disk.restarted();
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            for page in 0..PAGES {
+                let unit = kept.get(PageDigest(page), Ctx(0), 3, &WORDS);
+                assert!(unit.is_some(), "page {page}, room comes: {comes}");
+            }
+            assert!(kept.profile(PageDigest(0), Ctx(0)).is_some());
+        }
     }
 
     /// Each run uses some pages all the time and others once, and writes more than the file has room for.
