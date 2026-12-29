@@ -1,9 +1,10 @@
 //! Who may take how much of the memory. All shares and their reasons are here.
 //!
-//! [`divide`] puts the border between the heap and translated code where programs' code and what is kept about it have as much
-//! room, so that both run full at once: a page of a program's code takes about as much of one as of the other. macOS 26 had 61,000
-//! pages after its login and a few apps, with 12.3 KB of code and 12.6 KB of notes for each. With 4 GiB and eight vCPUs that is
-//! seven sixteenths for code. Of the memory for code the kernel's has an eighth, three times what
+//! [`divide`] puts the border between the heap and translated code where what is kept about programs' code has six sevenths of the
+//! code's room, so that both run full at about the same time. macOS 27.3 had 0.69 to 0.72 bytes of notes for one of programs' code
+//! after some ten minutes with many programs and a full translation file, and 0.83 in a start that had made all of it: there the notes
+//! are full first, with as much code as fits where both have the same room. With 4 GiB and eight vCPUs that is
+//! some 46 % for code. Of the memory for code the kernel's has an eighth, three times what
 //! its code took after ten minutes of use. If that runs full all the same, the kernel's pages go that nobody has used for longest, and
 //! come back from the translation file: a program's go only for programs. Up to 64 MiB, half of all is for code, and a
 //! quarter of that the kernel's. In EL0's part 32 MiB are for
@@ -55,7 +56,7 @@ pub(crate) struct Shares {
 pub(crate) fn divide(heap: u64, end: u64, cpus: u64) -> u64 {
     let all = end - heap;
     let least = (all / 2).min(64 * MIB);
-    let is_enough = |code: &u64| programs(*code) >= notes(all - code, cpus);
+    let is_enough = |code: &u64| 6 * programs(*code) >= 7 * notes(all - code, cpus);
     let code = (least..all).step_by(LARGE as usize).find(is_enough);
     (end - code.unwrap_or(least)).next_multiple_of(LARGE)
 }
@@ -163,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_and_programs_code_have_as_much_room() {
+    fn notes_have_six_sevenths_of_the_room_of_programs_code() {
         for (all, cpus) in [
             (4096, 8),
             (4096, 2),
@@ -178,16 +179,16 @@ mod tests {
             let (code, notes) = (all * MIB - start, notes(start - 7 * MIB, cpus));
             let programs = programs(code);
             assert!(
-                programs.abs_diff(notes) <= 4 * MIB,
+                (programs * 6 / 7).abs_diff(notes) <= 4 * MIB,
                 "{programs} and {notes} of {all} MiB, {cpus} vCPUs"
             );
         }
     }
 
     #[test]
-    fn macos_has_seven_sixteenths_for_code() {
+    fn macos_has_nearly_half_for_code() {
         let code = 4096 * MIB - divide(7 * MIB, 4096 * MIB, 8);
-        assert!(code.abs_diff(1792 * MIB) < 32 * MIB, "{} MiB", code / MIB);
+        assert!(code.abs_diff(1904 * MIB) < 32 * MIB, "{} MiB", code / MIB);
         let kernel = kernel(code);
         let tables = [lookups(kernel), lookups_of_programs(code - kernel)];
         assert_eq!(tables, [16, 32].map(|mib| mib * MIB));
