@@ -98,9 +98,10 @@ pub struct Fetched<H> {
 /// What came of what was looked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// So often somebody looked, for so many parts and bytes, which took so many microseconds together.
+    /// So often somebody looked, for so many parts, which took so many microseconds together. Who comes again for a late part counts again.
     pub looks: u64,
     pub parts: u64,
+    /// So many bytes came. What a disk read for them is something else.
     pub bytes: u64,
     pub took: u64,
     /// So often not all was there at once, and so many of those microseconds went by then.
@@ -255,10 +256,8 @@ impl<H: Host> Fetched<H> {
         let counts = &mut has.counts;
         counts.looks += 1;
         counts.parts += parts.len() as u64;
-        counts.bytes += parts
-            .iter()
-            .map(|part| part.bytes.len() as u64)
-            .sum::<u64>();
+        let came = parts.iter().filter(|part| part.had.is_ok());
+        counts.bytes += came.map(|part| part.bytes.len() as u64).sum::<u64>();
         counts.took += now.saturating_sub(since);
         counts.waits += u64::from(waits.is_some());
         counts.waited += waits.map_or(0, |waits| now.saturating_sub(waits));
@@ -539,10 +538,14 @@ mod tests {
     fn one_part_that_fails_takes_no_other_with_it() {
         let file = slow();
         file.host.there.lock().unwrap().insert(100);
-        let mut parts = [100, SIZE, 9000].map(|at| Part::new(at, 10).unwrap());
+        let mut parts =
+            [(100, 10), (SIZE, 20), (9000, 40)].map(|(at, len)| Part::new(at, len).unwrap());
         file.look(&mut parts);
         let had = parts.map(|part| part.had);
         assert_eq!(had, [Ok(()), Err(Miss::Gone), Err(Miss::Late)]);
+        // Of a start with a full host the log said that 99.9 GB were read, most of them bytes that hadn't come.
+        let counts = file.counts();
+        assert_eq!((counts.parts, counts.bytes), (3, 10));
     }
 
     #[test]
