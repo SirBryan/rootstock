@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 const LOG: &str = "rootstock: ";
 /// In QEMU's own words, that the monitor asked for the end by its crash call.
 const GAVE_UP: &str = "rootstock: the monitor has stopped";
+const REFUSED: &str = "rootstock: this machine can't run that system";
 const RAM: u64 = 1 << 30;
 /// QEMU's name for its side of the interrupt controller.
 const GIC: &str = "child<rootstock-arm-gicv3>";
@@ -218,6 +219,8 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     let end = asked.unwrap_or_else(|| {
         if text.own.contains(GAVE_UP) {
             End::Crash
+        } else if text.own.contains(REFUSED) {
+            End::Refused
         } else {
             End::Broken(text.own.clone())
         }

@@ -114,10 +114,10 @@ pub(crate) fn boot(number: usize) -> ! {
 }
 
 fn regime_of(registers: &mmu::Registers) -> Regime {
+    // No fault of the monitor's, so it isn't a crash.
     Regime::new(registers).unwrap_or_else(|refused: Refused| {
-        log::crash(format_args!(
-            "page tables that this machine has not: {refused:?}"
-        ))
+        log::say(format_args!("{refused}"));
+        way::off()
     })
 }
 

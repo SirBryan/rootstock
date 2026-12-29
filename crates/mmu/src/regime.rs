@@ -1,6 +1,9 @@
 //! The registers that say how EL1 and EL0 addresses are translated, taken apart once when one of
 //! them is written.
 
+use core::fmt;
+use core::ops::RangeInclusive;
+
 use el1::Registers;
 
 /// The size of a page and of a page table.
@@ -61,7 +64,8 @@ pub struct Regime {
     pub pa_bits: u32,
 }
 
-/// A setting that this machine doesn't offer, or that the architecture leaves without a meaning.
+/// A setting that this machine doesn't offer, or that the architecture leaves without a meaning. It is written as the sentence that a person
+/// reads who tried to start such a system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// Addresses of this many bits, in the low (0) or high (1) half.
@@ -75,6 +79,43 @@ pub enum Refused {
     Large,
     /// A TG0 or TG1 without a meaning.
     Granule,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, to: &mut fmt::Formatter) -> fmt::Result {
+        match *self {
+            Refused::Width { half, bits } => {
+                let whose = if half == 0 { " for its programs" } else { "" };
+                let offered = widths(half);
+                write!(to, "this kernel uses {bits} bits of address{whose}, and ")?;
+                if bits < *offered.start() {
+                    write!(to, "ARM's least is {}", offered.start())
+                } else {
+                    write!(to, "Rootstock has {}", offered.end())
+                }
+            }
+            Refused::BigEndian => to.write_str(
+                "this kernel has big-endian page tables, and Rootstock reads little-endian ones only",
+            ),
+            Refused::HardwareFlags => to.write_str(
+                "this kernel has the CPU note which pages are used, and Rootstock's doesn't do that",
+            ),
+            Refused::Large => {
+                to.write_str("this kernel uses 52 bits of address, and Rootstock's CPU has not so many")
+            }
+            Refused::Granule => {
+                to.write_str("this kernel asks for a size of page that ARM doesn't have")
+            }
+        }
+    }
+}
+
+/// How many bits an address of this half may have.
+///
+/// The architecture has 25 to 48; x86-64's halves have 47. The low half may have the 48th:
+/// Linux gives its map of physical addresses all bits, and what lies up there is done by hand.
+fn widths(half: u8) -> RangeInclusive<u32> {
+    25..=if half == 0 { 48 } else { 47 }
 }
 
 fn field(value: u64, at: u32, len: u32) -> u64 {
@@ -200,10 +241,7 @@ fn half(
     }
     let granule = granule.ok_or(Refused::Granule)?;
     let bits = 64 - field(tcr, size, 6) as u32;
-    // The architecture has 25 to 48 bits; x86-64's halves have 47. The low half may have the 48th:
-    // Linux gives its map of physical addresses all bits, and what lies up there is done by hand.
-    let most = if number == 0 { 48 } else { 47 };
-    if !(25..=most).contains(&bits) {
+    if !widths(number).contains(&bits) {
         return Err(Refused::Width { half: number, bits });
     }
     let first = 3 - (bits - granule.bits() - 1) / granule.stride();

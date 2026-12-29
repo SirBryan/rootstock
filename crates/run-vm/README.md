@@ -36,7 +36,7 @@ kernel's command line, and `--store FILE`, in which translated code is kept for 
 another form.
 
 **Which kernels start.** A kernel's own addresses may have 47 bits. One with 4 KiB pages and 48, as many distributions' standard kernel has, is
-refused as it turns on its page tables, and no word on its command line that we tried changes that. One with 16 KiB pages that is built for 52
+refused as it turns on its page tables, with "this kernel uses 48 bits of address, and Rootstock has 47", and no word on its command line that we tried changes that. One with 16 KiB pages that is built for 52
 bits starts, with 47. It is `CONFIG_ARM64_VA_BITS` in a kernel's configuration:
 
 | Kernel | Pages, bits | |

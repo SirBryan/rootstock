@@ -15,6 +15,8 @@ pub enum End {
     Suspended,
     /// The monitor can't go on from the state that it was given; the log says why.
     NoState,
+    /// The ARM system asks for something that this machine doesn't have; a line of the log says what: [`abi::Call::Refused`].
+    Refused,
     /// Something no monitor should do, or the hypervisor's own error.
     Broken(String),
 }
@@ -45,6 +47,7 @@ impl Asked {
             v if v == Call::Reset as u32 => Asked::Ends(End::Reset),
             v if v == Call::Crash as u32 => Asked::Ends(End::Crash),
             v if v == Call::NoState as u32 => Asked::Ends(End::NoState),
+            v if v == Call::Refused as u32 => Asked::Ends(End::Refused),
             v if v & 0xff == Call::Read as u32 => Asked::Read {
                 place: v >> 8 & 0xff,
                 count: v >> 16,

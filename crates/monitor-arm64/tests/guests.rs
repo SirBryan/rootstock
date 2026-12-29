@@ -186,6 +186,24 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
+    #[test]
+    #[ignore = "needs /dev/kvm, QEMU and the monitor"]
+    fn a_kernel_with_more_bits_of_address_than_there_are_is_refused_in_one_sentence() {
+        let code = bare::TOO_WIDE.iter().flat_map(|word| word.to_le_bytes());
+        let system = Placed {
+            load: vec![(LOAD, code.collect())],
+            entry: LOAD,
+            x0: 0,
+        };
+        let Outcome { console, off, .. } = run(1, false, system, Duration::from_secs(60));
+        assert!(off, "{console}");
+        assert_eq!(
+            console.lines().last(),
+            Some("monitor: this kernel uses 48 bits of address, and Rootstock has 47")
+        );
+        assert!(!console.contains("crash"), "{console}");
+    }
+
     /// Waits for the line that the first programs of the initramfs end with. `ROOTSTOCK_LINUX_CPUS` says how
     /// many vCPUs, as in `1,4`.
     #[test]

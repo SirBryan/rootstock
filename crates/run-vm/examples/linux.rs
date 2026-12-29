@@ -22,10 +22,6 @@ mod on_kvm {
     /// Ctrl-], as telnet has it. All others are the ARM system's.
     const LEAVE: u8 = 0x1d;
 
-    /// What the monitor says of a kernel whose own addresses have 48 bits, as most distributions' have.
-    const TOO_WIDE: &str = "Width { half: 1, bits: 48 }";
-    const WHY_TOO_WIDE: &str = "this kernel uses 48 bits of address, and Rootstock has 47: crates/run-vm/README.md says which kernels start";
-
     struct Options {
         files: Vec<PathBuf>,
         cpus: u32,
@@ -172,11 +168,15 @@ mod on_kvm {
         match outcome.end {
             End::Off => eprintln!("linux: switched off after {:.1?}", outcome.took),
             End::Reset => eprintln!("linux: asked for a restart after {:.1?}", outcome.took),
+            End::Refused => {
+                let mut why = outcome.log.lines();
+                let why = why.rfind(|line| line.starts_with("monitor: this kernel"));
+                let why = why.unwrap_or(&outcome.log);
+                eprintln!("{why}\nlinux: crates/run-vm/README.md says which kernels start");
+                return Ok(ExitCode::FAILURE);
+            }
             end => {
                 eprintln!("{}{}linux: {end:?}", outcome.log, outcome.cpus);
-                if outcome.log.contains(TOO_WIDE) {
-                    eprintln!("linux: {WHY_TOO_WIDE}");
-                }
                 return Ok(ExitCode::FAILURE);
             }
         }

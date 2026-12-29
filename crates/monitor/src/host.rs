@@ -2009,6 +2009,9 @@ fn copy(from: u64, to: &mut [u32]) -> bool {
     })
 }
 
+/// The ARM system wants page tables that this machine can't have. That is no fault of the monitor's, and the machine ends without a crash.
 fn refused(refused: Refused) -> Regime {
-    log::crash(format_args!("the ARM system's page tables: {refused:?}"))
+    log::log!("monitor: {refused}");
+    x86::call_vmm(abi::Call::Refused);
+    x86::halt()
 }

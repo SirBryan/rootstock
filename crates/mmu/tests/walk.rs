@@ -5,7 +5,7 @@
 //! then one entry after the other, bit by bit, in the order the manual checks them.
 #[cfg(test)]
 mod tests {
-    use mmu::{Access, Fault, Leaf, Reason, Regime, Registers, Tables, walk};
+    use mmu::{Access, Fault, Leaf, Reason, Refused, Regime, Registers, Tables, walk};
     use std::collections::HashMap;
 
     struct Random(u64);
@@ -477,7 +477,6 @@ mod tests {
 
     #[test]
     fn what_the_machine_does_not_offer_is_refused() {
-        use mmu::Refused;
         let base = Registers {
             sctlr: 1,
             tcr: 17 | 17 << 16 | 2 << 14 | 1 << 30,
@@ -507,5 +506,22 @@ mod tests {
         assert_eq!(refused(0, 1 << 30), Err(Refused::Granule));
         // A half whose walks are off may hold anything.
         assert!(refused(0, 1 << 30 | 1 << 23).is_ok());
+    }
+
+    #[test]
+    fn a_refusal_says_what_the_kernel_uses_and_what_there_is() {
+        let says = |refused: Refused| refused.to_string();
+        assert_eq!(
+            says(Refused::Width { half: 1, bits: 48 }),
+            "this kernel uses 48 bits of address, and Rootstock has 47"
+        );
+        assert_eq!(
+            says(Refused::Width { half: 0, bits: 49 }),
+            "this kernel uses 49 bits of address for its programs, and Rootstock has 48"
+        );
+        assert_eq!(
+            says(Refused::Width { half: 0, bits: 24 }),
+            "this kernel uses 24 bits of address for its programs, and ARM's least is 25"
+        );
     }
 }

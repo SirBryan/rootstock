@@ -12,6 +12,7 @@ let leaf = walk(&tables, &regime, address, user)?;
 
 `Walker` does the same for many addresses in order, with one read each. It handles pages of 4, 16 and 64 KiB, blocks and contiguous runs. A set-up it can't serve, such as more than 47 bits
 of address in the high half, is `Refused` when the registers are read, and not at the first access.
+`Refused` prints as a sentence for the person who started that system.
 
 **`Shadow`** is one vCPU's x86 page tables. They are filled page by page as code touches memory, and emptied as the ARM
 system's `TLBI`s say. A `dsb` waits only for the vCPUs that hold what was dropped. The

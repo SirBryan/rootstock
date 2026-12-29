@@ -56,6 +56,17 @@ pub const GICR: u64 = BOARD.redistributors;
 /// Where the file goes and its first instruction is. The memory before it and behind it is the
 /// programs' own.
 pub const LOAD: u64 = RAM + 0x20_0000;
+/// The first instructions of a kernel whose own addresses have 48 bits, for anywhere in the memory. Then it waits for ever.
+pub const TOO_WIDE: [u32; 8] = [
+    0xd280_0200, // movz x0, #16
+    0xf2b0_0200, // movk x0, #0x8010, lsl #16
+    0xd518_2040, // msr tcr_el1, x0: 48 bits in both halves, with pages of 4 KiB
+    0xd538_1001, // mrs x1, sctlr_el1
+    0xb240_0021, // orr x1, x1, #1
+    0xd518_1001, // msr sctlr_el1, x1: the MMU is on
+    0xd503_3fdf, // isb
+    0x1400_0000, // b .
+];
 /// The serial port's interrupt, an SPI from 0.
 pub const SERIAL_SPI: u32 = 1;
 

@@ -426,6 +426,21 @@ mod tests {
 
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_kernel_with_more_bits_of_address_than_there_are_is_refused_in_one_sentence() {
+        let mut machine = Machine::new(monitor());
+        let code = bare::TOO_WIDE.iter().flat_map(|word| word.to_le_bytes());
+        machine.load.push((machine.arm_entry, code.collect()));
+        let outcome = machine.run().unwrap();
+        ends(&outcome, &End::Refused);
+        // The monitor's own vCPU may write a line behind it.
+        let says = "monitor: this kernel uses 48 bits of address, and Rootstock has 47";
+        let mut lines = outcome.log.lines();
+        assert!(lines.any(|line| line == says), "{}", outcome.log);
+        assert!(!outcome.log.contains("crash"), "{}", outcome.log);
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn a_machine_that_never_ends_is_stopped() {
         let mut machine = selftest(4, 2);
         machine.limit = Duration::from_millis(300);
