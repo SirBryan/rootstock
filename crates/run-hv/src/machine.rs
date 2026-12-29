@@ -50,7 +50,10 @@ pub(crate) fn referee(
             println!("{name}: recorded {} lines", text.lines().count());
         } else if let Some(difference) = bare::differences(answer, &text) {
             good = false;
-            println!("{name}: not as recorded\n{difference}");
+            println!(
+                "{name}: not as recorded\n{difference}\nThat is the first difference. --record writes all lines to {}",
+                answers.join(format!("{name}.txt")).display()
+            );
         } else {
             println!("{name}: as recorded");
         }
