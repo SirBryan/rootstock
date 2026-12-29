@@ -370,6 +370,29 @@ pub(crate) fn is_selftest() -> bool {
     false
 }
 
+/// Which monitor this is and on what CPU, for whoever gets a log from a PC that he can't look at. The addresses that a crash names mean something
+/// only in the build that they are from.
+// By itself, or its frame would be a part of `main`'s, which all that this vCPU ever does runs on.
+#[inline(never)]
+fn tell_build() {
+    let version = option_env!("ROOTSTOCK_VERSION").unwrap_or("unreleased");
+    let (maker, basic) = (x86::cpuid(0, 0), x86::cpuid(1, 0));
+    let maker = [maker.ebx, maker.edx, maker.ecx].map(|part| part.to_le_bytes());
+    let [more, beyond] = [0, 1].map(|subleaf| x86::cpuid(7, subleaf));
+    log::log!(
+        "monitor: version {version}, on a CPU {} {:x}, leaf 1 {:x}, leaf 7 {:x} {:x} {:x}, {:x} {:x}, registers {:x}",
+        core::str::from_utf8(maker.as_flattened()).unwrap_or("of no name"),
+        basic.eax,
+        basic.ecx,
+        more.ebx,
+        more.ecx,
+        more.edx,
+        beyond.eax,
+        beyond.edx,
+        x86::cpuid(0xd, 0).eax
+    );
+}
+
 /// Every vCPU, at the image's address for good, on its own stack.
 unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     if number == 0 {
@@ -408,6 +431,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
         #[cfg(feature = "counts")]
         crate::timeline::init();
         crate::hearing::begin();
+        tell_build();
         let b = boot();
         log::log!(
             "monitor: at {:#x}, {} vCPUs, {} MiB of heap left, waits by {}",

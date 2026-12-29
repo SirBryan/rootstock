@@ -101,6 +101,7 @@ in_tree() {
   local sources=(--locked --offline --config 'source.crates-io.replace-with="vendored"' --config "source.vendored.directory=\"$root/vendor\"")
   (cd "$root" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_BUILD_TARGET \
     RUSTC_WRAPPER='' CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$scratch/target" \
+    ROOTSTOCK_VERSION="$(known version)" \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_AARCH64_UNKNOWN_NONE_SOFTFLOAT_LINKER="$scratch/link-twice" \
     cargo "$1" "${sources[@]}" --config 'profile.dist.trim-paths="all"' "${@:2}")
@@ -304,6 +305,7 @@ check() { # OUT
     done
     found=$(grep -raoF "${words[@]/#/-e}" "$dir/bin" "$dir/monitor" | sort | uniq -c | head -20) || true
     [[ -z $found ]] || die "the programs for $arch name the machine that built them: $found"
+    [[ $arch != x86_64 ]] || grep -qaF "$version" "$dir/monitor/monitor.bin" || die "the monitor doesn't know its version"
     while read -r name; do
       ! readelf -lW "$name" | grep -q INTERP || die "$name isn't static"
     done < <(find "$dir/bin" -type f)

@@ -10,6 +10,7 @@ QEMU, must have the same one.
 
 - macOS can be run with what is public: [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s `reims-ctl` starts it on Rootstock, and its QEMU has the accelerator
   that 0.1.0-beta.1 needs. [docs/qemu.md](docs/qemu.md) says how to build and use it by hand.
+- The monitor's log begins with its version and the CPU's features, so that a log from somebody else's PC can be read.
 
 ## 0.1.0-beta.1 - 2026-12-29
 

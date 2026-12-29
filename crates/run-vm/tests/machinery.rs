@@ -412,6 +412,24 @@ mod tests {
         println!("{} looks", counts.len());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn the_log_begins_with_the_monitors_version_and_the_cpu() {
+        let outcome = selftest(6, 1).run().unwrap();
+        ends(&outcome, &End::Off);
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+        let maker = cpuinfo
+            .lines()
+            .find_map(|line| line.strip_prefix("vendor_id")?.split_once(": "))
+            .unwrap()
+            .1;
+        let signature = std::arch::x86_64::__cpuid(1).eax;
+        let begins =
+            format!("monitor: version unreleased, on a CPU {maker} {signature:x}, leaf 1 ");
+        assert!(outcome.log.starts_with(&begins), "{}", outcome.log);
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn a_wild_pointer_of_the_arm_kernel_ends_the_machine_with_a_message() {
