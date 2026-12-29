@@ -1,11 +1,8 @@
-//! Stacks between which one thread goes to and fro. Not on Windows, which wants to know where a thread's stack is.
+//! Stacks between which one thread goes to and fro.
 use core::arch::naked_asm;
 use core::cell::{Cell, RefCell};
 use std::boxed::Box;
 use std::vec::Vec;
-
-#[cfg(windows)]
-compile_error!("the order tests need stacks that Windows does not allow like this");
 
 /// What a history takes, many times over. Only the pages that are used have memory.
 const WORDS: usize = 1 << 17;
@@ -42,10 +39,14 @@ impl Stack {
     /// Has `body` begin when somebody switches to `paused`. It returns who goes on when it is done.
     pub(super) fn begin<'a, F: FnOnce() -> &'a Paused>(&mut self, body: F, paused: &Paused) {
         let body = Box::into_raw(Box::new(body));
+        let its = self.0.as_ptr_range();
         let words = [
             body as usize,
             main::<F> as *const () as usize,
             first as *const () as usize,
+            its.start as usize,
+            its.start as usize,
+            its.end as usize,
         ];
         let start = 2 * WORDS - FRAME;
         for (word, to) in words.into_iter().zip(PLACES) {
@@ -76,18 +77,23 @@ pub(super) unsafe fn switch(own: &Paused, to: &Paused) {
     unsafe { exchange(own.0.as_ptr(), to.0.get()) };
 }
 
-/// The words of what [`exchange`] leaves on a stack, and which of them hold the body, [`main`], and where it returns to.
-#[cfg(target_arch = "x86_64")]
+/// The words of what [`exchange`] leaves on a stack, and which of them hold the body, [`main`], and where it returns to. On Windows also
+/// what the thread's block says of its stack: where its memory begins, down to where it may be used, and its end.
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 const FRAME: usize = 9;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 const PLACES: [usize; 3] = [4, 5, 6];
+#[cfg(all(target_arch = "x86_64", windows))]
+const FRAME: usize = 12;
+#[cfg(all(target_arch = "x86_64", windows))]
+const PLACES: [usize; 6] = [7, 8, 9, 0, 1, 2];
 #[cfg(target_arch = "aarch64")]
 const FRAME: usize = 20;
 #[cfg(target_arch = "aarch64")]
 const PLACES: [usize; 3] = [0, 1, 11];
 
 /// Stores what a function has to keep, and `rsp` in `own`, and takes all that from `to`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "sysv64" fn exchange(own: *mut usize, to: usize) {
     naked_asm!(
@@ -109,8 +115,52 @@ unsafe extern "sysv64" fn exchange(own: *mut usize, to: usize) {
     )
 }
 
+/// As above. Windows looks up in the thread's block where the stack is, for a function with much on it and for a panic. What else its own
+/// functions have to keep, those that call this one keep themselves, as it is none of them.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[unsafe(naked)]
+unsafe extern "sysv64" fn exchange(own: *mut usize, to: usize) {
+    naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "push qword ptr gs:[0x8]",
+        "push qword ptr gs:[0x10]",
+        "push qword ptr gs:[0x1478]",
+        "mov [rdi], rsp",
+        "mov rsp, rsi",
+        "pop qword ptr gs:[0x1478]",
+        "pop qword ptr gs:[0x10]",
+        "pop qword ptr gs:[0x8]",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+    )
+}
+
+/// `rbx` is the body, `rbp` is [`main`], which may write 32 bytes above where it returns to.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[unsafe(naked)]
+unsafe extern "sysv64" fn first() {
+    naked_asm!(
+        "mov rcx, rbx",
+        "mov rax, rbp",
+        "xor ebp, ebp",
+        "sub rsp, 32",
+        "call rax",
+        "ud2"
+    )
+}
+
 /// `rbx` is the body, `rbp` is [`main`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "sysv64" fn first() {
     naked_asm!(
