@@ -769,26 +769,30 @@ fn while_a_split_block_that_has_it_goes_or_becomes_something_else() {
     assert!(waited > 0);
 }
 
-/// One vCPU moves a page of the kernel's, or a table with it by an entry of the first or the second level, and another does a `TLBI`
-/// of all for itself, each time that one of them has gone a step further. Once the store is there to see, the next `TLBI` of the
-/// other has to find it.
+/// One vCPU moves a page of the kernel's or a program's, or a table with it by an entry of the first or the second level, and
+/// another does a `TLBI` of all for itself, each time that one of them has gone a step further. Once the store is there to see,
+/// the next `TLBI` of the other has to find it.
 #[test]
 fn a_store_to_a_table_is_found_by_the_next_tlbi_of_all() {
-    finds_a_store(3);
+    finds_a_store(KERNEL, 3);
+    finds_a_store(NEAR, 3);
 }
 
 #[test]
 fn a_store_above_the_last_level_is_found_by_the_next_tlbi_of_all() {
-    finds_a_store(2);
+    finds_a_store(KERNEL, 2);
+    finds_a_store(NEAR, 2);
 }
 
 /// Then the new table of the second level has to be watched as the old one was.
 #[test]
 fn a_store_to_the_first_table_is_found_by_the_next_tlbi_of_all() {
-    finds_a_store(1);
+    finds_a_store(KERNEL, 1);
+    finds_a_store(NEAR, 1);
 }
 
-fn finds_a_store(level: u32) {
+fn finds_a_store(va: u64, level: u32) {
+    let is_high = va == KERNEL;
     let new = if level < 3 {
         SPARE_TABLE | 3
     } else {
@@ -800,8 +804,10 @@ fn finds_a_store(level: u32) {
     let ways = ways.flat_map(|way| [(way, false, None), (way, true, None)]);
     // The writer has few frames, and as many tables of the low half: with some number of them there is none for the split.
     let full = (4..12).map(|tables| (Some(WINDOWS[0]), true, Some(tables)));
-    // The kernel's windows are below the entry of the first level too.
-    let stays = |way: &(Option<u64>, _, _)| level > 1 || way.0.is_none_or(|va| va == WINDOWS[2]);
+    // Some of the windows are below the entry of the first level too.
+    let stays = |way: &(Option<u64>, _, _)| {
+        level > 1 || way.0.is_none_or(|window| (window >> 63 != 0) != is_high)
+    };
     for (window, forwards, tables) in ways.chain(full).filter(stays) {
         // Which of the two goes on at each step of the other's.
         // `new_table`: the looker has forgotten what it has compared, and the writer does a `TLBI` of its own behind the store.
@@ -812,20 +818,32 @@ fn finds_a_store(level: u32) {
                 let frames = if tables.is_some() { 16 } else { 60 };
                 let (machine, shape) = machine_of(1, true, frames, 2);
                 machine.world().forwards = forwards;
-                map(&machine, 0, KERNEL, MEMORY | OPEN);
+                map(&machine, 0, va, MEMORY | OPEN);
                 // The spare page as a table of the second level leads to a table of the last one that has nothing for this
                 // address yet. Were it that table too, a store to the one would show by the other.
-                let second = SPARE_TABLE + (KERNEL >> 25 & 0x7ff) * 8;
-                let last = machine.world().guest.entry_of(0, NEAR);
+                let second = SPARE_TABLE + (va >> 25 & 0x7ff) * 8;
+                let other = if is_high { NEAR } else { KERNEL };
+                let last = machine.world().guest.entry_of(0, other);
                 assert_eq!(last % PAGE, 0);
                 if level == 1 {
                     machine.world().tables.insert(second, last | 3);
                 }
-                let high = machine.world().guest.spaces[0].regime.high.unwrap();
+                let Space { key, regime } = machine.world().guest.spaces[0];
+                let root = if is_high {
+                    regime.high.unwrap().table
+                } else {
+                    key.table
+                };
                 let entry = match level {
-                    1 => high.table + (KERNEL >> 36 & 0x7ff) * 8,
-                    2 => machine.world().guest.table_above(0, KERNEL) + (KERNEL >> 25 & 0x7ff) * 8,
-                    _ => machine.world().guest.entry_of(0, KERNEL),
+                    1 => root + (va >> 36 & 0x7ff) * 8,
+                    2 => machine.world().guest.table_above(0, va) + (va >> 25 & 0x7ff) * 8,
+                    _ => machine.world().guest.entry_of(0, va),
+                };
+                // The levels above the last are walked at each look in the low half, and never kept.
+                let table = if is_high {
+                    entry
+                } else {
+                    machine.world().guest.entry_of(0, va)
                 };
                 let on = |cpu| On {
                     machine: &machine,
@@ -871,7 +889,7 @@ fn finds_a_store(level: u32) {
                     let filled = looker.borrow_mut().fill(
                         &plain(0),
                         &regime,
-                        KERNEL,
+                        va,
                         Access::Read,
                         false,
                         false,
@@ -897,8 +915,9 @@ fn finds_a_store(level: u32) {
                 };
                 // Both have mappings, the writer one that writes.
                 reach();
-                write(&plain(1), entry + 8, 0);
-                keep(&[entry]);
+                // The entry behind it may be a window's.
+                write(&plain(1), entry + 64, 0);
+                keep(&[table]);
                 for n in 0..tables.unwrap_or(0) {
                     let va = NEAR + (n + 1) * (2 << 20);
                     map(&machine, 0, va, MEMORY | OPEN);
@@ -912,14 +931,19 @@ fn finds_a_store(level: u32) {
                 }
                 machine.world().drain(0, usize::MAX);
                 machine.world().drain(1, usize::MAX);
-                keep(&[entry]);
+                keep(&[table]);
                 assert!(
                     machine
                         .world()
-                        .translate(0, KERNEL, false, false, true)
+                        .translate(0, va, false, false, true)
                         .is_some()
                 );
 
+                let check = |machine: &Machine, there: bool| {
+                    let mut w = machine.world();
+                    let reached = w.translate(0, va, false, false, true);
+                    assert!(!there || reached.is_none(), "a store went unseen");
+                };
                 let (left, fired) = (Cell::new(Some(point)), Cell::new(false));
                 let meanwhile = |_| {
                     match left.get() {
@@ -945,11 +969,6 @@ fn finds_a_store(level: u32) {
                         found[0].set(found[0].get() + usize::from(there));
                     }
                 };
-                fn check(machine: &Machine, there: bool) {
-                    let mut w = machine.world();
-                    let reached = w.translate(0, KERNEL, false, false, true);
-                    assert!(!there || reached.is_none(), "a store went unseen");
-                }
                 let h = Watched {
                     on: on(if looker_stops { 0 } else { 1 }),
                     before: &meanwhile,
@@ -972,7 +991,7 @@ fn finds_a_store(level: u32) {
                     machine.world().drain(1, usize::MAX);
                     look(&plain(0));
                     reach();
-                    keep(&[second, last]);
+                    keep(&[second, last][usize::from(!is_high)..]);
                     write(&plain(1), second, 0);
                     machine.world().drain(1, usize::MAX);
                     look(&plain(0));

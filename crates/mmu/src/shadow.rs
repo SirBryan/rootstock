@@ -46,7 +46,7 @@
 //! exists: such pages go, none comes, and units do the rest. All of it is this vCPU's own.
 //!
 //! 8. **What nobody has written isn't compared again.** Which of ARM's tables are written is known as the pages
-//!    that they lie on are read-only here: [`watch`]. What the high half is made from is in one list: [`places`].
+//!    that they lie on are read-only here: [`watch`]. What the high half and each set are made from is in one list each: [`places`].
 //!    What is written each time is compared with a copy of what it said last: [`copies`].
 //!
 //! `tests/race` runs all of this on a simulated machine.
@@ -69,7 +69,7 @@ mod watch;
 
 use copies::Copies;
 use origins::Origins;
-use places::Places;
+use places::{Parts, Places};
 pub use watch::unwritten;
 use watch::{Compared, Watch};
 
@@ -557,6 +557,8 @@ pub struct Shadow {
     watch: Watch,
     places: Places,
     copies: Copies,
+    /// The places of each set's last level.
+    parts: Box<[Parts]>,
     /// How the last walk for a fault in the low and in the high half got to its last table. The next one mostly gets to the same.
     paths: [Option<Path>; 2],
     /// The last walks to pages of devices, each at a place that its address gives it: an access of one is done by hand each time,
@@ -658,6 +660,7 @@ impl Shadow {
             places: Places::new(),
             // The high half has some as if it were a set.
             copies: Copies::new(cpu, shape.sets + 1),
+            parts: (0..shape.sets).map(|_| Parts::of_a_set()).collect(),
             paths: [None; 2],
             devices: many(None),
         };
@@ -813,6 +816,8 @@ impl Shadow {
         self.release_all(h, list);
         self.sets[set].kernels = false;
         self.sets[set].doubtful = None;
+        let half = self.parts[set].half();
+        self.parts[set].begin(half);
     }
 
     /// Empties the high half of all sets.
@@ -957,6 +962,7 @@ impl Shadow {
         let old = self.now;
         self.places.follow(regime);
         if self.sets[old].key == Some(key) {
+            self.parts[old].follow(regime.low);
             return Ok(());
         }
         // While the old tables are still in use: once they have no high half either, the CPU cannot
@@ -1000,6 +1006,7 @@ impl Shadow {
             (new.key, new.root, new.frames, new.high) = (Some(key), root, NONE, 0);
             (new.closed, new.kernels) = (false, false);
             new.followed = self.for_all_count;
+            self.parts[place].begin(regime.low);
             self.holders[usize::from(key.asid) % GROUPS] |= 1 << place;
             if regret::ON {
                 let used = self.sets.iter().filter(|set| set.key.is_some()).count();
@@ -1027,8 +1034,7 @@ impl Shadow {
             }
         }
         if let Some((va, last)) = self.sets[set].doubtful.take() {
-            let what = (false, What::All);
-            keep &= !self.compare(h, regime, Some(set), (va, last), what);
+            keep &= !self.compare_low(h, regime, set, (va, last), false);
         }
         if self.sets[set].high != self.high_time {
             self.renew_high(h, set);
@@ -1141,8 +1147,7 @@ impl Shadow {
             }
             let now = self.sets[self.now];
             if now.key.is_some_and(about) {
-                let what = (true, What::All);
-                self.compare(h, regime, Some(self.now), (va, last), what);
+                self.compare_low(h, regime, self.now, (va, last), true);
             }
         }
         // All sets share it. Its pages of one space are those of the set in use.
@@ -1157,6 +1162,22 @@ impl Shadow {
         }
     }
 
+    /// Drops the mappings of a set between two addresses that ARM's tables no longer have like that. Whether any went.
+    fn compare_low<H: Hardware>(
+        &mut self,
+        h: &H,
+        regime: &Regime,
+        set: usize,
+        part: (u64, u64),
+        loaded: bool,
+    ) -> bool {
+        if part == LOW {
+            self.compare_set(h, regime, set, loaded)
+        } else {
+            self.compare(h, regime, Some(set), part, (loaded, What::All))
+        }
+    }
+
     /// Drops the mappings between two addresses that ARM's tables no longer have like that. What was doubtful
     /// before now is not any more: a later change comes with a `TLBI` of its own. `whose` and `loaded`: as for
     /// [`Shadow::drop_range`]. Whether anything went.
@@ -1166,9 +1187,21 @@ impl Shadow {
         regime: &Regime,
         whose: Option<usize>,
         part: (u64, u64),
+        what: (bool, What),
+    ) -> bool {
+        self.compare_by(h, &mut Walker::new(h, regime), whose, part, what)
+    }
+
+    /// [`Shadow::compare`], with what the walker has found already.
+    fn compare_by<H: Hardware>(
+        &mut self,
+        h: &H,
+        walker: &mut Walker<'_, H>,
+        whose: Option<usize>,
+        part: (u64, u64),
         (loaded, what): (bool, What),
     ) -> bool {
-        let (view, mut walker, mut gone) = (self.view(h), Walker::new(h, regime), false);
+        let (view, mut gone) = (self.view(h), false);
         let (root, mut spare) = (self.root(whose), *self.spare(whose));
         // ARM's table of the last level that was looked at last: it is for more than one of ours.
         let mut last: Option<LastTable> = None;
@@ -1182,7 +1215,7 @@ impl Shadow {
                 // The 2 MiB pages of a block are there together, as are those that a table has for one page of ARM's. So
                 // the first says it for all, if the range has it. A kernel maps all memory by blocks.
                 let first = at & !((1 << part_of(entry)) - 1);
-                if (first == at || first < part.0) && differs(h, &view, &mut walker)(entry, at) {
+                if (first == at || first < part.0) && differs(h, &view, walker)(entry, at) {
                     let table = ((word - view.pool) / WORDS, 2);
                     gone |= view.drop_where(h, table, here, (loaded, &mut spare), |_, _| true);
                 }
@@ -1195,12 +1228,13 @@ impl Shadow {
             if last.is_none_or(|last| at < last.va || at > last.end()) {
                 last = walker.last_table(at, false);
             }
-            // Another one may be there than the high half's list says, and be known to this table of ours. What comes from there
+            // Another one may be there than the list says, and be known to this table of ours. What comes from there
             // later is then no news to anybody.
-            if let Some(of) = &last
-                && whose.is_none()
-            {
-                self.places.doubt(at, of.packed());
+            if let Some(of) = &last {
+                match whose {
+                    Some(set) => self.parts[set].doubt(at, of.packed()),
+                    None => self.places.doubt(at, of.packed()),
+                }
             }
             let compared = match &last {
                 Some(of) => match Compared::begin(h, &self.watch, &view, (table, at), of) {
@@ -1216,8 +1250,8 @@ impl Shadow {
                 _ => None,
             };
             let same = match copy {
-                Some(copy) => view.is_as_copied(h, &walker, (table, at), copy),
-                None => view.is_same(h, &mut walker, table, here),
+                Some(copy) => view.is_as_copied(h, walker, (table, at), copy),
+                None => view.is_same(h, walker, table, here),
             };
             if let Some(compared) = compared
                 && is_whole
@@ -1225,7 +1259,7 @@ impl Shadow {
                 compared.end(h, &self.watch, same);
             }
             if !same {
-                let differs = differs(h, &view, &mut walker);
+                let differs = differs(h, &view, walker);
                 gone |= view.drop_where(h, (table, 1), here, (loaded, &mut spare), differs);
             }
         });
@@ -1846,14 +1880,20 @@ impl Shadow {
         let owner = if high { self.shape.sets } else { self.now };
         if own == PAGE_BITS {
             let seen = self.about(table, SEEN);
+            // One that says 0 is told of nothing that no table of the last level leads to (`of` is 0 then). ARM has no block as small as
+            // this, so that comes with the MMU off alone, and then no place counts as known.
             if h.load(seen) != of {
                 h.store(seen, 0);
                 if high {
                     self.places.doubt(leaf.va, of);
+                } else {
+                    self.parts[self.now].doubt(leaf.va, of);
                 }
             }
             has_copy = self.copies.filled(owner, (leaf.va, leaf.bits));
-        } else if high && old & PRESENT == 0 {
+        } else if !high {
+            self.parts[self.now].give_up(leaf.va);
+        } else if old & PRESENT == 0 {
             self.places.add_block();
         }
         if !self.watch.has_room(1) {
@@ -1950,8 +1990,12 @@ impl Shadow {
                 self.drop_range(h, self.whose(va), page, 1 << LARGE_BITS, true, true);
             }
             let new = self.take_for(h, high)?;
-            if high && at == 2 {
-                self.places.add_table(va);
+            if at == 2 {
+                if high {
+                    self.places.add_table(va);
+                } else {
+                    self.parts[self.now].add_table(va);
+                }
             }
             let value = self.physical(h, new) | PRESENT | WRITE | USER | USED;
             self.put(h, table, index, value);

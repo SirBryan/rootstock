@@ -2,9 +2,9 @@
 //! seconds.
 //!
 //! macOS 27's kernel does one at most switches between programs. The shape is that of one start with Safari opened three
-//! times (2026-12-26): 606 x86 tables of the last level for the kernel and 161 blocks of 32 MiB, some 105 for each of two programs
-//! that take turns, and 50 pages in each table. From one switch to the next somebody writes to a few pages of the kernel's tables,
-//! and always to the same ones of a program's.
+//! times (2026-12-26): 606 x86 tables of the last level for the kernel and 161 blocks of 32 MiB, and 50 pages in each table. Two
+//! programs take turns, with some 220 tables each, as while Safari opens (2026-12-28). From one switch to the next somebody writes
+//! to a few pages of the kernel's tables, and always to the same ones of a program's.
 //!
 //! Between two switches other code runs for milliseconds, so little of what is looked at is still in the caches. The times are
 //! with the third cache full of something else, and with everything at hand.
@@ -34,14 +34,14 @@ const KERNELS: u64 = 76;
 const OF_KERNELS: u64 = 8;
 const BLOCKS: u64 = 160;
 /// The same of one program.
-const PROGRAMS: u64 = 13;
+const PROGRAMS: u64 = 28;
 const OF_PROGRAMS: u64 = 8;
 /// Mapped pages in what an x86 table is for.
 const PAGES: u64 = 50;
 /// Pages of 4 KiB with tables that are written from one switch to the next, each for four x86 tables: the kernel's, each time
 /// others, and always the same ones of a program.
 const WRITTEN: usize = 3;
-const OWN_WRITTEN: usize = 7;
+const OWN_WRITTEN: usize = 13;
 
 const KERNEL: u64 = !0 << 47 | 10 << 36;
 const PROGRAM: u64 = 1 << 36;
@@ -469,6 +469,7 @@ fn main() {
     for (what, kernels, own) in [
         ("nothing written", 0, 0),
         ("the kernel's written", WRITTEN, 0),
+        ("the program's written", 0, OWN_WRITTEN),
         ("both written", WRITTEN, OWN_WRITTEN),
     ] {
         for is_cold in [true, false] {

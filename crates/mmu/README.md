@@ -31,8 +31,8 @@ traits `Tables` and `Hardware`, so the tests run in an ordinary process on any h
   by itself and late interrupts, below an ARM system that changes its mappings, and checks every access.
 - `src/shadow/books.rs`: whether each of a vCPU's frames can be found again, for the tests.
 - `src/shadow/watch.rs`: which of ARM's tables somebody has written, so that a `TLBI` for one vCPU compares no others.
-- `src/shadow/places.rs`: which pieces of them the kernel's x86 tables are made from, so that such a `TLBI` finds in one list that
-  nothing was written. `cargo bench -p mmu --bench all --profile dist` times it, with tables like macOS's.
+- `src/shadow/places.rs`: which pieces of them the x86 tables of the kernel and of each set are made from, so that such a `TLBI`
+  finds in one list that nothing was written. `cargo bench -p mmu --bench all --profile dist` times it, with tables like macOS's.
 - `src/shadow/copies.rs`: what tables of a program's or the kernel's that are written again and again said last, so that they are compared with that and not entry by entry.
 - `src/tlbi.rs`: the `TLBI` instructions. `tests/tlbi.rs` puts each together as the manual writes it.
 

@@ -77,9 +77,9 @@ bounds! {
     Stops "places that exceptions stopped at" ["monitor/host.rs STOPS"],
     /// The same, for the runtime. The way back takes a walk and a lookup.
     Places "places that vCPUs come back to" ["runtime/lib.rs PLACES"],
-    /// Parts of the kernel's half that got no place, so that a `TLBI` of all for one vCPU goes through all of them. What that costs isn't
-    /// known.
-    Parts "parts of the kernel's half" ["mmu/shadow/places.rs MOST"],
+    /// Parts of the kernel's half, or of a program's, that got no place, for want of room or as a program has a block there. A `TLBI` of
+    /// all for one vCPU then goes through that whole half. What that costs isn't known.
+    Parts "parts of a half" ["mmu/shadow/places.rs MOST", "mmu/shadow/places.rs MOST_OF_A_SET"],
     /// The copy of 4 KiB of a program's table or the kernel's, and the note that they were compared once. What it costs isn't known: the vCPU
     /// compares them entry by entry until it has a copy again.
     Copies "copies of tables that are written" ["mmu/shadow/copies.rs MOST", "mmu/shadow/copies.rs OF_A_SET", "mmu/shadow/copies.rs ONCE"],

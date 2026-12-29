@@ -1446,6 +1446,32 @@ fn tables_that_nobody_writes_are_not_read_again_and_others_are() {
     }
 }
 
+/// A program goes on in the same tables behind a change of TCR, for which the monitor drops all: here that the top byte of an
+/// address counts.
+#[test]
+fn a_program_has_its_list_again_behind_a_change_of_tcr() {
+    let settled = [false, true].map(|changes| {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        if changes {
+            let low = &mut machine.world().guest.spaces[0].regime.low;
+            low.as_mut().unwrap().tagged ^= true;
+        }
+        one.shadow.drop_all(&one.on);
+        one.enter(0);
+        for n in 0..4 {
+            let va = NEAR + n * (2 << 20);
+            one.set(va, (MEMORY + n * PAGE) | OPEN);
+            one.touch(va);
+        }
+        one.settle();
+        let before = machine.world().steps;
+        one.look();
+        machine.world().steps - before
+    });
+    assert_eq!(settled[0], settled[1]);
+}
+
 /// The kernel moves a table of the last level, or a block, by the entry above it.
 #[test]
 fn what_is_written_above_the_last_level_is_found_too() {
@@ -3394,6 +3420,40 @@ fn what_a_table_said_last_is_no_word_for_another_table() {
     assert!(!writes());
 }
 
+/// Two tables take turns behind one entry. That nobody has written the one since says nothing of the other, though both may have been
+/// written as often as each other by the time of the next look.
+#[test]
+fn that_a_table_was_not_written_is_no_word_for_the_one_that_comes_after_it() {
+    for (way, writes) in ways().flat_map(|way| (0..5).map(move |writes| (way, writes))) {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        let link = machine.world().guest.table_above(0, NEAR) + (NEAR >> 25) * 8;
+        let tables = [machine.world().guest.entry_of(0, NEAR), SPARE_TABLE];
+        assert_eq!(tables[0] % PAGE, 0);
+        for (table, n) in tables.into_iter().zip([0, 5]) {
+            one.write_at(None, link, table | 3);
+            one.write_at(way, table, (MEMORY + n * PAGE) | OPEN);
+            one.look();
+            one.touch(NEAR);
+            one.settle();
+        }
+        for _ in 0..writes {
+            one.write_at(way, tables[0] + 64, 0);
+            one.settle();
+        }
+        one.write_at(None, link, tables[0] | 3);
+        one.look();
+        one.touch(NEAR);
+        one.settle();
+        one.write_at(None, link, tables[1] | 3);
+        one.look();
+        one.touch(NEAR);
+        one.write_at(way, tables[1], 0);
+        one.look();
+        assert_eq!(one.reach(NEAR), None, "{way:x?}, {writes}");
+    }
+}
+
 /// A fault brings the pages beside it too. What a vCPU knows of their entries from before it is no word for those: here the page was read-only then,
 /// may be written as the fault beside it comes, and is read-only again behind it.
 #[test]
@@ -3450,6 +3510,8 @@ fn a_page_beside_that_of_a_tlbi_is_found_by_the_next_one_of_all() {
 
 /// A vCPU's `TLBI`s for itself alone, at random, while two programs and the kernel change their pages and whole tables. What is mapped is always
 /// something that was there since the last one that named it. The programs have pages of 4, 16 or 64 KiB, and the kernel's are of 16.
+/// Nobody may write behind some of the entries that lead to a table. Now and then the registers say something else: that such rights
+/// don't count, that the top byte of an address does, or another ASID.
 #[test]
 fn a_tlbi_for_one_cpu_leaves_nothing_that_was_there_before_the_last() {
     const READ_ONLY: u64 = 1 << 7;
@@ -3487,6 +3549,16 @@ fn a_tlbi_for_one_cpu_leaves_nothing_that_was_there_before_the_last() {
         let mut random = Random(seed);
         let mut words = [[0; PAGES.len()]; 2 * TABLES];
         let mut has = [0, 1, TABLES];
+        let mut is_shut = [false; 3];
+        // Whether that doesn't count in the low and in the high half.
+        let mut is_flat = [false; 2];
+        let as_read = |word, who: usize, (is_shut, is_flat): ([bool; 3], [bool; 2])| {
+            if is_shut[who] && !is_flat[who / 2] && word != 0 {
+                word | READ_ONLY
+            } else {
+                word
+            }
+        };
         // All that an entry has been since the last `TLBI` for it.
         let mut were: [[Vec<u64>; PAGES.len()]; 3] = Default::default();
         for (link, n) in links.into_iter().zip(has) {
@@ -3498,13 +3570,41 @@ fn a_tlbi_for_one_cpu_leaves_nothing_that_was_there_before_the_last() {
             let way = [Some(WINDOWS[0]), Some(WINDOWS[1]), None][random.below(3)];
             // Whose, and which page.
             let (who, at) = (random.below(3), random.below(PAGES.len()));
+            if random.one_in(150) {
+                let (high, what) = (random.below(2), random.below(3));
+                for space in &mut machine.world().guest.spaces[..2] {
+                    let halves = [&mut space.regime.low, &mut space.regime.high];
+                    let half = halves.into_iter().nth(high).unwrap().as_mut().unwrap();
+                    match what {
+                        0 => half.flat_permissions ^= true,
+                        1 => half.tagged ^= true,
+                        _ => {
+                            space.key.asid ^= 0x40;
+                            space.regime.asid = space.key.asid;
+                        }
+                    }
+                }
+                if what < 2 {
+                    // As the monitor does it for a change of TCR.
+                    one.shadow.drop_all(&one.on);
+                    is_flat[high] ^= what == 0;
+                    for (who, were) in were.iter_mut().enumerate() {
+                        for (were, word) in were.iter_mut().zip(words[has[who]]) {
+                            *were = vec![as_read(word, who, (is_shut, is_flat))];
+                        }
+                    }
+                }
+                one.enter(one.space);
+            }
             match random.below(12) {
                 0 => {
                     let n = has[who] / TABLES * TABLES + random.below(TABLES);
                     has[who] = n;
-                    one.write_at(way, links[who], table(n) | 3);
+                    is_shut[who] = random.one_in(3);
+                    let shut = u64::from(is_shut[who]) << 62;
+                    one.write_at(way, links[who], table(n) | 3 | shut);
                     for (were, word) in were[who].iter_mut().zip(words[n]) {
-                        were.push(word);
+                        were.push(as_read(word, who, (is_shut, is_flat)));
                     }
                 }
                 // For a while only whole tables change places, so that all of them come to be kept.
@@ -3520,8 +3620,8 @@ fn a_tlbi_for_one_cpu_leaves_nothing_that_was_there_before_the_last() {
                     };
                     words[n][at] = word;
                     one.write_at(way, table(n) + pages[who][at] * 8, word);
-                    for (were, _) in were.iter_mut().zip(has).filter(|(_, has)| *has == n) {
-                        were[at].push(word);
+                    for who in (0..3).filter(|&who| has[who] == n) {
+                        were[who][at].push(as_read(word, who, (is_shut, is_flat)));
                     }
                 }
                 5 => one.enter(1 - one.space),
@@ -3546,7 +3646,8 @@ fn a_tlbi_for_one_cpu_leaves_nothing_that_was_there_before_the_last() {
                         for (n, were) in were.iter_mut().enumerate() {
                             let is_there = (from..from + count).contains(&pages[other][n]);
                             if is_all || is_there && regions[other] == regions[who] {
-                                *were = vec![words[has[other]][n]];
+                                let word = words[has[other]][n];
+                                *were = vec![as_read(word, other, (is_shut, is_flat))];
                             }
                         }
                     }
