@@ -2,7 +2,7 @@
 use crate::lock::Lock;
 use crate::{percpu, x86};
 use core::fmt::{Arguments, Write};
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 
 static SHARED: AtomicPtr<abi::Shared> = AtomicPtr::new(core::ptr::null_mut());
 static WRITER: Lock<()> = Lock::new(());
@@ -36,16 +36,26 @@ impl Write for Text {
     }
 }
 
-fn line(text: Arguments) {
+fn write(text: Arguments) {
     // `Text` does not fail, and there is nobody to tell if a formatter does.
     let _ = Text.write_fmt(format_args!("{text}\n"));
-    x86::call_vmm(abi::Call::Log);
 }
 
 /// One line for the VMM's log. Leaves the virtual machine, so nothing hot calls it.
+///
+/// The VMM may take as long as it likes, 1.9 s once, on a host that fetched its memory from a disk. So the next writer doesn't wait for that, unless
+/// what the VMM has still to take fills half of the place for it.
 pub(crate) fn say(text: Arguments) {
-    let _writer = WRITER.lock();
-    line(text);
+    /// Up to where the VMM has taken it, as `log_end` counts.
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    let writer = WRITER.lock();
+    write(text);
+    let end = shared().log_end.load(Relaxed);
+    let stays = end.saturating_sub(TAKEN.load(Acquire)) > abi::LOG_LEN as u64 / 2;
+    let writer = stays.then_some(writer);
+    x86::call_vmm(abi::Call::Log);
+    TAKEN.fetch_max(end, Release);
+    drop(writer);
 }
 
 macro_rules! log {
@@ -80,5 +90,6 @@ fn last_line(text: Arguments) {
         }
         core::hint::spin_loop();
     }
-    line(text);
+    write(text);
+    x86::call_vmm(abi::Call::Log);
 }
