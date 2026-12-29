@@ -1294,8 +1294,10 @@ impl<'a> Emitter<'a> {
         // What the code counts on there, whoever comes from elsewhere may not have.
         let low = self.low.get();
         let counts = |at: usize| {
-            let its = self.lows.get(at).copied().unwrap_or_default();
-            its[0] & low[0] | its[1] & low[1] != 0
+            low != [0; 2] && {
+                let its = self.lows.get(at).copied().unwrap_or_default();
+                its[0] & low[0] | its[1] & low[1] != 0
+            }
         };
         for (at, step) in self.steps.iter().enumerate() {
             let door = doors.next_if(|&&(to, _)| to == at).map(|&(_, host)| host);

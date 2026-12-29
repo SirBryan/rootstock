@@ -228,6 +228,8 @@ pub(crate) struct Region {
     pub(crate) pointers: Vec<Pointer>,
     /// The place of the step it is entered at.
     pub(crate) entry: usize,
+    /// One of its branches leads back to a step before it, or to itself.
+    pub(crate) goes_back: bool,
     /// A branch to there leaves the unit.
     leaves: bool,
     /// Rounds of SHA-512 that are to be done together. Nothing leads into their middle.
@@ -293,6 +295,7 @@ impl Region {
         }
         Region {
             entry: 0,
+            goes_back: false,
             leaves: false,
             steps,
             switches: Vec::new(),
@@ -912,7 +915,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         buffers.take_back_places(places);
         return None;
     }
-    flags(&mut steps);
+    let goes_back = flags(&mut steps);
     let place = |to: u32| places.of(to.into()).unwrap_or_default() as u32;
     let switches = branches.into_iter().map(|(_, mut targets)| {
         targets.iter_mut().for_each(|to| *to = place(*to));
@@ -927,6 +930,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         switches,
         pointers,
         entry: places.of(entry.into()).unwrap_or_default(),
+        goes_back,
         leaves,
         rounds,
         places,
@@ -987,8 +991,8 @@ fn pairs(steps: &mut [Step]) {
     }
 }
 
-/// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read every flag.
-fn flags(steps: &mut [Step]) {
+/// Fills in [`Step::live`] and [`Step::needs`], and says whether a branch goes back. Whoever comes after the region may read every flag.
+fn flags(steps: &mut [Step]) -> bool {
     let mut end = steps.len();
     let mut loops = false;
     while end != 0 {
@@ -1028,6 +1032,7 @@ fn flags(steps: &mut [Step]) {
         };
         end = last.map_or(0, |last| last + 1);
     }
+    loops
 }
 
 #[cfg(test)]

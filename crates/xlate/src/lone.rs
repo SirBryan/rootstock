@@ -85,11 +85,12 @@ fn behind(step: &Step, low: Lows) -> Lows {
 /// there comes from outside, and the emitter has no entry where the code counts on something.
 pub(crate) fn lows(region: &Region) -> Vec<Lows> {
     let steps = &region.steps;
-    let goes_back = |(at, step): (usize, &Step)| step.to().is_some_and(|to| to <= at);
-    // Rounds that are done together say nothing of what they write.
-    let asks = region.rounds.is_none()
-        && steps.iter().any(|step| sums_up(&step.inst))
-        && steps.iter().enumerate().any(goes_back);
+    // Rounds that are done together say nothing of what they write. Most units have no loop.
+    let asks = region.goes_back
+        && region.rounds.is_none()
+        && steps
+            .iter()
+            .any(|step| step.defs.v != 0 && sums_up(&step.inst));
     if !asks {
         return Vec::new();
     }
