@@ -2894,7 +2894,7 @@ impl Inner {
     /// The links are first. Whoever has found the pages of `to` may have its mark already, and come to the page without the cache's lock as
     /// soon as anything says that it is of that run: nothing may lead from there to pages that he hasn't found. Until then only those come
     /// who have the mark of `from`, for whom gates are as right as jumps.
-    fn renumber(&mut self, key: &Key, from: u32, to: u32) {
+    pub(crate) fn renumber(&mut self, key: &Key, from: u32, to: u32) {
         self.cut_regions(key);
         let level = level(key.ctx);
         // Few are left, as they went some at a time before.
@@ -2927,6 +2927,7 @@ impl Inner {
                 if let Err(Gate(gate)) = start.way() {
                     let (at, bytes) = ask_for(gate, gates.marks + to);
                     self.code[level].area.store(at, bytes);
+                    self.fresh.wrote();
                 }
             }
         }

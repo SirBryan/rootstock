@@ -226,6 +226,7 @@ impl Inner {
         for (from, to) in [(exit, stub), (block + Guesses::other(n), at - EXIT_CALL)] {
             area.store(from, to.wrapping_sub(from + 4));
         }
+        self.fresh.wrote();
         // From here on somebody may be there.
         area.store(end, (block + Guesses::at(n)).wrapping_sub(end + 4));
         self.sites.all[id].count += 1;
@@ -578,7 +579,10 @@ mod tests {
         let b = bench();
         let from = place(&b, &branch());
         let [one] = targets(&b);
-        assert!(b.takes(from, one) && b.takes(from, one));
+        assert!(b.takes(from, one));
+        b.cache.go_in(2);
+        assert!(b.takes(from, one));
+        assert!(b.cache.fresh.take_in(2), "a guess was written");
         b.change(2);
         assert!(matches!(goes(&b, from, one.pc), (Goes::Links(_), 1)));
         let new = b.place(key(2, B), &piece(0, 0)).unwrap();

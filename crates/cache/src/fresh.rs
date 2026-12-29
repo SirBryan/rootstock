@@ -10,6 +10,11 @@
 //! looks whether that has changed ([`Fresh::take_in`]). To have run such an instruction when it was last quiet would not do: memory
 //! is written again only after that.
 //!
+//! **It counts as well what it changes where a vCPU may be**, if the code must not run as it was: a link that is cut or goes to a gate
+//! again, and the number that a gate asks for. A CPU may have fetched the old jump. Who has to have let go of it learns that outside of
+//! translated code, by a moment that has come or a mark that it gets, and so it goes in behind that. An interrupt
+//! has it come out, but neither manual says that this serializes. A link that is made, or goes straight from then on, may run as it was.
+//!
 //! **In translated code nobody looks.** There a vCPU gets to new code by a link, a gate or a table's entry, each one aligned
 //! store, made after the code's bytes. AMD's manual describes this and asks for nothing more, as long as nobody could get to
 //! those bytes before that store: nobody could, as they were free or never reached. Intel's says nothing of the case.
@@ -36,7 +41,7 @@ impl Fresh {
         }
     }
 
-    /// Code was written that nobody can get to yet.
+    /// Code was written that nobody can get to yet, or changed, before anybody is told that the old one is gone.
     pub(crate) fn wrote(&self) {
         self.written.0.fetch_add(1, Ordering::Release);
     }

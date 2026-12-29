@@ -203,6 +203,10 @@ impl Inner {
             self.attach(link);
         }
         self.code[level].area.store(at, distance);
+        if !is_straight {
+            // From straight to a gate, which nobody may pass by any more. The other way round both are right.
+            self.fresh.wrote();
+        }
         true
     }
 
@@ -250,6 +254,7 @@ impl Inner {
         let at = displacement_of(area, exit);
         // Both are in one area, less than 2 GiB long.
         area.store(at, (exit - EXIT_CALL).wrapping_sub(at + 4));
+        self.fresh.wrote();
     }
 
     /// Tells that a link is about to go, if there is one and that is counted.

@@ -2670,6 +2670,46 @@ fn a_page_that_comes_to_a_run_is_led_to_straight_once_nobody_is_there_who_has_no
     assert_eq!(jump(from.host + 3), to.host);
 }
 
+/// It may have fetched the jump as it was, and nobody would wait for it any more.
+#[test]
+fn a_vcpu_that_goes_in_takes_in_what_was_changed_and_must_not_run_as_it_was() {
+    let (b, _) = marking();
+    let from = b.place(key(1, A), &piece(0, (B - A) as i64)).unwrap();
+    let to = b.place(key(2, B), &piece(0, 0)).unwrap();
+    let exit = b.asked(from);
+    let (level, at) = b.cache.place_of(exit).unwrap();
+    let goes_straight = || jump(from.host + 3) == to.host;
+    let takes_in = || b.cache.fresh.take_in(2);
+    // So that no gate has to be written.
+    assert!(b.cache.enter(b.table(), to));
+    takes_in();
+    assert!(b.cache.link(exit, to) && goes_straight());
+    assert!(!takes_in(), "whoever asks for the link still, is right");
+
+    b.cache.inner.lock().bend(level, at);
+    assert!(!goes_straight() && takes_in(), "a link goes to a gate");
+    let is_turned = |inner: &mut Inner| inner.go_straight(level, at, &b.cache.moments);
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    assert!(is_turned(&mut b.cache.inner.lock()) && goes_straight());
+    assert!(!takes_in(), "who goes by the gate is right too");
+    b.cache.inner.lock().bend(level, at);
+    takes_in();
+
+    let mut inner = b.cache.inner.lock();
+    let number = inner.number(&key(2, B)).unwrap();
+    inner.renumber(&key(2, B), number, number + 1);
+    let its_gate = jump(from.host + 3);
+    assert_eq!(gate(its_gate), (to.host, B, Some(number + 1)));
+    assert!(takes_in(), "a gate asks for another mark");
+    inner.renumber(&key(2, B), number + 1, number);
+    drop(inner);
+    takes_in();
+
+    b.cache.drop_frame(2);
+    b.asked(from);
+    assert!(takes_in(), "a link is cut");
+}
+
 #[test]
 fn a_page_that_many_links_lead_to_is_led_to_straight_by_some_at_a_time() {
     let (b, _) = marking_in(bench_of(1 << 16));
