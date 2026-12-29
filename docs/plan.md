@@ -63,7 +63,7 @@ What is left to gain in the code itself is small, piece by piece: [measurements.
 
 ### 2.3 QEMU, or another VMM
 
-**The accelerator that puts the monitor into QEMU isn't in this repository**, so with this repository alone you can run programs and Linux (`run-user`, `run-vm`), and not macOS. It is a new accelerator for "ARM target, x86-64 host" in
+**The accelerator that puts the monitor into QEMU isn't in this repository**, but in [reims-vgpu's QEMU](qemu.md). With this repository alone you can run programs and Linux (`run-user`, `run-vm`), and not macOS. It is a new accelerator for "ARM target, x86-64 host" in
 `qemu-system-aarch64`: QEMU keeps its machine and all devices, and the monitor takes the place of its CPUs and its interrupt controller. On an arm64 host the monitor runs in QEMU as it is, in place of a kernel.
 
 What the monitor asks of any VMM is in [`crates/abi`](../crates/abi), once in Rust and once as a C header. In short:

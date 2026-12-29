@@ -8,6 +8,9 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+- macOS can be run with what is public: [reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s `reims-ctl` starts it on Rootstock, and its QEMU has the accelerator
+  that 0.1.0-beta.1 needs. [docs/qemu.md](docs/qemu.md) says how to build and use it by hand.
+
 ## 0.1.0-beta.1 - 2026-12-29
 
 The first release. Monitor ABI 8.
@@ -17,8 +20,8 @@ The first release. Monitor ABI 8.
 - Static arm64 Linux programs, as commands, on x86-64 Linux: `run-user`.
 - arm64 Linux in a KVM virtual machine on x86-64, with a kernel that uses at most 47 bits of address.
 - On plain arm64 Linux hosts: programs built for arm64e, in a process, and an arm64e Linux in a KVM virtual machine. Tested on a Raspberry Pi 4.
-- arm64e macOS 26 and 27 to the desktop, in a KVM virtual machine on x86-64. This needs a QEMU with an accelerator for Rootstock, which is not published yet,
-  so it can't be done with this release alone.
+- arm64e macOS 26 and 27 to the desktop, in a KVM virtual machine on x86-64. This needs a QEMU with an accelerator for Rootstock, which this release doesn't
+  contain.
 
 Tested on AMD Zen 4, 13th-generation Intel Core and ARM Cortex-A72.
 

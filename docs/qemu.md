@@ -1,0 +1,148 @@
+# Rootstock in QEMU and reims-ctl
+
+The [monitor](../crates/monitor) needs a program that makes the virtual machine and has its devices. For macOS that
+is QEMU, with an accelerator named `rootstock`. The accelerator isn't in this repository, as QEMU's license is the GPL.
+It is part of [reims-vgpu's QEMU](https://github.com/steelbrain/qemu-reims-vgpu), branch `steelbrain/reims-vgpu-v11.2.0`.
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu) also draws macOS's desktop on the PC's graphics card, and its
+program `reims-ctl` downloads macOS from Apple, makes the virtual machine and starts it.
+
+## What QEMU takes from us
+
+- **`accel/rootstock/monitor_abi.h`**, a copy of [`crates/abi/include/monitor_abi.h`](../crates/abi/include/monitor_abi.h), byte for
+  byte. It is written by hand, not generated; [a test](../crates/abi/tests/header.rs) holds its numbers and fields to those of the Rust file. Its
+  license is `GPL-2.0-or-later OR LGPL-3.0-or-later`.
+- Nothing else. No library of ours is linked, and the build needs no Rust and none of our tools. Without `--enable-rootstock`,
+  which is the default, not even the header is compiled.
+- **`rootstock.bin`**, the monitor, is read when QEMU starts. It is a program of its own that runs inside the virtual machine, under the
+  same license as this repository. It is built with Rust, here.
+
+## The monitor
+
+Each [release](https://github.com/steelbrain/rootstock/releases) has it built, as `monitor/monitor.bin` in the archive for x86_64. To build it yourself:
+
+[rustup](https://rustup.rs) installs the Rust that `rust-toolchain.toml` names.
+
+```sh
+git clone https://github.com/steelbrain/rootstock
+cd rootstock
+cargo build --profile dist -p monitor --target x86_64-unknown-none
+cargo run -p run-vm --example flat target/x86_64-unknown-none/dist/monitor rootstock.bin
+cd ..
+```
+
+QEMU looks for `rootstock.bin` beside its firmware (`share/qemu`), or takes the file that `monitor=` names.
+
+## Linux, in QEMU alone
+
+On Debian 13:
+
+```sh
+sudo apt-get install -y git curl build-essential pkg-config ninja-build python3-venv flex bison \
+  libglib2.0-dev libslirp-dev
+git clone --depth 1 --branch steelbrain/reims-vgpu-v11.2.0 https://github.com/steelbrain/qemu-reims-vgpu
+mkdir qemu-build
+cd qemu-build
+../qemu-reims-vgpu/configure --target-list=aarch64-softmmu --enable-rootstock --enable-slirp \
+  --disable-docs
+ninja qemu-system-aarch64
+cd ..
+```
+
+Most distributions' arm64 kernels use 48 bits of address, and the monitor has 47: [run-vm's README](../crates/run-vm/README.md)
+says which can start. Alpine's for the Raspberry Pi is one:
+
+```sh
+curl -O https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/vmlinuz-rpi
+curl -O https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/initramfs-rpi
+```
+
+```sh
+qemu-build/qemu-system-aarch64 -M virt -accel rootstock,monitor=rootstock/rootstock.bin \
+  -smp 4 -m 1G -nographic -kernel vmlinuz-rpi -initrd initramfs-rpi -append "console=ttyAMA0"
+```
+
+It ends in a shell, as there is no disk that Alpine could go on from. `Ctrl-A` and then `X` ends QEMU.
+
+## Can this PC run it?
+
+```sh
+qemu-build/qemu-system-aarch64 -machine none -nodefaults -display none \
+  -accel rootstock,monitor=rootstock/rootstock.bin,check=27.3
+```
+
+It says so in one sentence on its standard output, starts nothing, and ends with:
+
+| Code | When |
+|---|---|
+| 0 | It can |
+| 1 | It can't. The sentence says why: no KVM, no right to open `/dev/kvm`, something that KVM or the CPU lacks, a clock that isn't steady, no monitor, or one of another version |
+| 2 | All that is needed is there, but nobody has tried it on such a CPU, or that macOS on it |
+
+`check=on` leaves the macOS out. `check=abi` only compares the monitor's file with QEMU and needs no KVM, for a machine that
+builds the two. The CPUs that count as tried are in QEMU's `cpu_was_tried()`, and in the table of [the README](../README.md): a CPU is added to both.
+
+## What a program that starts macOS has to do
+
+`reims-ctl` starts macOS on the `vmapple` machine. What it does differently with Rootstock than with KVM on an arm64 PC:
+
+| What | Why |
+|---|---|
+| `-accel rootstock,store=FILE`, FILE in the virtual machine's folder | Translated code is kept there for the next start. Without `store=` the file is named by the machine's uuid and lies in `~/.cache/rootstock`, where nobody deletes it with the machine |
+| no `-cpu` | The CPU is the monitor's own |
+| RAM as with KVM: shared, taken whole before the start | The accelerator adds nothing to it. Large pages are QEMU's business, for the guest's RAM and for the monitor's |
+| no holds of the pointer | The accelerator sets `move-hold-us=4000` of `usb-vmapple-tablet` itself. A value on the command line would win over it |
+| sound devices as with KVM | TCG has none for macOS |
+| macOS's memory kept out of a swap on a disk (`MemorySwapMax=0` on the scope that QEMU runs in) | Where the PC writes macOS's memory into a swap, all of macOS stands still until it is read back. Only where there is a swap on a disk: one in compressed memory (zram) is quick. And only where the PC has 9 GiB beside macOS's memory, or Linux may end macOS for want of memory |
+| the monitor's file beside the QEMU of its build | A suspended macOS goes on with both files of its start, so an update must not replace one of them alone |
+
+**vCPUs.** One for each core, 8 at most: a vCPU that shares its core with another gets much less done, and QEMU and the graphics need
+threads as well. On an idle Zen 4 with 8 cores and 16 threads, macOS 26's desktop was there after 22.5 s with 8 vCPUs and 32.4 with 4, one start each. On Intel's CPUs with two kinds of cores, the number of fast ones, 6 at least: on
+a CPU with 6 fast and 8 small ones, fewer pictures came late in drags with 6 than with 8 or 10. With 4 cores and 8 threads it is 4; 6 is being measured. Fewer than 4 cores, and Intel's with fewer than 6 fast
+ones, nobody has measured.
+
+**Memory.** The monitor's own memory is not part of macOS's. It may use half of what the PC has beside macOS's, at least 1 GiB and at most 4, and takes
+it as it needs it: 1.7 to 2.5 GiB when the desktop is there, 3.3 after 47 minutes with many programs. It is not given back while macOS runs. The graphics took 0.6 GiB more, and QEMU itself about 0.2. So a start needs about 4.8 GiB
+beside macOS's memory. That is worth a warning, not a refusal, as most of it is only needed after a while.
+
+| The PC has | macOS gets |
+|---|---|
+| under 15 GiB | 4 GiB |
+| 15 to 23 | 6 GiB |
+| 24 and more | 8 GiB |
+
+8 is no limit: nobody has measured more as better. With 4 and 12 GiB in the PC, 6 brought nothing.
+
+**Files.** The translation file is sparse: it says 64 GiB, or a tenth of what the disk has free, and takes what was written, some GiB. It belongs into no backup, copy or report. Whoever
+starts the machine may delete it while the machine is off, and the next start is slower. QEMU only names files of `~/.cache/rootstock` that no start has used for 60 days, and deletes nothing.
+
+Not for others are QEMU's options that begin with `x-`, and the environment variables of our own test scripts. `ROOTSTOCK_STORE`, a directory for files without `store=`, is for our tests too.
+
+## Suspending
+
+A suspended macOS goes on with the monitor, the QEMU and the disks of its start, all as they were. A state of Rootstock's can't be loaded by TCG, nor one of TCG's by Rootstock: QEMU says so, ends, and leaves the
+state's file as it was. So a macOS that was suspended under one goes on under it, or is started anew.
+
+## Versions
+
+The memory that the monitor and QEMU share has a version: `VERSION` in [`crates/abi`](../crates/abi/src/lib.rs), `MONITOR_VERSION` in QEMU. The two
+must be the same number, which is 8 now. Take both from about the same time all the same. Where something doesn't fit, QEMU ends as it starts, with one of these sentences:
+
+```
+the monitor 'rootstock.bin' speaks version 7 of the interface, and this QEMU version 8: take both from the same time
+the monitor 'rootstock.bin' was not found
+'rootstock.bin' is not a Rootstock monitor
+```
+
+## A macOS that was made without Rootstock
+
+Nothing of the accelerator is on macOS's disk, so there is nothing to convert. What we have seen, with the machines that `reims-ctl` made:
+
+- A macOS 27.3 that was installed and last run on a Mac starts on Rootstock, and so do copies of it. macOS 26.6.2 starts too.
+- A macOS 27.3 that was restored from Apple's file by `reims-ctl` and never run before makes its first start on Rootstock, restarts by itself and shows its first questions.
+- `reims-ctl upgrade` took a macOS 15.6.1 to 27.3.1 in 15 minutes. We saw the login window of both, and the desktop of neither.
+
+What nobody has tried:
+
+- a macOS that last ran under TCG on the same PC. We know of nothing that speaks against it;
+- updating macOS from inside;
+- macOS 14 and older.

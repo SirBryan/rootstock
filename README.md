@@ -24,7 +24,7 @@ For example:
 |---|---|---|
 | Programs for Linux | In a process, on Linux and macOS | In a process, on Linux |
 | Linux | With KVM | With KVM and QEMU |
-| macOS for Apple silicon | With KVM and a QEMU of our own ([below](#macos)) | Not tried |
+| macOS for Apple silicon | With KVM and reims-vgpu's QEMU ([below](#macos)) | Not tried |
 
 Other systems for arm64 may run or not: nobody has tried.
 
@@ -96,8 +96,11 @@ and in [crates/monitor-arm64](crates/monitor-arm64/README.md) for arm64.
 
 ### macOS
 
-macOS needs a QEMU with an accelerator for Rootstock, which isn't in this repository or published yet. So with what is here you can run
-programs and Linux, and not macOS.
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu) runs macOS on Rootstock, on x86-64 Linux with `/dev/kvm`. Its program `reims-ctl` downloads
+macOS from Apple, makes the virtual machine and starts it, with the desktop drawn by the PC's graphics card. `reims-ctl doctor` says whether your
+PC and your version of it can use Rootstock. Where they can't, QEMU emulates the CPU by itself, which is much slower.
+
+The accelerator that connects QEMU with Rootstock is part of reims-vgpu's QEMU. [docs/qemu.md](docs/qemu.md) says how to build and start it by hand.
 
 Rootstock has no connection with Apple and contains none of its code. You bring your own macOS, and Apple's license says
 where it may run.
