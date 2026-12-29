@@ -38,6 +38,9 @@ gcc $flags -O0 libc.c -o $bin/libc-O0 -lm
 gcc $flags -O2 -I/usr/include/lua5.4 lua.c -o $bin/lua /usr/lib/lua5.4/liblua.a -lm
 gcc $flags -O2 digest.c -o $bin/digest -lcrypto
 g++ $flags -O2 -std=c++20 throws.cc -o $bin/throws
+# Loops of vectors, as apps are built: for ARM with the dot products that every CPU of an ARM Mac has, for x86-64 with what any has.
+[ "$(uname -m)" = aarch64 ] && cpu=armv8.2-a+dotprod || cpu=x86-64
+gcc $flags -O3 -std=gnu17 -ffp-contract=off -fno-math-errno -march=$cpu kernels.c -o $bin/kernels
 
 # busybox, with its symbols. It would use SHA instructions of x86-64 but not ARM's; `digest` uses both.
 mkdir -p /build/busybox && cd /build/busybox
