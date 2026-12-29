@@ -24,8 +24,9 @@ on:
 permissions:
   contents: read
 
+# GitHub keeps one waiting run of a group, and a newer one throws it out. So those of single cases, by hand, wait for nobody.
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ inputs.cases && github.run_id || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -75,7 +76,7 @@ jobs:
       - name: The cases
         shell: bash
         env:
-          CASES: ${{ inputs.cases || 'begin click range events kernel-calls retain' }}
+          CASES: ${{ inputs.cases || 'begin starts click range events kernel-calls retain' }}
           ROUNDS: ${{ inputs.rounds || 15 }}
         run: |
           read -r first < others.list
