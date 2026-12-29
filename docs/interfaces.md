@@ -61,7 +61,7 @@ else has changed (section 7).
 | `rbp` | `&Cpu + 128` |
 | `rax`, `rcx`, `rdx` | Scratch inside one ARM instruction |
 | 8 of the other 11 | ARM registers, as the `Plan` says, wherever code goes from one unit to another |
-| the last 3 | Nothing there. Inside a unit, the ARM registers that it uses most among the rest: the unit's **own** ones |
+| the last 3 | Nothing there. Inside a unit, the ARM registers that it uses most among the rest: the unit's **own** ones. On a wide machine (section 8) `r10` is none of them: it holds what is added to an ARM address |
 | `xmm0`, `xmm14`, `xmm15`, and `k1` with AVX-512 | Scratch inside one ARM instruction. Upper halves of `ymm` too. Their 128 bits may pass something from one instruction to the next in a straight run, so whoever goes on in a unit gives all of `Frame.v` back |
 | the other 13 `xmm` (29 with AVX-512) | ARM V registers, as the `Plan` says |
 | `gs` base | The monitor's per-vCPU data. Translated code does not use it |
@@ -118,7 +118,7 @@ pub struct Private {
     pub pending: u32,                     // work for the next runtime entry
     pub lookup: u64, pub lookup_mask: u64,
     pub tpidr_el1: u64,
-    pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47 (section 8)
+    pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47, on a wide machine 2^48 (section 8)
     pub unfinished: u64,                  // not 0: the next `dsb` has maintenance to finish (section 9, rule 7)
     pub recalled: u64,                    // the page of EL1's last `ic ivau`, if no `dsb` came since (rule 8), or 1
     pub may_switch: u64,                  // 1: units of EL1 may note a write of a TTBR and go on, if PAN is set (section 8)
@@ -931,8 +931,33 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
 - CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.
 
-**Addresses.** Both halves are 47 bits. The ARM system may give its low half 48, as Linux does for its map of physical addresses while it starts: what is mapped from 2^47 up is done by hand. The monitor and all translated code live in one top-level slot (512 GiB) of the high half, chosen where the guest's kernel has none, and
+**Addresses.** Both halves are 47 bits. The ARM system may give its low half 48, as Linux does for its map of physical addresses while it starts: what is mapped from 2^47 up is done by hand. The monitor and all translated code live in one top-level slot (512 GiB) of the high half, chosen where the guest's kernel has none (on a wide machine in a fixed one of the low half), and
 position-independent. A guest kernel with more than 47 bits is refused (build test Linux with 16 KiB pages and 47 bits, or 4 KiB and 39).
+
+**A wide machine** runs a kernel with 48 bits of address in each half. **No VMM can ask for one yet**: until all that follows is there, such a kernel is refused. All it costs is its own: it has a register plan of its own (`Plan::wide`), with a number of its own, so its units and those of its translation files are nobody else's,
+and without it units are what they are here, byte for byte. x86 has 48 bits for both halves together, so they lie on the same addresses, and a constant that is added to each ARM address leads there:
+
+| | ARM's | what is added | x86's |
+|---|---|---|---|
+| EL0 | 0 to 2^48 | -2^47 | all there are |
+| EL1 | -2^48 to 0 | 2^47 + `SHIFT` | from -2^47 + `SHIFT` on; the last `SHIFT` have none |
+
+- **`SHIFT` is 1 TiB.** Kernels of today begin their half with a map of all memory. Without it that would lie on the lowest addresses of programs, where many are linked. The kernel's last TiB, where Linux has a few hundred pages for its start, is done by hand.
+- **The constant is in `r10`** while units run. Each access of the ARM system's has it as its index, and one with an index register makes its address before, in a scratch register. The state, the return stack and the tables of the monitor are reached without it. Units never
+  write it. Whoever enters units loads that of their level. `LEA` and all that computes with addresses keeps ARM's.
+- **Faults**: CR2 less the constant is the ARM address. An address that x86 doesn't have is `#GP`, and the runtime finds it as for any (section 6), by what has the constant added.
+- **EL1 can reach nothing below 2^48 by a plain access**: with its constant such an address isn't one of x86's. So it faults and is done by hand, with the rights that ARM's tables and PAN give it. That is for a kernel with PAN off, and for all with the MMU off.
+- **AC is 0 for EL1 whatever PAN says**, but in a stretch of `LDTR` and `STTR`. Without it a plain access of the kernel's would find a program's page at the same x86 address and not fault. `MSR PAN` stores its field and nothing else. A page of the high half that programs may reach too is done by hand for EL1.
+- **Each of the 512 parts of 512 GiB belongs to one**: the monitor, the kernel as soon as it has a page there or in the part before, or else the program. What another has there is done by hand. A set of tables keeps ARM's two halves apart, and has a top table more, which the CPU uses and which leads to both.
+- **In a stretch AC keeps nobody out**, so its tests ask whose a part is. `Private.parts` has a byte for each of the 512 parts of a half: `NOT_USERS` says that units must not do `LDTR` in that part of the low half, and `NOT_KERNELS` that no plain access may be done with AC set in
+  that part of the high one. Both also where the next part is another's, as one test does for 4 KiB more. `LDTR` and `STTR` have EL0's constant, which a unit with one loads into `r9` as the stretch begins. That register is then not its own either.
+- **The monitor's part lies on addresses that the ARM system may ask for**, and always on the same ones: `abi::WIDE_SLOT`, which is part 300 of the low half and part 298 of the high one. Linux puts nothing there by itself: in the low half
+  programs and what they map lie far below it or far above, in the high one the map of all memory ends below it and the kernel's own image begins above. Nothing was there in 306 starts of the kernels of three distributions. What a program or a kernel maps there all the same is done by hand, and what it hasn't mapped there is ARM's fault.
+- **Each access asks first whether its address is in the monitor's part**, as no fault would tell: ring 3 may reach some pages there, and ring 0 all of them. The ask is `rorx rax, address, 40` and `cmp al, number`, and by hand if they are equal. It compares bits 40 to 47,
+  so the part beside the monitor's is done by hand too. In a stretch the tests of `Private.parts` say it already.
+  - One ask for a base register does for all accesses from it in the same straight run of code, which nobody jumps into, while nothing but constants is added to it, 512 KiB together. The monitor has nothing in the first and the last GiB of its part, and no instruction's own offset is over 1 MiB.
+  - The assembler knows which host registers were asked about since the ARM instruction began. If one accesses memory of the ARM system by another register, the emitter throws the instruction's code away and has it done by hand, so a form that nobody thought of is slow, never wrong.
+  - **A vCPU goes on in the middle of a unit only if an ask of any of its `x` registers and `sp` would let it pass**: what the unit has asked before, another way there hasn't. Otherwise a unit is made from there. Going on where a fault or an interrupt stopped it, with nothing changed since, needs no such look.
 
 **Pages.** Leaf sizes: 16 KiB as four 4 KiB entries written together, a 2 MiB contiguous run or a 32 MiB block as 2 MiB pages.
 Each vCPU has x86 tables of its own, a set for each address space (`Key`: the ASID and the low half's table) it ran lately, with one high half for all of its sets.
@@ -1236,7 +1261,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     **A wild store of an ARM program reaches nothing that another program or the kernel uses later**: ring 3 can write its own `Cpu` part and its own return stack, and
     only read `Shown`, the lookup tables and translated code. The monitor writes those through ring 0's addresses.
 12. **The monitor's memory that ring 3 must reach** (the `Cpu`, the return stack, lookup tables, translated code) sits at an address chosen at random at each start, between unmapped pages.
-    An ARM program could still hit it with a wild high address, which real ARM would refuse. That is a known weakness inside the guest; the VM's border does not depend on it.
+    An ARM program could still hit it with a wild high address, which real ARM would refuse. That is a known weakness inside the guest; the VM's border does not depend on it. On a wide machine none can, as each access asks (section 8).
     **A wild store of the ARM kernel (ring 0) can hit any of the monitor's memory.** What limits it: the monitor's text and tables of constants are read-only with CR0.WP set, its data and
     stacks lie between unmapped pages in the random slot, and a fault with an address in the slot stops the VM with a message. Test builds also check a sum of the monitor's text and a mark
     at both ends of each data block at every exit.
