@@ -113,7 +113,8 @@ pub(crate) fn of(file: &str, arguments: &[&str], environment: &[&str]) -> Result
                 continue;
             };
             let from = start + first.host as usize;
-            let to = unit.rows.get(end).map(|row| start + row.host as usize);
+            let to = unit.rows.get(end).map(|row| row.host as usize);
+            let to = start + to.unwrap_or(unit.code.len());
             let words = words(counter.word, rows);
             let length = words.len();
             let done = ran as f64 * instructions(&listing, from, to) as f64;
@@ -160,19 +161,41 @@ fn count(unit: &Made, counter: &Row) -> Option<(u64, bool)> {
     Some((number.load(Ordering::Relaxed), is_one))
 }
 
-/// The instructions between two places in the code, or up to the end of the last one's.
-fn instructions(listing: &[(usize, bool)], from: usize, to: Option<usize>) -> usize {
-    let first = listing.partition_point(|&(at, _)| at < from);
-    let rest = &listing[first..];
-    match to {
-        Some(to) => rest.partition_point(|&(at, _)| at < to),
-        // Constants may follow it.
-        None => 1 + rest.iter().take_while(|&&(_, ends)| !ends).count(),
-    }
+/// An x86-64 instruction of the listing.
+struct Line {
+    at: usize,
+    /// What follows it is only reached by a jump.
+    ends: bool,
+    /// Where it jumps to, if it says so itself.
+    to: Option<usize>,
 }
 
-/// Where each instruction of the code is, and whether what follows it is only reached by a jump.
-fn disassembled(code: &[u8]) -> Result<Vec<(usize, bool)>, String> {
+/// The instructions from one place in the code up to another that the first one leads to.
+///
+/// Behind a unit's last instruction are constants, and behind a jump may be the rare ways of those before, which come back by one.
+fn instructions(listing: &[Line], from: usize, to: usize) -> usize {
+    let place = |at: usize| listing.partition_point(|line| line.at < at);
+    let (first, end) = (place(from), place(to));
+    let mut is_reached = vec![false; end.saturating_sub(first)];
+    let mut ways = vec![first];
+    while let Some(mut at) = ways.pop() {
+        while (first..end).contains(&at) && !is_reached[at - first] {
+            is_reached[at - first] = true;
+            let line = &listing[at];
+            at += 1;
+            // An exit has no target yet, and so goes to what is behind it.
+            let next = listing.get(at).map(|line| line.at);
+            let inside = |&to: &usize| to >= from && Some(to) != next;
+            ways.extend(line.to.filter(inside).map(place));
+            if line.ends {
+                break;
+            }
+        }
+    }
+    is_reached.iter().filter(|&&is_reached| is_reached).count()
+}
+
+fn disassembled(code: &[u8]) -> Result<Vec<Line>, String> {
     let path = env::temp_dir().join(format!("speed-{}", process::id()));
     fs::write(&path, code).map_err(|error| format!("{}: {error}", path.display()))?;
     let output = Command::new("objdump")
@@ -192,13 +215,22 @@ fn disassembled(code: &[u8]) -> Result<Vec<(usize, bool)>, String> {
     let _ = fs::remove_file(&path);
     let output = output.map_err(|error| format!("objdump: {error}"))?;
     let lines = String::from_utf8_lossy(&output.stdout);
-    let instruction = |line: &str| {
-        let (address, text) = line.split_once(':')?;
-        let address = usize::from_str_radix(address.trim(), 16).ok()?;
-        let name = text.split_whitespace().next()?;
-        Some((address, matches!(name, "jmp" | "ret")))
-    };
-    Ok(lines.lines().filter_map(instruction).collect())
+    Ok(lines.lines().filter_map(line).collect())
+}
+
+/// A line of what `objdump` says. Prefixes that only make an instruction longer stand before its name.
+fn line(line: &str) -> Option<Line> {
+    let (at, text) = line.split_once(':')?;
+    let at = usize::from_str_radix(at.trim(), 16).ok()?;
+    let mut words = text.split_whitespace().filter(|&word| word != "cs");
+    let name = words.next()?;
+    let to = words.next().and_then(|to| to.strip_prefix("0x"));
+    let to = to.filter(|_| name.starts_with('j'));
+    Some(Line {
+        at,
+        ends: matches!(name, "jmp" | "ret"),
+        to: to.and_then(|to| usize::from_str_radix(to, 16).ok()),
+    })
 }
 
 /// The instructions, which are done as one, without the numbers of registers and without constants.
@@ -239,7 +271,7 @@ fn shape(text: &str) -> String {
 mod tests {
     use unit::{FlagsAt, MapId, Row};
 
-    use super::{shape, words};
+    use super::{instructions, line, shape, words};
 
     #[test]
     fn what_goes_to_the_next_instructions_place_is_no_instruction_of_its_own() {
@@ -254,6 +286,37 @@ mod tests {
         };
         assert_eq!(words(3, &[row(3, 1), row(3, 2), row(5, 1)]), 3..5);
         assert_eq!(words(3, &[row(3, 1), row(4, 1)]), 3..4);
+    }
+
+    #[test]
+    fn only_what_an_instruction_leads_to_is_its_own() {
+        let listing = "
+             0:	test   eax,eax
+             2:	je     0xb
+             4:	inc    ecx
+             6:	cs cs jmp 0x40
+             b:	dec    ecx
+             d:	jmp    0x12
+            12:	movabs rax,0x0
+            1c:	jmp    0x4
+            1e:	(bad)
+        ";
+        let listing: Vec<_> = listing.lines().filter_map(line).collect();
+        assert_eq!(
+            instructions(&listing, 0, 0x20),
+            6,
+            "a way that comes back, and no exit's"
+        );
+        assert_eq!(
+            instructions(&listing, 4, 0x20),
+            2,
+            "a jump with prefixes ends it"
+        );
+        assert_eq!(
+            instructions(&listing, 0x12, 0x20),
+            2,
+            "a way back to before it"
+        );
     }
 
     #[test]
