@@ -465,6 +465,73 @@ mod tests {
         assert!(unit.code.len() < 48, "{:x?}", unit.code);
     }
 
+    /// A table of distances from itself behind the words of a program.
+    struct Table<'a>(&'a [u8]);
+
+    impl unit::Peek for Table<'_> {
+        fn read(&mut self, _: i64, into: &mut [u8]) -> bool {
+            let count = into.len().min(self.0.len());
+            into[..count].copy_from_slice(&self.0[..count]);
+            true
+        }
+
+        fn pointer(&mut self, _: i64) -> Option<i64> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_cases_of_a_loop_jump_back_from_all_quarters_of_16_bytes() {
+        const CASES: i32 = 8;
+        // adr x9, to the table; ldrsw x16, [x9, x0, lsl #2]; add x16, x16, x9; br x16
+        let mut words = alloc::vec![
+            0x1000_0009 | (4 + 2 * CASES as u32) << 5,
+            0xb8a0_7930,
+            0x8b09_0210,
+            0xd61f_0200,
+        ];
+        for case in 0..CASES {
+            let back = -(words.len() as i32 + 1);
+            // add x1, x1, #case; b, to the start
+            words.extend([
+                0x9100_0421 + (case << 10) as u32,
+                0x1400_0000 | back as u32 & 0x03ff_ffff,
+            ]);
+        }
+        let entries = (0..CASES).map(|case| 8 * (case - CASES));
+        let entries: Vec<u8> = entries
+            .chain([1 << 20])
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        for ways in [None, Some([&unit::Words::NONE; 2])] {
+            let mut unit = Unit::default();
+            let request = Request {
+                words: &words,
+                entry: 0,
+                ctx: Ctx::default(),
+                tagged: &[],
+                ends: &unit::Words::NONE,
+                splits: &unit::Words::NONE,
+                ways,
+                plan: &Plan::new(Features::default()),
+                limit: words.len() as u32,
+            };
+            translate(&request, &mut Table(&entries), &mut unit);
+            assert_eq!(unit.check(), Ok(()));
+            let mut jumps = [0; 4];
+            for rows in unit.side.windows(2) {
+                if (5..words.len())
+                    .step_by(2)
+                    .any(|word| word == rows[0].word as usize)
+                {
+                    jumps[(rows[1].host as usize - 1) / 4 % 4] += 1;
+                }
+            }
+            // A turn is there twice.
+            assert_eq!(jumps, [CASES / 2; 4]);
+        }
+    }
+
     /// Memory in which each pointer leads 1 MiB ahead, or is not there yet.
     struct Ahead(Option<i64>);
 

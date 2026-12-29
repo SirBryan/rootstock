@@ -34,6 +34,8 @@ pub(super) enum Kind {
     /// So many prefixes in front of an instruction with a displacement that has to be 4-aligned, which is so many bytes
     /// `behind` the instruction's start.
     Prefixes { count: u8, behind: u8 },
+    /// So many bytes of NOPs in front of a jump, whose last byte is to lie in this quarter of 16 bytes: [`Asm::jump_in`].
+    Quarter { count: u8, quarter: u8 },
 }
 
 /// Places from `from` on are now `by` bytes nearer to the start.
@@ -130,6 +132,19 @@ impl Asm {
                         cuts.push(Cut { from, by });
                     }
                 }
+                Kind::Quarter { count, quarter } => {
+                    let is_short = self.loose.get(at + 1).is_some() && self.is_short(at + 1);
+                    let start = piece.end - u32::from(count) - by;
+                    // As many as there are at most, so this is never negative either.
+                    let wanted = before_quarter(start + if is_short { 1 } else { 4 }, quarter);
+                    if let Some(fewer @ 1..) = count.checked_sub(wanted) {
+                        by += u32::from(fewer);
+                        cuts.push(Cut {
+                            from: piece.end,
+                            by,
+                        });
+                    }
+                }
                 // More prefixes could take a jump further than its byte reaches. None is that long that the emitter makes.
                 Kind::Skip if !self.is_short(at) => return cuts.clear(),
                 Kind::Jump | Kind::Long | Kind::Skip => {}
@@ -191,7 +206,16 @@ impl Asm {
                     let wanted = (u32::from(count) + old - up.by) as usize;
                     up.replace(&mut self.code, start..end, &[CS; 3][..wanted]);
                 }
-                Kind::Prefixes { .. } => {}
+                Kind::Quarter { count, .. } if is_cut => {
+                    let mut start = end - usize::from(count);
+                    let wanted = (u32::from(count) + old - up.by) as usize;
+                    for nop in nops(wanted) {
+                        up.replace(&mut self.code, start..start, nop);
+                        start = up.from;
+                    }
+                    up.replace(&mut self.code, start..end, &[]);
+                }
+                Kind::Prefixes { .. } | Kind::Quarter { .. } => {}
                 Kind::Jump | Kind::Long => {
                     let target = piece.end.wrapping_add_signed(distance(&self.code, end));
                     let distance = moves.to(target).wrapping_sub(piece.end - up.by) as i32;
@@ -243,4 +267,34 @@ impl Up {
 /// How many prefixes an instruction at `start` gets, so that what is `behind` bytes from the start of the rest is 4-aligned.
 pub(super) fn prefixes(start: u32, behind: u8) -> u8 {
     ((start + u32::from(behind)).wrapping_neg() % 4) as u8
+}
+
+/// The most of [`before_quarter`].
+pub(super) const MOST_BEFORE_A_QUARTER: u8 = 12;
+
+/// How many bytes a jump moves whose last byte would be at `last`, so that it lies in this quarter of 16 bytes.
+pub(super) fn before_quarter(last: u32, quarter: u8) -> u8 {
+    let [last, first] = [(last % 16) as u8, quarter % 4 * 4];
+    if last / 4 == first / 4 {
+        0
+    } else {
+        first.wrapping_sub(last) % 16
+    }
+}
+
+/// So many bytes that do nothing.
+pub(super) fn nops(count: usize) -> impl Iterator<Item = &'static [u8]> {
+    const NOPS: [&[u8]; 8] = [
+        &[0x90],
+        &[0x66, 0x90],
+        &[0x0f, 0x1f, 0x00],
+        &[0x0f, 0x1f, 0x40, 0x00],
+        &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    (0..count)
+        .step_by(NOPS.len())
+        .map(move |at| NOPS[(count - at).min(NOPS.len()) - 1])
 }

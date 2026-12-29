@@ -17,7 +17,7 @@ use crate::emptied;
 mod shorten;
 
 pub(crate) use shorten::Moves;
-use shorten::{Kind, Loose, MOST, prefixes};
+use shorten::{Kind, Loose, MOST, MOST_BEFORE_A_QUARTER, before_quarter, nops, prefixes};
 
 /// A general register, by its number in the encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1301,6 +1301,21 @@ impl Asm {
         self.near(&[0xe9, 0, 0, 0, 0], Kind::Jump)
     }
 
+    /// The same, with NOPs in front so that its last byte lies in the `quarter`th four bytes of 16.
+    ///
+    /// A Zen 4 guesses where a jump through a register goes by the last taken jumps, and all that it sees of each is in which
+    /// quarter it ends: not its other bits, and not where it went. A Core sees nearly all of them.
+    pub(crate) fn jump_in(&mut self, quarter: u8) -> Near {
+        let count = if self.shortens && self.loose.len() < MOST {
+            MOST_BEFORE_A_QUARTER
+        } else {
+            before_quarter(self.position() + 4, quarter)
+        };
+        self.pad(count.into());
+        self.loosen(Kind::Quarter { count, quarter });
+        self.jump()
+    }
+
     pub(crate) fn call(&mut self) -> Near {
         self.near(&[0xe8, 0, 0, 0, 0], Kind::Long)
     }
@@ -1352,21 +1367,9 @@ impl Asm {
     }
 
     /// Bytes that do nothing.
-    pub(crate) fn pad(&mut self, mut count: usize) {
-        const NOPS: [&[u8]; 8] = [
-            &[0x90],
-            &[0x66, 0x90],
-            &[0x0f, 0x1f, 0x00],
-            &[0x0f, 0x1f, 0x40, 0x00],
-            &[0x0f, 0x1f, 0x44, 0x00, 0x00],
-            &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
-            &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
-            &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
-        ];
-        while count > 0 {
-            let nop = NOPS[count.min(NOPS.len()) - 1];
+    pub(crate) fn pad(&mut self, count: usize) {
+        for nop in nops(count) {
             self.bytes(nop);
-            count -= nop.len();
         }
     }
 

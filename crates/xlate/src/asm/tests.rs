@@ -811,6 +811,19 @@ fn an_exits_displacement_is_aligned_wherever_it_starts() {
 }
 
 #[test]
+fn a_jump_ends_in_the_quarter_of_16_bytes_that_it_is_to_end_in() {
+    for (before, quarter) in (0..16).flat_map(|before| (0..4).map(move |quarter| (before, quarter)))
+    {
+        let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
+        asm.pad(before);
+        let _: Near = asm.jump_in(quarter);
+        let last = asm.position() as usize - 1;
+        assert_eq!(last / 4 % 4, usize::from(quarter));
+        assert!(last - before <= 12 + 4);
+    }
+}
+
+#[test]
 fn a_rewind_forgets_all_since_the_mark() {
     let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
     asm.mov_imm(RSI, 1);
@@ -928,6 +941,8 @@ enum Placed {
     To { at: u32, label: usize },
     /// The displacement of an exit.
     Exit { at: u32 },
+    /// The start of a jump that is to end in this quarter of 16 bytes.
+    In { at: u32, quarter: u8 },
 }
 
 /// Programs of jumps of all kinds, exits and labels: behind the pass everything goes where it went before, and exits are
@@ -948,7 +963,7 @@ fn what_moves_together_still_leads_to_the_same_places() {
             for _ in 0..random.below(12) {
                 let at = asm.position();
                 let label = random.below(labels as u64) as usize;
-                match random.below(9) {
+                match random.below(10) {
                     0 | 1 => aims.push((asm.jump_if(Cc::L), label, at)),
                     2 => aims.push((asm.jump(), label, at)),
                     3 => aims.push((asm.call(), label, at)),
@@ -964,6 +979,13 @@ fn what_moves_together_still_leads_to_the_same_places() {
                     5 => {
                         asm.vector(LOAD, Xmm(1), Xmm(0), constant);
                         constants.push(asm.position());
+                    }
+                    7 => {
+                        let quarter = random.below(4) as u8;
+                        let near = asm.jump_in(quarter);
+                        let at = near.0 as u32 - 5;
+                        placed.push(Placed::In { at, quarter });
+                        aims.push((near, label, at));
                     }
                     6 if skip.is_none() => skip = Some((asm.skip_if(Cc::O), at)),
                     _ => asm.pad(random.below(30) as usize),
@@ -1019,6 +1041,11 @@ fn what_moves_together_still_leads_to_the_same_places() {
                     let at = moves.to(at);
                     assert_eq!(at % 4, 0);
                     assert!(matches!(code[at as usize - 1], 0xe9 | 0x8f));
+                }
+                Placed::In { at, quarter } => {
+                    let at = moves.to(at) as usize;
+                    let last = at + if code[at] == 0xeb { 1 } else { 4 };
+                    assert_eq!(last / 4 % 4, usize::from(quarter));
                 }
             }
         }

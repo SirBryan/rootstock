@@ -318,6 +318,9 @@ pub(crate) struct Emitter<'a> {
     jumps: Vec<(Near, usize)>,
     /// For each branch through a register whose targets are known, the places of their steps.
     targets: &'a [Vec<u32>],
+    /// Where the last jump of a unit with a switch ends, in quarters of 16 bytes. The cases of an interpreter's loop all jump back to
+    /// its head, and those that end in different ones say which of them ran: see [`Asm::jump_in`].
+    quarter: u8,
     switches: Vec<Switch>,
     cold: Vec<Cold>,
     /// What becomes of all this. The code comes last.
@@ -482,6 +485,7 @@ impl<'a> Emitter<'a> {
             doors: take(&mut buffers.doors),
             jumps: take(&mut buffers.jumps),
             targets: &region.switches,
+            quarter: 0,
             switches: Vec::new(),
             cold: take(&mut buffers.cold),
             written: take(&mut buffers.written),
@@ -1864,6 +1868,10 @@ impl<'a> Emitter<'a> {
 
     /// Jumps that are taken if the test holds. `links`: the cache is to link them.
     fn jumps_if(&mut self, test: Test, links: bool) -> [Option<Near>; 2] {
+        if matches!(test, Test::Always) && !links && !self.targets.is_empty() {
+            self.quarter = self.quarter.wrapping_add(1);
+            return [Some(self.asm.jump_in(self.quarter % 4)), None];
+        }
         let asm = &mut self.asm;
         let jump_if = if links { Asm::exit_if } else { Asm::jump_if };
         match test {

@@ -206,6 +206,9 @@ differ in one bit of the address of one branch, or of where it leads. How often 
 A branch that is not taken takes no place. So on Zen 4 the CPU guesses by the last ten or so taken branches and two bits of each, for conditional branches by the same bits, though those also learn a long order by heart. That is why `interp` differs by its placement: it takes two
 branches for each operation, and in a raw copy of its order 8 to 37 % of the jumps go wrong with nothing changed but places. For translated code it means: the common way falls through; a taken branch costs one of ten places beside its cycle; and one that ends
 at the same place in 16 bytes in every unit tells the CPU nothing.
+So the jumps inside a unit with a switch end in the four quarters of 16 bytes by turns, with NOPs in front: the CPU can tell the cases of a small interpreter's loop from each other
+that way. Before, that was left to chance, and its cases often have lengths that differ by multiples of four. At each of 12 places for its code `interp` now has 2.8 to 4.0 million wrong guesses a round on a Ryzen 7 7840HS, where it had 3.7 to 14.2 (29 December 2026; its x86-64
+build has 2 to 4). Lua, Python and SQLite, whose operations have more branches, gain nothing: hardly any of their jumps go wrong (above).
 
 Ten free places are not cycles yet. An atomic that is not aligned to 16 bytes, most are not, jumps over a second test. With that test in cold code, so that the common way falls through, programs take 4 to 9 % fewer branches, and no fewer cycles: on two
 Zen 4 `wide` +0.1 and +0.1 %, `objc` -0.6 and -0.1 %, a desktop's window code -0.3 and -1.0 %, its straight form -2.7 and +2.2 %; on a Core Ultra 9 -0.1, -0.1, +2.0 and +2.5 % (31 to 44 pairs each, quarters up to 10 % apart in the window's; 2026-12-27, `dist`). It is not in.
