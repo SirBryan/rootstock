@@ -17,7 +17,7 @@ pub(crate) fn run() -> ! {
 fn reads() {
     // SAFETY: reads a register of a device, which does nothing else.
     unsafe {
-        asm!("2:", "ldr {value:w}, [{at}]", "subs {n}, {n}, #1", "b.ne 2b",
+        asm!(".balign 64", "2:", "ldr {value:w}, [{at}]", "subs {n}, {n}, #1", "b.ne 2b",
             at = in(reg) reach::<u32>(FLAGS), n = inout(reg) TIMES => _, value = out(reg) _)
     };
 }
@@ -25,7 +25,7 @@ fn reads() {
 fn writes() {
     // SAFETY: no interrupt is let through, as before.
     unsafe {
-        asm!("2:", "str wzr, [{at}]", "subs {n}, {n}, #1", "b.ne 2b",
+        asm!(".balign 64", "2:", "str wzr, [{at}]", "subs {n}, {n}, #1", "b.ne 2b",
             at = in(reg) reach::<u32>(MASK), n = inout(reg) TIMES => _)
     };
 }

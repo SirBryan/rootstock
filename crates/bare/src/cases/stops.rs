@@ -138,10 +138,11 @@ const NUMBERS: u64 = 5 << 14;
 const TIMES: u64 = 6;
 
 /// Each row of a table by each column of the next one, into a third, with the checks that engines of web pages put into such a loop.
+/// All of it is within one page, whatever else the program has: where one ends, so does a unit, which the loop would pay for in each turn.
 fn products(numbers: u64) {
     // SAFETY: it reads two tables, writes the third, and changes these registers alone.
     unsafe {
-        asm!(".arch_extension fp", ".arch_extension simd",
+        asm!(".arch_extension fp", ".arch_extension simd", ".balign 256",
             "1:", "mov {row}, #0",
             "2:", "mov {column}, #0", "mul {first:w}, {row:w}, {side:w}",
             "3:", "movi d1, #0", "mov {at}, #0",
@@ -169,7 +170,7 @@ fn code(times: u64) -> [u64; 3] {
     let (one, two, three): (u64, u64, u64);
     // SAFETY: it changes these registers alone.
     unsafe {
-        asm!(".arch_extension fp", ".arch_extension simd", "dup v0.2d, {one}", "dup v1.2d, {two}", "1:", ".rept 256", "adds {one}, {one}, {two}", "adc {two}, {two}, {one}", "eor {one}, {one}, {two}, ror #7",
+        asm!(".arch_extension fp", ".arch_extension simd", "dup v0.2d, {one}", "dup v1.2d, {two}", ".balign 64", "1:", ".rept 256", "adds {one}, {one}, {two}", "adc {two}, {two}, {one}", "eor {one}, {one}, {two}, ror #7",
             "add v0.2d, v0.2d, v0.2d", "subs {two}, {two}, {one}, lsl #1", "cinc {one}, {one}, hi", "add d0, d0, d1", "eor {two}, {two}, {one}", ".endr",
             "subs {times}, {times}, #1", "b.ne 1b", "umov {three}, v0.d[0]", ".arch_extension nosimd", ".arch_extension nofp", times = inout(reg) times => _,
             one = inout(reg) 1u64 => one, two = inout(reg) 2u64 => two, three = out(reg) three, out("v0") _, out("v1") _)

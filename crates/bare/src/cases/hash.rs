@@ -22,6 +22,8 @@ global_asm!(
     ".endif",
     ".endm",
     // The state at x0, x1 to x2 blocks of 64 bytes.
+    // Its loop is within one page.
+    ".balign 1024",
     ".globl case_hash",
     "case_hash:",
     "ld1 {{v18.4s, v19.4s}}, [x0]",

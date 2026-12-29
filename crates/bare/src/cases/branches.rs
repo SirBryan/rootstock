@@ -15,6 +15,7 @@ fn rounds(taken: u64) -> u64 {
     // SAFETY: only registers that are named here, and code that ends behind it.
     unsafe {
         core::arch::asm!(
+            ".balign 64",
             "2:",
             "tbnz {taken}, #0, 3f",
             "add x12, x12, #1",

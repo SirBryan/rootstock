@@ -41,7 +41,7 @@ fn adds(loses: bool) -> bool {
     // SAFETY: loads and stores of two statics' words, and registers of its own.
     unsafe {
         asm!("ldxr {v}, [{a}]", "ldr {b:x}, [{b:x}]", "add {v}, {v}, {b:x}", "add {v}, {v}, #1", "cbz {l:w}, 2f",
-            "clrex", "3: subs {l:x}, {l:x}, #1", "b.ne 3b", "2: stxr {f:w}, {v}, [{a}]",
+            "clrex", ".balign 8", "3: subs {l:x}, {l:x}, #1", "b.ne 3b", "2: stxr {f:w}, {v}, [{a}]",
             a = in(reg) COUNT.at(), b = inout(reg) BESIDE.at() => _, l = inout(reg) if loses { 100 * TURNS } else { 0 } => _,
             v = out(reg) _, f = out(reg) failed, options(nostack))
     };
@@ -53,7 +53,7 @@ fn stretch() {
     let turns = TURNS;
     // SAFETY: it counts down a register.
     unsafe {
-        asm!("2: subs {n}, {n}, #1", "b.ne 2b", n = inout(reg) turns => _, options(nomem, nostack))
+        asm!(".balign 64", "2: subs {n}, {n}, #1", "b.ne 2b", n = inout(reg) turns => _, options(nomem, nostack))
     };
 }
 

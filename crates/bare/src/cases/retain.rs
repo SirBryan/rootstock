@@ -80,7 +80,7 @@ fn runs_code(part: u64) -> u64 {
     while PART.get() == part {
         // SAFETY: it counts down a register.
         unsafe {
-            asm!("2: subs {n}, {n}, #1", "b.ne 2b", n = inout(reg) TURNS => _, options(nomem, nostack))
+            asm!(".balign 64", "2: subs {n}, {n}, #1", "b.ne 2b", n = inout(reg) TURNS => _, options(nomem, nostack))
         };
         done += 1;
     }

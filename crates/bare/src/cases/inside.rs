@@ -15,7 +15,7 @@ macro_rules! inside {
         let x0: u64 = $x0;
         // SAFETY: the functions change these registers and no memory, and `$code` puts back what is there.
         unsafe {
-            core::arch::asm!("2:", "bl 3f", "subs x12, x12, #1", "b.ne 2b", "b 6f",
+            core::arch::asm!(".balign 64", "2:", "bl 3f", "subs x12, x12, #1", "b.ne 2b", "b 6f",
                 "3:", "mov x9, x30", "bl 4f", "ret x9", "4:", "mov x10, x30", "bl 5f", "ret x10", "5:", $code, "ret", "6:",
                 inout("x0") x0 => _, inout("x12") TIMES => _, out("x9") _, out("x10") _, out("x30") _)
         }

@@ -18,7 +18,7 @@ macro_rules! part {
         let round = || {
             // SAFETY: the code reads and writes the 16 bytes at `$at` and changes these registers.
             unsafe {
-                asm!(".arch_extension lse", "2:", $($code,)+ "subs {n}, {n}, #1", "b.ne 2b",
+                asm!(".arch_extension lse", ".balign 64", "2:", $($code,)+ "subs {n}, {n}, #1", "b.ne 2b",
                     n = inout(reg) TIMES => _, in("x9") $at, inout("x1") 1_u64 => _, out("x2") _, inout("x3") 0_u64 => _,
                     out("x4") _, out("x5") _, options(nostack))
             }

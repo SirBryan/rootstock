@@ -285,6 +285,7 @@ pub fn differences<'a>(expected: &'a str, given: &'a str) -> Option<Difference<'
 mod tests {
     use super::*;
     use std::string::ToString;
+    use std::vec::Vec;
 
     #[test]
     fn equal_answers_differ_in_nothing_but_their_remarks() {
@@ -299,5 +300,45 @@ mod tests {
         let shown = "         a\nexpected b\ngot      (the end)";
         assert_eq!(text("a\nb\n", "a\n").as_deref(), Some(shown));
         assert!(differences("a\n", "a\nb\n").is_some());
+    }
+
+    /// A unit ends where a page does, so a small loop across two of them pays for that in each turn: one took 38 instructions in place of 21 as
+    /// other cases were added, and looked like a slower monitor. The code of a case that is copied to a page of its own is `global_asm!`.
+    #[test]
+    fn loops_that_cases_time_are_aligned_so_that_no_page_ends_in_them() {
+        let cases = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cases");
+        let (mut loops, mut wrong) = (0, Vec::new());
+        for file in std::fs::read_dir(cases).unwrap() {
+            let path = file.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, _) in text
+                .match_indices(" asm!(")
+                .chain(text.match_indices("::asm!("))
+            {
+                let code = &text[at..];
+                let code = &code[..code
+                    .find("options(")
+                    .or(code.find("=> _"))
+                    .unwrap_or(code.len())];
+                // A jump back to a local label, as in "b.ne 2b". A store-exclusive that is tried again goes by `cbnz`, and is no loop.
+                let goes_back = code.split('"').any(|line| {
+                    let label = line
+                        .rsplit(' ')
+                        .next()
+                        .and_then(|last| last.strip_suffix('b'));
+                    let is_local = |label: &str| {
+                        !label.is_empty() && label.bytes().all(|c| c.is_ascii_digit())
+                    };
+                    line.starts_with("b.") && label.is_some_and(is_local)
+                });
+                loops += usize::from(goes_back);
+                if goes_back && !code.contains(".balign") {
+                    let line = text[..at].lines().count();
+                    wrong.push(std::format!("{}:{line}", path.display()));
+                }
+            }
+        }
+        assert!(loops > 6, "{loops} loops");
+        assert_eq!(wrong, [""; 0]);
     }
 }
