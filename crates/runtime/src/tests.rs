@@ -1855,8 +1855,8 @@ fn where_a_vcpu_was_stopped_is_known_for_its_context_alone() {
         translator.enters = true;
         assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
         let pc = machine.interrupted.unwrap();
-        let mut is_known = |ctx| came(&mut runtime.places, pc, ctx).is_some();
-        assert_eq!([Ctx(0), Ctx::EL1].map(&mut is_known), [true, false]);
+        let is_known = |ctx| came(&runtime.places, pc, ctx).is_some();
+        assert_eq!([Ctx(0), Ctx::EL1].map(is_known), [true, false]);
     });
 }
 
@@ -2398,9 +2398,9 @@ fn a_vcpu_goes_on_in_the_middle_of_a_unit_only_with_the_zeros_that_the_unit_coun
     }
 }
 
-/// The runtime is not to be asked each time.
+/// A loop is interrupted at the same few places again and again.
 #[test]
-fn a_place_that_a_vcpu_often_comes_back_to_gets_a_unit_of_its_own() {
+fn a_place_that_a_vcpu_comes_back_to_gets_no_unit_however_often() {
     let setup = Setup {
         device: false,
         ..DEVICE
@@ -2408,20 +2408,19 @@ fn a_place_that_a_vcpu_often_comes_back_to_gets_a_unit_of_its_own() {
     ready(setup, None, |machine, vcpu, runtime, translator| {
         translator.enters = true;
         assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
-        let (pc, x) = machine.expected[2];
-        let mut returns = machine.cache.tally().returns;
-        // The program itself comes back to some places.
-        for time in 0..Came::OFTEN + 4 {
+        let (pc, x) = machine.expected[IN_THE_MIDDLE];
+        let made = translator.made;
+        for _ in 0..300 {
             *vcpu = Vcpu::RESET;
             (vcpu.cpu.pc, machine.written) = (pc, None);
             vcpu.cpu.x[..20].copy_from_slice(&x);
             vcpu.private.ctx = Ctx(0);
             assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
             assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-            let before = core::mem::replace(&mut returns, machine.cache.tally().returns);
-            assert!(returns != before || time > 0, "none at first");
-            assert!(returns == before || time < Came::OFTEN, "time {time}");
         }
+        assert_eq!(translator.made, made);
+        let mut places = runtime.places.iter().flatten();
+        assert!(places.any(|came| came.pc == pc), "it is in the middle");
     });
 }
 

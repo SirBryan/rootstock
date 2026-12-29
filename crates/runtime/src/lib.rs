@@ -146,17 +146,10 @@ struct Came {
     flags: FlagsAt,
     /// [`Origin::low`].
     low: [u32; 2],
-    /// How often it has come back.
-    times: u8,
     moves: Moves,
 }
 
 impl Came {
-    /// So often, and the place gets a unit of its own: then the lookup table leads there, without the runtime. Coming back by the
-    /// runtime takes more than a microsecond, and making a unit some 20 (Zen 4, `dist`, December 2026). So by the time that a
-    /// place has cost what its unit does it gets that, and what comes back seldom never does.
-    const OFTEN: u8 = 16;
-
     /// Notes it, for vCPU `number`.
     fn keep(self, places: &mut [Option<Came>], number: usize) {
         let its = (self.pc, self.ctx);
@@ -383,7 +376,7 @@ impl<'a> Runtime<'a> {
         match to {
             To::Entry(host) => registers::enter(frame, cpu, &self.exits.between, host),
             To::Row => {
-                let Some(came) = came(&mut self.places, pc, ctx) else {
+                let Some(came) = came(&self.places, pc, ctx) else {
                     unreachable!("a row that nobody knows");
                 };
                 registers::enter_row(frame, cpu, &came.moves, came.flags, came.place.start);
@@ -509,13 +502,13 @@ impl<'a> Runtime<'a> {
                 );
                 found.map(Start::Entry).or_else(not_found)
             };
-            let times = came(&mut self.places, vcpu.cpu.pc, key.ctx).map_or(0, |came| came.times);
-            let in_middle = returns && times < Came::OFTEN;
             let (places, exits) = (&mut self.places, &self.exits);
             let mut find_first = |host: &mut _| {
-                if !in_middle {
+                if !returns {
                     return find(host);
                 }
+                // However often it comes back here, the place gets no unit of its own: in a loop that would have the loop as well, entered
+                // where it has registers in other places and flags that nobody stores, and the vCPU would stay in it.
                 let near = match cache.find_back(
                     number,
                     &key,
@@ -536,7 +529,6 @@ impl<'a> Runtime<'a> {
                     place,
                     flags: row.row.flags,
                     low: row.low,
-                    times: times + 1,
                     moves: exits.moves(&row),
                 };
                 new.keep(places, number);
@@ -715,15 +707,14 @@ impl<'a> Runtime<'a> {
 
     /// Whether the vCPU may go on at a known place without a walk.
     fn again(&mut self, cpu: &Cpu, ctx: Ctx) -> bool {
-        let Some(came) = came(&mut self.places, cpu.pc, ctx) else {
+        let Some(came) = came(&self.places, cpu.pc, ctx) else {
             regret::needed(Bound::Places, Came::name(self.number, cpu.pc, ctx)).cost(0);
             return false;
         };
         // SAFETY: it goes there now, or not at all.
-        if came.times >= Came::OFTEN || !unsafe { self.cache.again(self.number, &came.place) } {
+        if !unsafe { self.cache.again(self.number, &came.place) } {
             return false;
         }
-        came.times += 1;
         registers::may_go_on(cpu, came.flags, came.low)
     }
 
@@ -734,18 +725,16 @@ impl<'a> Runtime<'a> {
             return;
         };
         let (pc, ctx) = (origin.pc, origin.key.ctx);
-        let known = came(&mut self.places, pc, ctx);
-        if known.as_ref().is_some_and(|came| came.place == place) {
+        let known = came(&self.places, pc, ctx);
+        if known.is_some_and(|came| came.place == place) {
             return;
         }
-        let times = known.map_or(0, |came| came.times);
         let new = Came {
             pc,
             ctx,
             place,
             flags: origin.row.flags,
             low: origin.low,
-            times,
             moves: moves.clone(),
         };
         new.keep(&mut self.places, self.number);
@@ -1401,8 +1390,8 @@ const fn place_of(pc: u64) -> usize {
 }
 
 /// What is known of an address that the vCPU was stopped at, or has come back to, lately in the middle of a unit.
-fn came(places: &mut [Option<Came>], pc: u64, ctx: Ctx) -> Option<&mut Came> {
-    let came = places[place_of(pc)].as_mut();
+fn came(places: &[Option<Came>], pc: u64, ctx: Ctx) -> Option<&Came> {
+    let came = places[place_of(pc)].as_ref();
     came.filter(|came| (came.pc, came.ctx) == (pc, ctx))
 }
 
