@@ -502,7 +502,8 @@ impl Emitter<'_> {
     }
 
     /// The word of the ISB before the one at this step, if there is no reading of the counter in between: this one has nothing to
-    /// do then. What came before the block is not known: it may be another unit's.
+    /// do then. What came before the block is not known: it may be another unit's. Behind a conditional branch a kernel may have it
+    /// to keep the CPU from running ahead on a guess, which the one in front of the branch does nothing about.
     fn ordered_since(&self, isb: usize) -> Option<u32> {
         let mut at = isb;
         while let Some(before) = at.checked_sub(1).filter(|_| !self.steps()[at].leader) {
@@ -510,7 +511,10 @@ impl Emitter<'_> {
                 Inst::Mrs {
                     reg: SysReg::CNTVCT_EL0,
                     ..
-                } => return None,
+                }
+                | Inst::BCond { .. }
+                | Inst::Cbz { .. }
+                | Inst::Tbz { .. } => return None,
                 Inst::Barrier {
                     op: BarrierOp::Isb, ..
                 } => return Some(self.steps()[before].word),
@@ -704,6 +708,7 @@ mod tests {
         const LOAD: u32 = 0xf940_0022; // ldr x2, [x1]
         const DMB: u32 = 0xd503_39bf; // dmb ishld
         const SKIP: u32 = 0xb400_0040; // cbz x0, 2
+        const AWAY: u32 = 0xb400_0800; // cbz x0, 64
         const CALL: u32 = 0x9400_0004; // bl 4
         const RET: u32 = 0xd65f_03c0;
         for (words, seen) in [
@@ -722,6 +727,8 @@ mod tests {
             // Behind a branch, a call or an entry, another block may have read it.
             (&[READ, SKIP, LOAD, ISB, LOAD, RET], "FRF"),
             (&[CALL, ISB, LOAD, RET, RET], "F"),
+            // A guess of where the branch goes ends at the second.
+            (&[ISB, AWAY, ISB, LOAD, RET], "FF"),
             (&[ISB, LOAD, RET], "F"),
         ] {
             assert_eq!(fences_and_readings(words), seen, "{words:08x?}");
