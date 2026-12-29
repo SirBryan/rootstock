@@ -29,7 +29,8 @@ env:
   ORDERS_FIRST: ${{ github.run_number }}
 
 jobs:
-  # Not `cargo xtask vm`: its virtual machines run on /dev/kvm, but these machines have now one CPU and now another, Zen 3 among them, for which README.md promises nothing.
+  # Not `cargo xtask vm`: its virtual machines run on /dev/kvm, but these machines have now one CPU and now another, some of which README.md promises nothing for.
+  # vm.yml counts how they do there.
   linux:
     # What is on master has passed these on public/next.
     if: github.event_name != 'push' || github.ref != 'refs/heads/master'

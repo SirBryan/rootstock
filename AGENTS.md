@@ -71,6 +71,7 @@ did. After changing one, run `cargo xtask referee --record NAME` on an ARM Mac a
 | compiler flags and the build cache | `.cargo/config.toml`, `scripts/rustc-wrapper` |
 | time limits of tests, and which run alone | `.config/nextest.toml` |
 | real programs that are run and timed on ARM and here | `scripts/programs/` |
+| the kernels and first programs of the Linux that `cargo xtask vm` starts | `scripts/linux/` |
 | Arm's instruction table, which the decoder is tested against | `spec/` |
 | what GitHub runs | `.github/workflows/` |
 

@@ -73,7 +73,8 @@ also have other things that users have: a CPU without AVX-512, one without PCID 
 their own tests have run, on 1 vCPU, and to a shell on 1 and on 4, or both on each number that `ROOTSTOCK_LINUX_CPUS`
 lists (`1,4`). Without it, or if it is empty, the tests whose names begin with `linux_` are left out, and the last line of `cargo xtask vm` says so. On 4 vCPUs Linux has its memory
 from 4 GiB on, as macOS has, and the monitor 1 GiB. No kernel
-is part of this repository. What a kernel needs built in: PL011, GICv3, the
+is part of this repository: `scripts/linux/build.sh DIRECTORY` makes two small ones and their archive, in some ten minutes, from what kernel.org and
+Debian publish. What a kernel needs built in: PL011, GICv3, the
 architected timer, PSCI, an initramfs, and 47 bits of address with 16 KiB pages or 39 with 4 KiB. The archive's last
 line on the console is to be `guest: all is well`, and then the machine is switched off. With `guest.shell` on the
 kernel's command line it is to say `guest: shell`, give the console to a shell, and switch off when that ends.

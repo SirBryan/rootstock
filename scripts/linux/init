@@ -1,0 +1,41 @@
+#!/bin/busybox sh
+# The first process of a Linux that the tests of crates/run-vm start. Its last line, before the kernel's own, says how it went.
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs tmp /tmp
+echo "guest: $(uname -r) on $(uname -m), $(nproc) CPUs"
+if grep -q guest.shell /proc/cmdline; then
+  echo "guest: shell"
+  sh < /dev/console > /dev/console 2>&1
+  poweroff -f
+fi
+
+failed=0
+check() {
+  if "$@" > /tmp/out 2>&1; then
+    echo "guest: ok      $*"
+  else
+    echo "guest: FAILED  $* (status $?)"
+    cat /tmp/out
+    failed=$((failed + 1))
+  fi
+}
+pipes() { [ "$(seq 1 300 | sort -rn | awk '{ s += $1 } END { print s }')" = 45150 ]; }
+many() {
+  i=0
+  while [ $i -lt 100 ]; do
+    busybox true || return 1
+    i=$((i + 1))
+  done
+}
+zip() { dd if=/dev/urandom of=/tmp/a bs=64k count=16 && gzip -c /tmp/a > /tmp/a.gz && gunzip -c /tmp/a.gz | cmp - /tmp/a; }
+
+for name in $(guest-tests); do check guest-tests "$name"; done
+check pipes
+check many
+check zip
+if [ $failed = 0 ]; then echo "guest: all is well"; else echo "guest: $failed failed"; fi
+poweroff -f
