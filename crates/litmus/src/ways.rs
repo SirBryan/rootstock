@@ -1014,6 +1014,39 @@ pub(crate) const STORE_8: &[Way] = &[
             0xb5ff_ff67, // cbnz x7, -5
         ],
     },
+    // These two take both words of 32 bits at once, with LSE2 or without.
+    Way {
+        name: "ldxp w, stxp w",
+        words: &[
+            0xd280_0107, // mov x7, #8
+            0x887f_24c8, // ldxp w8, w9, [x6]
+            0x882c_0cc3, // stxp w12, w3, w3, [x6]
+            0x887f_24c8, // ldxp w8, w9, [x6]
+            0x882c_7cdf, // stxp w12, wzr, wzr, [x6]
+            0xd100_04e7, // sub x7, x7, #1
+            0xb5ff_ff67, // cbnz x7, -5
+        ],
+    },
+    Way {
+        name: "casp w",
+        words: &[
+            0xd280_000c, // mov x12, #0
+            0xd280_000d, // mov x13, #0
+            0xaa03_03ee, // mov x14, x3
+            0xaa03_03ef, // mov x15, x3
+            0xd280_0010, // mov x16, #0
+            0xd280_0011, // mov x17, #0
+            0xd280_0107, // mov x7, #8
+            0x082c_7cce, // casp w12, w13, w14, w15, [x6]
+            0xaa0e_03ec, // mov x12, x14
+            0xaa0f_03ed, // mov x13, x15
+            0x082c_7cd0, // casp w12, w13, w16, w17, [x6]
+            0xaa10_03ec, // mov x12, x16
+            0xaa11_03ed, // mov x13, x17
+            0xd100_04e7, // sub x7, x7, #1
+            0xb5ff_ff27, // cbnz x7, -7
+        ],
+    },
 ];
 
 /// Loads 8 bytes several times from where `x6` points. `x10` counts those that are neither ones nor zeros.
@@ -1090,6 +1123,34 @@ pub(crate) const LOAD_8: &[Way] = &[
             0x9a8a_954a, // cinc x10, x10, hi
             0xd100_04e7, // sub x7, x7, #1
             0xb5ff_ff67, // cbnz x7, -5
+        ],
+    },
+    Way {
+        name: "ldxp w",
+        words: &[
+            0xd280_0107, // mov x7, #8
+            0x887f_24c8, // ldxp w8, w9, [x6]
+            0xaa09_8108, // orr x8, x8, x9, lsl #32
+            0x9100_0508, // add x8, x8, #1
+            0xf100_051f, // cmp x8, #1
+            0x9a8a_954a, // cinc x10, x10, hi
+            0xd100_04e7, // sub x7, x7, #1
+            0xb5ff_ff47, // cbnz x7, -6
+        ],
+    },
+    Way {
+        name: "casp w",
+        words: &[
+            0xd280_0107, // mov x7, #8
+            0xd280_0008, // mov x8, #0
+            0xd280_0009, // mov x9, #0
+            0x0828_7cc8, // casp w8, w9, w8, w9, [x6]
+            0xaa09_8108, // orr x8, x8, x9, lsl #32
+            0x9100_0508, // add x8, x8, #1
+            0xf100_051f, // cmp x8, #1
+            0x9a8a_954a, // cinc x10, x10, hi
+            0xd100_04e7, // sub x7, x7, #1
+            0xb5ff_ff07, // cbnz x7, -8
         ],
     },
 ];
