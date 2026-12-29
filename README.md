@@ -1,47 +1,117 @@
 # Rootstock
 
-Rootstock is to run original, unmodified arm64 macOS on x86-64 PCs. It translates ARM code to x86-64
-code inside a KVM virtual machine, using the CPU's own page tables, and leaves the devices to QEMU.
+Rootstock is a general-purpose way to run arm64 and arm64e software on CPUs that can't run it by themselves. It takes single
+programs and whole operating systems, kernel included, and leaves them unchanged.
 
-A second goal is to run arm64e code on plain arm64 machines too, whose CPUs lack what Apple's have.
+- **arm64 and arm64e on x86-64.** It translates ARM code to x86-64 code. A program runs in an ordinary process. A system runs
+  in a KVM virtual machine, on the CPU's own page tables.
+- **arm64e on plain arm64.** Many ARM CPUs lack what arm64e code uses, such as pointer authentication and the newer atomic
+  instructions. The code runs on the CPU as it is, and only the instructions that the CPU can't do are replaced.
 
-**It is not released, and there is nothing to install.** What works today, all with the QEMU that has our accelerator, which is not in this repository:
+**Rootstock is in beta.** It changes daily, there are no releases yet, and you build it from source.
 
-- macOS 26.6.2 starts to its desktop on a Zen 4 with AMD's integrated graphics and on a 13th-generation Core with Intel's. On the Zen 4 it ran for 61 minutes in one piece with
-  Finder, Safari, QuickTime, Notes, Preview, Settings, Calculator, TextEdit and Terminal, and was shut down from inside (26 December 2026).
-- macOS 27.3 starts to its desktop on a Zen 4.
-- arm64 Linux starts and passes its tests on both.
+## What it can run
 
-Known limits: under load programs wait noticeably for their turn. Programs for Intel Macs, which need Rosetta, don't run. Debuggers in the guest have no breakpoints. What macOS does when the host sleeps has not been tried. On an Intel CPU with the fault called Meltdown a program in the guest may be able to read macOS's kernel: the monitor's log says so if the CPU doesn't say that it is free of it.
+For example:
 
-[docs/plan.md](docs/plan.md) has the stages and what each must reach,
-[docs/interfaces.md](docs/interfaces.md) how the parts meet, and [AGENTS.md](AGENTS.md) the rules for
-changing the code. Each crate in [crates/](crates) has a README of its own.
+- a static arm64 Linux program on an x86-64 PC, as a command: SQLite, Python, Lua, a C compiler
+- arm64 Linux in a virtual machine on an x86-64 PC
+- arm64e macOS, 26 and 27, in a virtual machine on an x86-64 PC, to its desktop
+- programs with every pointer signed, as arm64e has them, on a Raspberry Pi 4, whose CPU knows no such instructions, in a process or
+  in a Linux virtual machine
+
+| | On x86-64 | On plain arm64 |
+|---|---|---|
+| Programs for Linux | In a process, on Linux and macOS | In a process, on Linux |
+| Linux | With KVM | With KVM and QEMU |
+| macOS for Apple silicon | With KVM and a QEMU of our own ([below](#macos)) | Not tried |
+
+Other systems for arm64 may run or not: nobody has tried.
+
+It is tested on these CPUs:
+
+| CPU | What has run there |
+|---|---|
+| AMD Zen 4 | Every test, Linux, macOS 26 and 27 |
+| Intel Core, 13th generation | Every test, Linux, macOS 26 and 27 |
+| Intel Core Ultra 9 | Programs in a process. No virtual machine |
+| ARM Cortex-A72 (Raspberry Pi 4) | The arm64 tests, and Linux with every pointer signed |
+| AMD Zen 2 and Zen 3 | Nothing. ARM promises that 8 bytes anywhere inside 16 aligned ones are read and written at once, and AMD promises that for 8 aligned bytes only. `cargo xtask vm bare` and `WHOLE_MS=5000 cargo nextest run -p xlate --test whole` say whether your CPU does it |
+| Any other | Nothing |
+
+## How fast it is
+
+Ten real programs in a Linux virtual machine on a Zen 4, built for arm64, run at 58 % (Python) to 108 % (SHA-256) of
+the speed of the same programs built for x86-64 and run on the host: 80 % in the middle. That is a second start, which finds its translated
+code in a file; a first start reaches 74 %. Compilers and
+browsers do worse: Go's compiler and a JavaScript engine run at about half of the host's speed. So do builds that start
+many short programs, beside an x86-64 guest ([all numbers, with their dates](docs/plan.md#how-fast-whole-programs-are-for-m7)).
+
+On a Raspberry Pi 4, programs with every pointer signed run at 80 % to 98 % of the speed of the same programs built for
+that CPU. Programs that mostly make system calls or start others run at 30 % to 67 %
+([table](docs/arm64-host.md#how-fast-it-is)).
+
+## Known limits
+
+- **Pointers aren't protected.** Signing a pointer leaves it as it is, and checking one never fails. We chose speed. So a
+  guest has less protection against its own bugs than on a CPU that checks them. In macOS, System Integrity Protection stays on.
+- On x86-64 the guest's kernel can write to the monitor's memory. The host is out of reach: its border is the virtual
+  machine's.
+- On an Intel CPU with the fault called Meltdown, a program in the guest may be able to read the guest's kernel. The
+  monitor's log says so unless the CPU reports that it is free of it.
+- When other programs keep the PC busy, the guest waits noticeably for its turn.
+- Debuggers in a guest have no breakpoints.
+- In macOS, programs for Intel Macs don't run, as they need Rosetta.
+- The host's time-stamp counter has to be steady. Where Linux keeps time by something else, as on some laptops, the
+  monitor refuses to start and says so.
+- Virtual machines need Linux on the host. On Windows, only some of the monitor's own tests have run.
+
+[docs/plan.md](docs/plan.md#6-known-differences-from-an-arm-cpu) lists all that differs from an ARM CPU.
+
+## Try it
+
+You need [rustup](https://rustup.rs), which installs the toolchain that `rust-toolchain.toml` names.
+
+A static arm64 Linux program, on x86-64 Linux, x86-64 macOS or arm64 Linux:
+
+```sh
+cargo run --release -p run-user -- PROGRAM [ARGS...]
+```
+
+[crates/run-user](crates/run-user/README.md) says what such a program can and can't do, and how a whole set of real programs is built and compared
+with an ARM CPU. How a Linux is started in a virtual machine is in [crates/run-vm](crates/run-vm/README.md#tests) for x86-64
+and in [crates/monitor-arm64](crates/monitor-arm64/README.md) for arm64.
+
+### macOS
+
+macOS needs a QEMU with an accelerator for Rootstock, which isn't in this repository or published yet. So with what is here you can run
+programs and Linux, and not macOS.
+
+Rootstock has no connection with Apple and contains none of its code. You bring your own macOS, and Apple's license says
+where it may run.
+
+## Working on it
 
 ```sh
 git config filter.lockfile.clean scripts/clean-lockfile   # once in a clone
 cargo xtask check                                         # format, lints, docs and every test
 ```
 
-It needs [rustup](https://rustup.rs), which installs the toolchain `rust-toolchain.toml` names, and
-[cargo-nextest](https://nexte.st).
+This needs [cargo-nextest](https://nexte.st) as well. `cargo xtask vm` runs the tests in virtual machines, on Linux with `/dev/kvm`.
 
-## Which CPUs it was tested on
+- [docs/plan.md](docs/plan.md): what is built, what is proven, and what is open
+- [docs/interfaces.md](docs/interfaces.md): how the parts meet, and the rules that keep the translation correct
+- [docs/arm64-host.md](docs/arm64-host.md): how it works on an arm64 host
+- [AGENTS.md](AGENTS.md): the rules for changing the code, for people and AI agents alike
+- Each crate in [crates/](crates) has a README of its own
 
-| CPU | What has run there |
-|---|---|
-| AMD Zen 4 | Every test, and macOS 26 and 27 |
-| Intel Core, 13th generation | Every test, and macOS 26 |
-| Intel Core Ultra 9 | Translated programs in a process, no virtual machine |
-| AMD Zen 2 and Zen 3 | **Nothing.** The guest is promised that 8 bytes anywhere inside 16 aligned ones are read and written at once. AMD promises it for 8 aligned bytes only. The litmus test "8 bytes at once" (`cargo xtask vm bare`) and `WHOLE_MS=5000 cargo nextest run -p xlate --test whole` have to pass there before we call them supported |
-| Any other | Nothing |
-
-The host's time-stamp counter has to be steady: where Linux keeps time by something else, as on some laptops, the start is refused and says so.
+A bug report helps most with the CPU's name, the command, and the monitor's whole log. Please don't attach memory dumps or
+translation files of macOS: they hold Apple's code.
 
 ## License
 
 GPL-2.0-or-later OR LGPL-3.0-or-later, at your choice: see [LICENSE](LICENSE).
 
-`spec/a64.tsv` and `crates/a64/src/names.rs` are made from Arm's machine-readable architecture, which
-is BSD-3-Clause. Its notice, [spec/LICENSE-ARM](spec/LICENSE-ARM), goes with every copy, compiled
+`spec/a64.tsv`, `crates/a64/src/names.rs` and the names of encodings in `crates/a64-tests/answers` are from
+Arm's machine-readable architecture, which is BSD-3-Clause. Its notice, [spec/LICENSE-ARM](spec/LICENSE-ARM), goes with every copy, compiled
 ones included.
