@@ -68,9 +68,12 @@ jobs:
           any=$REHEARSAL
           if [ "$versioned" = true ]; then any=true; fi
           case $due in *=true*) any=true ;; esac
-          # The check's own run on master, which has all that did not run on the commit before it landed.
-          checked=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --branch master --event push --json conclusion \
-            --jq 'any(.[]; .conclusion == "success")')
+          # The check has run on master, which has all that did not run on a commit before it landed. What came after that run may only be text
+          # or a workflow, of which the check reads only the Rust examples in a crate's README.
+          green=$(gh run list --workflow ci.yml --branch master --event push --status success --limit 1 --json headSha --jq '.[].headSha')
+          checked=false
+          [ -z "$green" ] || checked=$(gh api "repos/$GH_REPO/compare/$green...$GITHUB_SHA" --jq \
+            '(.status | IN("identical", "ahead")) and (.files | all(.filename | test("\\.md$|^LICENSE$|^\\.github/")))')
           printf '%s\n' "checked=$checked" "version=$version" "$due" "versioned=$versioned" "rehearsal=$REHEARSAL" "any=$any" | tee -a "$GITHUB_OUTPUT"
 
   # Nothing is released of a commit that the whole check has not passed on: here, if it hasn't yet on master. A rehearsal, which goes
