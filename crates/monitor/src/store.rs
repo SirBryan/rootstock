@@ -6,7 +6,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
 
 use abi::{Do, ITEMS, Item};
-use cache::store::{Act, Fetched, Host, Identity, Kept, Miss, Part, Room, Sink};
+use cache::store::{Act, Begins, Fetched, Host, Identity, Kept, Miss, Part, Room, Sink};
 use state::Plan;
 use xlate::{MadeBy, Maker};
 
@@ -64,12 +64,12 @@ pub(crate) fn work() -> u64 {
 /// The file, if the VMM keeps one. Without it, units are at hand in memory alone.
 // This and `made` by themselves: each needs some 3 KiB of stack, and inlined into the caller they would be one frame.
 #[inline(never)]
-pub(crate) fn open(plan: &Plan, shares: Shares) -> &'static Kept<'static> {
-    Box::leak(Box::new(made(plan, shares)))
+pub(crate) fn open(plan: &Plan, shares: Shares, begins: Begins) -> &'static Kept<'static> {
+    Box::leak(Box::new(made(plan, shares, begins)))
 }
 
 #[inline(never)]
-fn made(plan: &Plan, shares: Shares) -> Kept<'static> {
+fn made(plan: &Plan, shares: Shares, begins: Begins) -> Kept<'static> {
     WORK.store(shares.work, Relaxed);
     let mut room = Room::of(shares.kept as usize);
     if start::boot().store_len != 0 {
@@ -91,7 +91,8 @@ fn made(plan: &Plan, shares: Shares) -> Kept<'static> {
         cpu,
     } = Maker::new(plan.clone()).made_by();
     better::MADE_BY.store(sources ^ settings ^ cpu, Relaxed);
-    let kept = Kept::open(
+    let kept = Kept::open_for(
+        begins,
         &FILE,
         Identity {
             units: sources,

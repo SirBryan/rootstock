@@ -14,7 +14,7 @@ use core::sync::atomic::{
 use ::suspend::Parked;
 use a64::{Inst, Reg, SysOp};
 use by_hand::{Plain, Translator};
-use cache::store::Kept;
+use cache::store::{Begins, Kept};
 use cache::{Asked, Cache, Look, Moment, Origin, UnitId};
 use el1::psci::{self, Call, Switch};
 use el1::{Effect, Place, Trap};
@@ -106,6 +106,7 @@ pub(crate) fn make() {
     let cpus = start::boot().cpus as usize;
     tables::make(cpus);
     let saved = suspend::state();
+    let begins = saved.map_or(Begins::Anew, |_| Begins::FromAState);
     let counter = saved.map_or(0, |saved| saved.counter());
     system::make(counter, saved.map(|saved| saved.shown()));
     let firmware = start::boot().firmware;
@@ -128,7 +129,7 @@ pub(crate) fn make() {
                 .marking((0..cpus as u32).map(vcpus::marks).collect())
                 .waiting_by(patience::WAITS),
         ),
-        kept: store::open(&plan, shares),
+        kept: store::open(&plan, shares, begins),
         homes: cache::Homes::of(&plan.map),
         plan,
     });

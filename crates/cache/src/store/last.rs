@@ -2,6 +2,9 @@
 //! half of what a few starts have written, from all over the file, and nearly all of that is what the start before it wanted. A vCPU that comes
 //! to a page of code the host doesn't have in memory waits for the disk or makes its units again.
 //!
+//! A machine that goes on from a state wants other parts than one that is switched on, and has a note of its own: with one for both, a minute in
+//! which nobody used a machine that went on would be all that is read ahead for the next login.
+//!
 //! The note is a [`Profile`] of a page that no code has.
 
 use alloc::vec::Vec;
@@ -18,9 +21,18 @@ const RANGES: usize = 48;
 /// The page that it is noted for, but for what the run's units were made by.
 const PAGE: u64 = 0x6c61_7374_2072_756e;
 
-/// The page of the notes of runs with units of this identity.
-pub(super) fn page(identity: &[u8]) -> PageDigest {
-    PageDigest(super::sums::sum(PAGE, identity))
+/// What a run begins with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Begins {
+    /// A machine that is switched on, or a program.
+    Anew,
+    /// A machine that goes on from its state. Its code cache is as empty, but nobody boots.
+    FromAState,
+}
+
+/// The page of the notes of runs that begin like this, with units of this identity.
+pub(super) fn page(identity: &[u8], begins: Begins) -> PageDigest {
+    PageDigest(super::sums::sum(PAGE + begins as u64, identity))
 }
 
 pub(super) struct Wanted {

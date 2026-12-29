@@ -56,6 +56,7 @@ pub use fetch::{Counts, Fetched, Host, Part};
 use image::join;
 use image::reader::{Reader, Short};
 pub use kept::{Act, All, Kept, Room, Sink, Tally};
+pub use last::Begins;
 pub use memory::InMemory;
 pub use regions::Region;
 use ring::{Blocks, Ring};

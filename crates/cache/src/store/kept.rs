@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use regret::{Again, Bound};
 use unit::{Ctx, Words};
 
-use super::last::{self, Wanted};
+use super::last::{self, Begins, Wanted};
 use super::ring::{Blocks, Placed, Ring};
 use super::table::{Filter, Has, Merge, Rows, Shape, Step, Write};
 use super::{
@@ -141,6 +141,7 @@ pub struct Kept<'a> {
     file: &'a dyn Sink,
     /// Of its batches, with units and with what is known of pages.
     identities: [[u8; IDENTITY]; 2],
+    begins: Begins,
     found: Found,
     store: Store,
     table: Rows,
@@ -1116,6 +1117,17 @@ impl<'a> Kept<'a> {
     /// Reads the file's indexes.
     #[must_use]
     pub fn open(file: &'a dyn Sink, identity: Identity, room: Room) -> Kept<'a> {
+        Kept::open_for(Begins::Anew, file, identity, room)
+    }
+
+    /// The same, for a run that begins like this.
+    #[must_use]
+    pub fn open_for(
+        begins: Begins,
+        file: &'a dyn Sink,
+        identity: Identity,
+        room: Room,
+    ) -> Kept<'a> {
         let identities = wanted(&identity);
         let (ring, is_known) = Ring::open(file);
         let mut had_another = false;
@@ -1150,6 +1162,7 @@ impl<'a> Kept<'a> {
             table: Rows::new(ring.shape(), room.table),
             blocks: ring.blocks(),
             identities,
+            begins,
             found: if had_another {
                 Found::AnotherForm
             } else {
@@ -1218,19 +1231,18 @@ impl<'a> Kept<'a> {
         kept
     }
 
-    /// Has the host read ahead what the last start wanted of the file at first, and what came to it since. For this one's start.
+    /// Has the host read ahead what the last run that began like this one wanted of the file at first, and what came to it since. A machine
+    /// that goes on has it read what the last start wanted as well, behind that: nobody may have used the one before for its first minute.
     fn read_ahead(&self) {
-        let note = loop {
-            match self.read_profile(&self.sources(&self.note(), KNOWN)) {
-                Ok(note) => break note,
-                Err(Late::Short) => break None,
-                Err(Late::Away) => spin_loop(),
-            }
-        };
-        let note = note.and_then(|note| last::read(&note, self.file.size()).ok());
-        let (mut ranges, place) = note.unwrap_or_default();
         let (first, end) = (self.new.lock().ring.first(), self.since);
-        let newest = place.max(end.saturating_sub((AHEAD / ALIGN) as u64));
+        let mut newest = end.saturating_sub((AHEAD / ALIGN) as u64);
+        let mut ranges = Vec::new();
+        let start = Some(Begins::Anew).filter(|&start| self.begins != start);
+        for begins in once(self.begins).chain(start) {
+            let (its, place) = self.wanted_by(begins);
+            ranges.extend(its);
+            newest = newest.max(place);
+        }
         ranges.extend(self.blocks.pieces(newest.clamp(first, end)..end));
         ranges.retain(|range| !range.is_empty());
         while !self.file.ready() {
@@ -1240,14 +1252,27 @@ impl<'a> Kept<'a> {
             .hand(ranges.into_iter().map(Act::ReadAhead).collect());
     }
 
-    /// The page that is for the note of what this start wants of the file.
-    fn note(&self) -> Page {
-        (last::page(&self.identities[UNITS]), Ctx(0))
+    /// What the last run that began like this has noted, and where its own batches begin. Nothing and 0 if none has.
+    fn wanted_by(&self, begins: Begins) -> (Vec<Range<usize>>, u64) {
+        let note = loop {
+            match self.read_profile(&self.sources(&self.note(begins), KNOWN)) {
+                Ok(note) => break note,
+                Err(Late::Short) => break None,
+                Err(Late::Away) => spin_loop(),
+            }
+        };
+        let note = note.and_then(|note| last::read(&note, self.file.size()).ok());
+        note.unwrap_or_default()
     }
 
-    /// Notes for the next start what this one has wanted.
+    /// The page that is for the note of what runs that begin like this want of the file.
+    fn note(&self, begins: Begins) -> Page {
+        (last::page(&self.identities[UNITS], begins), Ctx(0))
+    }
+
+    /// Notes for the next run that begins like this one what it has wanted.
     fn note_wanted(&self) {
-        let (page, ctx) = self.note();
+        let (page, ctx) = self.note(self.begins);
         if let Some(note) = self.wanted.note(self.since) {
             self.profiled(page, ctx, &note);
         }
@@ -3007,6 +3032,59 @@ mod tests {
             }
             kept.put(PageDigest(1000 + wanted.start), Ctx(0), 3, &unit, &WORDS);
             // Some of these have something else to do first.
+            for minute in 0..100 {
+                kept.rest(minute * FIRST, 1);
+            }
+            while !kept.save() {}
+        }
+    }
+
+    #[test]
+    fn a_machine_that_goes_on_has_a_note_of_its_own_and_leaves_the_starts_alone() {
+        use Begins::{Anew, FromAState};
+        let mut unit = full(0);
+        unit.code.resize(1 << 16, 0x90);
+        let mut disk = Disk::default();
+        {
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            for page in 0..400 {
+                kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
+                while !kept.save() {}
+            }
+        }
+        // How a run begins, what is read for it and what is not, and what it wants itself.
+        let [start, first, second] = [100..130, 200..210, 300..310];
+        let runs: [(Begins, &[_], &[_], _); 6] = [
+            (Anew, &[], &[], &start),
+            // Nobody has gone on yet: as for a start.
+            (FromAState, &[&start], &[&second], &first),
+            (FromAState, &[&first, &start], &[&second], &second),
+            (FromAState, &[&second, &start], &[&first], &second),
+            (Anew, &[&start], &[&first, &second], &start),
+            (FromAState, &[&second, &start], &[&first], &first),
+        ];
+        for (number, (begins, its, others, wanted)) in runs.into_iter().enumerate() {
+            disk = disk.restarted();
+            let kept = Kept::open_for(begins, &disk, IDENTITY, ROOM);
+            let pieces = take(&mut *disk.ahead.lock().unwrap());
+            let pieces = pieces
+                .iter()
+                .flat_map(|its| its.start / PIECE..its.end.div_ceil(PIECE));
+            disk.came.lock().unwrap().extend(pieces);
+            disk.is_slow.store(true, Ordering::Relaxed);
+            let is_there = |page| kept.get(PageDigest(page), Ctx(0), 3, &WORDS).is_some();
+            for page in others.iter().copied().flat_map(Range::clone) {
+                assert!(!is_there(page), "{page}, run {number}");
+            }
+            for page in its.iter().copied().flat_map(Range::clone) {
+                assert!(is_there(page), "{page}, run {number}");
+            }
+            disk.is_slow.store(false, Ordering::Relaxed);
+            drop(kept);
+            let kept = Kept::open_for(begins, &disk, IDENTITY, ROOM);
+            for page in wanted.clone() {
+                kept.get(PageDigest(page), Ctx(0), 3, &WORDS).unwrap();
+            }
             for minute in 0..100 {
                 kept.rest(minute * FIRST, 1);
             }
