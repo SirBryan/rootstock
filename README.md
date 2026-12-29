@@ -70,9 +70,17 @@ that CPU. Programs that mostly make system calls or start others run at 30 % to 
 
 ## Try it
 
-You need [rustup](https://rustup.rs), which installs the toolchain that `rust-toolchain.toml` names.
+You need a C compiler, whose linker is used, and [rustup](https://rustup.rs), which installs the toolchain that `rust-toolchain.toml` names.
 
-A static arm64 Linux program, on x86-64 Linux, x86-64 macOS or arm64 Linux:
+Build a program for arm64 Linux in the clone's directory, and run it on x86-64 Linux:
+
+```sh
+echo 'fn main() { println!("hello from {}", std::env::consts::ARCH) }' > hello.rs
+rustc --target aarch64-unknown-linux-musl -C linker=rust-lld hello.rs
+cargo run --release -p run-user -- ./hello
+```
+
+It prints `hello from aarch64`. Any other static arm64 Linux program runs the same way, and x86-64 macOS and arm64 Linux are hosts as well:
 
 ```sh
 cargo run --release -p run-user -- PROGRAM [ARGS...]
