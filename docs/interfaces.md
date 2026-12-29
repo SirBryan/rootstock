@@ -462,8 +462,8 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
   rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
 - **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 once units do `LDTR` there (section 8). Neither is in the CPU's tables then, so both
   arrive as `data_fault`, and the host answers `ByHand`. The runtime then has `Translate::access(0, ...)` do the whole ARM instruction of that row, and goes on at the next row, with the flags
-  where that one expects them. **Each element is one call of `read` or `write`**, of 1, 2, 4 or 8 bytes, in the architecture's order: a 4-byte LDR is one read of 4 bytes, an LDP of W registers two
-  calls. 16 bytes at a multiple of 16, of LDP, STP and Q registers, are one call, which a device sees as two of 8; at other addresses they are two calls. In memory, a call whose bytes lie inside
+  where that one expects them. **Each element is one call of `read` or `write`**, of 1, 2, 4 or 8 bytes, in the architecture's order: a 4-byte LDR is one read of 4 bytes. An LDP or STP of
+  two W registers inside 16 aligned bytes is one call of `read_words` or `write_words`: one step in memory, as FEAT_LSE2 has it, and for a device two accesses of 4 bytes, which only the host can tell apart. Elsewhere it is two calls. 16 bytes at a multiple of 16, of LDP, STP and Q registers, are one call, which a device sees as two of 8; at other addresses they are two calls. In memory, a call whose bytes lie inside
   16 aligned ones is one step for the other vCPUs (rule 9). A prefetch is none.
   If a call fails, no register has changed, and `data_fault` is asked again, with the first address that failed and `pc` still at the instruction. `Resume` and `ByHand` then mean the same:
   all of it once more, by hand. What it had accessed until then stays accessed, as ARM allows: an access that lies half on a device's page and fails on the other half may reach the device twice.
