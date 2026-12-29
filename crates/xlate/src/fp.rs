@@ -296,6 +296,11 @@ impl Emitter<'_> {
                 vd,
                 rn,
             } => self.convert_integer(sf, signed, size, fbits, vd, rn),
+            // What it does to Intel's flags is not known. `soft` clears them, as a comparison of floating-point numbers does.
+            Inst::Fjcvtzs { .. } if self.has_intels_flags() => {
+                self.operate();
+                self.flags_are_saved();
+            }
             Inst::Fjcvtzs { rd, vn } => self.convert_to_low_integer(rd, vn),
             _ => return Err(Uncovered),
         }

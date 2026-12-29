@@ -155,7 +155,7 @@ pub(crate) fn make(region: &InRegion, cpu: &mut Cpu, frame: &Frame, flags: Flags
 
 fn store_flags(cpu: &mut Cpu, flags: FlagsAt, eflags: u64) {
     if flags != FlagsAt::Saved {
-        cpu.flags = Flags::from_arm(to_arm(flags, cpu.flags, eflags));
+        cpu.flags = Flags::at(flags, cpu.flags, eflags);
     }
 }
 
@@ -331,7 +331,10 @@ pub(crate) fn load_flags(frame: &mut Frame, cpu: &Cpu, flags: FlagsAt) -> bool {
 fn eflags(before: u64, cpu: &Cpu, flags: FlagsAt) -> u64 {
     match flags {
         FlagsAt::Saved | FlagsAt::SavedAnd(_) => before,
-        _ => before & !ARITHMETIC | to_eflags(flags, to_arm(FlagsAt::Saved, cpu.flags, 0)),
+        _ => {
+            let nzcv = to_arm(FlagsAt::Saved, cpu.flags, 0) | cpu.flags.intel();
+            before & !ARITHMETIC | to_eflags(flags, nzcv)
+        }
     }
 }
 
@@ -342,6 +345,8 @@ pub(crate) fn has_flags(cpu: &Cpu, flags: FlagsAt) -> bool {
     match flags {
         FlagsAt::Saved => true,
         FlagsAt::SavedAnd(_) | FlagsAt::Of { .. } | FlagsAt::Chain { .. } | FlagsAt::Word => false,
+        // It clears Intel's.
+        FlagsAt::FpCompare { .. } if cpu.flags.intel() != 0 => false,
         _ => to_arm(flags, cpu.flags, to_eflags(flags, nzcv)) == nzcv,
     }
 }

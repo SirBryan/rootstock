@@ -38,6 +38,9 @@ impl Ctx {
     /// SCTLR_EL1.WXN: a page that can be written is not executed. No unit differs by it, but which ones may
     /// be entered does.
     pub const WXN: Ctx = Ctx(1 << 7);
+    /// ACTLR_EL1 bit 4, for programs alone: arithmetic sets PF and AF too, as Apple's CPUs do for Intel programs (docs/interfaces.md,
+    /// section 9).
+    pub const INTEL_FLAGS: Ctx = Ctx(1 << 8);
 
     /// Whether every bit of `bits` is set.
     #[must_use]

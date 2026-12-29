@@ -69,6 +69,11 @@ Monitor ABI 8, as before.
 - A machine with more vCPUs than the monitor's memory is enough for is refused as it starts, with a sentence that says so. Before, the monitor ended with "memory allocation failed" as one of them was started.
   The 1 GiB that QEMU gives at the least is enough for 64.
 
+### Changed
+
+- The state of a suspended machine has a new form. This version still goes on from one that an older beta saved, but an older version can't go on from one that
+  this version saved, and says so.
+
 ## 0.1.0-beta.5.1 - 2026-12-29
 
 This is 0.1.0-beta.5 with one fault mended, and nothing else in it is changed. Monitor ABI 8, as there, and the state of a suspended machine has the same form.

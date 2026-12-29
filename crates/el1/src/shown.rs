@@ -160,6 +160,7 @@ mod tests {
             uao: false,
             lse2: false,
             cryptography: false,
+            intel: false,
         },
         numbering: gic::Numbering::By16,
         before: None,
