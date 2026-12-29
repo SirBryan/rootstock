@@ -987,6 +987,7 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
   **A plain load or store of one register, to a page that this vCPU has met, never gets to the runtime**: the monitor's vector for the fault reads the entries of the last walk again, does the access and goes on
   at the next row, if the registers but the loaded one are where they were. Any other access, and one to the interrupt controller or the AES engine whose answer may be an interrupt, is an access by hand (section 6).
 - The GIC, the timers and PSCI are in the monitor. The VMM only moves SPI lines: `level`, then `raised` for a rise, then an interrupt on one vCPU. So a pulse is not lost.
+  **Each bit it sets in `raised` is an edge, also of a line that is high already**: devices that share an SPI needn't wait for each other. A message-signalled interrupt has no level, so the VMM may note it in `raised` alone.
   A fall is told in the same way, or the guest takes an interrupt again and again that is over. It needs no interrupt of its own while `raised` still has a bit in that word, as the monitor then has yet to look.
 - **The AES engine of a machine for macOS is in the monitor too** (`aes`), where `Boot.engine` names one and its keys. The monitor clears the
   keys there before the first ARM instruction, and says none in its log. It moves the engine's line in `level` and `raised` itself, by atomic

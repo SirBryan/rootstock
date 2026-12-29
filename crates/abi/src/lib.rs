@@ -186,7 +186,8 @@ impl Boot {
 pub struct Shared {
     /// The level of each SPI, bit 0 of the first word being interrupt 32. Written by the VMM.
     pub level: [AtomicU64; 16],
-    /// An SPI's line has gone up. Set by the VMM after `level`, cleared by the monitor with an exchange. The monitor takes both over once before the
+    /// An SPI's line has gone up. Set by the VMM after `level`, cleared by the monitor with an exchange. Each time it is set is an edge, whether the
+    /// line was high already or not, and without `level` it is a message-signalled interrupt's. The monitor takes both over once before the
     /// first ARM instruction, with its interrupts on already. So what stands here then needs no interrupt.
     pub raised: [AtomicU64; 16],
     /// The vCPU that gets the VMM's interrupts, [`VECTOR`] on its local APIC, and never the monitor's own one. Written by the monitor; the VMM reads it for each one.
