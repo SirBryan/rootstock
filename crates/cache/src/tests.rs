@@ -1899,6 +1899,14 @@ fn a_run_that_nobody_comes_to_is_given_back_no_more_until_somebody_does() {
     comes(&keys[4]);
     looks(&mut comes, runs::CHANCES, 2);
     looks(&mut comes, 1, 1);
+    // Once more of them have passed it by than tell anything, none goes past it, and what a table said of it stays known.
+    looks(&mut comes, runs::CHANCES, 1);
+    let passed = || b.cache.tally().given_back[3];
+    let before = passed();
+    looks(&mut comes, 2, 1);
+    assert_eq!(passed(), before);
+    assert_eq!(comes(&keys[4]), 0);
+    assert_eq!(has(), 2);
 }
 
 #[test]

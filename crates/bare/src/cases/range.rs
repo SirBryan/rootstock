@@ -15,6 +15,8 @@ const OWN_PAGES: u64 = 200;
 /// So many of these go to another vCPU, one after the other.
 const MOVE: u64 = 10;
 const ROUNDS: usize = 60;
+/// After so many TLBIs a run that nobody came to since is one that is no longer used.
+const UNUSED: usize = 40;
 /// More than the second level of any CPU's caches has.
 const OTHER_DATA: u64 = 8 << 20;
 
@@ -123,6 +125,17 @@ extern "C" fn main() {
     moves(names, 1, (0..MOVE).map(new));
     ROOT.set(0);
     ASID.add(1);
+    maintain!("tlbi vmalle1");
+    one.switch_to();
+    one.run(1);
+    for _ in 0..UNUSED {
+        forget();
+        one.run_tenth();
+    }
+    let name = "a run after such a TLBI, beside nine that nobody uses any more";
+    part(name, PARTS / 10, forget, || one.run_tenth());
+    let name = "the same and 8 MiB of other data";
+    part(name, PARTS / 10, forget_and_read, || one.run_tenth());
 }
 
 /// Each program is run here, and then for the first time by the other vCPU, and once more there.

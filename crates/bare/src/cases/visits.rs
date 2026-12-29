@@ -11,6 +11,8 @@ pub(crate) const PART: u64 = 1 << 25;
 const LOW: u64 = 0x10_0000_0000;
 /// The same with one call alone.
 const ONE: u64 = LOW + 0x100;
+/// The same with a tenth of the calls.
+const TENTH: u64 = LOW + 0x200;
 const LIST: u64 = LOW + PAGE;
 pub(crate) const FUNCTIONS: u64 = LOW + PART;
 /// All may read and run it, and it stays.
@@ -65,6 +67,7 @@ impl Program {
         let count = if through { parts } else { pages };
         write(code, &calls(count));
         write(code + ONE - LOW, &calls(1));
+        write(code + TENTH - LOW, &calls(count / 10));
         tables.map(LOW, 3, code, CODE | NOT_GLOBAL);
         tables.map(LIST, 3, list, CODE | NOT_GLOBAL);
         let kind = if is_shared { CODE } else { CODE | NOT_GLOBAL };
@@ -111,6 +114,11 @@ impl Program {
     /// Has it call the first of them, once.
     pub(crate) fn run_first(&self) {
         self.start(ONE, 1);
+    }
+
+    /// Has it call the first tenth of them, once.
+    pub(crate) fn run_tenth(&self) {
+        self.start(TENTH, 1);
     }
 
     fn start(&self, at: u64, rounds: u64) {
