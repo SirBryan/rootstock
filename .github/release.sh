@@ -13,12 +13,15 @@
 #   release.sh due NOW VERSION       from `gh release list --json tagName,isPrerelease,isDraft,publishedAt`: which releases VERSION is to have
 #   release.sh selftest              what `due` and `prune` choose, on listings made up for it
 #
+#   release.sh may nightly|weekly|versioned|rehearsal VERSION COMMIT
+#                                    ends with 1 and says why, if `publish` would refuse that. The workflow asks before it builds anything
+#
 #   release.sh publish nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
 #   release.sh prune                 deletes nightlies older than 14 days, but never the newest or one in .github/kept-nightlies, and nothing else
 #   release.sh text VERSION          writes the page of a version that is out anew, from CHANGELOG.md and the words here
 #   release.sh unrehearse VERSION    deletes the rehearsal
 #
-# The last four change GitHub's releases in the workflow's own runs only. Anywhere else they say what they would do.
+# The last four change GitHub's releases in those runs of the workflow alone that `ours` names. Any other run on GitHub fails, and elsewhere they say what they would do.
 #
 # A shell script, as it only puts other programs in a row.
 set -euo pipefail
@@ -403,6 +406,23 @@ selftest() {
 1797321600 2026-12-02.bbbbbbb idle false,true
 1797321600 2026-12-15.9999999 none true,true
 EOF
+  while read -r at version of want; do
+    got=no
+    ! GITHUB_EVENT_NAME=$at GITHUB_REF=refs/heads/$version ours "$of" || got=yes
+    same "whether a run by $at on $version publishes a $of release" "$got" "$want"
+  done <<'EOF'
+workflow_dispatch master versioned yes
+workflow_dispatch public/beta4 versioned no
+schedule master versioned no
+schedule master nightly yes
+schedule master weekly yes
+workflow_dispatch master weekly no
+workflow_dispatch public/beta4 nightly no
+push public/release-rehearsal rehearsal yes
+push master rehearsal no
+EOF
+  ! (GITHUB_ACTIONS=true GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/public/beta4 does versioned true) 2>/dev/null ||
+    die "selftest: a run on GitHub that may not publish ends as if it had"
   echo "selftest: passed"
 }
 
@@ -421,10 +441,33 @@ ours() {
 # does WHAT COMMAND...: the command, or how it reads.
 does() {
   if ours "$1"; then "${@:2}"; else
+    # A run that does nothing must not end as if it had.
+    [[ -z ${GITHUB_ACTIONS:-} ]] || refused "$1"
     printf 'would run:'
     printf ' %q' "${@:2}"
     echo
   fi
+}
+
+refused() {
+  die "no $1 release comes of a run by ${GITHUB_EVENT_NAME:-hand} on ${GITHUB_REF:-no branch}: \`ours\` says which do"
+}
+
+tag_of() { # nightly|weekly|versioned|rehearsal VERSION
+  case $1 in
+    nightly | rehearsal) echo "$1-$2" ;;
+    weekly) echo "$2" ;;
+    versioned) echo "v$2" ;;
+    *) die "$1 is no kind of release" ;;
+  esac
+}
+
+may() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
+  local tag
+  tag=$(tag_of "$1" "$2")
+  ours "$1" || refused "$1"
+  [[ $1 == rehearsal || $(gh api "repos/$GH_REPO/compare/$3...master" --jq .status) =~ ^(identical|ahead)$ ]] || die "$3 isn't on master"
+  [[ -z $(git -C "$root" ls-remote --tags "https://github.com/$GH_REPO" "refs/tags/$tag") ]] || die "$tag is there already"
 }
 
 listing() {
@@ -483,21 +526,20 @@ page() {
 publish() { # nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
   local kind=$1 version=$2 commit=$3 tag title args last want got
   local files=("$4"/rootstock-*.tar.gz "$4/SHA256SUMS")
+  tag=$(tag_of "$kind" "$version")
+  [[ -z ${GITHUB_ACTIONS:-} ]] || may "$kind" "$version" "$commit"
   (cd "$4" && sha256sum --quiet -c SHA256SUMS) && [[ ${#files[@]} == 4 ]] || die "$4 doesn't have the three archives and their sums"
   notes "$kind" "$version" "$commit" >"$scratch/words"
   page <"$scratch/words" >"$scratch/notes"
   # While Rootstock is in beta GitHub is to call none of them the latest.
   args=(--target "$commit" --notes-file "$scratch/notes" --prerelease --latest=false)
   case $kind in
-    nightly | rehearsal) tag=$kind-$version ;;
-    versioned) tag=v$version title="Rootstock $version" ;;
+    versioned) title="Rootstock $version" ;;
     weekly)
-      tag=$version
       # GitHub adds what has changed since. The first one would list all of history.
       last=$(listing | last_weekly)
       [[ -z $last ]] || args+=(--generate-notes --notes-start-tag "$last")
       ;;
-    *) die "$kind is no kind of release" ;;
   esac
   does "$kind" gh release create "$tag" "${files[@]}" --title "${title:-$tag}" "${args[@]}"
   if ! ours "$kind"; then
@@ -549,6 +591,7 @@ case "${1:-} $#" in
   'try 3') try "$2" "$3" ;;
   'due 3') due "$2" "$3" ;;
   'selftest 1') selftest ;;
+  'may 4') may "$2" "$3" "$4" ;;
   'publish 5') publish "$2" "$3" "$4" "$5" ;;
   'prune 1') prune ;;
   'text 2') text "$2" ;;
