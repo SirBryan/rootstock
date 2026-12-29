@@ -23,6 +23,8 @@ const DATA: u64 = 0x10_0000_0000;
 /// What is mapped all the time.
 const STAYS: u64 = 0x18_0000_0000;
 const ROUNDS: usize = 32;
+/// How often a timer is set for one round, until it comes in the middle of a run.
+const TRIES: usize = 20;
 /// `movz x2, #77`
 const MOVZ: u32 = 0xd280_09a2;
 /// `mov x2, #2`
@@ -635,21 +637,29 @@ impl Bench {
             ("and other registers", false, true),
         ] {
             rounds(what, |round| {
-                let mut frame = run([1, 2]);
-                set!("cntv_tval_el0", 1 + round as u64 * 37 % 200);
-                set!("cntv_ctl_el0", 1);
-                enter(&mut frame);
-                while waiting() == (0, 0) && frame.vector != calls {
-                    spin_loop();
-                }
-                set!("cntv_ctl_el0", 2);
-                if frame.vector == calls {
-                    // It was late. Then there is nothing to go back to.
+                let mut tries = 0;
+                let mut frame = loop {
+                    let mut frame = run([1, 2]);
+                    set!("cntv_tval_el0", 1 + (round + tries) as u64 * 37 % 200);
+                    set!("cntv_ctl_el0", 1);
+                    enter(&mut frame);
+                    while waiting() == (0, 0) && frame.vector != calls {
+                        spin_loop();
+                    }
+                    set!("cntv_ctl_el0", 2);
+                    if frame.vector != calls {
+                        break frame;
+                    }
+                    // It was late, and there is nothing to go back to. On a busy host or under another hypervisor it may be as late as a run
+                    // is long. Then the next one may come in time.
                     if waiting() != (0, 0) {
                         end(acknowledge());
                     }
-                    return [frame.x[2], frame.x[3], 1];
-                }
+                    tries += 1;
+                    if tries == TRIES {
+                        return [frame.x[2], frame.x[3], 1];
+                    }
+                };
                 came += 1;
                 end(acknowledge());
                 let mut same = true;
@@ -998,19 +1008,27 @@ impl Bench {
             say!("{which}, a run alone: {alone:#x}, fpsr {noted:#x}");
             let (mut came, mut right) = (0, [0; 2]);
             for round in 0..TIMES {
-                let (mut frame, mut vectors) = start(0);
-                set!("s3_3_c4_c4_1", 0);
-                set!("cntv_tval_el0", 1 + round as u64 * 37 % 200);
-                set!("cntv_ctl_el0", 1);
-                runs(&mut frame, &mut vectors);
-                let fpsr = read!("s3_3_c4_c4_1");
-                while waiting() == (0, 0) && frame.vector != calls {
-                    spin_loop();
-                }
-                set!("cntv_ctl_el0", 2);
-                if waiting() != (0, 0) {
-                    end(acknowledge());
-                }
+                let mut tries = 0;
+                // The timer may be late, as in `anywhere`.
+                let (mut frame, mut vectors, fpsr) = loop {
+                    let (mut frame, mut vectors) = start(0);
+                    set!("s3_3_c4_c4_1", 0);
+                    set!("cntv_tval_el0", 1 + (round + tries) as u64 * 37 % 200);
+                    set!("cntv_ctl_el0", 1);
+                    runs(&mut frame, &mut vectors);
+                    let fpsr = read!("s3_3_c4_c4_1");
+                    while waiting() == (0, 0) && frame.vector != calls {
+                        spin_loop();
+                    }
+                    set!("cntv_ctl_el0", 2);
+                    if waiting() != (0, 0) {
+                        end(acknowledge());
+                    }
+                    tries += 1;
+                    if frame.vector != calls || tries == TRIES {
+                        break (frame, vectors, fpsr);
+                    }
+                };
                 if frame.vector != calls {
                     came += 1;
                     let other = round % 2;
