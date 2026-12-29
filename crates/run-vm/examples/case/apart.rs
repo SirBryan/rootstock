@@ -4,9 +4,10 @@
 const APART: f64 = 1.05;
 
 /// Of the times of one part in the same rounds: by what `its` are more than `others`, the middle of the rounds, and in how many they are more.
-/// Nothing if a round lacks one.
+/// Nothing if a round lacks one, or has no time for it, as for what other vCPUs do where there are none.
 pub(crate) fn against(its: &[f64], others: &[f64], rounds: usize) -> Option<(f64, usize)> {
-    if rounds == 0 || its.len() != rounds || others.len() != rounds {
+    let has_all = |times: &[f64]| times.len() == rounds && times.iter().all(|&time| time > 0.0);
+    if rounds == 0 || !has_all(its) || !has_all(others) {
         return None;
     }
     let mut by: Vec<_> = its.iter().zip(others).map(|(a, b)| a / b).collect();
@@ -52,5 +53,6 @@ mod tests {
         let other_way = against(&first, &slow, 5).expect("as many rounds");
         assert_eq!(word(&[other_way], 5), "faster");
         assert_eq!(against(&slow[1..], &first, 5), None, "a round lacks it");
+        assert_eq!(against(&[0.0; 5], &[0.0; 5], 5), None, "it took no time");
     }
 }
