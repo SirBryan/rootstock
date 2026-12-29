@@ -63,6 +63,7 @@ pub(crate) fn ic(place: Place, began: Moment) {
 }
 
 /// The others leave their units again and again meanwhile, and are looked at as they go in.
+#[expect(clippy::disallowed_methods, reason = "for a time, in a test")]
 fn wait() {
     let before = checks::ALARMS.load(Relaxed);
     WAITING.fetch_add(1, Relaxed);

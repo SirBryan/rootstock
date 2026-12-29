@@ -275,6 +275,7 @@ pub(crate) fn done() {
 
 /// One turn of a loop that waits for a lock, whose holder has that [`name`]. While that one runs this is no more than a pause,
 /// whoever else has no CPU: it is done sooner than a nap is.
+#[expect(clippy::disallowed_methods, reason = "some, before a nap")]
 pub(crate) fn pause_for_holder(holder: u32) {
     let is_it = |cpu, _: &Seen| cpu + 1 == holder;
     counts::waits(holder, || {
@@ -314,6 +315,10 @@ pub(crate) fn nap_for_unknown() {
 }
 
 /// Whether it is time to see who runs.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is what every wait is made of"
+)]
 fn turn() -> bool {
     may_wait();
     #[cfg(feature = "checks")]
@@ -561,6 +566,7 @@ impl Cpu for Own {
 
     fn halt(&self) {
         #[cfg(feature = "selftest")]
+        #[expect(clippy::disallowed_methods, reason = "for a time, in a test")]
         {
             let end = rdtsc() + GAP.load(Relaxed);
             while rdtsc() < end {

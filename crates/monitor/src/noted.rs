@@ -244,6 +244,10 @@ impl Own {
                 // In a later start each page's units come from the disk now, and the first question may be too early.
                 times += 1;
                 let until = x86::rdtsc() + start::boot().tsc_hz / 1000;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "for a millisecond, and it breathes"
+                )]
                 while x86::rdtsc() < until {
                     core::hint::spin_loop();
                     idle::breathe();

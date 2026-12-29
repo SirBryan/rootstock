@@ -153,6 +153,10 @@ pub(crate) fn order() {
 
 /// Has [`TIMER`] wait to be taken, as interrupts are off.
 #[cfg(feature = "selftest")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "for this vCPU's own timer, in a test"
+)]
 pub(crate) fn timer_waits() {
     deadline(x86::rdtsc());
     let (register, bit) = (WAITING + u32::from(TIMER) / 32, TIMER % 32);

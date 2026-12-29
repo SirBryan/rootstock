@@ -104,6 +104,7 @@ pub(crate) fn keep_others_out(cpu: usize, tries: &mut Tries, all_out: impl FnOnc
 }
 
 /// Others may end it once its while is over, but not from the moment that the store has begun.
+#[expect(clippy::disallowed_methods, reason = "it waits for its own clock")]
 #[cfg(feature = "selftest")]
 pub(crate) fn selftest(cpu: usize) {
     let mut tries = Tries::default();

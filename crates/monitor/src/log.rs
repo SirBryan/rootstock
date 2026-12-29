@@ -83,6 +83,10 @@ pub(crate) fn crash(why: Arguments) -> ! {
 }
 
 /// A line that doesn't wait for ever: the holder of the lock may be this vCPU, in the middle of one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the machine is at its end, and it gives up"
+)]
 fn last_line(text: Arguments) {
     for _ in 0..1_000_000 {
         if !WRITER.held() {

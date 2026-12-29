@@ -54,6 +54,10 @@ pub(crate) fn name() -> (&'static str, bool) {
 
 /// Waits while `word` holds `value`, until the time-stamp counter reaches `end` or an interrupt has been handled. It may
 /// end earlier. Interrupts are off before and after.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "for this very wait, 16 at a time"
+)]
 pub(crate) fn until(word: &AtomicU32, value: u32, end: u64) {
     let now = rdtsc();
     match KIND.load(Relaxed) {

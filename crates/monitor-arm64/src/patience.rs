@@ -7,6 +7,7 @@ pub(crate) fn name() -> u32 {
 }
 
 /// One turn of a loop that waits for a lock.
+#[expect(clippy::disallowed_methods, reason = "it is the turn")]
 pub(crate) fn pause_for_holder(_: u32) {
     core::hint::spin_loop();
 }

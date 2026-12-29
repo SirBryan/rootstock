@@ -48,6 +48,10 @@ static INSIDE: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 
 /// Waits until each vCPU has been out of guest code, and out of its stubs, at least for a moment. The caller is in
 /// neither.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "each has been sent an interrupt, and nobody here tells whether the host runs it"
+)]
 pub(crate) fn all_have_left() {
     for (cpu, inside) in INSIDE.iter().enumerate() {
         let before = inside.load(Acquire);

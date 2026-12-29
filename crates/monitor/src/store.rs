@@ -175,6 +175,10 @@ pub(crate) fn finish(kept: &Kept<'_>) {
         let all = kept.save();
         // It may wait for this one's TLB with that.
         apart::flush();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "at the machine's end, for the VMM"
+        )]
         while !FILE.ready() {
             core::hint::spin_loop();
         }
@@ -340,6 +344,7 @@ impl Host for Disk {
         is_asked
     }
 
+    #[expect(clippy::disallowed_methods, reason = "for microseconds")]
     fn pause(&self, until: u64) {
         let look = || {
             while self.now() < until {

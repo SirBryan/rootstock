@@ -1,5 +1,9 @@
 //! Tests of the monitor's own machinery, on the machine itself. `run-vm`'s tests start the monitor
 //! with [`ENTRY`] as the ARM entry and a test's number as X0, and read the log.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the tests' vCPUs wait for each other as they like"
+)]
 mod arm;
 pub(crate) mod beside;
 mod cases;

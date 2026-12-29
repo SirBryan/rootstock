@@ -377,6 +377,10 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
         unsafe { traps::init() };
         ONLINE.store(1, Release);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the first vCPU loads the gates, and nobody has a joined piece yet"
+    )]
     while ONLINE.load(Acquire) == 0 {
         core::hint::spin_loop();
     }

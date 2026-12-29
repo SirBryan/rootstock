@@ -1152,6 +1152,7 @@ impl Monitor {
         self.row.ended = x86::rdtsc();
     }
 
+    #[expect(clippy::disallowed_methods, reason = "for a microsecond")]
     fn watch_for_event(&mut self, vcpu: &Vcpu) {
         let first = vcpu.cpu.excl_val[0] as u8;
         let mut watched = None;

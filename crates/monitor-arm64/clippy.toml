@@ -1,0 +1,7 @@
+# This file is read in place of the workspace's, whose lines are these three.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+disallowed-methods = [
+    { path = "core::hint::spin_loop", reason = "every wait for another vCPU is made of `patience`'s turns, here as in the other monitor. Where it is not, say why" },
+]

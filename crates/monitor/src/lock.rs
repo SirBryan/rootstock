@@ -54,6 +54,10 @@ impl<T> Lock<T> {
         taken.is_ok()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the lock is free, and a few of them come before the next try"
+    )]
     #[cold]
     fn wait(&self, me: u32) {
         /// Pauses after a try that came too late, so that many waiters don't all try at each release.
