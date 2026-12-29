@@ -5682,10 +5682,10 @@ fn what_is_noted_is_what_there_is() {
             .pages
             .values()
             .map(|page| page.starts.bytes() + PAGE_NOTES);
-        let units = (0..inner.slots.len() as u32).map(|slot| &inner.slots[slot]);
+        let units = 0..inner.placed.len() as u32;
         let units = units
-            .filter(|unit| unit.live)
-            .map(|unit| unit.notes as usize);
+            .filter(|&slot| inner.placed[slot].is_live())
+            .map(|slot| inner.placed.of(slot).kept());
         assert_eq!(inner.notes, pages.sum::<usize>() + units.sum::<usize>());
         inner.free_notes()
     };
@@ -6113,7 +6113,7 @@ fn slots_and_exits_are_used_again() {
     }
     // Nobody is waited for, so each page is freed before the next is cut, but for the last.
     let inner = b.cache.inner.lock();
-    assert!(inner.slots.len() <= 4, "{}", inner.slots.len());
+    assert!(inner.placed.len() <= 4, "{}", inner.placed.len());
     assert!(inner.links.len() <= 8, "{}", inner.links.len());
 }
 

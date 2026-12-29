@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::ops::{Deref, Range};
+use core::ops::{Deref, Index, IndexMut, Range};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
@@ -22,23 +22,21 @@ use crate::area::{Entries, Entry, load_16, store_16};
 use crate::chunks::CHUNK;
 use crate::orders::step;
 use crate::regions::Region;
-use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses, REGION_FRONT};
-use crate::{Area, Found, InRegion, Key, NONE, Origin, UnitId, level};
+use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses, REGION_FRONT, SHUT_LEN};
+use crate::{Area, Found, InRegion, Key, NONE, Origin, State, UnitId, level};
 use image::{GRAIN, Named, Notes};
 
 pub(crate) struct Placed {
-    /// Its page: a [`Key`], without the gap that has at its end.
+    /// Of its page: a [`Key`], without the gap that has at its end.
     pub(crate) frame: u64,
-    pub(crate) va_page: u64,
+    place: Place,
     pub(crate) ctx: Ctx,
     /// Offset in the area.
     pub(crate) at: u32,
-    /// The bytes of the unit's own code.
-    pub(crate) code_len: u32,
+    /// The bytes of the unit's own code, and [`IS_REGION`].
+    code: u32,
     /// [`Notes`].
     pub(crate) notes: Bytes,
-    /// If it is a region, all of its pages. Its own is the first one.
-    pub(crate) region: Option<Box<Region>>,
     /// What it was placed from, to compare with.
     #[cfg(feature = "checks")]
     pub(crate) image: crate::Image,
@@ -47,9 +45,31 @@ pub(crate) struct Placed {
     pub(crate) since: AtomicU64,
 }
 
+/// There is less code than that.
+const IS_REGION: u32 = 1 << 31;
+
+/// Few units are regions, so a pointer of its own would be 8 bytes in each unit for nothing.
+union Place {
+    va_page: u64,
+    /// With [`IS_REGION`], from a box: all of its pages. Its own is the first one.
+    region: NonNull<Region>,
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if let Some(region) = self.region_at() {
+            // SAFETY: `new` had it from a box, and nobody has a reference by now.
+            drop(unsafe { Box::from_raw(region.as_ptr()) });
+        }
+    }
+}
+
 // There may be a million of them. What a monitor with `checks` has beside is for that alone.
 #[cfg(not(feature = "checks"))]
-const _: () = assert!(size_of::<Slot>() == 56, "a slot has grown");
+const _: () = assert!(
+    size_of::<Slot>() == 16 && size_of::<Held>() == 64,
+    "what is known of a unit has grown"
+);
 
 /// Bytes that don't change, as in a `Box`, which would take 16 bytes in a [`Placed`] and not 12.
 #[repr(C, packed(4))]
@@ -92,11 +112,74 @@ impl Drop for Bytes {
 }
 
 impl Placed {
+    /// `code`: where its own begins in the area, and how long it is. A region's page is the first of its pages.
+    pub(crate) fn new(
+        key: Key,
+        (at, len): (u32, u32),
+        notes: Box<[u8]>,
+        region: Option<Box<Region>>,
+        #[cfg(feature = "checks")] image: &crate::Image,
+    ) -> Placed {
+        assert!(len < IS_REGION, "a unit has 2 GiB of code");
+        let Key {
+            frame,
+            va_page,
+            ctx,
+        } = key;
+        let (code, place) = match region {
+            None => (len, Place { va_page }),
+            Some(region) => {
+                let region = NonNull::from(Box::leak(region));
+                (len | IS_REGION, Place { region })
+            }
+        };
+        Placed {
+            frame,
+            place,
+            ctx,
+            at,
+            code,
+            notes: Bytes::new(notes),
+            #[cfg(feature = "checks")]
+            image: image.clone(),
+            // Until somebody says so, nothing is known of it. A region's words are not compared with those of its pages.
+            #[cfg(feature = "checks")]
+            since: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    /// The bytes of the unit's own code.
+    pub(crate) fn code_len(&self) -> u32 {
+        self.code & !IS_REGION
+    }
+
+    /// What it has beside if it is a region.
+    pub(crate) fn region(&self) -> Option<&Region> {
+        // SAFETY: from the box that `new` had, which goes with `self`, and nothing changes it.
+        self.region_at().map(|region| unsafe { region.as_ref() })
+    }
+
+    fn region_at(&self) -> Option<NonNull<Region>> {
+        if self.code & IS_REGION == 0 {
+            return None;
+        }
+        // SAFETY: with this bit it is a region's.
+        Some(unsafe { self.place.region })
+    }
+
+    pub(crate) fn va_page(&self) -> u64 {
+        match self.region() {
+            Some(region) => region.va_page(),
+            // SAFETY: that of any other unit.
+            None => unsafe { self.place.va_page },
+        }
+    }
+
     /// Its page.
     pub(crate) fn key(&self) -> Key {
         Key {
             frame: self.frame,
-            va_page: self.va_page,
+            va_page: self.va_page(),
             ctx: self.ctx,
         }
     }
@@ -115,34 +198,48 @@ impl Placed {
 
     /// Where its memory begins, in which there is a gate in front of the code.
     pub(crate) fn memory(&self) -> u32 {
-        if self.region.is_some() {
+        if self.region().is_some() {
             self.at - REGION_FRONT
         } else {
             self.at / GRAIN * GRAIN
         }
     }
 
+    /// What its allocations take.
+    pub(crate) fn kept(&self) -> usize {
+        let region = self.region().map_or(0, |_| Region::KEPT);
+        #[cfg(feature = "checks")]
+        let region = region + self.image.kept_to_compare();
+        kept(&self.notes) + region
+    }
+
     /// The address of a word, counted from its page on.
     pub(crate) fn address(&self, word: i32) -> u64 {
-        self.va_page.wrapping_add_signed(i64::from(word) * 4)
+        self.va_page().wrapping_add_signed(i64::from(word) * 4)
     }
 
     /// The page that a word of it is in, and the word's address.
     fn place_of(&self, word: u32) -> (Key, u64) {
-        let its = self
-            .region
-            .as_ref()
-            .and_then(|region| region.place_of(word));
+        let its = self.region().and_then(|region| region.place_of(word));
         its.unwrap_or_else(|| (self.key(), self.key().pc(word)))
     }
 }
 
+/// A unit that there is. It has a block of its own, so that the memory of those that went is anybody's.
+struct Held {
+    unit: Placed,
+    /// For whoever holds the cache's lock alone.
+    state: State,
+}
+
+/// What a [`UnitId`] names. It stays when its unit goes, as whoever has an old one asks for the generation.
 struct Slot {
     /// How many units the slot has had before, and how often they fell asleep.
     generation: AtomicU32,
-    /// That of the run of its unit's page, which says whether a vCPU may enter it, or [`NONE`].
+    /// That of the run of its unit's page, which says whether a vCPU may enter it, or [`NONE`]. Without a unit the next free slot.
     number: AtomicU32,
-    unit: UnsafeCell<Option<Placed>>,
+    /// From a box, or null.
+    held: AtomicPtr<Held>,
 }
 
 impl Slot {
@@ -150,6 +247,18 @@ impl Slot {
     fn run(&self) -> Option<u32> {
         let number = self.number.load(Ordering::Acquire);
         (number != NONE).then_some(number)
+    }
+
+    /// Its unit.
+    ///
+    /// # Safety
+    ///
+    /// Nobody takes the unit out or writes it while the reference is there.
+    unsafe fn unit(&self) -> Option<&Placed> {
+        let held = self.held.load(Ordering::Acquire);
+        // SAFETY: `Units::put` had it from a box, which by the caller's word stays. The state beside it may be written meanwhile, so
+        // there is a reference to the unit alone.
+        (!held.is_null()).then(|| unsafe { &(*held).unit })
     }
 }
 
@@ -289,11 +398,17 @@ struct Shared {
     areas: [Grains; 2],
 }
 
-// SAFETY: a `Slot` is the one part that a thread may not share. Only the one `Units` writes its unit, and
-// `Units::take` and `Left::origin` say why nobody reads it then.
-unsafe impl Sync for Shared {}
-// SAFETY: nothing in it has a tie to a thread.
-unsafe impl Send for Shared {}
+impl Drop for Shared {
+    fn drop(&mut self) {
+        for slot in (0..).map_while(|slot| self.slots.get(slot)) {
+            let held = slot.held.load(Ordering::Relaxed);
+            if !held.is_null() {
+                // SAFETY: `Units::put` had it from a box, and nobody else is left who knows of it.
+                drop(unsafe { Box::from_raw(held) });
+            }
+        }
+    }
+}
 
 /// Whose a place in an area is.
 ///
@@ -392,7 +507,7 @@ impl Shared {
             // SAFETY: the caller's word.
             let (slot, unit) = unsafe { self.of_grain(area, offset) }?;
             let inside = offset.checked_sub(unit.at)?;
-            (inside < unit.code_len).then_some((slot, unit, inside))
+            (inside < unit.code_len()).then_some((slot, unit, inside))
         })
     }
 
@@ -403,9 +518,8 @@ impl Shared {
     /// Nobody takes the unit out while the reference is there.
     unsafe fn of_grain(&self, area: &Grains, at: u32) -> Option<(u32, &Placed)> {
         let slot = area.slot(at)?;
-        let unit = self.slot(slot)?.unit.get();
-        // SAFETY: by the caller's word nobody writes it before the reference is gone.
-        Some((slot, unsafe { &*unit }.as_ref()?))
+        // SAFETY: the caller's word.
+        Some((slot, unsafe { self.slot(slot)?.unit() }?))
     }
 
     /// The slot of the exit whose data is at a place in a level's area, and its unit. `None` if none can be there.
@@ -416,7 +530,7 @@ impl Shared {
     unsafe fn whose_exit(&self, level: usize, at: u32) -> Option<(u32, &Placed)> {
         // SAFETY: the caller's word.
         let (slot, unit) = unsafe { self.of_grain(&self.areas[level], at) }?;
-        let first = unit.at + unit.code_len + EXIT_CALL;
+        let first = unit.at + unit.code_len() + EXIT_CALL;
         let behind = at.checked_sub(first);
         // One of a guess is outside of the unit.
         let is_one = behind.is_some_and(|behind| behind.is_multiple_of(EXIT_LEN));
@@ -442,7 +556,7 @@ impl Shared {
             map,
             low: notes.low.at(row.host),
             region: made.map(|made| InRegion {
-                first: unit.va_page,
+                first: unit.va_page(),
                 made,
             }),
             pc,
@@ -455,6 +569,15 @@ impl Shared {
 pub(crate) struct Units {
     shared: Arc<Shared>,
     bytes: usize,
+    /// How many slots have ever had a unit.
+    len: u32,
+    /// The first of those that are free, or [`NONE`].
+    free: u32,
+}
+
+/// What the allocations of a unit with these notes take, but for what a [region](Region::KEPT) has beside.
+pub(crate) fn kept(notes: &[u8]) -> usize {
+    image::rounded(size_of::<Held>()) + image::block(notes)
 }
 
 impl Units {
@@ -465,11 +588,13 @@ impl Units {
         let empty = || Slot {
             generation: AtomicU32::new(0),
             number: AtomicU32::new(NONE),
-            unit: UnsafeCell::new(None),
+            held: AtomicPtr::new(ptr::null_mut()),
         };
         let known = Known::new(code);
         Units {
             bytes: size_of_val(&*known.0),
+            len: 0,
+            free: NONE,
             shared: Arc::new(Shared {
                 slots: Chunked::new(most, empty),
                 known,
@@ -488,19 +613,35 @@ impl Units {
         self.bytes
     }
 
-    /// Whether there is, or now is, a slot of this number.
-    pub(crate) fn make(&mut self, slot: u32) -> bool {
-        if slot >= MOST_SLOTS {
-            return false;
+    /// How many slots have ever had a unit: all that there are have lower numbers.
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// The slots that are free.
+    #[cfg(all(test, not(feature = "orders")))]
+    pub(crate) fn free(&self) -> impl Iterator<Item = u32> {
+        let some = |slot: u32| (slot != NONE).then_some(slot);
+        core::iter::successors(some(self.free), move |&slot| {
+            some(self.shared.slot(slot)?.number.load(Ordering::Relaxed))
+        })
+    }
+
+    /// The slot that the next unit gets. `None` if there can't be one more.
+    pub(crate) fn next(&mut self) -> Option<u32> {
+        if self.free != NONE {
+            return Some(self.free);
         }
-        self.bytes += self.shared.slots.make(slot);
-        self.shared.slot(slot).is_some()
+        if self.len >= MOST_SLOTS {
+            return None;
+        }
+        self.bytes += self.shared.slots.make(self.len);
+        self.shared.slot(self.len).map(|_| self.len)
     }
 
     pub(crate) fn get(&self, slot: u32) -> Option<&Placed> {
-        let unit = self.shared.slot(slot)?.unit.get();
         // SAFETY: this is the only `Units`, and writing takes it mutably.
-        unsafe { &*unit }.as_ref()
+        unsafe { self.shared.slot(slot)?.unit() }
     }
 
     /// The unit in a slot known to be taken.
@@ -511,20 +652,44 @@ impl Units {
         }
     }
 
+    /// Where a unit's memory begins, and how long it is. `has_gates`: vCPUs have marks.
+    pub(crate) fn memory_of(&self, slot: u32, has_gates: bool) -> (u32, u32) {
+        let (unit, stubs) = (self.of(slot), self[slot].stubs());
+        let shut = if has_gates && unit.region().is_none() {
+            SHUT_LEN
+        } else {
+            0
+        };
+        let from = unit.memory();
+        let code = unit.at - from + unit.code_len();
+        (from, code + stubs.iter().sum::<u32>() + shut)
+    }
+
     /// The number of the run that the page of a slot's unit is in.
     pub(crate) fn run(&self, slot: u32) -> Option<u32> {
         self.shared.slot(slot)?.run()
     }
 
-    /// Puts a unit that takes this memory, with its stubs, into a slot that has none. `number`: that of its page's run.
-    pub(crate) fn put(&mut self, slot: u32, memory: Range<u32>, number: Option<u32>, unit: Placed) {
+    /// Puts a unit that takes this memory, with its stubs, into the slot that [`Units::next`] said. `number`: that of its page's run.
+    pub(crate) fn put(
+        &mut self,
+        slot: u32,
+        memory: Range<u32>,
+        number: Option<u32>,
+        (unit, state): (Placed, State),
+    ) {
         assert!(self.get(slot).is_none(), "a slot has two units");
         let area = &self.shared.areas[level(unit.ctx)];
-        if let Some(slot) = self.shared.slot(slot) {
-            slot.number.store(number.unwrap_or(NONE), Ordering::Relaxed);
-            // SAFETY: this is the only `Units`, and it is borrowed mutably. No vCPU is in the unit yet, so none
-            // reads it.
-            unsafe { *slot.unit.get() = Some(unit) };
+        if let Some(its) = self.shared.slot(slot) {
+            let next = its.number.swap(number.unwrap_or(NONE), Ordering::Relaxed);
+            if self.free == slot {
+                self.free = next;
+            } else {
+                assert!(slot == self.len, "a unit gets a slot that is not the next");
+                self.len += 1;
+            }
+            let held = Box::into_raw(Box::new(Held { unit, state }));
+            its.held.store(held, Ordering::Release);
         }
         self.bytes += area.begin(memory, slot, false);
     }
@@ -541,12 +706,26 @@ impl Units {
         self.shared.areas[level].slot(at)
     }
 
-    /// Takes a unit out, that no vCPU is in any more.
+    /// Takes a unit out, that no vCPU is in any more, and frees its slot.
     pub(crate) fn take(&mut self, slot: u32) -> Option<Placed> {
-        let unit = self.shared.slot(slot)?.unit.get();
-        // SAFETY: this is the only `Units`, and it is borrowed mutably. Whoever reads by a `Left` has said that
-        // this is not called meanwhile.
-        unsafe { (*unit).take() }
+        let its = self.shared.slot(slot)?;
+        if its.held.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+        // Before the memory is another's: by the old one somebody may still have the slot from when the unit was there.
+        let is_named_anew = self.renew(slot);
+        let its = self.shared.slot(slot)?;
+        step();
+        let held = its.held.swap(ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: `put` had it from a box. This is the only `Units`, and it is borrowed mutably. Whoever reads by a `Left` has said
+        // that this is not called meanwhile.
+        let Held { unit, .. } = *unsafe { Box::from_raw(held) };
+        // A generation that has gone round could name an old unit: leave the slot out.
+        if is_named_anew {
+            its.number.store(self.free, Ordering::Relaxed);
+            self.free = slot;
+        }
+        Some(unit)
     }
 
     /// Makes a unit another key's, that no vCPU is in.
@@ -554,13 +733,15 @@ impl Units {
         let Some(slot) = self.shared.slot(slot) else {
             return;
         };
-        // SAFETY: this is the only `Units`, and it is borrowed mutably. No vCPU is in the unit, so none reads it.
-        if let Some(unit) = unsafe { &mut *slot.unit.get() } {
-            Key {
-                frame: unit.frame,
-                va_page: unit.va_page,
-                ctx: unit.ctx,
-            } = key;
+        let held = slot.held.load(Ordering::Relaxed);
+        if !held.is_null() {
+            // SAFETY: this is the only `Units`, and it is borrowed mutably. No vCPU is in the unit, so none reads it.
+            let unit = unsafe { &mut (*held).unit };
+            assert!(unit.region().is_none(), "a region is of many pages");
+            (unit.frame, unit.ctx) = (key.frame, key.ctx);
+            unit.place = Place {
+                va_page: key.va_page,
+            };
         }
     }
 
@@ -666,6 +847,34 @@ impl Units {
     }
 }
 
+/// Of a slot without a unit.
+static GONE: State = State::GONE;
+
+impl Index<u32> for Units {
+    type Output = State;
+
+    /// The state of a slot's unit. Of one that is gone it says so.
+    fn index(&self, slot: u32) -> &State {
+        let slot = self.shared.slot(slot);
+        let held = slot.map_or(ptr::null_mut(), |slot| slot.held.load(Ordering::Relaxed));
+        if held.is_null() {
+            return &GONE;
+        }
+        // SAFETY: only this `Units` takes units out or writes their states, and it is borrowed.
+        unsafe { &(*held).state }
+    }
+}
+
+impl IndexMut<u32> for Units {
+    fn index_mut(&mut self, slot: u32) -> &mut State {
+        let slot = self.shared.slot(slot);
+        let held = slot.map_or(ptr::null_mut(), |slot| slot.held.load(Ordering::Relaxed));
+        assert!(!held.is_null(), "a slot without a unit has a state");
+        // SAFETY: only this `Units` knows of the state, and it is borrowed mutably. Others have references to the unit beside it alone.
+        unsafe { &mut (*held).state }
+    }
+}
+
 /// The units, for a vCPU that is in one.
 pub(crate) struct Left(Arc<Shared>);
 
@@ -723,7 +932,7 @@ impl Left {
             return None;
         }
         // SAFETY: by its generation it is the unit that has the address, and so the caller's.
-        let placed = unsafe { &*slot.unit.get() }.as_ref()?;
+        let placed = unsafe { slot.unit() }?;
         Some(placed.place_of(word))
     }
 

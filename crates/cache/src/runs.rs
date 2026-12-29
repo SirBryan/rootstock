@@ -3559,8 +3559,8 @@ impl Inner {
     /// Gives back a unit's gates, that nobody can be at.
     pub(crate) fn free_gates(&mut self, level: usize, slot: u32) {
         let blocks: Vec<u32> = self.blocks(level, slot).collect();
-        self.slots[slot].gates = NONE;
-        self.slots[slot].front = Front::None;
+        self.placed[slot].gates = NONE;
+        self.placed[slot].front = Front::None;
         for block in blocks {
             self.code[level].space.give(block, Block::LEN);
         }

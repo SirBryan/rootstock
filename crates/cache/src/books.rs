@@ -97,7 +97,7 @@ impl Cache {
 
 impl Inner {
     fn units_there(&self) -> impl Iterator<Item = u32> {
-        (0..self.slots.len() as u32).filter(|&slot| self.placed.get(slot).is_some())
+        (0..self.placed.len() as u32).filter(|&slot| self.placed.get(slot).is_some())
     }
 
     /// The units that went and are still there, with the moments they wait for.
@@ -111,12 +111,12 @@ impl Inner {
             while slot != NONE {
                 let before = all.insert(slot, *moment);
                 assert_eq!(before, None, "slot {slot} waits twice");
-                slot = self.slots[slot].next;
+                slot = self.placed[slot].next();
             }
         }
         for slot in self.units_there() {
             let waits = all.contains_key(&slot);
-            let live = self.slots[slot].live;
+            let live = self.placed[slot].is_live();
             assert_ne!(live, waits, "slot {slot} is live, or waits to be freed");
         }
         all
@@ -133,11 +133,8 @@ impl Inner {
             if crate::level(unit.key().ctx) != level {
                 continue;
             }
-            all.push(range(
-                unit.memory(),
-                self.slots[slot].len,
-                Whose::Unit(slot),
-            ));
+            let (at, len) = self.memory_of(slot);
+            all.push(range(at, len, Whose::Unit(slot)));
             let gates = self.blocks(level, slot);
             all.extend(gates.map(|block| range(block, Block::LEN, Whose::Gates(slot))));
             let guesses = self.blocks_of_sites(slot).into_iter();
@@ -159,7 +156,7 @@ impl Inner {
             if crate::level(self.placed.of(slot).key().ctx) != level {
                 continue;
             }
-            let live = self.slots[slot].live;
+            let live = self.placed[slot].is_live();
             if !live && retired.get(&slot).is_some_and(|&at| moments.passed(at)) {
                 // Nobody is there.
                 continue;
@@ -169,7 +166,7 @@ impl Inner {
                 let to = (at + 4).wrapping_add(area.load(at));
                 let whose = map.at(to);
                 let is_there = whose.slot().is_some_and(|its| {
-                    let can_be_found = self.slots[its].live;
+                    let can_be_found = self.placed[its].is_live();
                     its == slot || can_be_found || !live
                 });
                 assert!(
@@ -199,7 +196,7 @@ impl Inner {
                 continue;
             };
             let whose = map.at(at as u32);
-            let is_live = whose.slot().is_some_and(|slot| self.slots[slot].live);
+            let is_live = whose.slot().is_some_and(|slot| self.placed[slot].is_live());
             assert!(is_live, "an entry for {pc:#x} leads to {at:#x}: {whose:?}");
         }
     }
@@ -211,7 +208,7 @@ impl Inner {
         let bytes = its.map(|&slot| {
             let gates = self.blocks(level, slot).count() as u32 * Block::LEN;
             let guesses = self.blocks_of_sites(slot).len() as u32 * Guesses::LEN;
-            self.slots[slot].len.next_multiple_of(GRAIN) + gates + guesses
+            self.memory_of(slot).1.next_multiple_of(GRAIN) + gates + guesses
         });
         assert_eq!(self.unfreed[level], bytes.sum::<u32>(), "what waits");
     }
@@ -245,7 +242,7 @@ impl Inner {
             assert_eq!(of.get(&page.age), Some(key), "a page by its age");
             for start in page.starts.iter() {
                 let unit = self.placed.get(start.slot).map(|unit| unit.key());
-                let live = self.slots[start.slot].live;
+                let live = self.placed[start.slot].is_live();
                 assert!(
                     unit == Some(*key) && live,
                     "slot {} in the list of {key:?}, live: {live}, is of {unit:?}",
@@ -259,15 +256,14 @@ impl Inner {
         assert_eq!(ages.sum::<usize>(), self.pages.len(), "pages by their age");
         let mut unfreed = 0;
         for slot in self.units_there() {
-            let its = &self.slots[slot];
-            notes += its.notes as usize;
-            unfreed += if its.live { 0 } else { its.notes as usize };
-            let is_region = self.placed.of(slot).region.is_some();
+            let (is_live, unit) = (self.placed[slot].is_live(), self.placed.of(slot));
+            notes += unit.kept();
+            unfreed += if is_live { 0 } else { unit.kept() };
+            let is_region = unit.region().is_some();
             let is_listed = listed.contains(&slot);
             assert!(
-                is_listed == (its.live && !is_region),
-                "slot {slot}, live: {}, listed: {is_listed}, region: {is_region}",
-                its.live
+                is_listed == (is_live && !is_region),
+                "slot {slot}, live: {is_live}, listed: {is_listed}, region: {is_region}"
             );
         }
         assert_eq!(self.units, self.units_there().count(), "units");
@@ -292,14 +288,12 @@ impl Inner {
         assert_eq!(self.records.taken(), its.len() + left, "pages' records");
 
         let mut free = BTreeSet::new();
-        let mut slot = self.free_slots;
-        while slot != NONE {
+        for slot in self.placed.free() {
             assert!(free.insert(slot), "slot {slot} is free twice");
-            slot = self.slots[slot].next;
         }
         assert!(self.units_there().all(|slot| !free.contains(&slot)));
         // No generation goes round here, which would leave one out.
-        assert_eq!(free.len() + self.units, self.slots.len(), "slots");
+        assert_eq!(free.len() + self.units, self.placed.len(), "slots");
         let sites = self.units_there().map(|slot| self.asked(slot).count());
         let taken = sites.sum::<usize>() + self.sites.free();
         assert_eq!(taken, self.sites.len(), "sites that asked");

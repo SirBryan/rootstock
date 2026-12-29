@@ -255,8 +255,8 @@ impl Inner {
     /// Those that the translator made, in the order of its list.
     pub(crate) fn own_exits(&self, slot: u32) -> impl Iterator<Item = u32> + Clone + use<> {
         let unit = self.placed.of(slot);
-        let first = unit.at + unit.code_len;
-        (first..first + self.slots[slot].exits)
+        let first = unit.at + unit.code_len();
+        (first..first + self.placed[slot].stubs()[0])
             .step_by(EXIT_LEN as usize)
             .map(|stub| stub + EXIT_CALL)
     }
@@ -264,7 +264,7 @@ impl Inner {
     /// The slot of an exit's unit, that unit, and the address that the exit goes to. `None` if there is no exit.
     pub(crate) fn exit(&self, level: usize, exit: u32) -> Option<(u32, &Placed, u64)> {
         let (slot, unit) = self.placed.whose_exit(level, exit)?;
-        let own = exit.wrapping_sub(unit.at + unit.code_len) < self.slots[slot].exits;
+        let own = exit.wrapping_sub(unit.at + unit.code_len()) < self.placed[slot].stubs()[0];
         if !own && !self.guessed_exits(slot).any(|guessed| guessed == exit) {
             return None;
         }
@@ -314,7 +314,7 @@ impl Inner {
     /// Puts a link into its list.
     fn attach(&mut self, link: u32) {
         let (to, list) = (self.links.get(link).to(), self.links.get(link).list());
-        let after = core::mem::replace(&mut self.slots[to].linked_here[list], link);
+        let after = core::mem::replace(&mut self.placed[to].lists[list], link);
         let its = self.links.at(link);
         (its.before, its.after) = (NONE, after);
         if after != NONE {
@@ -335,7 +335,7 @@ impl Inner {
             self.links.at(after).before = before;
         }
         if before == NONE {
-            self.slots[to].linked_here[list] = after;
+            self.placed[to].lists[list] = after;
         } else {
             self.links.at(before).after = after;
         }
@@ -419,7 +419,7 @@ impl Inner {
             *self.links.at(to) = its;
             let slot = its.to();
             if its.before == NONE {
-                self.slots[slot].linked_here[its.list()] = to;
+                self.placed[slot].lists[its.list()] = to;
             } else {
                 self.links.at(its.before).after = to;
             }
@@ -480,7 +480,7 @@ impl Inner {
         let at = displacement_of(&self.code[level].area, exit) - unit.at;
         let word = unit.notes().side.locate(at)?.word;
         Some(regret::hash(&[
-            unit.va_page + 4 * u64::from(word),
+            unit.va_page() + 4 * u64::from(word),
             unit.ctx.0.into(),
             pc,
         ]))
@@ -489,7 +489,7 @@ impl Inner {
     /// The links to a unit, for [`Inner::next_linked`]. There can be tens of thousands, and nobody could refuse the memory for a list of
     /// them.
     pub(crate) fn linked_to(&self, slot: u32) -> [u32; 2] {
-        self.slots[slot].linked_here
+        self.placed[slot].links()
     }
 
     /// The exit of the next one. Until the one after that is asked for, its link may be cut, or go elsewhere or straight, but no other one.
@@ -530,11 +530,8 @@ impl Inner {
         };
         let (level, slots, mut done) = (level(key.ctx), slots_of(&page.starts), 0);
         for slot in slots {
-            for mut linked in self.slots[slot]
-                .linked_here
-                .into_iter()
-                .skip(usize::from(parts))
-            {
+            let links = self.linked_to(slot).into_iter();
+            for mut linked in links.skip(usize::from(parts)) {
                 while linked != NONE {
                     let Link { exit, after, .. } = *self.links.get(linked);
                     let from = self.placed.whose_exit(level, exit);

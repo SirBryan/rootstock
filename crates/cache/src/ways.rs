@@ -335,7 +335,7 @@ impl Inner {
     /// The unit in a slot, if it is of that page and can be found.
     pub(crate) fn found(&self, key: &Key, slot: u32) -> Option<&Placed> {
         let unit = self.placed.get(slot).filter(|unit| unit.key() == *key)?;
-        self.slots[slot].live.then_some(unit)
+        self.placed[slot].is_live().then_some(unit)
     }
 
     fn see(&self, key: &Key, slot: u32, words: &[u32], code: &Entries, seen: &mut Seen) {

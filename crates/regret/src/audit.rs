@@ -121,6 +121,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/pages/record.rs ASLEEP",
             "cache/links.rs EACH",
             "cache/placed.rs EACH",
+            "cache/placed.rs IS_REGION",
             "cache/queue.rs BLOCK",
             "cache/queue.rs EACH",
             "monitor/apart.rs ORDER",

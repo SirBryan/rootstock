@@ -116,9 +116,9 @@ impl Cache {
         };
         let key = inner.placed.of(first).key();
         slots.retain(|&slot| {
-            let is_region = inner.placed.of(slot).region.is_some();
+            let is_region = inner.placed.of(slot).region().is_some();
             // One may have gone with a unit that it is entered at.
-            if is_region && inner.slots[slot].live {
+            if is_region && inner.placed[slot].is_live() {
                 inner.cut_region(slot);
                 inner.gone[Why::Code as usize] += 1;
             }
@@ -158,7 +158,7 @@ impl Inner {
         if crate::level(unit.key().ctx) != level {
             return None;
         }
-        let own = (unit.memory(), self.slots[slot].len);
+        let own = self.memory_of(slot);
         let gates = self.blocks(level, slot).map(|block| (block, Block::LEN));
         let guesses = self.guess_blocks(slot).map(|block| (block, Guesses::LEN));
         let mut all = core::iter::once(own).chain(gates).chain(guesses);
@@ -175,8 +175,8 @@ impl Inner {
         while at < part.end
             && let Some((to, whose)) = self.part_at(level, at)
         {
-            if let Some(slot) = whose.filter(|&slot| self.slots[slot].live) {
-                let page = self.slots[slot].page;
+            if let Some(slot) = whose.filter(|&slot| self.placed[slot].is_live()) {
+                let page = self.placed[slot].page;
                 units.push(Lying { page, slot, at });
             }
             at = to;
@@ -187,7 +187,7 @@ impl Inner {
     /// Whether a unit is still there.
     fn is_there(&self, level: usize, unit: &Lying) -> bool {
         let whose = self.part_at(level, unit.at).and_then(|(_, whose)| whose);
-        let is_its = |slot: u32| self.slots[slot].live && self.slots[slot].page == unit.page;
+        let is_its = |slot: u32| self.placed[slot].is_live() && self.placed[slot].page == unit.page;
         whose == Some(unit.slot) && is_its(unit.slot)
     }
 

@@ -5527,6 +5527,48 @@ in_parts! { who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went of 2:
     who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went_2_of_2 2
 }
 
+/// An interrupt stopped a vCPU in the middle of a unit. The page stays, but the unit goes, and one of another word that lies in front of it.
+/// The next unit for the word gets its slot, but another place, and where the first was there is one of the next two words then: whoever goes by
+/// the slot alone comes back to that.
+#[test]
+fn who_comes_back_to_the_middle_of_a_unit_finds_no_other_with_its_slot() {
+    // One keeps the page.
+    let [stays, front, third, fourth] = [4, 8, 12, 16].map(|word| word * 4);
+    // The first way back after units went is the runtime's, which looks for the word anew, and so is one after a `TLBI`.
+    let comes = [
+        &[Await(1), Run(0), AWAY, Tell, Sleep(3)][..],
+        &[Run(stays), Tell, Back(0)],
+    ]
+    .concat();
+    let changes = vec![
+        Run(stays),
+        Run(front),
+        Tell,
+        Await(2),
+        Run(front),
+        Met,
+        Run(0),
+        Met,
+        Dsb,
+        Dsb,
+        Run(0),
+        Run(third),
+        Run(fourth),
+        Tell,
+    ];
+    for units in [8, 32] {
+        // Nothing is changed that a program could tell.
+        hold_without(
+            &[Event::Other, Event::Waits],
+            &History {
+                words: tables(&[&[Some(0), Some(1)]], GLOBAL),
+                cpus: vec![(A, comes.clone()), (A, changes.clone())],
+                units,
+            },
+        );
+    }
+}
+
 /// The kernel puts another page in its place, and tells this vCPU alone of all addresses around it. The way back to the middle of a
 /// unit then goes by what the tables say, though the vCPU gets other runs back at once that it lost the same way.
 #[test]

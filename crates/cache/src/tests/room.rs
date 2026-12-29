@@ -537,9 +537,9 @@ fn units_of_a_page_that_go_at_once_leave_one_list_of_its_entries() {
         drop(inner);
         act(&b.cache);
         let inner = b.cache.inner.lock();
-        let live = |slot: u32| inner.slots[slot].live;
+        let live = |slot: u32| inner.placed[slot].is_live();
         let went = units
-            - (0..inner.slots.len() as u32)
+            - (0..inner.placed.len() as u32)
                 .filter(|&slot| live(slot))
                 .count();
         let waits = inner.old_bytes - waits;

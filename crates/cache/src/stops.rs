@@ -143,7 +143,7 @@ fn places(unit: &Placed, code: &Entries, words: &[u32], [on, jumped]: [&Words; 2
         let is_begin = last.replace(row.word) != Some(row.word) && begins.has(row.word);
         // One without code is where the next one is, or behind the last.
         let is_new = stops.last().is_none_or(|last| last.host() != row.host);
-        if is_begin && is_new && row.host < unit.code_len.min(Stop::MOST) {
+        if is_begin && is_new && row.host < unit.code_len().min(Stop::MOST) {
             let byte = code.byte(unit.at + row.host);
             if byte != INT3 {
                 stops.push(Stop::new(row.host, byte));

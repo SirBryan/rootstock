@@ -76,13 +76,12 @@ pub use area::{Area, Entry};
 use area::{Entries, Room, Space};
 #[cfg(feature = "checks")]
 pub use checks::{Flaw, Marked, Other, Place};
-use chunks::Chunks;
 use frames::{Absent, Frames};
 use fresh::Fresh;
 pub use guesses::SiteId;
 use guesses::Sites;
 pub use image::maps::Homes;
-use image::{GRAIN, View, block};
+use image::{GRAIN, View};
 pub use image::{Image, PAGE, REGION_PAGES};
 pub use leads::Lead;
 pub use lines::{LINE, Lines};
@@ -95,7 +94,7 @@ pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use pages::{Code, Gate, Number, Pages, Start, Starts};
 use parts::{Counted, Parts};
-use placed::{Bytes, Left, Placed, Units};
+use placed::{Left, Placed, Units};
 use queue::Queue;
 use regions::{Cut, Region};
 pub use runs::{Asked, Look, Mapping, OfTable, Said, Says, Sender, Walks};
@@ -456,15 +455,12 @@ struct Inner {
     making: [Option<(u32, u32)>; 2],
     stops: Arc<Stops>,
     fresh: Arc<Fresh>,
-    /// The units, and what changes about them, at the same places.
+    /// The units, and what changes about them.
     placed: Units,
-    slots: Chunks<Slot>,
     /// Of EL0 and EL1, known once there was a unit that needs one.
     gates: [Option<Gates>; 2],
     /// Of the pages that vCPUs have marks for, with [`Cache::marking`].
     runs: Option<Names>,
-    /// The first of the slots that are free, or [`NONE`].
-    free_slots: u32,
     /// Of the exits that are linked.
     links: Links,
     /// Of the sites that asked.
@@ -529,7 +525,7 @@ struct Inner {
     unfreed: [u32; 2],
     /// Units that have a slot.
     units: usize,
-    /// The bytes of what is kept about pages and units, but for the [`Chunks`] and `retired`, and how many of
+    /// The bytes of what is kept about pages and units, but for the [`Chunks`](chunks::Chunks) and `retired`, and how many of
     /// these are of units in `retired`.
     notes: usize,
     unfreed_notes: usize,
@@ -797,31 +793,96 @@ impl Page {
     }
 }
 
-/// What changes about a unit, and what is asked for when it does. Without a unit only `next` counts.
-struct Slot {
-    /// It can still be found. A dropped unit stays until no vCPU can be in it.
-    live: bool,
+/// What changes about a unit, and what is asked for when it does.
+struct State {
     /// Its page, for as long as it is there.
     page: Number,
-    /// Its bytes, with the stubs of its exits.
-    len: u32,
-    /// The bytes of the latter.
-    exits: u32,
-    /// The bytes of the stubs of its sites, behind those.
-    sites: u32,
-    /// The first of the [links](Link) to its gates, and of those that go past them, or [`NONE`].
-    linked_here: [u32; 2],
-    /// Of a dropped unit the next one that was dropped with it, of a free slot the next free one, or [`NONE`].
-    next: u32,
-    /// The bytes of its own allocations.
-    notes: u32,
+    /// How many exits it has.
+    exits: u16,
+    /// How many [sites](guesses), whose stubs are behind those of the exits.
+    sites: u16,
+    /// The first of the [links](Link) to its gates, and of those that go past them, or [`NONE`]. A dropped unit has none: the first of these
+    /// is then the next unit that was dropped with it, or [`NONE`].
+    lists: [u32; 2],
     /// Its last block of gates, or [`NONE`].
     gates: u32,
-    front: Front,
-    /// There may be a region that is entered where it is.
-    has_region: bool,
     /// The word of the entry that the gate is for. There may be others with the same code.
     first: u16,
+    front: Front,
+    stands: Stands,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    /// It was dropped, and stays until no vCPU can be in it.
+    No,
+    /// It can be found.
+    Yes,
+    /// And there may be a region that is entered where it is.
+    WithRegion,
+}
+
+impl State {
+    /// What a slot without a unit is said to have.
+    const GONE: State = State::of(Number(NONE), [0; 2], Stands::No);
+
+    const fn of(page: Number, [exits, sites]: [u16; 2], stands: Stands) -> State {
+        State {
+            page,
+            exits,
+            sites,
+            lists: [NONE; 2],
+            gates: NONE,
+            first: 0,
+            front: Front::None,
+            stands,
+        }
+    }
+
+    /// Whether it can still be found.
+    fn is_live(&self) -> bool {
+        self.stands != Stands::No
+    }
+
+    fn has_region(&self) -> bool {
+        self.stands == Stands::WithRegion
+    }
+
+    /// Of a live unit.
+    fn set_region(&mut self, has_region: bool) {
+        assert!(self.is_live(), "a region of a unit that was dropped");
+        self.stands = if has_region {
+            Stands::WithRegion
+        } else {
+            Stands::Yes
+        };
+    }
+
+    /// The first of each list of links to it.
+    fn links(&self) -> [u32; 2] {
+        if self.is_live() {
+            self.lists
+        } else {
+            [NONE; 2]
+        }
+    }
+
+    /// It can't be found any more, nor does a link lead to it. `next`: the unit that was dropped before it, or [`NONE`].
+    fn go(&mut self, next: u32) {
+        assert!(self.is_live(), "a unit was dropped twice");
+        assert!(self.lists == [NONE; 2], "a dropped unit has links");
+        (self.stands, self.lists) = (Stands::No, [next, NONE]);
+    }
+
+    /// The unit that was dropped before this one.
+    fn next(&self) -> u32 {
+        if self.is_live() { NONE } else { self.lists[0] }
+    }
+
+    /// The bytes of the stubs of its exits, and of its sites.
+    fn stubs(&self) -> [u32; 2] {
+        [self.exits, self.sites].map(|count| u32::from(count) * EXIT_LEN)
+    }
 }
 
 /// The gate in front of a unit.
@@ -1078,9 +1139,7 @@ impl Cache {
                     stops,
                     fresh,
                     placed,
-                    slots: Chunks::new(),
                     gates: [None; 2],
-                    free_slots: NONE,
                     links: Links::new(),
                     sites: Sites::new(),
                     pages: BTreeMap::new(),
@@ -2183,9 +2242,9 @@ impl Cache {
         let (mut from, mut all) = (0, Vec::with_capacity(CHANGED_AT_ONCE));
         loop {
             self.reclaim(&mut inner);
-            let to = inner.slots.len().min(from + COMPARED_AT_ONCE);
+            let to = inner.placed.len().min(from + COMPARED_AT_ONCE);
             for slot in from as u32..to as u32 {
-                let live = inner.slots[slot].live;
+                let live = inner.placed[slot].is_live();
                 let changed = inner.placed.get(slot).filter(|_| live);
                 let changed = changed.and_then(|unit| {
                     let (source, since) = (unit.notes().source, self.moments.now());
@@ -2201,11 +2260,11 @@ impl Cache {
                 });
                 all.extend(changed);
             }
-            let is_end = to == inner.slots.len();
+            let is_end = to == inner.placed.len();
             if is_end || all.len() + COMPARED_AT_ONCE > CHANGED_AT_ONCE {
                 inner = self.cut_changed(inner, &mut all);
             }
-            if is_end && to == inner.slots.len() {
+            if is_end && to == inner.placed.len() {
                 // Which of the units that others dropped meanwhile had changed, nobody knows.
                 return inner.last_retired(&Dropped::Everything, &self.moments);
             }
@@ -2221,13 +2280,13 @@ impl Cache {
         mut inner: Guard<'a, Inner>,
         all: &mut Vec<u32>,
     ) -> Guard<'a, Inner> {
-        let page = |inner: &Inner, slot: u32| inner.slots[slot].page;
+        let page = |inner: &Inner, slot: u32| inner.placed[slot].page;
         all.sort_unstable_by_key(|&slot| (page(&inner, slot), slot));
         while let Some(&last) = all.last() {
             let number = page(&inner, last);
             let first = all.iter().rposition(|&slot| page(&inner, slot) != number);
             let mut slots = all.split_off(first.map_or(0, |at| at + 1));
-            slots.retain(|&slot| inner.slots[slot].live);
+            slots.retain(|&slot| inner.placed[slot].is_live());
             slots.sort_unstable();
             if let Some(&slot) = slots.first() {
                 let key = inner.placed.of(slot).key();
@@ -2770,7 +2829,6 @@ impl Cache {
         let others = [
             ("trees of free code", inner.free_notes()),
             ("pages", inner.pages.len() * PAGE_NOTES),
-            ("slots", inner.slots.bytes()),
             ("places of units", inner.placed.bytes()),
             ("links", inner.links.bytes()),
             ("pages' records", inner.records.bytes()),
@@ -2963,7 +3021,7 @@ impl Inner {
     }
 
     fn live(&self, id: UnitId) -> Option<&Placed> {
-        self.placed(id).filter(|_| self.slots[id.slot].live)
+        self.placed(id).filter(|_| self.placed[id.slot].is_live())
     }
 
     /// Gives a page that has no units those of another address that are of the same frame, if they are asleep and no vCPU
@@ -3065,7 +3123,7 @@ impl Inner {
 
     /// The same for that of a unit, without a search.
     fn record_of(&self, slot: u32) -> Option<&Code> {
-        self.records.code(self.slots[slot].page)
+        self.records.code(self.placed[slot].page)
     }
 
     fn number(&self, key: &Key) -> Option<u32> {
@@ -3155,6 +3213,7 @@ impl Inner {
     ) -> Option<(UnitId, u32, Number)> {
         let Ready {
             view,
+            stubs,
             len,
             notes,
             kept,
@@ -3162,16 +3221,8 @@ impl Inner {
             image,
         } = ready;
         let code_len = view.code.len() as u32;
-        let exits = view.exits().len() as u32 * EXIT_LEN;
-        let sites = view.sites().count() as u32 * EXIT_LEN;
         let level = level(key.ctx);
-        let slot = match self.free_slots {
-            NONE => self.slots.len() as u32,
-            free => free,
-        };
-        if !self.placed.make(slot) {
-            return None;
-        }
+        let slot = self.placed.next()?;
         let (is_new, number) = (page.is_none(), page.and_then(|(_, number)| number));
         let record = match page {
             Some((record, _)) => record,
@@ -3193,41 +3244,22 @@ impl Inner {
         self.units += 1;
         self.notes += kept;
         self.count_parts(&notes);
-        let state = Slot {
-            live: true,
-            page: record,
-            len,
-            exits,
-            sites,
-            linked_here: [NONE; 2],
-            next: NONE,
-            notes: kept as u32,
-            gates: NONE,
+        let state = State {
             front: first.map_or(Front::None, |_| Front::Way),
-            has_region: false,
             first: first.unwrap_or(0),
+            ..State::of(record, stubs, Stands::Yes)
         };
-        if slot as usize == self.slots.len() {
-            self.slots.push(state);
-        } else {
-            self.free_slots = core::mem::replace(&mut self.slots[slot], state).next;
-        }
-        let placed = Placed {
-            frame: key.frame,
-            va_page: key.va_page,
-            ctx: key.ctx,
-            at,
-            code_len,
-            notes: Bytes::new(notes),
-            region: None,
+        let placed = Placed::new(
+            key,
+            (at, code_len),
+            notes,
+            None,
             #[cfg(feature = "checks")]
-            image: image.clone(),
-            // Until somebody says so, nothing is known of it.
-            #[cfg(feature = "checks")]
-            since: AtomicU64::new(u64::MAX),
-        };
+            image,
+        );
         let memory = at / GRAIN * GRAIN;
-        self.placed.put(slot, memory..memory + len, number, placed);
+        self.placed
+            .put(slot, memory..memory + len, number, (placed, state));
         if is_new {
             self.places.parts.add(key.va_page);
             // One that needs marks is for nobody yet: `find` lets the first in.
@@ -3328,7 +3360,7 @@ impl Inner {
         let (from_run, target_run) = (self.placed.run(slot), self.placed.run(to.unit.slot));
         let (from, target) = (from.key(), target.key());
         // One context is one level, so both are in one area.
-        if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx {
+        if !self.placed[slot].is_live() || pc != to.pc || from.ctx != target.ctx {
             self.linking[GONE] += 1;
             return false;
         }
@@ -3341,7 +3373,7 @@ impl Inner {
             return false;
         }
         // Nobody goes past its gate, wherever he comes from.
-        if self.slots[to.unit.slot].has_region
+        if self.placed[to.unit.slot].has_region()
             && let Some(region) = self.region_at(&target, pc)
         {
             let is_linked = self.link_to_region(level, exit, region);
@@ -3391,7 +3423,7 @@ impl Inner {
         else {
             return;
         };
-        if !self.slots[slot].live {
+        if !self.placed[slot].is_live() {
             return;
         }
         let level = level(key.ctx);
@@ -3599,10 +3631,15 @@ impl Inner {
         Some(self.lookups.swap_remove(oldest))
     }
 
+    /// Where a unit's memory begins, and how long it is: a gate, its code and stubs, and where vCPUs have marks the end of the gate.
+    fn memory_of(&self, slot: u32) -> (u32, u32) {
+        self.placed.memory_of(slot, self.runs.is_some())
+    }
+
     /// The bytes that everything kept about units takes from the allocator.
     fn noted(&self) -> usize {
         let runs = self.runs.as_ref().map_or(0, Names::bytes) + self.notes_of_gone();
-        let kept = self.slots.bytes() + self.links.bytes() + self.sites.bytes();
+        let kept = self.links.bytes() + self.sites.bytes();
         let records = kept + self.placed.bytes() + runs;
         let old = self.old.bytes() + self.old_bytes + self.records.bytes();
         let parts = self.places.parts.bytes();
@@ -3797,7 +3834,7 @@ impl Inner {
 
     /// Where the code is for who comes from elsewhere: the gate of a region that is entered there, or as [`Inner::way_to`] says.
     fn best_way_to(&mut self, key: &Key, to: Found) -> Option<u64> {
-        let has_region = self.slots[to.unit.slot].has_region;
+        let has_region = self.placed[to.unit.slot].has_region();
         let region = has_region.then(|| self.region_at(key, to.pc)).flatten();
         if let Some(region) = region {
             return Some(self.way_to_region(region));
@@ -3815,7 +3852,7 @@ impl Inner {
         let (level, at) = (level(key.ctx), unit.at);
         // Nearly always. The page's entries are not to be searched for it.
         let word = (to.pc.wrapping_sub(key.va_page) / 4) as u32;
-        let slot = &self.slots[to.unit.slot];
+        let slot = &self.placed[to.unit.slot];
         if slot.front == Front::Way && u32::from(slot.first) == word {
             return Some(self.code[level].area.run(at - FRONT_GATE_LEN));
         }
@@ -3827,9 +3864,10 @@ impl Inner {
             return Some(area.run(gate));
         }
         let gates = self.gates[level]?;
-        let unit = &mut self.slots[start.slot];
+        let len = self.placed.memory_of(start.slot, true).1;
+        let unit = &mut self.placed[start.slot];
         if start.way() == Ok(at) && unit.front == Front::None {
-            let shut = at - FRONT + unit.len - SHUT_LEN;
+            let shut = at - FRONT + len - SHUT_LEN;
             let number = gates.marks + number;
             let (front, end) = front_gate(to.host, number, to.pc, area.run(shut), gates.walk);
             // Others may be in the unit, but nobody has come here yet.
@@ -3840,8 +3878,8 @@ impl Inner {
             start.set_way(Err(Gate(at - FRONT_GATE_LEN)));
             return Some(area.run(at - FRONT_GATE_LEN));
         }
-        let last = &mut unit.gates;
-        let (before, n) = match *last {
+        let last = unit.gates;
+        let (before, n) = match last {
             NONE => (NONE, Block::GATES),
             block => Block::read(area, block),
         };
@@ -3849,9 +3887,10 @@ impl Inner {
             let block = space.take(Block::LEN, None)?.keep();
             self.placed
                 .lend(level, block..block + Block::LEN, start.slot);
-            (block, *last, 0)
+            self.placed[start.slot].gates = block;
+            (block, last, 0)
         } else {
-            (*last, before, n)
+            (last, before, n)
         };
         let at = Block::gate(block, n);
         let code = gate_to(
@@ -3865,7 +3904,6 @@ impl Inner {
         area.copy(at, &code);
         self.fresh.wrote();
         area.store(block + Block::HEAD, Block::head(before, n + 1));
-        *last = block;
         start.set_way(Err(Gate(at)));
         Some(area.run(at))
     }
@@ -3874,7 +3912,7 @@ impl Inner {
     fn blocks(&self, level: usize, slot: u32) -> impl Iterator<Item = u32> {
         let area = &self.code[level].area;
         let some = |block: u32| (block != NONE).then_some(block);
-        let last = some(self.slots[slot].gates);
+        let last = some(self.placed[slot].gates);
         core::iter::successors(last, move |&block| some(Block::read(area, block).0))
     }
 
@@ -3976,15 +4014,12 @@ impl Inner {
         let mut first = NONE;
         for &slot in slots.iter().rev() {
             self.cut_links(level, slot, None);
-            let unit = &mut self.slots[slot];
-            assert!(unit.live, "a unit was dropped twice");
-            unit.live = false;
-            unit.next = core::mem::replace(&mut first, slot);
-            let (len, notes) = (unit.len, unit.notes);
+            self.placed[slot].go(core::mem::replace(&mut first, slot));
+            let (len, notes) = (self.memory_of(slot).1, self.placed.of(slot).kept());
             let gates = self.blocks(level, slot).count() as u32 * Block::LEN;
             let guesses = self.guess_bytes(slot);
             self.unfreed[level] += len.next_multiple_of(GRAIN) + gates + guesses;
-            self.unfreed_notes += notes as usize;
+            self.unfreed_notes += notes;
             for exit in self.exits_of(slot) {
                 self.tell_cut(level, exit, regret::Bound::LinkGone);
                 self.unlink(level, exit);
@@ -4034,7 +4069,7 @@ impl Inner {
         (page.starts, page.asleep) = (starts, can);
         if can {
             page.number = None;
-            without_gates(area, &page.starts, &mut self.slots);
+            without_gates(area, &page.starts, &mut self.placed);
         }
         if can {
             let [awake, asleep] = &mut self.by_age;
@@ -4123,37 +4158,34 @@ impl Inner {
             }
             *left -= 1;
             let slot = dropped;
-            let Slot {
-                len, notes, next, ..
-            } = self.slots[slot];
-            dropped = next;
+            dropped = self.placed[slot].next();
+            let Some(ctx) = self.placed.get(slot).map(|unit| unit.ctx) else {
+                continue;
+            };
+            let (memory, len) = self.memory_of(slot);
             let guesses = self.free_sites_of(slot);
+            let gates: Vec<u32> = self.blocks(level(ctx), slot).collect();
             let Some(unit) = self.placed.take(slot) else {
                 continue;
             };
             self.stops.forget(slot);
             let level = level(unit.ctx);
             self.unfreed[level] -= guesses;
-            let gates: Vec<u32> = self.blocks(level, slot).collect();
             for block in gates {
                 self.code[level].space.give(block, Block::LEN);
                 self.unfreed[level] -= Block::LEN;
             }
-            self.code[level].space.give(unit.memory(), len);
+            self.code[level].space.give(memory, len);
             self.unfreed[level] -= len.next_multiple_of(GRAIN);
             self.units -= 1;
-            self.notes -= notes as usize;
-            self.unfreed_notes -= notes as usize;
+            self.notes -= unit.kept();
+            self.unfreed_notes -= unit.kept();
             if regret::ON {
                 let parts = image::Notes::parts(&unit.notes);
                 self.parts
                     .iter_mut()
                     .zip(parts)
                     .for_each(|(all, its)| *all -= its);
-            }
-            // A generation that has gone round could name an old unit: leave the slot out.
-            if self.placed.renew(slot) {
-                self.slots[slot].next = core::mem::replace(&mut self.free_slots, slot);
             }
         }
         *left = left.saturating_sub(1);
@@ -4176,7 +4208,9 @@ impl Inner {
 /// What placing a unit takes, as far as it is known before the lock is taken.
 struct Ready<'a> {
     view: View<'a>,
-    /// The bytes of its code with the stubs of its exits, and room for a gate in front of it.
+    /// How many exits it has, and how many sites.
+    stubs: [u16; 2],
+    /// The bytes of its code with the stubs of these, and room for a gate in front of it.
     len: u32,
     /// What is kept about it.
     notes: Box<[u8]>,
@@ -4219,9 +4253,8 @@ impl<'a> Ready<'a> {
     /// The same for a region.
     fn region(image: &'a Image) -> Option<Ready<'a>> {
         let ready = Ready::beside(image, REGION_FRONT)?;
-        let kept = size_of::<Region>() + REGION_PAGES * (size_of::<Key>() + size_of::<u32>());
         Some(Ready {
-            kept: ready.kept + kept,
+            kept: ready.kept + Region::KEPT,
             ..ready
         })
     }
@@ -4229,14 +4262,19 @@ impl<'a> Ready<'a> {
     /// With so many bytes for a gate.
     fn beside(image: &'a Image, gate: u32) -> Option<Ready<'a>> {
         let view = image.view();
-        let stubs = u32::try_from(view.exits().len() + view.sites().count()).ok()?;
+        let stubs = [view.exits().len(), view.sites().count()];
+        let [Ok(exits), Ok(sites)] = stubs.map(u16::try_from) else {
+            return None;
+        };
+        let stubs = u32::from(exits) + u32::from(sites);
         let code = u32::try_from(view.code.len()).ok()?;
         let notes: Box<[u8]> = view.notes.into();
         Some(Ready {
             len: gate
                 .checked_add(code)?
                 .checked_add(stubs.checked_mul(EXIT_LEN)?)?,
-            kept: block(&*notes) + image.kept_to_compare(),
+            stubs: [exits, sites],
+            kept: placed::kept(&notes) + image.kept_to_compare(),
             view,
             notes,
             #[cfg(feature = "checks")]
@@ -4259,10 +4297,10 @@ fn code_of(area: &Area, start: &Start) -> u32 {
 }
 
 /// Has entries lead to their code, for whom the gates that there are will not do.
-fn without_gates(area: &Area, starts: &[Start], slots: &mut Chunks<Slot>) {
+fn without_gates(area: &Area, starts: &[Start], units: &mut Units) {
     for start in starts {
         start.set_way(Ok(code_of(area, start)));
-        let front = &mut slots[start.slot].front;
+        let front = &mut units[start.slot].front;
         if *front == Front::Way {
             *front = Front::Old;
         }

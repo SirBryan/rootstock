@@ -242,7 +242,7 @@ impl Cache {
     #[must_use]
     pub fn look_over_all(&self, addresses: &dyn Addresses) -> Option<(Key, Flaw)> {
         let inner = self.inner.lock();
-        (0..inner.slots.len() as u32).find_map(|slot| {
+        (0..inner.placed.len() as u32).find_map(|slot| {
             let key = inner.placed.get(slot)?.key();
             Some((key, inner.flaw_in_memory(slot, addresses)?))
         })
@@ -318,7 +318,8 @@ impl Inner {
             let is_awake = self.pages.get(&unit.key()).is_some_and(|page| !page.asleep);
             let is_known = self.changed.contains_key(&unit.frame);
             // A region has words of other pages as well.
-            let is_asked = self.slots[slot].live && is_awake && !is_known && unit.region.is_none();
+            let is_asked =
+                self.placed[slot].is_live() && is_awake && !is_known && unit.region().is_none();
             if !is_asked {
                 return None;
             }
@@ -355,7 +356,7 @@ impl Inner {
         for reloc in view.relocs().flatten() {
             let (at, to) = match reloc {
                 Reloc::GuestPc { at, add } => {
-                    let pc = unit.va_page.wrapping_add_signed(add);
+                    let pc = unit.va_page().wrapping_add_signed(add);
                     put(at, &pc.to_le_bytes());
                     continue;
                 }
@@ -391,7 +392,7 @@ impl Inner {
     }
 
     fn flaw_in_exits(&self, slot: u32) -> Option<Flaw> {
-        if !self.slots[slot].live {
+        if !self.placed[slot].is_live() {
             // Its exits lead where they did. Whoever is in it still has not been quiet since, so what is there stays too.
             return None;
         }
@@ -414,7 +415,7 @@ impl Inner {
             let leads = || {
                 let (link, unit) = (self.link_of(level, exit)?, unit);
                 let to = link.to();
-                if self.placed.of(to).region.is_some() {
+                if self.placed.of(to).region().is_some() {
                     return Some(self.is_way_to_region(to, pc, host));
                 }
                 let (start, target) = (self.start_of(to, pc)?, self.placed.of(to));
@@ -439,8 +440,8 @@ impl Inner {
     fn flaw_in_gates(&self, slot: u32) -> Option<Flaw> {
         let unit = self.placed.of(slot);
         let level = level(unit.ctx);
-        if let Some(region) = &unit.region {
-            let is_right = !self.slots[slot].live || self.is_gate_right(slot) == Some(true);
+        if let Some(region) = unit.region() {
+            let is_right = !self.placed[slot].is_live() || self.is_gate_right(slot) == Some(true);
             let (pc, host) = (region.pc, self.way_to_region(slot));
             return (!is_right).then_some(Flaw::Gate { pc, host });
         }
@@ -461,7 +462,7 @@ impl Inner {
                     let its = self.gates[level]?;
                     let flag = its.marks + page.number?;
                     if gate == unit.at - FRONT_GATE_LEN {
-                        let shut = unit.at - FRONT + self.slots[slot].len - SHUT_LEN;
+                        let shut = unit.at - FRONT + self.memory_of(slot).1 - SHUT_LEN;
                         let (front, end) =
                             front_gate(area.run(unit.at), flag, pc, area.run(shut), its.walk);
                         let is_whole = area.bytes(gate, front.len()) == front;

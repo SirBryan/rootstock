@@ -16,15 +16,14 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use image::GRAIN;
+use image::{GRAIN, REGION_PAGES};
 use unit::Words;
 
 use crate::area::Entry;
-use crate::placed::Bytes;
-use crate::x86::{EXIT_LEN, REGION_FRONT, region_gate};
+use crate::x86::{REGION_FRONT, region_gate};
 use crate::{
-    Addresses, Cache, Frees, Front, Image, Inner, Key, Moment, NONE, PAGE, PlaceError, Placed,
-    Ready, Retired, Slot, UnitId, Why, Written, entry_offset, level, slots_of,
+    Addresses, Cache, Frees, Image, Inner, Key, Moment, NONE, PAGE, PlaceError, Placed, Ready,
+    Retired, Stands, State, UnitId, Why, Written, entry_offset, level, slots_of,
 };
 
 /// What a unit has that is a region.
@@ -37,6 +36,15 @@ pub(crate) struct Region {
 }
 
 impl Region {
+    /// What one takes in all.
+    pub(crate) const KEPT: usize =
+        size_of::<Region>() + REGION_PAGES * (size_of::<Key>() + size_of::<u32>());
+
+    /// The address of its first page.
+    pub(crate) fn va_page(&self) -> u64 {
+        self.pc & !(PAGE - 1)
+    }
+
     /// The page that a word is in, and the word's address.
     pub(crate) fn place_of(&self, word: u32) -> Option<(Key, u64)> {
         let key = self.pages.get((word / WORDS) as usize)?;
@@ -218,6 +226,7 @@ impl Inner {
     ) -> Result<UnitId, PlaceError> {
         let Ready {
             view,
+            stubs,
             len,
             notes,
             kept,
@@ -246,13 +255,7 @@ impl Inner {
         let record = record.ok_or(PlaceError::Alone)?;
         let before = self.region_at(&first, pc);
         let shut = self.way_to(&first, quick).ok_or(PlaceError::Full(0))?;
-        let slot = match self.free_slots {
-            NONE => self.slots.len() as u32,
-            free => free,
-        };
-        if !self.placed.make(slot) {
-            return Err(PlaceError::Full(0));
-        }
+        let slot = self.placed.next().ok_or(PlaceError::Full(0))?;
         let marks = gates.map_or(0, |gates| gates.marks);
         numbers.iter_mut().for_each(|number| *number += marks);
         let at = room.keep();
@@ -265,46 +268,23 @@ impl Inner {
         self.units += 1;
         self.notes += kept;
         self.count_parts(&notes);
-        let state = Slot {
-            live: true,
-            page: record,
-            len,
-            exits: view.exits().len() as u32 * EXIT_LEN,
-            sites: view.sites().count() as u32 * EXIT_LEN,
-            linked_here: [NONE; 2],
-            next: NONE,
-            notes: kept as u32,
-            gates: NONE,
-            front: Front::None,
-            has_region: false,
-            first: 0,
+        let state = State::of(record, stubs, Stands::Yes);
+        let region = Region {
+            pages: pages.into(),
+            pc,
+            gate,
         };
-        if slot as usize == self.slots.len() {
-            self.slots.push(state);
-        } else {
-            self.free_slots = core::mem::replace(&mut self.slots[slot], state).next;
-        }
-        let placed = Placed {
-            frame: first.frame,
-            va_page: first.va_page,
-            ctx: first.ctx,
-            at,
-            code_len: view.code.len() as u32,
-            notes: Bytes::new(notes),
-            region: Some(Box::new(Region {
-                pages: pages.into(),
-                pc,
-                gate,
-            })),
+        let placed = Placed::new(
+            first,
+            (at, view.code.len() as u32),
+            notes,
+            Some(Box::new(region)),
             #[cfg(feature = "checks")]
-            image: image.clone(),
-            // A region's words are not compared with those of its pages.
-            #[cfg(feature = "checks")]
-            since: core::sync::atomic::AtomicU64::new(u64::MAX),
-        };
+            image,
+        );
         let memory = at - REGION_FRONT;
         self.placed
-            .put(slot, memory..memory + len, Some(run), placed);
+            .put(slot, memory..memory + len, Some(run), (placed, state));
         for key in pages {
             if let Some(page) = self.pages.get_mut(key) {
                 page.regions.push(slot);
@@ -338,7 +318,7 @@ impl Inner {
             .map(|start| start.slot)
             .collect();
         for slot in quick {
-            self.slots[slot].has_region = true;
+            self.placed[slot].set_region(true);
             let mut links = self.linked_to(slot);
             while let Some(exit) = self.next_linked(&mut links) {
                 if self.exit(level, exit).is_some_and(|(.., to)| to == pc) {
@@ -379,7 +359,7 @@ impl Inner {
     /// The address of a region's gate.
     pub(crate) fn way_to_region(&self, slot: u32) -> u64 {
         let unit = self.placed.of(slot);
-        let gate = unit.region.as_ref().map_or(unit.at, |region| region.gate);
+        let gate = unit.region().map_or(unit.at, |region| region.gate);
         self.code[level(unit.ctx)].area.run(gate)
     }
 
@@ -400,7 +380,7 @@ impl Inner {
         let regions = &self.pages.get(key)?.regions;
         let is_there = |&slot: &u32| {
             let unit = self.placed.of(slot);
-            unit.key() == *key && unit.region.as_ref().is_some_and(|region| region.pc == pc)
+            unit.key() == *key && unit.region().is_some_and(|region| region.pc == pc)
         };
         regions.iter().copied().find(is_there)
     }
@@ -452,7 +432,7 @@ impl Inner {
         let regions = self.pages.get(key).map(|page| page.regions.clone());
         for region in regions.unwrap_or_default() {
             let its = self.placed.of(region);
-            let pc = its.region.as_ref().map(|region| region.pc);
+            let pc = its.region().map(|region| region.pc);
             if its.key() == *key && pc.is_some_and(|pc| self.start_of(unit, pc).is_some()) {
                 self.cut_region(region);
             }
@@ -464,7 +444,7 @@ impl Inner {
         let regions = self.pages.get(key).map_or(&[][..], |page| &page.regions);
         let has = |&slot: &u32| {
             let unit = self.placed.of(slot);
-            let pages = unit.region.as_ref().map_or(&[][..], |region| &region.pages);
+            let pages = unit.region().map_or(&[][..], |region| &region.pages);
             let first = pages.iter().position(|page| page == key);
             let first = first.unwrap_or_default() as u32 * WORDS;
             let its = first..first + WORDS;
@@ -484,7 +464,7 @@ impl Inner {
         mut read: impl FnMut(u64, &mut [u32]) -> bool,
     ) -> bool {
         let unit = self.placed.of(slot);
-        let Some(region) = &unit.region else {
+        let Some(region) = unit.region() else {
             return false;
         };
         unit.notes().source.is_still(room, |start, mut words| {
@@ -509,7 +489,7 @@ impl Inner {
     pub(crate) fn cut_region(&mut self, slot: u32) {
         let unit = self.placed.of(slot);
         let level = level(unit.ctx);
-        let Some(region) = &unit.region else {
+        let Some(region) = unit.region() else {
             unreachable!("a page has a unit in its list of regions that is none");
         };
         let (first, pc, keys) = (unit.key(), region.pc, region.pages.clone());
@@ -533,23 +513,20 @@ impl Inner {
             && page.regions.is_empty()
         {
             for slot in slots_of(&page.starts) {
-                self.slots[slot].has_region = false;
+                self.placed[slot].set_region(false);
             }
         }
-        let unit = &mut self.slots[slot];
-        assert!(unit.live, "a region was cut twice");
-        unit.live = false;
-        unit.next = NONE;
-        let (len, notes) = (unit.len, unit.notes);
+        self.placed[slot].go(NONE);
+        let (len, notes) = (self.memory_of(slot).1, self.placed.of(slot).kept());
         self.unfreed[level] += len.next_multiple_of(GRAIN) + self.guess_bytes(slot);
-        self.unfreed_notes += notes as usize;
+        self.unfreed_notes += notes;
         self.cut_regions.push(Cut { slot, pages });
     }
 
     /// Whether an exit's or an entry's way is the gate of a region that is entered there.
     #[cfg(feature = "checks")]
     pub(crate) fn is_way_to_region(&self, slot: u32, pc: u64, host: u64) -> bool {
-        let region = self.placed.of(slot).region.as_ref();
+        let region = self.placed.of(slot).region();
         region.is_some_and(|region| region.pc == pc) && self.way_to_region(slot) == host
     }
 
@@ -558,7 +535,7 @@ impl Inner {
     pub(crate) fn is_gate_right(&self, slot: u32) -> Option<bool> {
         let unit = self.placed.of(slot);
         let level = level(unit.ctx);
-        let (region, area) = (unit.region.as_ref()?, &self.code[level].area);
+        let (region, area) = (unit.region()?, &self.code[level].area);
         let mut marks = Vec::new();
         for key in &region.pages {
             marks.push(self.gates[level]?.marks + self.pages.get(key)?.number?);
@@ -566,7 +543,7 @@ impl Inner {
         marks.sort_unstable();
         marks.dedup();
         let page = self.pages.get(&unit.key())?;
-        let word = ((region.pc - unit.va_page) / 4) as u32;
+        let word = ((region.pc - unit.va_page()) / 4) as u32;
         let is_right = |start: &crate::Start| {
             let Err(crate::Gate(gate)) = start.way() else {
                 return false;

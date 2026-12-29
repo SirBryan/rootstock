@@ -130,7 +130,7 @@ impl Inner {
     fn guess(&mut self, level: usize, at: u32, pc: u64, addresses: &dyn Addresses) -> Option<u32> {
         let (slot, unit) = self.placed.whose_exit(level, at)?;
         let (key, start) = (unit.key(), unit.at);
-        if !self.slots[slot].live || !self.sites_of(slot).any(|site| site == at) {
+        if !self.placed[slot].is_live() || !self.sites_of(slot).any(|site| site == at) {
             return None;
         }
         let area = &mut self.code[level].area;
@@ -233,8 +233,9 @@ impl Inner {
     /// The sites of a unit: where the data of each is.
     fn sites_of(&self, slot: u32) -> impl Iterator<Item = u32> + use<> {
         let unit = self.placed.of(slot);
-        let first = unit.at + unit.code_len + self.slots[slot].exits;
-        (first..first + self.slots[slot].sites)
+        let [exits, sites] = self.placed[slot].stubs();
+        let first = unit.at + unit.code_len() + exits;
+        (first..first + sites)
             .step_by(EXIT_LEN as usize)
             .map(|stub| stub + EXIT_CALL)
     }
