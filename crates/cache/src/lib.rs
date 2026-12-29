@@ -602,8 +602,9 @@ pub struct Tally {
     /// space; since one by address; since another page came to the run.
     pub asks: [(u64, u64); 4],
     /// How often a vCPU looked at once at all that a `TLBI` for a range had taken from it, how many runs it had again after
-    /// that, and how many not, as its tables led elsewhere.
-    pub given_back: [u64; 3],
+    /// that, how many not, as its tables led elsewhere, and how many it passed by, as nobody used them. And the cycles that all this took,
+    /// where they are counted.
+    pub given_back: [u64; 5],
     /// How often some pages left a run for one of their own, and how many.
     pub split: [u64; 2],
     /// How often an exit was linked, and how often not, so that its next jump comes here again: a unit was gone, the page that it

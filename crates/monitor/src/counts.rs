@@ -1049,9 +1049,9 @@ mod on {
         log::log!(
             "counts: whose TLBI named few pages of a run that it had the mark of: kept it {kept}, was led elsewhere {lost}"
         );
-        let [looks, back, not] = cache.given_back;
+        let [looks, back, not, passed, cycles] = cache.given_back;
         log::log!(
-            "counts: after a TLBI of a vCPU's own for a range: {looks} looks gave {back} marks back, {not} not"
+            "counts: after a TLBI of a vCPU's own for a range: {looks} looks gave {back} marks back, {not} not, and passed {passed} by that nobody uses, in {cycles} cycles"
         );
         let [linked, gone, asleep, full, busy] = cache.links;
         log::log!(

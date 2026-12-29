@@ -95,6 +95,16 @@ const MANY: usize = if cfg!(feature = "orders") { 1 } else { 64 };
 /// So many runs a vCPU gets back by one look at its tables. A `dsb` of another vCPU may wait for that, so for some microseconds.
 const TOGETHER: usize = 64;
 
+/// So many looks give a run back that nobody has asked for since. Where a guest is short of memory, macOS takes entries of pages away and
+/// programs have them again one by one: that parts runs, and after some minutes a vCPU knows 2,000, of which it uses few. To look at one
+/// for nothing takes 0.1 to 0.5 us, and to be asked for it at a gate 4 to 11: with eight chances neither costs much more than the other.
+pub(crate) const CHANCES: usize = 8;
+
+/// The same, or fewer where a test asks for that.
+fn chances() -> u8 {
+    orders::few(CHANCES) as u8
+}
+
 /// How often a vCPU walks to a run's pages without a lock, before it keeps others from changing it meanwhile.
 const TRIES: usize = 3;
 
@@ -261,7 +271,7 @@ struct Vcpu {
     /// those of the last, and it had no mark for them.
     named: Option<(u64, u64)>,
     /// As [`Tally::given_back`](crate::Tally::given_back).
-    given_back: [u64; 3],
+    given_back: [u64; 5],
     /// Pages that its tables led to, as it used those of a space, and how many `TLBI`s had begun before the last look at each.
     #[cfg(feature = "checks")]
     looked: BTreeMap<(SpaceId, Key), u64>,
@@ -607,6 +617,8 @@ struct Seen {
     known: Option<(u64, Arc<Says>)>,
     /// Some page of it was found by a mapping of more than a table.
     is_wide: bool,
+    /// In how many looks it is [given back](Runs::give_back), if nobody asks for it.
+    chances: u8,
 }
 
 /// The vCPU that does a `TLBI`, in the space of the tables that it uses at that moment.
@@ -1014,7 +1026,7 @@ impl Vcpu {
             asks: [(0, 0); 4],
             is_taken: false,
             named: None,
-            given_back: [0; 3],
+            given_back: [0; 5],
             #[cfg(feature = "checks")]
             looked: BTreeMap::new(),
         }
@@ -1294,6 +1306,7 @@ impl Runs {
             has: true,
             known: known.map(|says| (end, says)),
             is_wide,
+            chances: chances(),
         };
         let its = (run.whose.1, number);
         if is_wide {
@@ -1645,6 +1658,7 @@ impl Runs {
                 has: false,
                 known: None,
                 is_wide,
+                chances: chances(),
             };
             if is_wide {
                 vcpu.wide.insert((space, its));
@@ -1659,11 +1673,20 @@ impl Runs {
     /// one ran. And it sends one to all vCPUs when a program ends, for all its addresses, where the others go on with the same
     /// libraries. One look at a table for each takes much less than a way out of translated code.
     ///
-    /// Those that they don't lead to are for the next time, as the kernel goes back and forth.
+    /// Those that they don't lead to are for the next time, as the kernel goes back and forth. Those that nobody asked for in as many looks as
+    /// they have [`CHANCES`] are passed by, until somebody comes to their code: then a gate asks.
     ///
     /// A kernel's libraries are a thousand runs and more, a tenth of a microsecond each. If the vCPU is [called](Walks::is_called) meanwhile,
     /// the rest is for its next way back.
     pub(crate) fn give_back(&self, cpu: usize, walks: &mut dyn Walks) {
+        let begun = regret::now();
+        self.gives_back(cpu, walks);
+        if cfg!(feature = "counts") {
+            self.vcpu(cpu).given_back[4] += regret::now() - begun;
+        }
+    }
+
+    fn gives_back(&self, cpu: usize, walks: &mut dyn Walks) {
         let ((first, last), sets) = {
             let vcpu = &mut *self.vcpu(cpu);
             if !core::mem::take(&mut vcpu.is_taken) {
@@ -1683,29 +1706,42 @@ impl Runs {
             loop {
                 lost.clear();
                 looks.clear();
+                // Whether there may be more behind them.
+                let mut goes_on = false;
                 let (times, begun) = {
-                    let vcpu = self.vcpu(cpu);
-                    let runs = vcpu.sets.get(&space).into_iter();
+                    let vcpu = &mut *self.vcpu(cpu);
+                    let runs = vcpu.sets.get_mut(&space).into_iter();
                     let to = Bound::Included((last, u32::MAX));
-                    let runs = runs.flat_map(|runs| runs.range((from, to)));
-                    let all = runs.filter_map(|(&its, seen)| {
-                        let known = seen.known.as_ref()?;
-                        (!seen.has && seen.to.is_none()).then_some((its, known))
-                    });
-                    for (its, (end, says)) in all.take(TOGETHER) {
-                        lost.push((its, *end));
+                    let runs = runs.flat_map(|runs| runs.range_mut((from, to)));
+                    for (&its, seen) in runs {
+                        let Some((end, says)) = &seen.known else {
+                            continue;
+                        };
+                        if seen.has || seen.to.is_some() {
+                            continue;
+                        }
+                        let Some(left) = seen.chances.checked_sub(1) else {
+                            vcpu.given_back[3] += 1;
+                            continue;
+                        };
+                        seen.chances = left;
+                        lost.push((its, *end, left));
                         looks.push(Look::new(says));
+                        if lost.len() == TOGETHER {
+                            goes_on = true;
+                            break;
+                        }
                     }
                     (vcpu.times, self.begun())
                 };
-                let Some(&(behind, _)) = lost.last() else {
+                let Some(&(behind, ..)) = lost.last() else {
                     break;
                 };
                 step();
                 walks.compare(&mut looks);
                 step();
                 let (mut back, mut others) = (0, 0);
-                for (&(its, end), look) in lost.iter().zip(&looks) {
+                for (&(its, end, left), look) in lost.iter().zip(&looks) {
                     let Some(is_same) = look.is_same else {
                         // It stays for the way back.
                         others += 1;
@@ -1713,7 +1749,8 @@ impl Runs {
                     };
                     let run = self.run(its.1).filter(|_| is_same);
                     let (who, says) = ((cpu, times, begun), &look.says);
-                    let is_back = |run| self.has_as_before(who, (space, its), (run, end), says);
+                    let is_back =
+                        |run| self.has_as_before(who, (space, its, left), (run, end), says);
                     if run.is_some_and(is_back) {
                         back += 1;
                     } else {
@@ -1731,8 +1768,11 @@ impl Runs {
                 vcpu.given_back[1] += back;
                 vcpu.given_back[2] += others;
                 drop(vcpu);
+                if !goes_on {
+                    break;
+                }
                 from = Bound::Excluded(behind);
-                if lost.len() == TOGETHER && walks.is_called() {
+                if walks.is_called() {
                     let rest = if space == SpaceId::COMMON {
                         behind.0
                     } else {
@@ -1798,7 +1838,13 @@ impl Runs {
         let (Some(says), Some(run)) = (it, self.run(number)) else {
             return false;
         };
-        self.has_as_before((cpu, times, begun), (space, its), (run, end), says)
+        // Somebody uses it.
+        self.has_as_before(
+            (cpu, times, begun),
+            (space, its, chances()),
+            (run, end),
+            says,
+        )
     }
 
     /// Gives the vCPU the mark if it was made to forget nothing since the [time](Vcpu::times) that is given, with what [had begun](Runs::begun) then, and the
@@ -1806,7 +1852,7 @@ impl Runs {
     fn has_as_before(
         &self,
         (cpu, times, begun): (usize, u64, u64),
-        (space, its): (SpaceId, Its),
+        (space, its, chances): (SpaceId, Its, u8),
         (mut run, end): (Guard<'_, Run>, u64),
         says: &Arc<Says>,
     ) -> bool {
@@ -1834,12 +1880,15 @@ impl Runs {
         if let Some(seen) = vcpu.seen_mut(space, its).filter(is_its)
             && !is_wide
         {
-            (seen.has, seen.to) = (true, Some(end));
+            (seen.has, seen.to, seen.chances) = (true, Some(end), chances);
             run.read = end;
             self.has_now(number, &mut run, (cpu, vcpu), space);
         } else {
             let known = (Some(says.clone()), is_wide);
             self.mark(number, &mut run, (cpu, vcpu), space, known);
+            if let Some(seen) = vcpu.seen_mut(space, its) {
+                seen.chances = chances;
+            }
         }
         true
     }
@@ -1967,8 +2016,8 @@ impl Runs {
         [0, 1].map(|at| counts[at].load(Ordering::Relaxed))
     }
 
-    pub(crate) fn given_back(&self) -> [u64; 3] {
-        let mut all = [0; 3];
+    pub(crate) fn given_back(&self) -> [u64; 5] {
+        let mut all = [0; 5];
         for cpu in 0..self.vcpus.len() {
             for (all, its) in all.iter_mut().zip(self.vcpu(cpu).given_back) {
                 *all += its;

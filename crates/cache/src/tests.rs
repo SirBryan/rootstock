@@ -1779,8 +1779,14 @@ fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
             assert!(keys(which).all(|key| find(own, which, key)));
         }
     }
-    // A page that isn't there any more keeps its run from coming back.
     let [own, _] = &mut programs;
+    // Each run is asked for once more, or it would soon be one that [nobody uses](runs::CHANCES).
+    forget();
+    b.cache.go_to(1, SpaceId::own(1, 0));
+    for key in keys(1) {
+        assert!(b.cache.find_by(1, &key, 0, b.cache.now(), own).is_some());
+    }
+    // A page that isn't there any more keeps its run from coming back.
     let last = keys(1).next_back().unwrap();
     let was = own.pages.remove(&last.va_page).unwrap();
     forget();
@@ -1829,6 +1835,59 @@ fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
     }
     assert!(find(own, 1, first(1)));
     assert_eq!(has(), RUNS - 2);
+}
+
+/// Of all the runs that a vCPU has ever found it uses few, and each look takes time for each that it gives back.
+#[test]
+fn a_run_that_nobody_comes_to_is_given_back_no_more_until_somebody_does() {
+    const RUNS: u64 = 5;
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    let keys: Vec<Key> = (0..RUNS).map(|n| key(n + 1, A + (n << 25))).collect();
+    for key in &keys {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(*key, now, None, image, &b.at).unwrap();
+    }
+    let mut own = Own {
+        pages: keys
+            .iter()
+            .map(|key| (key.va_page, (key.frame, key.frame)))
+            .collect(),
+        ..Own::default()
+    };
+    let mut comes = |key: &Key| {
+        own.looks = 0;
+        assert!(
+            b.cache
+                .find_by(1, key, 0, b.cache.now(), &mut own)
+                .is_some()
+        );
+        b.cache.give_back_taken(1, &mut own);
+        own.looks
+    };
+    let forget = || {
+        let _: Moment = (b.cache).forget(Some(1), SpaceId(0)..=SpaceId::GLOBAL, EVERYWHERE);
+    };
+    let has = || {
+        let its = marks[1].iter();
+        its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count() as u64
+    };
+    keys.iter().for_each(|key| {
+        comes(key);
+    });
+    for time in 0..runs::CHANCES {
+        forget();
+        comes(&keys[0]);
+        assert_eq!(has(), RUNS, "time {time}");
+    }
+    forget();
+    comes(&keys[0]);
+    assert_eq!(has(), 1, "the one that it comes to each time");
+    // What a table said of it is known still.
+    assert_eq!(comes(&keys[4]), 0);
+    assert_eq!(has(), 2);
+    forget();
+    comes(&keys[0]);
+    assert_eq!(has(), 2, "somebody uses it again");
 }
 
 #[test]
