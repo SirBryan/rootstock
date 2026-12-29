@@ -47,6 +47,7 @@
 //!
 //! 8. **What nobody has written isn't compared again.** Which of ARM's tables are written is known as the pages
 //!    that they lie on are read-only here: [`watch`]. What the high half is made from is in one list: [`places`].
+//!    What is written each time is compared with a copy of what it said last: [`copies`].
 //!
 //! `tests/race` runs all of this on a simulated machine.
 use alloc::boxed::Box;
@@ -61,10 +62,12 @@ use crate::walk::{Beside, Known, LEVELS, LastTable, Noted, Path, TOGETHER, Table
 use crate::{Access, Fault, Leaf};
 
 mod books;
+mod copies;
 mod origins;
 mod places;
 mod watch;
 
+use copies::Copies;
 use origins::Origins;
 use places::Places;
 pub use watch::unwritten;
@@ -553,6 +556,7 @@ pub struct Shadow {
     waiting_for: u64,
     watch: Watch,
     places: Places,
+    copies: Copies,
     /// How the last walk for a fault in the low and in the high half got to its last table. The next one mostly gets to the same.
     paths: [Option<Path>; 2],
     /// The last walks to pages of devices, each at a place that its address gives it: an access of one is done by hand each time,
@@ -652,6 +656,7 @@ impl Shadow {
             waiting_for: 0,
             watch: Watch::new(&shape, cpu),
             places: Places::new(),
+            copies: Copies::new(cpu, shape.sets),
             paths: [None; 2],
             devices: many(None),
         };
@@ -1166,6 +1171,7 @@ impl Shadow {
         let (root, mut spare) = (self.root(whose), *self.spare(whose));
         // ARM's table of the last level that was looked at last: it is for more than one of ours.
         let mut last: Option<LastTable> = None;
+        self.copies.begin();
         // By what the last level's tables and 2 MiB pages are for.
         view.visit(h, (root, TOP), 2, part, &mut |word, entry, at| {
             let end = at | ((1 << LARGE_BITS) - 1);
@@ -1201,9 +1207,20 @@ impl Shadow {
                 },
                 None => None,
             };
-            let same = view.is_same(h, &mut walker, table, here);
+            let is_whole = here == (at, end);
+            // A copy is of whole lines of ARM's, which are for more than a few pages may be.
+            let copy = match (&last, whose) {
+                (Some(of), Some(set)) if is_whole => {
+                    self.copies.of(set, of, at).map(|copy| (of, copy))
+                }
+                _ => None,
+            };
+            let same = match copy {
+                Some(copy) => view.is_as_copied(h, &walker, (table, at), copy),
+                None => view.is_same(h, &mut walker, table, here),
+            };
             if let Some(compared) = compared
-                && here == (at, end)
+                && is_whole
             {
                 compared.end(h, &self.watch, same);
             }
@@ -1825,6 +1842,7 @@ impl Shadow {
         if old & PRESENT != 0 && part_of(old) > leaf.bits {
             self.drop_range(h, self.whose(leaf.va), leaf.va, 1, true, true);
         }
+        let mut has_copy = false;
         if own == PAGE_BITS {
             let seen = self.about(table, SEEN);
             if h.load(seen) != of {
@@ -1833,6 +1851,7 @@ impl Shadow {
                     self.places.doubt(leaf.va, of);
                 }
             }
+            has_copy = !high && self.copies.filled(self.now, (leaf.va, leaf.bits));
         } else if high && old & PRESENT == 0 {
             self.places.add_block();
         }
@@ -1855,7 +1874,10 @@ impl Shadow {
                 }
                 let first = (va >> own & 511) as usize;
                 let beside = first..first + all.len();
-                self.put_all(h, table, beside, value & !ADDRESS | pa);
+                if self.put_all(h, table, beside, value & !ADDRESS | pa) && has_copy {
+                    // By the same piece of ARM's.
+                    self.copies.filled(self.now, (va, leaf.bits));
+                }
             }
             return Ok(());
         }
@@ -1991,6 +2013,53 @@ impl View {
             says: arm,
         };
         now(h, &mut walker.through(&word))(at, PAGE_BITS) == Some(self.allowed(h, entry))
+    }
+
+    /// [`View::is_same`] for the 2 MiB at `start`, by ARM's table `of` and the [copy](copies) of its 4 KiB, which has all that is found out here.
+    fn is_as_copied<H: Hardware>(
+        &self,
+        h: &H,
+        walker: &Walker<'_, H>,
+        (table, start): (usize, u64),
+        (of, copy): (&LastTable, &mut [u64]),
+    ) -> bool {
+        let index = |va: u64| (va >> PAGE_BITS) as usize % PAGES;
+        let filled = h.load(self.about + ABOUT * table + FILLED);
+        // As in `is_same`.
+        let mut kinds = (0, 0);
+        let mut before = u16::MAX;
+        for line in ones(filled) {
+            // Up to four of ours are for one of ARM's.
+            let first = of.index(start | ((line * LINE) as u64) << PAGE_BITS) & !7;
+            if first == before {
+                continue;
+            }
+            before = first;
+            let Some(arms) = of.line(h, first) else {
+                return false;
+            };
+            let known = &mut copy[usize::from(first) % WORDS..][..LINE];
+            for n in copies::others(&arms, known) {
+                let (arm, place) = (arms[n], first + n as u16);
+                let at = *of.page(place).start();
+                let index = index(at);
+                if filled >> (index / LINE) & 1 != 0 {
+                    let entry = h.load(self.pool + table * WORDS + index);
+                    let kind = (entry & !ADDRESS, arm & !ARM_ADDRESS);
+                    let is_known =
+                        kind == kinds && entry & ADDRESS == h.guest_physical(arm & ARM_ADDRESS);
+                    if entry & PRESENT != 0 && !is_known {
+                        if !self.is_right(h, walker, (of, place, arm), (entry, at)) {
+                            return false;
+                        }
+                        // Also of one of a run: whether it counts as one is said by its address and ARM's, which are compared.
+                        kinds = kind;
+                    }
+                }
+                known[n] = arm;
+            }
+        }
+        true
     }
 
     /// Whether the entries of a table of the last level that touch a range, of its own addresses, are what ARM's

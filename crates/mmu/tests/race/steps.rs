@@ -3301,3 +3301,323 @@ fn a_kernels_table_that_comes_back_does_not_bring_what_another_said() {
 fn a_programs_table_that_comes_back_does_not_bring_what_another_said() {
     by_another_table_for_a_while(NEAR, OPEN | NOT_GLOBAL);
 }
+
+/// Pages of a program's by a table that is written before each of some looks, so that the vCPU has a copy of it.
+fn with_a_copy(machine: &Machine, shape: Shape, way: Option<u64>) -> One<'_> {
+    let mut one = One::new(machine, shape);
+    one.have_a_copy(way);
+    one
+}
+
+impl One<'_> {
+    fn have_a_copy(&mut self, way: Option<u64>) {
+        for n in 0..8 {
+            self.set(NEAR + n * PAGE, (MEMORY + n * PAGE) | OPEN | NOT_GLOBAL);
+            self.touch(NEAR + n * PAGE);
+        }
+        for n in 0..6 {
+            self.write(way, NEAR + (100 + n) * PAGE, MEMORY | OPEN | NOT_GLOBAL);
+            self.look();
+        }
+    }
+
+    /// The table has each of the pages elsewhere for a while, and each time that is found.
+    fn move_and_look(&mut self, way: Option<u64>) {
+        for changed in 0..8 {
+            let va = NEAR + changed * PAGE;
+            let old = MEMORY + changed * PAGE;
+            for to in [MEMORY + 50 * PAGE, old] {
+                let before = self.reach(va);
+                assert!(before.is_some_and(|before| before != to));
+                self.write(way, va, to | OPEN | NOT_GLOBAL);
+                self.look();
+                assert_eq!(self.reach(va), None, "{way:x?}, {changed}");
+                self.touch(va);
+                self.write(way, NEAR + 100 * PAGE, 0);
+                self.look();
+                assert_eq!(self.reach(va), Some(to), "{way:x?}, {changed}");
+            }
+            for n in 0..8 {
+                assert_eq!(self.reach(NEAR + n * PAGE), Some(MEMORY + n * PAGE));
+            }
+        }
+    }
+}
+
+/// A program's table is compared with what it said last. That speaks for what was mapped then, and not for what came since.
+#[test]
+fn a_table_that_is_written_each_time_is_compared_all_the_same() {
+    for way in ways() {
+        let (machine, shape) = machine(true, 60);
+        with_a_copy(&machine, shape, way).move_and_look(way);
+    }
+}
+
+/// Two programs have tables for the same addresses.
+#[test]
+fn what_a_table_said_last_is_no_word_for_another_program() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = with_a_copy(&machine, shape, None);
+    one.enter(1);
+    one.have_a_copy(None);
+    for space in [0, 1, 0] {
+        one.enter(space);
+        one.move_and_look(None);
+    }
+}
+
+/// The same words in another table mean something else where the table above that says that nobody may write.
+#[test]
+fn what_a_table_said_last_is_no_word_for_another_table() {
+    const READ_ONLY: u64 = 1 << 62;
+    let (machine, shape) = machine(true, 60);
+    let mut one = with_a_copy(&machine, shape, None);
+    let link = machine.world().guest.table_above(0, NEAR) + (NEAR >> 25) * 8;
+    let writes = || {
+        let mut w = machine.world();
+        w.translate(0, NEAR, true, false, true).is_some()
+    };
+    assert!(writes());
+    let mut w = machine.world();
+    let first = NEAR >> 14 & 0x7ff;
+    let table = w.guest.entry_of(0, NEAR) - first * 8;
+    for at in (0..PAGE).step_by(8) {
+        if let Some(&word) = w.tables.get(&(table + at)) {
+            w.tables.insert(SPARE_TABLE + at, word);
+        }
+    }
+    w.tables.insert(link, SPARE_TABLE | 3 | READ_ONLY);
+    drop(w);
+    one.look();
+    assert!(!writes());
+    one.touch(NEAR);
+    assert!(!writes());
+}
+
+/// A fault brings the pages beside it too. What a vCPU knows of their entries from before it is no word for those: here the page was read-only then,
+/// may be written as the fault beside it comes, and is read-only again behind it.
+#[test]
+fn a_page_that_came_beside_another_goes_by_what_is_said_now() {
+    const READ_ONLY: u64 = 1 << 7;
+    for way in ways() {
+        let (machine, shape) = machine(true, 60);
+        let mut one = with_a_copy(&machine, shape, way);
+        let (touched, beside) = (NEAR + 12 * PAGE, NEAR + 13 * PAGE);
+        let says = (MEMORY + 13 * PAGE) | OPEN | NOT_GLOBAL;
+        let writes = || {
+            let mut w = machine.world();
+            w.translate(0, beside, true, false, true).is_some()
+        };
+        // One in the same line of ARM's table, so that the copy has the whole line.
+        one.write(
+            way,
+            NEAR + 8 * PAGE,
+            (MEMORY + 8 * PAGE) | OPEN | NOT_GLOBAL,
+        );
+        one.touch(NEAR + 8 * PAGE);
+        one.write(way, touched, (MEMORY + 12 * PAGE) | OPEN | NOT_GLOBAL);
+        one.write(way, beside, says | READ_ONLY);
+        one.look();
+        one.write(way, beside, says);
+        one.touch(touched);
+        assert!(writes(), "{way:x?}: it comes with the page beside it");
+        one.write(way, beside, says | READ_ONLY);
+        one.look();
+        assert!(!writes(), "{way:x?}");
+    }
+}
+
+/// A `TLBI` of one page is no look at those beside it. That one of them is another page now is for the next `TLBI` that names it.
+#[test]
+fn a_page_beside_that_of_a_tlbi_is_found_by_the_next_one_of_all() {
+    let page = |n: u64| (MEMORY + n * PAGE) | OPEN | NOT_GLOBAL;
+    for way in ways() {
+        let (machine, shape) = machine(true, 60);
+        let mut one = with_a_copy(&machine, shape, way);
+        for n in [0, 4] {
+            one.write(way, NEAR + n * PAGE, page(50 + n));
+        }
+        one.invalidate_here(Op::Range {
+            asid: None,
+            va: NEAR + 4 * PAGE,
+            len: PAGE,
+        });
+        assert_eq!(one.reach(NEAR + 4 * PAGE), None, "{way:x?}");
+        one.look();
+        assert_eq!(one.reach(NEAR), None, "{way:x?}");
+    }
+}
+
+/// A vCPU's `TLBI`s for itself alone, at random, while two programs and the kernel change their pages and whole tables. What is mapped is always
+/// something that was there since the last one that named it. The programs have pages of 4, 16 or 64 KiB, and the kernel's are of 16.
+#[test]
+fn a_tlbi_for_one_cpu_leaves_nothing_that_was_there_before_the_last() {
+    const READ_ONLY: u64 = 1 << 7;
+    // Each has three tables that take turns: two programs share theirs, and the last ones are the kernel's.
+    const TABLES: usize = 3;
+    // Of these lines of ARM's table, the first two are for the same 2 MiB, and with 16 KiB the next two as well.
+    const PAGES: [u64; 12] = [0, 1, 2, 3, 5, 8, 9, 130, 131, 136, 300, 500];
+    // The last ones lie in other 4 KiB of the table, where it has more than those.
+    const LARGER: [u64; 12] = [0, 1, 2, 3, 5, 8, 9, 130, 131, 136, 600, 1500];
+    let kernel = KERNEL + (5 << 25);
+    // A program's has 64 KiB for itself, whatever its size.
+    let table = |n: usize| match n as u64 {
+        n @ 0..3 => TABLES_AT + 0xa_0000 + n * 0x1_0000,
+        n => TABLES_AT + 0xd_0000 + (n - 3) * PAGE,
+    };
+    // Fewer than of the other runs, as each is a long one.
+    let (first, count) = crate::tests::seeds();
+    for seed in first..first + count.div_ceil(80) {
+        let (machine, shape) = machine(seed % 2 == 0, 60);
+        let mut one = One::new(&machine, shape);
+        one.touch_kernel();
+        let of_kernel = machine.world().guest.table_above(0, KERNEL);
+        let bits = [12, 14, 16][seed as usize % 3];
+        // Where a table of the last level begins with each of the sizes.
+        let low = 1 << 29;
+        let links = [
+            space_with_pages_of(&machine, 0, low, bits),
+            space_with_pages_of(&machine, 1, low, bits),
+            of_kernel + (kernel >> 25 & 0x7ff) * 8,
+        ];
+        one.enter(0);
+        let regions = [low, low, kernel];
+        let sizes = [1 << bits, 1 << bits, PAGE];
+        let pages = [bits, bits, 14].map(|bits| if bits == 12 { PAGES } else { LARGER });
+        let mut random = Random(seed);
+        let mut words = [[0; PAGES.len()]; 2 * TABLES];
+        let mut has = [0, 1, TABLES];
+        // All that an entry has been since the last `TLBI` for it.
+        let mut were: [[Vec<u64>; PAGES.len()]; 3] = Default::default();
+        for (link, n) in links.into_iter().zip(has) {
+            one.write_at(None, link, table(n) | 3);
+        }
+        let (mut mapped, mut gone) = (0, 0);
+        for round in 0..12_000 {
+            machine.world().steps = 0;
+            let way = [Some(WINDOWS[0]), Some(WINDOWS[1]), None][random.below(3)];
+            // Whose, and which page.
+            let (who, at) = (random.below(3), random.below(PAGES.len()));
+            match random.below(12) {
+                0 => {
+                    let n = has[who] / TABLES * TABLES + random.below(TABLES);
+                    has[who] = n;
+                    one.write_at(way, links[who], table(n) | 3);
+                    for (were, word) in were[who].iter_mut().zip(words[n]) {
+                        were.push(word);
+                    }
+                }
+                // For a while only whole tables change places, so that all of them come to be kept.
+                1..5 if round / 500 % 3 != 2 => {
+                    let n = has[who];
+                    let page = MEMORY + (100 * n + 4 * at + random.below(2)) as u64 * sizes[who];
+                    let kind = if who == 2 { OPEN } else { OPEN | NOT_GLOBAL };
+                    let rights = random.pick(&[0, 0, READ_ONLY]);
+                    let word = if random.one_in(5) {
+                        0
+                    } else {
+                        page | kind | rights
+                    };
+                    words[n][at] = word;
+                    one.write_at(way, table(n) + pages[who][at] * 8, word);
+                    for (were, _) in were.iter_mut().zip(has).filter(|(_, has)| *has == n) {
+                        were[at].push(word);
+                    }
+                }
+                5 => one.enter(1 - one.space),
+                6..9 => {
+                    let (from, count) =
+                        random.pick(&[(0, 2048), (pages[who][at], 1), (0, 128), (4, 200)]);
+                    let is_all = random.one_in(4);
+                    if is_all && random.one_in(10) {
+                        // Until all is kept that nobody writes to.
+                        one.settle();
+                    } else if is_all {
+                        one.invalidate_here(Op::All);
+                    } else {
+                        let va = regions[who] + from * sizes[who];
+                        one.invalidate_here(Op::Range {
+                            asid: None,
+                            va,
+                            len: count * sizes[who],
+                        });
+                    }
+                    for (other, were) in were.iter_mut().enumerate() {
+                        for (n, were) in were.iter_mut().enumerate() {
+                            let is_there = (from..from + count).contains(&pages[other][n]);
+                            if is_all || is_there && regions[other] == regions[who] {
+                                *were = vec![words[has[other]][n]];
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let who = if who == 2 { 2 } else { one.space };
+                    if words[has[who]][at] != 0 {
+                        one.touch(regions[who] + pages[who][at] * sizes[who]);
+                    }
+                }
+            }
+            for who in [one.space, 2] {
+                for (n, page) in pages[who].into_iter().enumerate() {
+                    let va = regions[who] + page * sizes[who];
+                    for write in [false, true] {
+                        let there = machine.world().translate(0, va, write, false, true);
+                        let Some(pa) = there else {
+                            gone += 1;
+                            continue;
+                        };
+                        let pa = pa - MEMORY_MOVED;
+                        let is_right = were[who][n].iter().any(|word| {
+                            word & 0xffff_ffff_f000 == pa && !(write && word & READ_ONLY != 0)
+                        });
+                        assert!(
+                            is_right,
+                            "{seed}: round {round}, {who}, page {page}, {write}"
+                        );
+                        mapped += 1;
+                    }
+                }
+            }
+        }
+        assert!(mapped > 5000 && gone > 5000, "{mapped} {gone}");
+    }
+}
+
+/// Gives a program of the first two other tables, for pages of so many address bits. Where the entry is that leads to the table for `va`.
+fn space_with_pages_of(machine: &Machine, space: usize, va: u64, bits: u32) -> u64 {
+    // Of the program's 39 bits of addresses.
+    let stride = bits - 3;
+    let mut above = 39;
+    let mut at = TABLES_AT + 0xd_c000 + space as u64 * 2 * PAGE;
+    let mut w = machine.world();
+    let Space { key, regime } = w.guest.spaces[space];
+    let registers = Registers {
+        sctlr: 1,
+        tcr: 25
+            | 17 << 16
+            | [0, 2, 1][(bits - 12) as usize / 2] << 14
+            | 1 << 30
+            | 5 << 32
+            | 1 << 36,
+        ttbr0: at | u64::from(key.asid) << 48,
+        ttbr1: regime.high.unwrap().table,
+        mair: 0x04ff,
+        pa_bits: regime.pa_bits,
+    };
+    w.guest.spaces[space] = Space {
+        key: Key { table: at, ..key },
+        regime: Regime::new(&registers).unwrap(),
+    };
+    loop {
+        // What one entry of this level is for.
+        let entry = bits + (above - bits - 1) / stride * stride;
+        let link = at + (va >> entry & ((1 << (above - entry)) - 1)) * 8;
+        if entry == bits + stride {
+            return link;
+        }
+        at += PAGE;
+        w.tables.insert(link, at | 3);
+        above = entry;
+    }
+}

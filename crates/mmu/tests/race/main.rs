@@ -810,6 +810,12 @@ mod tests {
         text.map_or(otherwise, |text| text.parse().unwrap())
     }
 
+    /// The first seed, and how many.
+    pub(crate) fn seeds() -> (u64, u64) {
+        let from = setting("RACE_FROM", 1000 * setting("ORDERS_FIRST", 0));
+        (from, setting("RACE_SEEDS", 1000))
+    }
+
     /// Failed runs by what went wrong: how many, and the first seed.
     type Failures = BTreeMap<String, (u64, u64)>;
 
@@ -852,8 +858,7 @@ mod tests {
 
     #[test]
     fn no_access_goes_where_a_finished_dsb_forbids() {
-        let from = setting("RACE_FROM", 1000 * setting("ORDERS_FIRST", 0));
-        let count = setting("RACE_SEEDS", 1000);
+        let (from, count) = seeds();
         let (failures, counts, steps) =
             search(from, count, Broken::Nothing, setting("RACE_ALL", 0) != 0);
         println!("{count} runs, {steps} steps, {counts:?}");

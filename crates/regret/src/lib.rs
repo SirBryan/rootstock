@@ -80,6 +80,9 @@ bounds! {
     /// Parts of the kernel's half that got no place, so that a `TLBI` of all for one vCPU goes through all of them. What that costs isn't
     /// known.
     Parts "parts of the kernel's half" ["mmu/shadow/places.rs MOST"],
+    /// The copy of 4 KiB of a program's table, and the note that they were compared once. What it costs isn't known: the vCPU
+    /// compares them entry by entry until it has a copy again.
+    Copies "copies of tables that are written" ["mmu/shadow/copies.rs MOST", "mmu/shadow/copies.rs OF_A_SET", "mmu/shadow/copies.rs ONCE"],
     /// The digest of a page whose units went. All go at once. The cost is that of reading the page again.
     Digests "digests of pages that made room" ["cache/lib.rs REMEMBERED", "cache/lib.rs most_notes"],
     /// A page of code has a number. If none is left, the pages used longest ago go.

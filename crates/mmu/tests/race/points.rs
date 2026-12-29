@@ -1302,7 +1302,36 @@ fn write_by_hand(v: &mut Vcpu<'_>, at: u64, value: u64) {
     v.h.on.machine.world().tables.insert(at, value);
 }
 
-/// What an entry says for a moment does not say what another one means that looks so: nobody may write to that page any more.
+/// What the vCPU has by an entry that says something else for a moment is right at the end of the look, and has to be gone once the entry says that
+/// for good.
+#[test]
+fn what_a_table_said_for_a_moment_is_not_taken_for_what_is_mapped() {
+    let old = MEMORY | OPEN | NOT_GLOBAL;
+    let new = (MEMORY + 50 * PAGE) | OPEN | NOT_GLOBAL;
+    with_a_moment(
+        |v, entry| {
+            map(v.h.on.machine, 0, NEAR, old);
+            assert!(v.fill(0, NEAR));
+            // Something beside it is written before each look, so that the vCPU has a copy of the table.
+            for _ in 0..6 {
+                write_by_hand(v, entry + 8 * 100, 0);
+                v.look();
+            }
+            write_by_hand(v, entry + 8 * 100, 0);
+        },
+        |machine, entry, is_first| {
+            let says = if is_first { new } else { old };
+            machine.world().tables.insert(entry, says);
+        },
+        |v, entry, steps| {
+            write_by_hand(v, entry, new);
+            v.look();
+            assert_ne!(v.reach(NEAR), Some(MEMORY), "{steps:?}");
+        },
+    );
+}
+
+/// Nor does it say what another entry means that looks so: nobody may write to that page any more.
 #[test]
 fn what_a_table_said_for_a_moment_does_not_speak_for_a_page_beside() {
     const READ_ONLY: u64 = 1 << 7;

@@ -11,11 +11,24 @@ pub trait Tables {
     /// The eight bytes at physical address `at`, a multiple of eight, read at once. `None`: there is
     /// no memory.
     fn read(&self, at: u64) -> Option<u64>;
+
+    /// The same of eight in a row, from a multiple of 64 on. Each is read at once, in any order.
+    fn read_line(&self, at: u64) -> Option<[u64; 8]> {
+        let mut line = [0; 8];
+        for (word, at) in line.iter_mut().zip((at..).step_by(8)) {
+            *word = self.read(at)?;
+        }
+        Some(line)
+    }
 }
 
 impl<T: Tables + ?Sized> Tables for &T {
     fn read(&self, at: u64) -> Option<u64> {
         (**self).read(at)
+    }
+
+    fn read_line(&self, at: u64) -> Option<[u64; 8]> {
+        (**self).read_line(at)
     }
 }
 
@@ -566,6 +579,12 @@ impl LastTable {
     pub fn entry(&self, tables: &impl Tables, index: u16) -> Option<u64> {
         let entry = tables.read(self.place(index))?;
         Some(entry & LastTable::SAYS)
+    }
+
+    /// The same of all eight in its line, the first of which has a multiple of eight as its number.
+    pub(crate) fn line(&self, tables: &impl Tables, index: u16) -> Option<[u64; 8]> {
+        let line = tables.read_line(self.place(index & !7))?;
+        Some(line.map(|entry| entry & LastTable::SAYS))
     }
 }
 

@@ -85,10 +85,14 @@ impl Machine {
 
     /// The word of a table.
     fn arm(&self, at: u64) -> Option<&AtomicU64> {
+        self.words_of_arm(at, 1)?.first()
+    }
+
+    /// So many words of a table.
+    fn words_of_arm(&self, at: u64, words: usize) -> Option<&[AtomicU64]> {
         let (table, rest) = (at / self.apart, at % self.apart);
-        self.arm
-            .get(((table * PAGE + rest) / 8) as usize)
-            .filter(|_| rest < PAGE)
+        let first = ((table * PAGE + rest) / 8) as usize;
+        self.arm.get(first..first + words).filter(|_| rest < PAGE)
     }
 }
 
@@ -102,6 +106,13 @@ impl Tables for Machine {
             self.read.fetch_add(1, Relaxed);
         }
         self.arm(at).map(|word| word.load(Acquire))
+    }
+    fn read_line(&self, at: u64) -> Option<[u64; 8]> {
+        if self.is_counted.load(Relaxed) {
+            self.read.fetch_add(8, Relaxed);
+        }
+        let line = self.words_of_arm(at, 8)?;
+        Some(std::array::from_fn(|n| line[n].load(Acquire)))
     }
 }
 

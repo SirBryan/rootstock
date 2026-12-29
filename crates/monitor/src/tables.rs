@@ -135,6 +135,18 @@ impl Tables for Here {
         // may be writing them, so they are read at once.
         Some(unsafe { AtomicU64::from_ptr(guest::ram(at)?.cast()) }.load(Acquire))
     }
+
+    fn read_line(&self, at: u64) -> Option<[u64; 8]> {
+        let line = guest::ram(at)
+            .filter(|_| at.is_multiple_of(64))?
+            .cast::<u64>();
+        Some(core::array::from_fn(|n| {
+            // SAFETY: a line lies in one page.
+            let word = unsafe { line.add(n) };
+            // SAFETY: as above.
+            unsafe { AtomicU64::from_ptr(word) }.load(Acquire)
+        }))
+    }
 }
 
 impl Watched for Here {
