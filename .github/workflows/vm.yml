@@ -4,12 +4,16 @@ name: Virtual machines
 
 on:
   workflow_dispatch:
+    inputs:
+      suite:
+        description: "One of plain, checks and better. Empty: all three"
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }} ${{ inputs.suite }}
   cancel-in-progress: false
 
 jobs:
@@ -38,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [plain, checks, better]
+        what: ${{ fromJSON(inputs.suite && format('["{0}"]', inputs.suite) || '["plain", "checks", "better"]') }}
     name: ${{ matrix.what }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
