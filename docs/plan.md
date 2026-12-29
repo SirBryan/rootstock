@@ -18,12 +18,12 @@ Only what has run. "Zen 4" is a Ryzen 7 or 9 of the 7000 and 8000 series, "Core"
 |---|---|---|---|---|
 | Recorded instructions of a real ARM chip | Right but for [section 6](#6-known-differences-from-an-arm-cpu) | The same | Right, those that `inplace` replaces | - |
 | ARM programs in a process | Yes | Yes | Yes, signed ones too | - |
-| Bare programs and litmus tests in a virtual machine | Yes, on 1 and 4 vCPUs | The same | The same | - |
-| Linux to a shell, with its tests | Yes | Yes | Yes, with pages of 4 and 16 KiB | - |
+| Bare programs and litmus tests in a virtual machine | Yes, on 1 and 4 vCPUs | The same | The same | The bare programs, on an i7-8700B |
+| Linux to a shell, with its tests | Yes | Yes | Yes, with pages of 4 and 16 KiB | To a shell, on 1 and 4 vCPUs |
 | macOS 26.6.2 | To the desktop. 61 minutes in use | To the desktop | - | - |
-| macOS 27.3 | To the desktop. 92 minutes in use | To the desktop. 31 minutes under load | - | - |
+| macOS 27.3 | To the desktop. 92 minutes in use | To the desktop. 31 minutes under load | - | To the desktop |
 | macOS suspended, and gone on later | Yes | Yes | - | - |
-| The monitor's own tests, no guest | Yes | Yes | Yes | Ten, once each, on an i7-8700B: section 5 |
+| The monitor's own tests, no guest | Yes | Yes | Yes | 18 of 20. Two need a Linux host |
 
 macOS needs a QEMU with an accelerator of ours, which is not in this repository (2.3). Its desktop was drawn by the graphics of AMD's and Intel's processors; on an NVIDIA card (RTX 2080) it ran for minutes, not hours.
 
@@ -247,7 +247,7 @@ In the order in which it counts:
 ### Windows
 
 macOS 27.3 comes to its desktop there, and Linux to a shell, under QEMU with an accelerator of its own (29 December 2026, one PC, an i7-8700B). The monitor is the same file; what differs is the VMM. [windows.md](windows.md) says what runs and what is missing:
-the translation file, suspending, and memory that is ready before it is touched. Untried are AMD's CPUs, and AMD's and NVIDIA's cards.
+suspending, and memory that is ready before it is touched. Untried are AMD's CPUs, and AMD's and NVIDIA's cards.
 
 One image of ring 0 ran under the Windows Hypervisor Platform and, byte for byte the same, under KVM on 28 December 2026 ([all numbers](measurements.md#kvm-and-the-windows-hypervisor-platform)). What the monitor needs is there, and most of it costs 1 to 3 times what KVM's does. Three things don't:
 

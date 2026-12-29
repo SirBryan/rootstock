@@ -78,7 +78,8 @@ that CPU. Programs that mostly make system calls or start others run at 30 % to 
 - In macOS, programs for Intel Macs don't run, as they need Rosetta.
 - The host's time-stamp counter has to be steady. Where Linux keeps time by something else, as on some laptops, the
   monitor refuses to start and says so.
-- Virtual machines need Linux on the host. Windows is not supported yet; what was tried is in [docs/windows.md](docs/windows.md).
+- With what is public today, virtual machines need Linux on the host. Rootstock runs on Windows 11 too, and starts macOS 27.3 and Linux on our test PC there, but the part of
+  QEMU that it needs isn't public yet: [docs/windows.md](docs/windows.md).
 
 [docs/plan.md](docs/plan.md#6-known-differences-from-an-arm-cpu) lists all that differs from an ARM CPU.
 
