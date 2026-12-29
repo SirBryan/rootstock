@@ -507,10 +507,11 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
     doesn't see. LDXR writes the address anew. A unit doesn't end inside a pair because another begins there. A page's end can't be helped.
   - **Its STXR is done by hand**, by the way that it takes for another address as well, so the others have the code that they would have without this. It fails unless `Memory::is_kept_alone`: that no other vCPU has stored anything since this vCPU
     was last told that it isn't, which was before this LDXR. Being asked is what has the host keep the others out. So the first try always fails, as ARM lets it, and the program's next one mostly stores.
-  - **The monitor keeps the others out** of ARM code and of what is stored by hand (its module `alone`), one vCPU at a time for all addresses. Whoever waits ends that after 30 us, as the program may never try again, and each time in a row that
-    this happens the next one is twice as long, up to 16 ms. So two such vCPUs don't stop each other, and a try that is cut off again and again gets through, but for one that takes longer than 16 ms or has an exception in it each time:
-    ERET opens the monitor on ARM's CPUs too, and ARM promises progress only to pairs without another access. A host without other vCPUs says true at once. So does one that can't keep others out, and there such an STXR still succeeds
-    if the value came back.
+  - **The monitor keeps the others out** of ARM code and of what is stored by hand (its module `alone`), one vCPU at a time for all addresses. Whoever waits ends that 100 us after it began, as the program may never try again, and half of
+    that is the most that anybody waits for the others to come out. Where nothing came of it, it has cost some of what all programs have together: three such times in a row at most, and then one in 4 ms. So the others lose no more than a
+    twentieth of any 10 ms to tries that come to nothing. While there is nothing left, such an STXR only fails. A try that gets done costs nothing. So two such vCPUs don't stop each other, and each program gets through in the end, but for one
+    whose try takes longer than some 50 us or has an exception in it each time: ERET opens the monitor on ARM's CPUs too, and ARM promises progress only to pairs without another access. A host without other vCPUs says true at once. So does one
+    that can't keep others out, and there such an STXR still succeeds if the value came back.
   - **An arm64 host has none of this**: the guest's pairs run as they are, and the CPU's own monitor sees every store. But for a pair at an address that is no multiple of its size, which is done by hand: there the value alone decides.
 
   What a host does for it:
