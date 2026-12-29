@@ -12,20 +12,21 @@ it is written, and macOS and Linux ran with it, but it isn't public yet. So noth
 | QEMU's accelerator for Windows | Written and in use here. Not public yet |
 | Translated code kept for the next start | Works here, with the accelerator |
 | Suspending a machine and going on later | Not written. While a machine is paused, its clock goes on |
-| PCs other than ours | Not tried: no CPU of AMD's, no graphics card of AMD's or NVIDIA's, nothing older than Windows 11 |
+| PCs with a CPU of AMD's | Not yet: the monitor ends at its start. [Why](#amds-cpus) |
+| Other PCs | Not tried: no graphics card of AMD's or NVIDIA's, nothing older than Windows 11 |
 
 The accelerator uses the Windows Hypervisor Platform, in KVM's place. That is a feature of Windows, which a user has to switch on once, as an administrator, and restart. Virtualization has to be on in the PC's firmware.
 
 ## What you can try, and help with
 
-The monitor's own tests and small ARM programs run on Windows without QEMU, from this repository alone: [crates/run-vm](../crates/run-vm/README.md#on-windows) has the commands. They have run on one PC. **What helps most is a run on another one**, above all with a CPU of AMD's or a newer one of
-Intel's: open an issue with the CPU, the build of Windows, and the output, whether it passed or not.
+The monitor's own tests and small ARM programs run on Windows without QEMU, from this repository alone: [crates/run-vm](../crates/run-vm/README.md#on-windows) has the commands. They have run on one PC. **What helps most is a run on another one** with a newer CPU of
+Intel's; AMD's don't start yet. Open an issue with the CPU, the build of Windows, and the output, whether it passed or not.
 
 The rest waits for the accelerator to be public. After that, suspending is a part that somebody can take whole: see [the table at the end](#what-differs-from-linux).
 
 ## What runs
 
-All of it on one PC, on 29 December 2026: an i7-8700B with 12 threads, Intel's UHD 630 and Windows 11, build 26300. Nothing was tried on AMD's CPUs, or with a card of AMD's or NVIDIA's.
+All of it on one PC, on 29 December 2026: an i7-8700B with 12 threads, Intel's UHD 630 and Windows 11, build 26300. Nothing was tried with a card of AMD's or NVIDIA's.
 
 - **macOS 27.3** under QEMU, with the graphics device of Reims vGPU: to the desktop, programs opened, and shut down in order, in ten starts. One of them opened Safari, Calculator, System Settings, Maps and Notes. With nothing else on the PC, 6 vCPUs and 6 GiB, the
   desktop came after 119 s without a translation file, after 83 s with an empty one, and after 61 s with the file of the start before; one start each. The first of them read macOS's image from its disk, which is slow there, and the others found it in Windows' cache.
@@ -33,11 +34,28 @@ All of it on one PC, on 29 December 2026: an i7-8700B with 12 threads, Intel's U
 - **The monitor's own tests** (`crates/run-vm/tests/machinery.rs`), 19 of them. Two are left out, as they need a Linux host.
 - **All 42 ARM programs of `bare`** saw there what they see on an Apple chip. This CPU has no SHA instructions, as no other of our x86-64 hosts.
 
-The last two run by [`run-vm`](../crates/run-vm/README.md), a program of its own without QEMU, which can't start Linux there. By Microsoft's documentation all functions that the accelerator calls are there from Windows 10, version 1903, on; for x2APIC mode and the clock's rate it names no version, and nothing older than Windows 11 was tried.
+The last two run by [`run-vm`](../crates/run-vm/README.md), a program of its own without QEMU, which can't start Linux there. By Microsoft's documentation all functions that the accelerator calls are there from Windows 10, version 20H2, on; for x2APIC mode and the clock's rate it names no version, and nothing older than Windows 11 was tried.
 
 **Known gap: a write can be lost while a program hands its own memory to the graphics card.** Windows writes the first byte of each 4 KiB page back as the driver imports the page, so a write to that byte by another thread, or by QEMU, in that moment is gone.
 It happens in a test that is made for it, by Vulkan and by Direct3D 12. No program in macOS has shown it. The card's own memory, which the guest gets mapped, isn't imported. The way out is to keep all vCPUs out of the guest during an import. In the test no write was lost then. The accelerator can do that, and has the machine's clocks stand meanwhile, so the guest doesn't see a long one. Without other work on the PC such a stop took 0.09 ms in the middle of 4,600, and 41 ms once,
 as the driver's call took that long. With all CPUs in use by other programs the longest was 645 ms. macOS had 2 imports in a minute at rest, and some 30 while a program opened. The graphics device doesn't ask for it yet.
+
+## AMD's CPUs
+
+On 29 December 2026 the monitor ended at its start on an EPYC 7763 (Zen 3), in one of GitHub's machines with Windows Server 2025: `the CPU has no the TSC deadline timer`. That is the timer that comes at a value of the time-stamp counter. No CPU of AMD's that we have seen has it. KVM makes one for every
+machine by itself, and Windows gives a machine only what the CPU has. A machine that asks Windows for it all the same is made without an error, and doesn't get it. The monitor learns to go by the older timer of the interrupt controller, which only counts down.
+
+This is all that the monitor asks a CPU for at its start, and what Windows gives a machine of it:
+
+| What the monitor asks for | Our i7-8700B | EPYC 7763 |
+|---|---|---|
+| The TSC deadline timer | Yes | **No.** KVM makes it by itself |
+| x2APIC | Yes, if the VMM asks for it, as it does | The same |
+| A time-stamp counter of constant rate | Not said to the machine, on either. The VMM says it from the host's own CPUID | The same |
+| XSAVE, CMPXCHG16B, SSE4.2, POPCNT, PCLMULQDQ, AES, FMA, F16C, MOVBE, LZCNT, AVX2, BMI1, BMI2, FSGSBASE, SMEP, SMAP, NX, SYSCALL | Yes | Yes |
+
+What it uses where it is there, and does without elsewhere: PCID, INVPCID and SHA are there on the EPYC. AVX-512, which AMD has from Zen 4 on, hasn't been seen there yet, as neither CPU has it. Nothing says whether `mwaitx` leaves the machine there, so a vCPU without work watches a word in a loop
+before it sleeps. The monitor doesn't use INVLPGB, which some of AMD's CPUs have.
 
 ## What the monitor is promised
 
