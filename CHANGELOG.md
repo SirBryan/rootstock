@@ -8,6 +8,33 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+## 0.1.0-beta.4 - 2026-12-29
+
+Monitor ABI 8, as in 0.1.0-beta.3. reims-vgpu's `reims-ctl` resumes a suspended machine with the monitor that saved it. There what is new below begins once
+macOS has been shut down and started again. The first start after the update translates everything anew.
+
+### Fixed
+
+- Programs in an iOS simulator could be many times too slow, and slow down everything else in the guest, in all betas before this one. They count who uses an
+  object with a pair of instructions, LDXR and STXR, and look at a flag in between. The monitor stopped all other virtual processors for each such count. Now such
+  a count stops nobody. macOS's own programs count in another way. The table below is from a small program of ours that only counts, as a simulator's programs do. A real
+  program does other work as well, so it gains less. We haven't timed a real simulator yet.
+- The kernel of macOS uses a register of Apple's when it runs an Intel program. The monitor didn't have it, so the first such program stopped the whole guest. Now it
+  keeps what is written there. Intel programs in macOS remain unsupported: we haven't started one yet.
+- One thread of a guest could hold up all of its other vCPUs for up to 16 ms, again and again: with a load-exclusive, another load, and a store-exclusive that it never tries a second time,
+  or in the middle of which it loses its vCPU. Now that takes 0.1 ms at a time, and a twentieth of any 10 ms at most. No program is known to have done it.
+
+Time for one count, the middle of five starts, with the least and the most (`cargo xtask case retain`, 8 virtual processors, Intel Core i9-13900H, 29 December 2026):
+
+| Programs that count at once | 0.1.0-beta.2 | 0.1.0-beta.4 |
+|---|---|---|
+| 1 | 4,200 ns (3,551 to 4,516) | 10.1 ns (9.3 to 11.5) |
+| 4 | 16,458 ns (14,269 to 16,976) | 10.3 ns (9.8 to 10.7) |
+| 7 | 25,436 ns (25,029 to 26,742) | 10.3 ns (10.1 to 10.5) |
+
+Two tests hold it: `whoever_counts_holders_of_objects_stops_no_other_vcpu` fails if such counts stop others, and the program `exclusives` fails if a count or a list
+comes out wrong.
+
 ### New
 
 - Every minute the log says what waits for the monitor's own locks came to: how long vCPUs with something to do waited in all, the longest wait and the
@@ -18,8 +45,6 @@ QEMU, must have the same one.
 
 ### Faster
 
-- Programs that count an object's users with a pair of exclusives and look at a flag in between no longer stop all vCPUs for each count, as they did
-  in all 0.1.0 betas. The libraries of an iOS simulator do that, macOS's own don't.
 - A vCPU that is busy some seconds after a start no longer loses a whole picture's time at once. The monitor asked all known code in one go which
   ways its branches take, which cost up to 16.5 ms. Now it asks in small parts, and that is lost in the noise of our test.
 
@@ -31,10 +56,13 @@ QEMU, must have the same one.
   a real file went from 3.2 GiB to 1.5 with the first update, and to 0.2 with the next. A machine that was suspended under a version older than that goes on,
   and translates again what it needs.
 
-### Fixed
+### Known limits
 
-- One thread of a guest could hold up all of its other vCPUs for up to 16 ms, again and again: with a load-exclusive, another load, and a store-exclusive that it never tries a second time,
-  or in the middle of which it loses its vCPU. Now that takes 0.1 ms at a time, and a twentieth of any 10 ms at most. No program is known to have done it.
+- The flag that a simulator's program looks at when it counts can be out of date, if other processors changed the count and changed it back in that moment. It can hurt code that is right only because the
+  store-exclusive also vouches for what it looked at in between. We know of no such program. [docs/plan.md](docs/plan.md) has it among the
+  differences from an ARM CPU. The same program built with newer instructions has that on every CPU.
+
+[README.md](README.md#known-limits) has the whole list.
 
 ## 0.1.0-beta.3 - 2026-12-29
 
