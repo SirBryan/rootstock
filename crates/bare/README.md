@@ -143,7 +143,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `relay` | 50 programs hand on to each other, and then 100, as when an application is opened. Each has code and numbers of its own, calls a library of all, and runs for 320 to 128,000 calls before the kernel, which has work for each change too. Beside each, a program that hands on to itself. An x86-64 kernel runs the same programs |
 | `slide` | A program of 32 pages begins again and again at other addresses, on one vCPU and on four at once: its code is the same memory each time |
 | `tiny` | Two rows of numbers made into one, by a weight for each, with FPCR.FZ: ordinary numbers, denormal ones, the least normal ones, and NaNs |
-| `stops` | The timer's interrupt somewhere in a long run of the kernel's, at another place each time, with warm and with cold caches |
+| `stops` | The timer's interrupt somewhere in a long run of the kernel's, at another place each time, with warm and with cold caches. Then a loop over numbers, alone and with a tick each millisecond: what comes after the tick is to be as quick as what was before |
 | `inside` | Three calls, one in the other, and in the last one something that the monitor does: a register read or written, TTBR0 written, a `TLBI` |
 
 The x86-64 kernel is in the monitor's self-tests, `src/selftest/cases.rs` of [`monitor`](../monitor), and has the parts of

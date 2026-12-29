@@ -1,9 +1,11 @@
 //! Interrupts at a place of their own each time, as nearly all of a real system come: the timer's, somewhere in a long run of
 //! arithmetic in the kernel. The time is that of the run, and without an interrupt that of the same run, so what one takes is
 //! what lies between the two.
+//!
+//! Then a loop that runs for long, with a tick each millisecond as a system has it. After each the vCPU comes back to the middle of the
+//! loop, and stays there. So this takes longer if it goes on in worse code than it came from.
 use core::arch::{asm, global_asm};
 use core::hint::black_box;
-use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use super::{Samples, now};
@@ -17,7 +19,8 @@ const CACHES: u64 = 4 << 20;
 /// How often a run goes through its instructions, of which there are 2,048.
 const ROUNDS: u64 = 32;
 
-static TAKEN: AtomicU64 = AtomicU64::new(0);
+/// How many were taken, and the ticks to the next.
+static TAKEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(FAR)];
 
 global_asm!(
     ".balign 2048",
@@ -26,7 +29,8 @@ global_asm!(
     ".skip 0x280",
     "stp x0, x1, [sp, #-16]!",
     "mrs x0, s3_0_c12_c12_0",
-    "mov x1, #0x40000000",
+    "mrs x1, tpidr_el1",
+    "ldr x1, [x1, #8]",
     "msr cntv_tval_el0, x1",
     "msr s3_0_c12_c12_1, x0",
     "mrs x0, tpidr_el1",
@@ -53,7 +57,7 @@ extern "C" fn main() {
     // The run has vector instructions.
     set!("cpacr_el1", 3 << 20);
     set!("vbar_el1", &raw const stop_vectors as u64);
-    set!("tpidr_el1", ptr::from_ref(&TAKEN) as u64);
+    set!("tpidr_el1", TAKEN.as_ptr() as u64);
     gic::mark(gic::ENABLE, VIRTUAL);
     set!("cntv_tval_el0", FAR);
     set!("cntv_ctl_el0", 1);
@@ -77,7 +81,7 @@ extern "C" fn main() {
             // The run has its own code at hand in either case.
             _ = code(1);
             step += 1;
-            let before = TAKEN.load(SeqCst);
+            let before = TAKEN[0].load(SeqCst);
             let ticks = if interrupts == 0 {
                 FAR
             } else {
@@ -89,7 +93,7 @@ extern "C" fn main() {
             let took = now() - since;
             assert!(result == right, "interrupted where it went on elsewhere");
             // It may have come too late, on a busy machine.
-            let taken = TAKEN.load(SeqCst) - before;
+            let taken = TAKEN[0].load(SeqCst) - before;
             set!("cntv_tval_el0", FAR);
             assert!(taken <= interrupts, "one too many");
             (taken == interrupts).then_some(took)
@@ -103,6 +107,53 @@ extern "C" fn main() {
         }
         samples.tell();
     }
+    let numbers = fresh((3 * NUMBERS) >> 14);
+    for at in (numbers..numbers + 2 * NUMBERS).step_by(8) {
+        // SAFETY: memory of ours, two tables of numbers.
+        unsafe { reach::<f64>(at).write_volatile((at / 8 % 7) as f64) };
+    }
+    let numbers = reach::<u8>(numbers) as u64;
+    let second = read!("cntfrq_el0");
+    for (name, tick) in [
+        ("a loop over numbers, each 1,000 turns", FAR),
+        ("the same with a tick each millisecond", second / 1_000),
+    ] {
+        let mut samples = Samples::begin(name);
+        while !samples.is_full() {
+            TAKEN[1].store(tick, SeqCst);
+            set!("cntv_tval_el0", tick);
+            let since = now();
+            products(numbers);
+            samples.add(now() - since, TIMES * SIDE.pow(3) / 1_000);
+            TAKEN[1].store(FAR, SeqCst);
+            set!("cntv_tval_el0", FAR);
+        }
+        samples.tell();
+    }
+}
+
+/// The rows and columns of a table, its bytes with some room, and how often one call goes over them: some 10 ms.
+const SIDE: u64 = 96;
+const NUMBERS: u64 = 5 << 14;
+const TIMES: u64 = 6;
+
+/// Each row of a table by each column of the next one, into a third, with the checks that engines of web pages put into such a loop.
+fn products(numbers: u64) {
+    // SAFETY: it reads two tables, writes the third, and changes these registers alone.
+    unsafe {
+        asm!(".arch_extension fp", ".arch_extension simd",
+            "1:", "mov {row}, #0",
+            "2:", "mov {column}, #0", "mul {first:w}, {row:w}, {side:w}",
+            "3:", "movi d1, #0", "mov {at}, #0",
+            "4:", "adds {left:w}, {at:w}, {first:w}", "b.vs 5f", "cmp {left:w}, {all:w}", "b.hs 5f", "ldr d2, [{a}, {left:w}, uxtw #3]",
+            "mul {right:w}, {at:w}, {side:w}", "adds {right:w}, {right:w}, {column:w}", "b.vs 5f", "cmp {right:w}, {all:w}", "b.hs 5f", "ldr d3, [{b}, {right:w}, uxtw #3]",
+            "fmul d2, d2, d3", "fadd d1, d1, d2", "add {at:w}, {at:w}, #1", "cmp {at:w}, {side:w}", "b.lt 4b",
+            "adds {left:w}, {column:w}, {first:w}", "b.vs 5f", "cmp {left:w}, {all:w}", "b.hs 5f", "str d1, [{to}, {left:w}, uxtw #3]",
+            "add {column:w}, {column:w}, #1", "cmp {column:w}, {side:w}", "b.lt 3b", "add {row:w}, {row:w}, #1", "cmp {row:w}, {side:w}", "b.lt 2b",
+            "subs {times:w}, {times:w}, #1", "b.ne 1b", "b 6f", "5:", "udf #0", "6:", ".arch_extension nosimd", ".arch_extension nofp",
+            a = in(reg) numbers, b = in(reg) numbers + NUMBERS, to = in(reg) numbers + 2 * NUMBERS, side = in(reg) SIDE, all = in(reg) SIDE * SIDE, times = inout(reg) TIMES => _,
+            row = out(reg) _, column = out(reg) _, at = out(reg) _, first = out(reg) _, left = out(reg) _, right = out(reg) _, out("v1") _, out("v2") _, out("v3") _)
+    };
 }
 
 /// Puts all else out of the caches.
