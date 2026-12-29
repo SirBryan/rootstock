@@ -158,6 +158,9 @@ pub(super) struct Code<'a> {
     kept: [Option<Gpr>; RegisterMap::OPERANDS],
     /// The register that a result comes to.
     coming: Option<Gpr>,
+    /// The registers, a bit for each, that somebody counts on while a value goes from another one: the flags may have to be saved for that,
+    /// and their operands come to registers.
+    staying: u16,
     /// What the instruction does once the operation is over: the registers of ARM's that get the result, if it does no more than that,
     /// and the values that NZCV comes from then.
     ends: Vec<usize>,
@@ -227,6 +230,7 @@ impl<'a> Code<'a> {
             busy: false,
             kept: [None; RegisterMap::OPERANDS],
             coming: None,
+            staying: 0,
             ends: Vec::new(),
             compares: Vec::new(),
             count: 0,
@@ -535,13 +539,14 @@ impl<'a> Code<'a> {
     /// in `keep` stays.
     pub(super) fn take(&mut self, value: V, keep: &[Gpr]) -> Gpr {
         self.free();
-        let (kept, coming) = (self.kept, self.coming);
+        let (kept, coming, staying) = (self.kept, self.coming, self.staying);
         let may = |host: usize| {
             let register = Gpr(host as u8);
             !matches!(host, 0 | 4 | 5)
                 && !keep.contains(&register)
                 && !kept.contains(&Some(register))
                 && coming != Some(register)
+                && staying >> host & 1 == 0
         };
         let free = |held: &[Option<V>; 16], host: usize| may(host) && held[host].is_none();
         let wish = self.wishes.get(value.0 as usize).copied().flatten();
@@ -553,15 +558,19 @@ impl<'a> Code<'a> {
             let last = (1..16)
                 .filter(|&host| may(host))
                 .max_by_key(|&host| self.distance(host));
-            let host = last.unwrap_or(1);
             self.is_full = true;
+            let Some(host) = last else {
+                // Nothing is put away for it: that would ask for a register again.
+                self.fail_if(true);
+                return 1;
+            };
             // Putting something away may need `rax`.
             let keeps = Xmm(self.plan.vector_scratch()[1]);
             let busy = core::mem::take(&mut self.busy);
             if busy {
                 self.one().low_from(keeps, RAX);
             }
-            self.drop(host);
+            self.drop_beside(host, keep);
             if busy {
                 self.one().low_half(RAX, keeps);
             }
@@ -604,6 +613,14 @@ impl<'a> Code<'a> {
             sets.filter(|&at| at >= self.at).min().unwrap_or(END)
         };
         self.told(value).map(next).max().unwrap_or(0)
+    }
+
+    /// The same, and what is in `keep` stays there.
+    pub(super) fn drop_beside(&mut self, host: usize, keep: &[Gpr]) {
+        let before = self.staying;
+        self.staying |= keep.iter().fold(0, |all, host| all | 1 << host.0);
+        self.drop(host);
+        self.staying = before;
     }
 
     /// Takes a value out of its register, and puts it where it is still needed.
@@ -866,7 +883,7 @@ impl<'a> Code<'a> {
             }
         }
         if let Some((_, host)) = best {
-            self.drop(host);
+            self.drop_beside(host, keep);
         }
         best.is_some()
     }

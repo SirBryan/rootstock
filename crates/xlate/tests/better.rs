@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use a64_tests::block::trace;
+use a64_tests::block::{Step, trace};
 use a64_tests::case::Case;
 use a64_tests::compare::compare_program;
 use a64_tests::{CODE_AT, Machine as _, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
@@ -92,6 +92,39 @@ impl Wish {
             path: turn.clone().chain(turn.clone()).chain(turn).collect(),
             ..Wish::default()
         }
+    }
+
+    /// Some loop of these steps, or a way that is in one.
+    fn of_steps(number: u32, case: &Case, steps: &[Step]) -> Option<Wish> {
+        let word = |step: &Step| ((step.state.pc - CODE_AT) / 4) as u16;
+        let path: Vec<u16> = steps.iter().map(word).collect();
+        let mut times = BTreeMap::new();
+        path.iter()
+            .for_each(|&word| *times.entry(word).or_insert(0) += 1);
+        times.retain(|_, times| *times > 2);
+        let heads: Vec<u16> = times.into_keys().collect();
+        if heads.is_empty() {
+            return None;
+        }
+        let entry = if number % 4 == 0 {
+            Random::new(number).of(&heads)
+        } else {
+            1
+        };
+        let from = path.iter().position(|&word| word == entry).unwrap_or(0);
+        let mut path = path[from..].to_vec();
+        if number % 3 == 1 {
+            // Once through is no loop, but a way.
+            let behind = path.iter().skip(1);
+            let once = behind.take_while(|&&word| word != entry).count();
+            path.truncate(1 + once);
+        }
+        Some(Wish {
+            words: case.words.clone(),
+            entry: entry.into(),
+            path,
+            ..Wish::default()
+        })
     }
 }
 
@@ -641,44 +674,17 @@ fn a_loops_second_version_does_what_its_instructions_do() -> Result<(), Box<dyn 
         let (mut wrong, mut programs) = (0, 0);
         for number in first..first + count {
             let case = program(number);
-            let made = wish.borrow().made;
-            *wish.borrow_mut() = Wish {
-                made,
-                ..Wish::default()
-            };
+            wish.borrow_mut().path.clear();
             let Some(steps) = trace(&mut tester, &case, true).map(|trace| trace.steps) else {
                 continue;
             };
-            let path: Vec<u16> = steps
-                .iter()
-                .map(|step| ((step.state.pc - CODE_AT) / 4) as u16)
-                .collect();
-            let mut times = BTreeMap::new();
-            path.iter()
-                .for_each(|&word| *times.entry(word).or_insert(0) += 1);
-            times.retain(|_, times| *times > 2);
-            let heads: Vec<u16> = times.into_keys().collect();
-            if heads.is_empty() {
+            let made = wish.borrow().made;
+            let Some(new) = Wish::of_steps(number, &case, &steps) else {
                 continue;
-            }
-            programs += 1;
-            let entry = if number % 4 == 0 {
-                Random::new(number).of(&heads)
-            } else {
-                1
             };
-            let from = path.iter().position(|&word| word == entry).unwrap_or(0);
-            {
-                let mut wish = wish.borrow_mut();
-                (wish.words, wish.entry) = (case.words.clone(), entry.into());
-                wish.path = path[from..].to_vec();
-                if number % 3 == 1 {
-                    // Once through is no loop, but a way.
-                    let behind = wish.path.iter().skip(1);
-                    let once = behind.take_while(|&&word| word != entry).count();
-                    wish.path.truncate(1 + once);
-                }
-            }
+            let entry = new.entry;
+            *wish.borrow_mut() = Wish { made, ..new };
+            programs += 1;
             let Some(what) = compare_program(&mut tester, &case) else {
                 continue;
             };
@@ -915,5 +921,48 @@ fn how_long_loops_take_in_each_version() -> Result<(), Box<dyn Error>> {
         let took = wish.borrow().took;
         println!("{name:10} {quick:9.1} {second}, made in {took:.0?}");
     }
+    Ok(())
+}
+
+/// Many more of these programs, by themselves alone, which takes a hundredth of the time.
+#[test]
+fn many_programs_in_a_second_version_end_as_their_instructions_do() -> Result<(), Box<dyn Error>> {
+    let count = number("BETTER")?.unwrap_or(25) * 40;
+    let first = number("BETTER_FIRST")?.unwrap_or(0) * count;
+    let mut wrong = 0;
+    for plan in plans() {
+        let twice = Twice::new(&plan, Wish::default());
+        let wish = twice.wish.clone();
+        let mut tester = Tester::new(twice, plan.clone())?;
+        for number in first..first + count {
+            let case = program(number);
+            *wish.borrow_mut() = Wish::default();
+            let Some(trace) = trace(&mut tester, &case, true) else {
+                continue;
+            };
+            let Some(new) = Wish::of_steps(number, &case, &trace.steps) else {
+                continue;
+            };
+            if trace.outcome != Outcome::Done {
+                continue;
+            }
+            *wish.borrow_mut() = new;
+            let (mut state, mut memory) = (case.state, case.memory.clone());
+            let mut window = Window {
+                at: WINDOW_AT,
+                bytes: &mut memory,
+            };
+            let outcome = tester.run(&case.words, &mut state, &mut window);
+            let its = &trace.state;
+            let is_right = outcome == Outcome::Done
+                && (state.x, state.sp, state.v) == (its.x, its.sp, its.v)
+                && memory == trace.memory;
+            if !is_right {
+                wrong += 1;
+                println!("{number}, plan {}: ends otherwise", plan.id);
+            }
+        }
+    }
+    assert_eq!(wrong, 0, "see above");
     Ok(())
 }

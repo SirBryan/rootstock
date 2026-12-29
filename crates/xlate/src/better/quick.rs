@@ -322,7 +322,8 @@ impl Trace<'_> {
 impl Code<'_> {
     /// `rest` is what comes behind it.
     pub(super) fn quick(&mut self, quick: &Quick, op: &Op, rest: &[Op], index: usize) {
-        if quick.reads_flags {
+        // Few registers and words are left beside such long code. The operands of the flags needn't have some of them.
+        if quick.reads_flags || quick.words != 0 {
             self.save_flags();
         }
         // Vector instructions without one of x86's keep parts of their work there.
@@ -384,8 +385,16 @@ impl Code<'_> {
             self.now.lose_compared();
         }
         let more = others_written(&self.asm, &homes).any(|host| !quick.scratch.contains(&host));
-        let is_lost = self.waits_in(self.asm.scratch_words());
-        debug_assert!(!is_lost, "a value waits where {:?} works", quick.words);
+        let mut scratch = quick
+            .scratch
+            .iter()
+            .map(|host| before.held[usize::from(host.0)]);
+        let is_lost = self.waits_in(self.asm.scratch_words()) || scratch.any(|held| held.is_some());
+        debug_assert!(
+            !is_lost || self.failed.is_some(),
+            "a value is where the code of {:?} works",
+            quick.some
+        );
         self.fail_if(more || is_lost);
         self.promised = promised;
         if let Some(changed) = made.changed {
@@ -423,7 +432,7 @@ impl Code<'_> {
             self.now.held[usize::from(to.0)] = Some(value);
             self.now.held[at] = None;
         } else {
-            self.drop(at);
+            self.drop_beside(at, keep);
         }
     }
 }
