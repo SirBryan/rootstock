@@ -235,6 +235,24 @@ fn room_is_made_for_several_units_while_somebody_waits_for_some_and_else_for_one
     assert!(beside >= 32 << 10);
 }
 
+/// As a program begins on several vCPUs, whose first page has a long unit.
+#[test]
+fn for_one_long_unit_one_piece_is_cleared_however_many_ask() {
+    const LEN: u32 = 48 << 10;
+    let full = Full::new();
+    let cache = &full.b.cache;
+    while full.large(0, LEN as usize).for_code == 0 {}
+    let key = page(1 << 20);
+    let ask = || (cache.make_room(&key, LEN, 0), full.gone());
+    let first = ask();
+    assert!(!cache.passed(first.0));
+    assert!((0..5).all(|_| ask() == first));
+    (0..CPUS).for_each(|cpu| cache.quiet(cpu));
+    cache.free();
+    // Nobody has come for it, so it is still there.
+    assert_eq!(ask(), (Moment::PAST, first.1));
+}
+
 /// Others wait for the lock each time, and what lies in the way of one unit is of nearly as many pages as units.
 #[test]
 fn what_went_for_a_large_unit_is_freed_with_few_takes_of_the_lock() {

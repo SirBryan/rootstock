@@ -275,6 +275,11 @@ impl Space {
         }
     }
 
+    /// Whether a range is held for units of a page and a length.
+    pub(crate) fn is_held(&self, len: u32, whose: &Key) -> bool {
+        self.free.extents.lock().is_held(len, whose)
+    }
+
     /// Where something ends that is held for somebody and lies in a range at least in part.
     pub(crate) fn held_in(&self, range: &Range<u32>) -> Option<u32> {
         self.free.extents.lock().held_in(range)

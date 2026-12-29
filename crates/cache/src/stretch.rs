@@ -40,6 +40,10 @@ impl Cache {
         if space.hold_free(len, *key) {
             return Ok(Moment::PAST);
         }
+        // Another vCPU came to the same page and has just cleared a piece: that is as good, once all have let go.
+        if space.is_held(len, key) && !self.passed(inner.last_stretch) {
+            return Ok(inner.last_stretch);
+        }
         let enough = u64::from(self.codes[level].len() >> BITE);
         let lacks = |inner: &Inner, _| space.free() + u64::from(inner.unfreed[level]) < enough;
         inner = self.cut_oldest(inner, level..level + 1, Why::Code, lacks);

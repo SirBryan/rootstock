@@ -136,6 +136,13 @@ impl Extents {
             .retain(|(its, held)| its != key || Some(held.end - held.start) != len);
     }
 
+    /// Whether a range is held for units of a page and a length.
+    pub(crate) fn is_held(&self, len: u32, whose: &Key) -> bool {
+        let len = grains(len);
+        let mut held = self.held.iter();
+        held.any(|(its, held)| its == whose && Some(held.end - held.start) == len)
+    }
+
     /// How many ranges are held.
     pub(crate) fn held(&self) -> usize {
         self.held.len()
