@@ -10,6 +10,9 @@ on:
       version:
         description: "Such as 0.1.0-beta.1, which CHANGELOG.md has a section for. Empty: a nightly"
         type: string
+      text:
+        description: "That version is out: only bring its page up to what CHANGELOG.md says now"
+        type: boolean
   push:
     branches: [public/release-rehearsal]
 
@@ -22,7 +25,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  text:
+    if: inputs.text
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/release.sh text "$VERSION"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+
   due:
+    if: ${{ !inputs.text }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -132,7 +152,7 @@ jobs:
       && (needs.due.outputs.checked == 'true' || github.event_name == 'push'))) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
-    # The one job that may write.
+    # This one and `text` may write.
     permissions:
       contents: write
     env:

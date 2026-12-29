@@ -15,9 +15,10 @@
 #
 #   release.sh publish nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
 #   release.sh prune                 deletes nightlies older than 14 days, but never the newest or one in .github/kept-nightlies, and nothing else
+#   release.sh text VERSION          gives the page of a version that is out what CHANGELOG.md says of it now
 #   release.sh unrehearse VERSION    deletes the rehearsal
 #
-# The last three change GitHub's releases in the workflow's own runs only. Anywhere else they say what they would do.
+# The last four change GitHub's releases in the workflow's own runs only. Anywhere else they say what they would do.
 #
 # A shell script, as it only puts other programs in a row.
 set -euo pipefail
@@ -515,6 +516,24 @@ prune() {
   done
 }
 
+text() { # VERSION
+  local commit
+  gh release view "v$1" --json body --jq .body | tr -d '\r' >"$scratch/page"
+  commit=$(gh release view "v$1" --json targetCommitish --jq .targetCommitish)
+  changes "$1" >"$scratch/words"
+  # The rest says what is in the archives, which this script's own words may no longer fit.
+  {
+    sed '/^$/,$d' "$scratch/page"
+    echo
+    page "https://github.com/steelbrain/rootstock/blob/$commit" <"$scratch/words"
+    echo
+    sed -n '/^Built from commit /,$p' "$scratch/page"
+  } >"$scratch/new"
+  grep -q '^Built from commit ' "$scratch/new" || die "the page of v$1 has no line that says what it was built from"
+  diff "$scratch/page" "$scratch/new" || true
+  does versioned gh release edit "v$1" --notes-file "$scratch/new"
+}
+
 unrehearse() { # VERSION
   local tag=rehearsal-$1
   does rehearsal gh release delete "$tag" --yes --cleanup-tag
@@ -536,6 +555,7 @@ case "${1:-} $#" in
   'selftest 1') selftest ;;
   'publish 5') publish "$2" "$3" "$4" "$5" ;;
   'prune 1') prune ;;
+  'text 2') text "$2" ;;
   'unrehearse 2') unrehearse "$2" ;;
   *) usage ;;
 esac
