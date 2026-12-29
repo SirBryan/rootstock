@@ -120,8 +120,9 @@ but an open WebGL page in Safari lost its picture at 2 minutes, and programs wit
 
 **A state holds all of the guest's memory, and so its passwords and keys.** It has to stay on the user's disk with the rights of the disk image.
 
-What has run, macOS 27.3 with 8 vCPUs, up to 29 December 2026: some twenty returns on a Zen 4 and a Core, after 0 seconds to 10 minutes. Each time the picture, unsaved text, files, network and clock were right. In one of them, on a busy machine, macOS was slow for half a minute afterwards; why isn't shown, the host's disk is likely. On a quiet Core with 8 GiB and an NVMe disk the save took 3.6 to 4.8 s for 3 to 4.6 GB packed, and the picture was back 4.4 to 5.1 s after the start; a start from
-shut down has its desktop there at 21 s. On slower disks and busy machines a save took 10 to 42 s and the way back up to 33 s. It isn't possible with an NVIDIA card, nor while a video is decoded or encoded in the guest. Connections to the outside
+What has run, macOS 27.3 with 8 vCPUs, up to 29 December 2026: more than twenty returns on a Zen 4 and a Core, after 0 seconds to 10 minutes. Each time the picture, unsaved text, files, network and clock were right. In one of them, on a busy machine, macOS was slow for half a minute afterwards; why isn't shown, the host's disk is likely. On a quiet Core with 8 GiB and an NVMe disk the save took 3.6 to 4.8 s for 3 to 4.6 GB packed, and the picture was back 4.4 to 5.1 s after the start; a start from
+shut down has its desktop there at 21 s. On slower disks and busy machines a save took 9 to 42 s and the picture was back 4 to
+15 s after the start, in one case 33 s. In that one a thread that reads the translation file ahead was busy for 20 s. It has been mended since, and takes less than a tenth of a CPU: six returns with the mend, on another machine with the same kind of disk, took 5 to 11 s. It isn't possible with an NVIDIA card, nor while a video is decoded or encoded in the guest. Connections to the outside
 are gone afterwards.
 
 ### 2.6 When the host sleeps
