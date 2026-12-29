@@ -1,5 +1,5 @@
 //! For how long a vCPU heard nothing: no interrupt of a device, of its timer or of another vCPU came through to it. While one is deaf
-//! macOS may stand as a whole, as it holds a lock or gets the screen's interrupts. An outside tester saw freezes of seconds that no log
+//! macOS may stand as a whole, as it holds a lock or gets the screen's interrupts. A user saw freezes of seconds that no log
 //! told of, so this is in every build and says so in the log.
 //!
 //! Two things tell. What may take long is [timed](during): an access that the VMM answers, the translation file, and work that a vCPU does

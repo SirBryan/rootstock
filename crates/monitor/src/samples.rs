@@ -6,7 +6,7 @@
 //! sampled. Where the host gives the machine no such counters, there are no samples.
 //!
 //! It counts one [`Event`] at a time, each for some milliseconds in turn, and a second counter says how many cycles that were.
-//! With several that interrupt at once, KVM loses the interrupts of some, and gives nothing to one if the host has a counter
+//! With several that interrupt at once, the interrupts of some don't arrive, and one gets nothing if the host has a counter
 //! for itself.
 //!
 //! The log gets lines of these forms each time the counts are told, with places and how many samples each had since the last
