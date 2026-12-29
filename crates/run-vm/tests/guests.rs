@@ -2573,6 +2573,58 @@ mod tests {
         ran_in_regions(3);
     }
 
+    /// A program is moved to each vCPU in turn, for which the one before has to interrupt it.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: its `virt` numbers them by 16 alone"]
+    fn linux_uses_more_than_16_vcpus_in_both_numberings() {
+        let (kernels, initramfs) = linux();
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let of = [
+            (17, abi::CPUS_BY_16),
+            (24, abi::CPUS_BY_16),
+            (18, abi::CPUS_IN_A_ROW),
+            (32, abi::CPUS_IN_A_ROW),
+        ];
+        for ((cpus, numbers), kernel) in of.into_iter().zip(kernels.iter().cycle()) {
+            let guest = (kernel.clone(), cpus);
+            let mut machine = start(&monitor, &guest, &initramfs, " guest.shell");
+            machine.cpu_numbers = numbers;
+            as_macos_has_it(&mut machine);
+            let (mut ran, mut sent) = (None, None);
+            let outcome = machine
+                .listen(|line, control| {
+                    if line == "guest: shell" {
+                        let typed = "i=0; while [ $i -lt $(nproc) ] && taskset $(printf %x $((1 << i))) true; do i=$((i + 1)); done; echo ran on $i; grep IPI0: /proc/interrupts; exit\r";
+                        control.send(typed.as_bytes()).unwrap();
+                    }
+                    if let Some(count) = line.strip_prefix("ran on ") {
+                        ran = count.parse().ok();
+                    }
+                    if let Some(counts) = line.trim_start().strip_prefix("IPI0:") {
+                        let counts = counts.split_whitespace().map_while(|n| n.parse::<u64>().ok());
+                        sent = Some(counts.filter(|&count| count != 0).count());
+                    }
+                })
+                .run()
+                .unwrap();
+            let name = format!("{}, {cpus} vCPUs, numbered {numbers}", kernel.display());
+            assert!(
+                is_well(&outcome),
+                "{name}\n{}\n{}",
+                outcome.console,
+                outcome.log
+            );
+            assert_eq!(ran, Some(cpus), "{name}\n{}", outcome.console);
+            // Whoever sends them all may get none itself.
+            assert!(
+                sent >= Some(cpus as usize - 1),
+                "{name}: {sent:?}\n{}",
+                outcome.console
+            );
+            println!("{name}: {:?}", outcome.ran);
+        }
+    }
+
     fn linux_suspended(first: usize) {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
