@@ -924,42 +924,48 @@ fn how_long_loops_take_in_each_version() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Many more of these programs, by themselves alone, which takes a hundredth of the time.
+/// Many more of these programs, by themselves alone, which takes a hundredth of the time: in quick versions, and with a second one. A
+/// nightly run tries others each time. `BETTER=1 BETTER_FIRST=N`, as it says of a wrong one, runs that and 39 more.
 #[test]
-fn many_programs_in_a_second_version_end_as_their_instructions_do() -> Result<(), Box<dyn Error>> {
-    let count = number("BETTER")?.unwrap_or(25) * 40;
-    let first = number("BETTER_FIRST")?.unwrap_or(0) * count;
+fn many_programs_end_as_their_instructions_do() -> Result<(), Box<dyn Error>> {
+    const EACH: u32 = 40;
+    let count = number("BETTER")?.unwrap_or(25) * EACH;
+    let first = number("BETTER_FIRST")?.unwrap_or(0).wrapping_mul(count);
     let mut wrong = 0;
     for plan in plans() {
         let twice = Twice::new(&plan, Wish::default());
         let wish = twice.wish.clone();
         let mut tester = Tester::new(twice, plan.clone())?;
-        for number in first..first + count {
+        for number in (0..count).map(|n| first.wrapping_add(n)) {
             let case = program(number);
             *wish.borrow_mut() = Wish::default();
             let Some(trace) = trace(&mut tester, &case, true) else {
                 continue;
             };
-            let Some(new) = Wish::of_steps(number, &case, &trace.steps) else {
-                continue;
-            };
             if trace.outcome != Outcome::Done {
                 continue;
             }
-            *wish.borrow_mut() = new;
-            let (mut state, mut memory) = (case.state, case.memory.clone());
-            let mut window = Window {
-                at: WINDOW_AT,
-                bytes: &mut memory,
-            };
-            let outcome = tester.run(&case.words, &mut state, &mut window);
-            let its = &trace.state;
-            let is_right = outcome == Outcome::Done
-                && (state.x, state.sp, state.v) == (its.x, its.sp, its.v)
-                && memory == trace.memory;
-            if !is_right {
-                wrong += 1;
-                println!("{number}, plan {}: ends otherwise", plan.id);
+            let second = Wish::of_steps(number, &case, &trace.steps);
+            for (which, new) in [("quick", Some(Wish::default())), ("second", second)] {
+                let Some(new) = new else { continue };
+                *wish.borrow_mut() = new;
+                let (mut state, mut memory) = (case.state, case.memory.clone());
+                let mut window = Window {
+                    at: WINDOW_AT,
+                    bytes: &mut memory,
+                };
+                let outcome = tester.run(&case.words, &mut state, &mut window);
+                let its = &trace.state;
+                let is_right = outcome == Outcome::Done
+                    && (state.x, state.sp, state.v) == (its.x, its.sp, its.v)
+                    && memory == trace.memory;
+                if !is_right {
+                    wrong += 1;
+                    let (plan, first) = (plan.id, number / EACH);
+                    println!(
+                        "program {number}, plan {plan}, {which} versions: ends otherwise (BETTER=1 BETTER_FIRST={first})"
+                    );
+                }
             }
         }
     }
