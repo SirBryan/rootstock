@@ -23,9 +23,11 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use unit::{
-    CALL, EntryPoint, Exit, JCC, JMP, Made, Malformed, MapId, RegisterMap, Reloc, Row, Stub, Unit,
+    CALL, EntryPoint, Exit, JCC, JMP, Low, Made, Malformed, MapId, RegisterMap, Reloc, Row, Stub,
+    Unit,
 };
 
+use crate::lows::{self, Lows};
 use crate::maps::{Homes, Maps};
 use crate::reader::{Reader, Short, list, number, pair, varint};
 use crate::side::Side;
@@ -255,7 +257,7 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
         rows,
         maps: &maps,
         trail: &trail,
-        low: unit.low,
+        low: &unit.low,
         entries: &entries,
         exits: &exits,
         relocs: &relocs,
@@ -281,7 +283,7 @@ pub struct Parts<'a> {
     /// The rows and maps of a region, which has none of the others.
     pub trail: &'a [u8],
     /// [`Unit::low`].
-    pub low: [u32; 2],
+    pub low: &'a [Low],
     pub entries: &'a [[u8; 8]],
     pub exits: &'a [[u8; 8]],
     pub relocs: &'a [[u8; RELOC]],
@@ -297,11 +299,11 @@ impl Parts<'_> {
         source::pack(bytes, self.used, self.kept, self.words);
         self.rows.finish(bytes);
         maps::pack(bytes, self.maps.iter().copied());
-        // Few units have the masks, so for the others that takes no byte.
-        let has_low = self.low != [0; 2];
+        // Few units have any, so for the others that takes no byte.
+        let has_low = !self.low.is_empty();
         varint(bytes, (self.trail.len() as u32) << 1 | u32::from(has_low));
         if has_low {
-            bytes.extend(self.low.map(u32::to_le_bytes).as_flattened());
+            lows::pack(bytes, self.low);
         }
         bytes.extend(self.trail);
         let mut last = 0;
@@ -490,7 +492,7 @@ pub struct Notes<'a> {
     /// The rows if it is a region: it has none in `side`.
     pub trail: Trail<'a>,
     /// [`Unit::low`].
-    pub low: [u32; 2],
+    pub low: Lows<'a>,
     /// How far each is behind the one before: [`varint`].
     pcs: &'a [u8],
 }
@@ -523,9 +525,9 @@ impl<'a> Notes<'a> {
         let maps = Maps::read(&mut read)?;
         let len = read.varint()?;
         let low = if len & 1 != 0 {
-            [read.u32()?, read.u32()?]
+            Lows::read(&mut read)?
         } else {
-            [0; 2]
+            Lows::default()
         };
         Ok(Notes {
             source,
@@ -626,7 +628,7 @@ fn is_exact(unit: &Unit, words: &[u32], bytes: &[u8]) -> bool {
         low,
         ..
     } = view.notes();
-    if low != unit.low {
+    if !low.all().eq(unit.low.iter().copied()) {
         return false;
     }
     if unit.is_region {
@@ -692,7 +694,7 @@ pub fn unpack(view: &View<'_>) -> Option<Unit> {
         exits: listed(exits.len(), exits)?,
         relocs: listed(view.relocs.len(), view.relocs().flatten())?,
         is_region: notes.trail.is_region(),
-        low: notes.low,
+        low: listed(notes.low.all().count(), notes.low.all())?,
     })
 }
 

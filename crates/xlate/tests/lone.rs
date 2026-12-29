@@ -30,7 +30,7 @@ impl Translate for Counting {
         out: &mut Unit,
     ) -> bool {
         let made = self.0.translate(words, entry, ctx, hints, peek, out);
-        COUNTED.fetch_add(u32::from(out.low != [0; 2]), Ordering::Relaxed);
+        COUNTED.fetch_add(u32::from(!out.low.is_empty()), Ordering::Relaxed);
         made
     }
 
@@ -274,7 +274,15 @@ fn a_unit_says_which_upper_halves_it_counts_on() {
         let mut translator = Translator::new(Plan::for_macos(Features::default()));
         let mut unit = Unit::default();
         assert!(translator.translate(&page, entry, Ctx(0), &Hints::NONE, &mut NoPeek, &mut unit));
-        unit.low
+        // For all of it, which is told once.
+        let end = unit.side.last().unwrap().host;
+        let whole = unit
+            .low
+            .iter()
+            .filter(|low| low.first == 0 && low.last >= end);
+        let mut low = [0; 2];
+        whole.for_each(|its| low[usize::from(its.from_64)] |= 1 << its.register);
+        low
     };
     const BACK: u32 = 0xb5ff_ffe5; // cbnz x5, one back
     const RET: u32 = 0xd65f_03c0;
@@ -303,4 +311,37 @@ fn a_unit_says_which_upper_halves_it_counts_on() {
         RET,
     ];
     assert_eq!(low(&joins, 0), [0, 0]);
+}
+
+/// A loop over an array, as compilers make it: each number is loaded and used at once. Whoever comes back to its middle goes on there.
+#[test]
+fn a_loop_can_be_entered_behind_what_clears_an_upper_half() {
+    let words = [
+        0xfc40_8422, // ldr d2, [x1], #8
+        0x1e63_0842, // fmul d2, d2, d3
+        0x1e62_2821, // fadd d1, d1, d2
+        0xd100_04a5, // sub x5, x5, #1
+        0xb5ff_ff85, // cbnz x5, the first
+        0xd65f_03c0,
+    ];
+    let mut page = vec![0; 4096];
+    page[..words.len()].copy_from_slice(&words);
+    for plan in PLANS {
+        let mut translator = Translator::new(plan(Features::default()));
+        let mut unit = Unit::default();
+        assert!(translator.translate(&page, 0, Ctx(0), &Hints::NONE, &mut NoPeek, &mut unit));
+        for word in 0..5 {
+            let row = unit.side.iter().find(|row| row.word == word && row.enter);
+            let row = row.unwrap_or_else(|| panic!("nobody comes back to word {word}"));
+            // It has to have no more than the instruction itself has left there, D2 with zeros above.
+            let needs = unit
+                .low
+                .iter()
+                .filter(|low| (low.first..=low.last).contains(&row.host));
+            let needs: Vec<_> = needs.map(|low| (low.register, low.from_64)).collect();
+            // The sum takes no more than the low half of it.
+            assert_eq!(!needs.is_empty(), word < 2, "word {word}");
+            assert!(needs.iter().all(|&its| its == (2, true)), "{needs:?}");
+        }
+    }
 }

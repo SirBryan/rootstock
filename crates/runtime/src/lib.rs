@@ -1532,7 +1532,7 @@ fn clear(unit: &mut Unit) {
     unit.side.clear();
     unit.maps.clear();
     unit.is_region = false;
-    unit.low = [0; 2];
+    unit.low.clear();
     unit.exits.clear();
     unit.relocs.clear();
 }

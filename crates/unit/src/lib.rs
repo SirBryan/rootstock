@@ -402,9 +402,20 @@ pub struct Unit {
     /// places in `Cpu` may hold anything: only a row's map says where they are. So whoever takes them from there and stores
     /// them goes on in other code. All rows have a map of the unit's own, and none is to `enter`.
     pub is_region: bool,
-    /// The vector registers whose bits have to be zero from 32 on, and those from 64 on, a bit for each, where a vCPU goes on at a row
-    /// that it may [enter](Row::enter). The code knows it of them where a loop begins, from all the ways there.
-    pub low: [u32; 2],
+    /// What a vCPU must have where it goes on at a row that it may [enter](Row::enter), sorted by the first rows. The code knows it from
+    /// all the ways to where a loop begins, or from an instruction before.
+    pub low: Vec<Low>,
+}
+
+/// Zeros in a vector register that the code counts on if a vCPU goes on at one of some rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Low {
+    /// Where the first of these rows begins, and the last.
+    pub first: u32,
+    pub last: u32,
+    pub register: u8,
+    /// Its bits are zero from 64 on. Else from 32 on.
+    pub from_64: bool,
 }
 
 /// What is wrong with a unit. One read from a file may be anything.
@@ -472,6 +483,9 @@ impl Unit {
             inside(row.host, 1) && range.contains(&row.word) && map(row)
         };
         require(self.side.iter().all(good), Malformed::Side)?;
+        let good = |low: &Low| low.first <= low.last && low.last <= len && low.register < 32;
+        let sorted = self.low.is_sorted_by_key(|low| low.first);
+        require(sorted && self.low.iter().all(good), Malformed::Side)?;
 
         let good = |exit: &Exit| {
             inside(exit.host, 5) && exit.host % 4 == 3 && self.branches_at(exit.host as usize)

@@ -20,7 +20,7 @@ use core::sync::atomic::AtomicU64;
 
 use a64::{Cond, Inst, Reg, Shift, Size, V};
 use state::{Cpu, Plan, Vcpu, Work};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, Low, MapId, Reloc, Row, Stub, Unit};
 
 use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Moves, Near, RAX, RCX, RDX, Rm, Width, Xmm};
 use crate::emptied;
@@ -122,6 +122,13 @@ impl Flags {
             _ => FlagsAt::Saved,
         }
     }
+}
+
+/// What later rows count on of a register that one has written.
+#[derive(Default)]
+struct Cleared {
+    at: u32,
+    last: [Cell<Option<u32>>; 2],
 }
 
 /// Everything to take back when an instruction is emitted again.
@@ -227,6 +234,7 @@ pub(crate) struct Buffers {
     doors: Vec<(usize, u32)>,
     jumps: Vec<(Near, usize)>,
     cold: Vec<Cold>,
+    written: Vec<(V, u32, u32)>,
 }
 
 pub(crate) struct Emitter<'a> {
@@ -266,6 +274,10 @@ pub(crate) struct Emitter<'a> {
     lows: Vec<Lows>,
     /// [`Unit::low`].
     low: Cell<Lows>,
+    /// For each register the row that wrote it last, and the last row that counts on its zeros from 32 or 64 on because that left them.
+    cleared: [Cleared; 32],
+    /// Each write of a vector register, with the row of the one before it and its own.
+    written: Vec<(V, u32, u32)>,
     /// The words whose addresses may have a tag, and a bit for each base register that such an address was
     /// made with.
     tagged: &'a [u16],
@@ -387,6 +399,9 @@ fn move_notes(out: &mut Unit, moves: &mut Moves) {
         }
         row.host = start;
     }
+    for low in &mut out.low {
+        (low.first, low.last) = (moves.to(low.first), moves.to(low.last));
+    }
     for exit in &mut out.exits {
         // It names the last byte of an opcode, and that has a displacement behind it.
         exit.host = moves.to(exit.host + 1) - 1;
@@ -446,6 +461,7 @@ impl<'a> Emitter<'a> {
             zeros: Zeros::default(),
             lows: lone::lows(region),
             low: Cell::new([0; 2]),
+            cleared: core::array::from_fn(|_| Cleared::default()),
             tagged: &[],
             tagged_bases: 0,
             passed_by: None,
@@ -468,6 +484,7 @@ impl<'a> Emitter<'a> {
             targets: &region.switches,
             switches: Vec::new(),
             cold: take(&mut buffers.cold),
+            written: take(&mut buffers.written),
             out,
             buffers,
         }
@@ -530,7 +547,6 @@ impl<'a> Emitter<'a> {
             self.go_on_in(entry, self.steps[entry].word);
         }
         self.finish(emit);
-        self.out.low = self.low.get();
     }
 
     /// Emits those steps that stand aside, or those that don't, in the order of their addresses.
@@ -913,6 +929,35 @@ impl<'a> Emitter<'a> {
         self.low.set(low);
     }
 
+    /// The same for one that an instruction before in this straight run has cleared: from that one's row on, somebody who comes in needs it.
+    pub(crate) fn count_on_cleared(&self, register: V, from: usize) {
+        self.cleared[usize::from(register.0)].last[from].set(Some(self.asm.started()));
+    }
+
+    /// The row that has begun writes a register.
+    pub(crate) fn writes(&mut self, register: V) {
+        self.tell_cleared(register);
+        let its = &mut self.cleared[usize::from(register.0)];
+        let row = self.asm.started();
+        self.written.push((register, its.at, row));
+        its.at = row;
+    }
+
+    /// Notes what was counted on since it was written.
+    fn tell_cleared(&mut self, register: V) {
+        let its = &self.cleared[usize::from(register.0)];
+        for (from, last) in its.last.iter().enumerate() {
+            if let Some(last) = last.take() {
+                self.out.low.push(Low {
+                    first: its.at,
+                    last,
+                    register: register.0,
+                    from_64: from == 1,
+                });
+            }
+        }
+    }
+
     /// The same for what the instructions behind `word` have left: nobody comes in there, or at this one.
     pub(crate) fn count_on_since(&mut self, word: u32) {
         let rows = self.out.side.iter_mut().rev();
@@ -961,6 +1006,9 @@ impl<'a> Emitter<'a> {
         self.known_since = self.known_since.map(|since| since.min(before.rows));
         let end = self.asm.position();
         self.jumps.retain(|(jump, _)| jump.end() <= end);
+        while let Some((register, before, _)) = self.written.pop_if(|(.., row)| *row >= end) {
+            self.cleared[usize::from(register.0)].at = before;
+        }
     }
 
     /// Writes the row of what was emitted since [`Emitter::begin`], if that is anything.
@@ -1319,6 +1367,19 @@ impl<'a> Emitter<'a> {
                 _ => self.out.used.push(step.word..step.word + 1),
             }
         }
+        for register in 0..32 {
+            self.tell_cleared(V(register));
+        }
+        let last = self.asm.position();
+        for (from, low) in low.into_iter().enumerate() {
+            self.out.low.extend(members(low.into()).map(|at| Low {
+                first: 0,
+                last,
+                register: at as u8,
+                from_64: from == 1,
+            }));
+        }
+        self.out.low.sort_by_key(|low| low.first);
         let buffers = &mut *self.buffers;
         self.out.code = self.asm.finish(&mut buffers.asm);
         move_notes(self.out, &mut buffers.asm.moves);
@@ -1327,6 +1388,7 @@ impl<'a> Emitter<'a> {
         buffers.doors = emptied(take(&mut self.doors));
         buffers.jumps = emptied(take(&mut self.jumps));
         buffers.cold = emptied(take(&mut self.cold));
+        buffers.written = emptied(take(&mut self.written));
     }
 
     // ------------------------------------------------------------------ fusing

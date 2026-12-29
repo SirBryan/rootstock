@@ -20,7 +20,7 @@ use cache::store::{Act, File, Identity, InMemory, Profile, Room, Sink};
 use cache::{Area, Asked, Gates, Level, Lines, Mapping, MarkSet};
 use state::{Cpu, Features, Flags, to_arm};
 use unit::notes::Ways;
-use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
+use unit::{EntryPoint, Exit, Home, Low, MapId, Reloc, Row};
 
 use super::*;
 
@@ -269,8 +269,8 @@ struct Translator {
     maps: bool,
     /// All rows but a unit's first have NZCV in EFLAGS, as after an instruction that leaves C and V clear.
     logic: bool,
-    /// [`Unit::low`] of its units.
-    low: [u32; 2],
+    /// What its units count on at these words: the register, and [`Low::from_64`].
+    low: Option<([u32; 2], u8, bool)>,
     /// What lies behind a [`LOAD`]'s code in its unit.
     behind: Follows,
     /// The context of each unit, and the ways that it was told of.
@@ -329,7 +329,6 @@ impl Translate for Translator {
         assert!(peek.read(-16, &mut found));
         assert_eq!(u64::from_le_bytes(found), memory(PAGE - 16));
         assert_eq!(ctx.has(Ctx::FP_ONE_NAN), entry > FPCR_AT, "at {entry}");
-        out.low = self.low;
         out.entries.push(EntryPoint {
             word: entry,
             host: 0,
@@ -514,6 +513,18 @@ impl Translate for Translator {
         if open {
             exit(out, at);
         }
+        if let Some(([first, last], register, from_64)) = self.low {
+            let its = |row: &&Row| (first..=last).contains(&row.word);
+            let mut rows = out.side.iter().filter(its).map(|row| row.host);
+            if let Some(first) = rows.next() {
+                out.low.push(Low {
+                    first,
+                    last: rows.next_back().unwrap_or(first),
+                    register,
+                    from_64,
+                });
+            }
+        }
         out.used = core::iter::once(entry..at).collect();
         self.words += at - entry;
         true
@@ -625,6 +636,8 @@ struct Machine<'a> {
     flags: u32,
     /// At an interrupt the vCPU goes on at the same place with the registers of another program.
     switches: bool,
+    /// Its V3 behind the next one.
+    vector: Option<[u64; 2]>,
     written: Option<u64>,
     space: SpaceId,
     /// What the vCPU has found, where gates ask for it.
@@ -1136,6 +1149,9 @@ impl Host for Machine<'_> {
             vcpu.cpu.x[2] += 500;
             self.expected = expected(self.program, seen(&vcpu.cpu));
         }
+        if let Some(value) = self.vector.take() {
+            vcpu.cpu.v[3] = value;
+        }
         self.dropped |= self.recalled.is_some();
         Next::Resume
     }
@@ -1463,6 +1479,7 @@ fn ready<T>(
         interrupted: None,
         flags: 0,
         switches: false,
+        vector: None,
         written: None,
         space: SpaceId(1),
         marks,
@@ -1492,7 +1509,7 @@ fn ready<T>(
         enters: false,
         maps: false,
         logic: false,
-        low: [0; 2],
+        low: None,
         behind: Follows::Next,
         words: 0,
         ways: Vec::new(),
@@ -2297,6 +2314,9 @@ fn a_vcpu_that_goes_on_in_the_middle_of_a_unit_has_the_flags_it_came_with() {
     assert!(returns > 5, "{returns}");
 }
 
+/// A state of [`PROGRAM`] at a word that no unit begins at.
+const IN_THE_MIDDLE: usize = 3;
+
 /// A unit may count on zeros in a vector register that a vCPU has only if it came by the unit's own ways.
 #[test]
 fn a_vcpu_goes_on_in_the_middle_of_a_unit_only_with_the_zeros_that_the_unit_counts_on() {
@@ -2304,29 +2324,77 @@ fn a_vcpu_goes_on_in_the_middle_of_a_unit_only_with_the_zeros_that_the_unit_coun
         device: false,
         ..DEVICE
     };
-    for (low, full, zeros) in [
-        ([0, 1 << 3], [0, 1], [u64::MAX, 0]),
-        ([1 << 3, 0], [1 << 32, 0], [u32::MAX.into(), 0]),
+    // Which words count on them, by the one that it comes back to, and whether that is one.
+    let words = [
+        ([0, 0], true),
+        ([-1, 1], true),
+        ([-1, -1], false),
+        ([1, 1], false),
+    ];
+    let steps = start(setup, None, |machine, _, _, _| machine.steps);
+    for (from_64, full, zeros) in [
+        (true, [0, 1], [u64::MAX, 0]),
+        (false, [1 << 32, 0], [u32::MAX.into(), 0]),
     ] {
-        ready(setup, None, |machine, vcpu, runtime, translator| {
-            (translator.enters, translator.low) = (true, low);
-            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
-            let (pc, x) = machine.expected[2];
-            let mut comes = |value| {
-                *vcpu = Vcpu::RESET;
-                (vcpu.cpu.pc, machine.written) = (pc, None);
-                vcpu.cpu.x[..20].copy_from_slice(&x);
-                vcpu.cpu.v = [[u64::MAX; 2]; 32];
-                vcpu.cpu.v[3] = value;
-                let before = translator.made;
-                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
-                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-                translator.made - before
+        for (words, asks) in words {
+            let low = |pc| {
+                let word = (pc - PAGE) as i32 / 4;
+                Some((words.map(|at| (word + at) as u32), 3, from_64))
             };
-            assert_eq!(comes(zeros), 0, "nothing is in the way");
-            assert_eq!(comes(zeros), 0, "nor at a place that it knows");
-            assert!(comes(full) > 0, "it goes on where it is counted on");
-        });
+            // It comes there with one value, and is interrupted at once and goes on with another. How many units that takes, and how often
+            // it went on at a place that it knew.
+            let comes = |value, later| {
+                ready(setup, None, |machine, vcpu, runtime, translator| {
+                    let (pc, x) = machine.expected[IN_THE_MIDDLE];
+                    (translator.enters, translator.low) = (true, low(pc));
+                    assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                    *vcpu = Vcpu::RESET;
+                    (vcpu.cpu.pc, machine.written) = (pc, None);
+                    vcpu.cpu.x[..20].copy_from_slice(&x);
+                    vcpu.cpu.v = [[u64::MAX; 2]; 32];
+                    vcpu.cpu.v[3] = value;
+                    (machine.interrupt_at, machine.vector) = (machine.steps, Some(later));
+                    let before = (translator.made, machine.cache.tally().returns[1]);
+                    assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                    assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                    let known = machine.cache.tally().returns[1];
+                    (translator.made - before.0, known - before.1)
+                })
+            };
+            let (made, known) = comes(zeros, zeros);
+            assert!(made == 0 && known > 0, "nothing is in the way");
+            // Where it looks for the place, and where it knows it by that.
+            assert_eq!(
+                comes(full, zeros).0 > 0,
+                asks,
+                "words {words:?} count on it"
+            );
+            assert_eq!(
+                comes(zeros, full).0 > 0,
+                asks,
+                "words {words:?} count on it"
+            );
+            // Where it knows it by the interrupt alone.
+            let first = |interrupt_at, value| {
+                let setup = Setup {
+                    interrupt_at,
+                    ..setup
+                };
+                ready(setup, None, |machine, vcpu, runtime, translator| {
+                    let (pc, _) = machine.expected[IN_THE_MIDDLE];
+                    (translator.enters, translator.low) = (true, low(pc));
+                    machine.vector = Some(value);
+                    assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                    (machine.interrupted == Some(pc)).then_some(translator.made)
+                })
+            };
+            let at = (1..steps).find(|&at| first(at, zeros).is_some()).unwrap();
+            assert_eq!(
+                first(at, full) > first(at, zeros),
+                asks,
+                "words {words:?} count on it"
+            );
+        }
     }
 }
 

@@ -1183,7 +1183,7 @@ mod tests {
     use alloc::sync::Arc;
 
     use unit::{
-        EntryPoint, Exit, FlagsAt, Home, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit,
+        EntryPoint, Exit, FlagsAt, Home, HostFlags, Low, MapId, RegisterMap, Reloc, Row, Stub, Unit,
     };
 
     use crate::Key;
@@ -1288,7 +1288,14 @@ mod tests {
             }],
             relocs,
             is_region: false,
-            low: [1 << 3, 1 << 31 | 1],
+            low: [(0, 3, false), (0, 0, true), (4, 31, true)]
+                .map(|(first, register, from_64)| Low {
+                    first,
+                    last: 7,
+                    register,
+                    from_64,
+                })
+                .to_vec(),
         }
     }
 

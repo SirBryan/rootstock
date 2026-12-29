@@ -165,9 +165,10 @@ impl Zeros {
     /// Asked for each row, so it takes the bytes of `numbers` eight at a time.
     pub(crate) fn is_any(&self) -> bool {
         let Zeros {
-            from_32,
-            from_64,
-            met,
+            // `Unit::low` tells of these.
+            from_32: _,
+            from_64: _,
+            met: _,
             same,
             rounds,
             spread,
@@ -178,13 +179,7 @@ impl Zeros {
         let numbers = numbers
             .iter()
             .fold(0, |all, &of| all | u64::from_ne_bytes(of));
-        // What is so by the ways here is told for the whole unit.
-        from_32 & !met[0] | from_64 & !met[1] != 0
-            || numbers != 0
-            || same.is_some()
-            || rounds.is_some()
-            || spread.is_some()
-            || clear.is_some()
+        numbers != 0 || same.is_some() || rounds.is_some() || spread.is_some() || clear.is_some()
     }
 }
 
@@ -260,7 +255,10 @@ impl Emitter<'_> {
             self.count_on_ways(register, from);
             return true;
         }
-        self.counted_on(known & bit != 0)
+        if known & bit != 0 {
+            self.count_on_cleared(register, from);
+        }
+        known & bit != 0
     }
 
     /// From here on `to`, which was just written, has all that `from` has.
@@ -353,6 +351,7 @@ impl Emitter<'_> {
 
     /// The register's home has been changed; its bits are zero from `size` on.
     pub(crate) fn vector_is_now(&mut self, register: V, size: Size) {
+        self.writes(register);
         let bit = 1 << register.0;
         let same = |(a, b): &(V, V)| register != *a && register != *b;
         self.zeros.same = self.zeros.same.filter(same);
