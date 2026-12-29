@@ -247,10 +247,8 @@ In the order in which it counts:
 
 ### Windows
 
-This is the next stage: QEMU's accelerator for Windows, beside the one for Linux. Its marks are, first, Linux to a shell under QEMU on Windows, and then macOS to the desktop. Neither is reached.
-
-The monitor is the same file there; what differs is the VMM. Ten of the monitor's own tests passed under the Windows Hypervisor Platform on 28 December 2026, once each: starts on 1 to 16 vCPUs, faults, interrupts, stacks that run over, and a small ARM system that switches itself off (i7-8700B,
-Windows 11). No Linux and no macOS has been started there. [windows.md](windows.md) has what the VMM's part is made of, and what a start of macOS would need.
+macOS 27.3 comes to its desktop there, and Linux to a shell, under QEMU with an accelerator of its own (29 December 2026, one PC, an i7-8700B). The monitor is the same file; what differs is the VMM. [windows.md](windows.md) says what runs and what is missing:
+the translation file, suspending, and memory that is ready before it is touched. Untried are AMD's CPUs, and AMD's and NVIDIA's cards.
 
 One image of ring 0 ran under the Windows Hypervisor Platform and, byte for byte the same, under KVM on 28 December 2026 ([all numbers](measurements.md#kvm-and-the-windows-hypervisor-platform)). What the monitor needs is there, and most of it costs 1 to 3 times what KVM's does. Three things don't:
 

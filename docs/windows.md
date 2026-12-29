@@ -1,23 +1,23 @@
 # Windows
 
-Rootstock's virtual machine on Windows is one of the Windows Hypervisor Platform, in KVM's place. The monitor is the same file on both. This page says what runs there, and what a
-start of macOS would need. How long things take there: [measurements.md](measurements.md), "KVM and the Windows Hypervisor Platform".
+Rootstock's virtual machine on Windows is one of the Windows Hypervisor Platform, in KVM's place. The monitor is the same file on both. This page says what runs there, and what is
+missing for a release: Windows is not supported yet. How long things take there: [measurements.md](measurements.md), "KVM and the Windows Hypervisor Platform".
 
 ## What runs
 
-The monitor's own tests (`crates/run-vm/tests/machinery.rs`), 18 of them, passed on 29 December 2026 in one run, on an i7-8700B with 12 threads and Windows 11, build 26300. Among them:
+All of it on one PC, on 29 December 2026: an i7-8700B with 12 threads, Intel's UHD 630 and Windows 11, build 26300. Nothing was tried on AMD's CPUs, or with a card of AMD's or NVIDIA's.
 
-- Hello, faults, interrupts and the end on 1, 2, 4 and 16 vCPUs. The day before they took 1.7, 3.8, 4.3 and 15.7 s, beside other work.
-- Machines that end with a message: a stack that runs over, a fault while a fault is handled, an interrupt in another's handler, a wild pointer of the ARM kernel. And one that never ends is stopped.
-- A vCPU of the monitor's own beside busy ones, a debugger that looks at the registers, and small ARM systems that change their page tables and their own code.
+- **macOS 27.3**, four starts under QEMU, with the graphics device of Reims vGPU: to the desktop, TextEdit opened, and shut down in order. One of them opened Safari, Calculator, System Settings, Maps and Notes as well. ssh answered after 39 to 90 s, beside other
+  work. No translated code was kept from an earlier start.
+- **Linux** 6.18 with 16 KiB pages under QEMU, to a shell that answers, with 1 and 4 vCPUs.
+- **The monitor's own tests** (`crates/run-vm/tests/machinery.rs`), 18 of them. Two are left out, as they need a Linux host.
+- **All 42 ARM programs of `bare`** saw there what they see on an Apple chip. This CPU has no SHA instructions, as no other of our x86-64 hosts.
 
-Of the ARM programs of `bare`, the two for interrupts and for exclusive accesses between vCPUs, `interrupts-smp` and `exclusives`, saw there what they see on an Apple chip.
+QEMU's accelerator for Windows is a file beside the one for Linux, and not published yet. The last two run by [`run-vm`](../crates/run-vm/README.md), a program of its own without QEMU, which can't start Linux there. A user has to switch on Windows' feature
+"Windows Hypervisor Platform" once, as an administrator, and restart.
 
-There is one Windows PC to test on, with an Intel CPU and Intel's graphics. Nothing was tried on AMD's CPUs, or with a card of AMD's or NVIDIA's.
-
-Not run there yet: the other programs of `bare`. The starter can't start Linux. Two tests of the first file are left out, as they need a Linux host.
-
-[`run-vm`](../crates/run-vm/README.md) starts it, by a program of its own and without QEMU. A user has to switch on Windows' feature "Windows Hypervisor Platform" once, as an administrator, and restart.
+**Known gap: a write can be lost while a program hands its own memory to the graphics card.** Windows writes the first byte of each 4 KiB page back as the driver imports the page, so a write to that byte by another thread, or by QEMU, in that moment is gone.
+It happens in a test that is made for it, by Vulkan and by Direct3D 12. No program in macOS has shown it. The card's own memory, which the guest gets mapped, isn't imported.
 
 | What the monitor is promised | On KVM | On Windows |
 |---|---|---|
@@ -34,19 +34,18 @@ Not run there yet: the other programs of `bare`. The starter can't start Linux. 
 
 What the monitor takes from KVM alone, as the time that a vCPU was without a CPU, CPUID doesn't offer there, and the monitor does without.
 
-## What a start of macOS would need
+## What is missing
 
-Nothing in the monitor, as far as these tests show, and all of it in the VMM: the accelerator in QEMU, which has 3,200 lines for Linux. The first number is what its part has today, the last a guess for Windows.
+The monitor needed no change. The accelerator has 1,800 lines, and the one for Linux 4,400. This is what differs, and what isn't written yet; its sizes are guesses.
 
-| Part | On Linux | On Windows | Size |
+| Part | On Linux | On Windows | Still to do |
 |---|---|---|---|
-| Devices | QEMU's. The accelerator hands each access on | The same ones. New is to decode the `mov`, as `run-vm` does | Small: 100 lines |
-| vCPUs | 700 lines: start, CPUID, run loop, calls, threads, stopping | The table above once more, in C | Middle: 500 lines |
-| Interrupts | 150 lines: a bit in the page that the VMM shares with the monitor, and `KVM_SIGNAL_MSI` | Another call for the second half | Small: 20 lines |
-| Memory | 270 lines: ranges, some of them read-only, and a doorbell by which the monitor calls without an exit | Ranges and read-only ones are there too. The platform's doorbells are for addresses in memory and not for ports, so that call is an exit, or `abi` gets a second way. While a range is mapped or unmapped, accesses to it come out, some of them as if it were mapped, and the VMM lets the vCPU make them again. In a trial where three vCPUs and a thread of the host wrote to such a range, no write was lost | Small: 200 lines |
-| Speed of memory | 250 lines: large pages, and how much the host can spare | The first touch of 4 KiB takes 10 to 20 µs, so a thread has to have the memory ready before: `WHvAdviseGpaRange` takes 167 ms for 1 GiB. Expect no large pages: Windows gave none by itself, asked in six ways, and by request they need a right that an ordinary user doesn't have. On Linux, a login of macOS took 36.3 vCPU-seconds with 31 % of its memory in large pages and 33.0 with all of it, one start each on a Zen 4 | Middle: 200 lines |
-| Translation file | 860 lines: reads that tell whether the host has the bytes in memory already (`preadv2`), holes (`fallocate`), eventfds | Reads that end later by themselves, a sparse file, and another way to tell quick reads from slow ones. macOS starts without the file, and each start then translates anew | Large: 900 lines, and not for a first start |
-| Suspending | 500 lines: registers and the APIC by some 20 calls of KVM | Other calls for the same | Middle: 400 lines, and not for a first start |
-| GPU | A device of QEMU | The card's own memory can be mapped for the guest, and the driver can import the guest's. In both ways a buffer went back and forth without a wrong word. But an import writes the first byte of each page back, so a write to it at that moment is lost, by Vulkan and by Direct3D 12: the vCPUs have to be stopped for the driver's call. Known gap: a write by one of QEMU's own threads to such a byte, as of a disk read, can still be lost | Not known |
+| Devices | QEMU's. The accelerator hands each access on | The same ones. It decodes the `mov` by itself | Nothing |
+| vCPUs, interrupts | Start, CPUID, run loop, calls, threads, stopping | The table above, in C | Nothing |
+| Memory | Ranges, some of them read-only, and a doorbell by which the monitor calls without an exit | Ranges and read-only ones. While one is mapped or unmapped, accesses to it come out, some of them as if it were mapped, and the vCPU makes them again. In a trial where three vCPUs and a thread of the host wrote to such a range, no write was lost. The platform's doorbells are for addresses in memory and not for ports, so that call is an exit | Nothing |
+| The monitor's memory | Linux gives it as it is touched | Windows counts it as it is committed: 64 MiB at a time, when the monitor first comes there | Nothing |
+| Speed of memory | Large pages, and how much the host can spare | The first touch of 4 KiB takes 10 to 20 µs, so a thread has to have the memory ready before: `WHvAdviseGpaRange` takes 167 ms for 1 GiB. Expect no large pages: Windows gave none by itself, asked in six ways, and by request they need a right that an ordinary user doesn't have. On Linux, a login of macOS took 36.3 vCPU-seconds with 31 % of its memory in large pages and 33.0 with all of it, one start each on a Zen 4 | Small: 100 lines |
+| Translation file | Reads that tell whether the host has the bytes in memory already (`preadv2`), holes (`fallocate`), eventfds | Reads that end later by themselves, a sparse file, and another way to tell quick reads from slow ones. Until then each start translates anew | Large: 900 lines |
+| Suspending | Registers and the APIC by some 20 calls of KVM | Other calls for the same | Middle: 400 lines |
 
-A first start would be the first four rows, some 800 lines. How fast it then feels depends on the fifth, and on what [measurements.md](measurements.md) says of short sleeps: they end 20 to 30 µs late there.
+How fast it feels has not been looked at. [measurements.md](measurements.md) says that short sleeps end 20 to 30 µs late there.
