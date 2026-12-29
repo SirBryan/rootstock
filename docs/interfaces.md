@@ -500,9 +500,15 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
   `write` false, as ARM has it.
 - **Exclusives.** LDXR notes its address and what it read in `Cpu.excl_addr` and `excl_val`; STXR is a compare-and-exchange with that value, and then closes the monitor (`excl_addr` = `u64::MAX`), as
   CLREX does. So no store of another vCPU needs to know of a monitor. If others change the value and change it back in between, that STXR succeeds, where ARM's would fail. Nobody can tell where the vCPU accessed nothing
-  else in between: it is as if LDXR came right before STXR, behind all that the others did. Where there was another access it is a wrong answer: whoever takes the first node off a list loads the node's `next` between the two, and that is out
-  of date once others have taken two nodes and put the first one back. So for such pairs, and only for them:
-  - **A unit notes that something came between.** Before the first access behind an LDXR it stores a byte into `excl_addr` that makes it no address (`Cpu::BETWEEN`), and so it does before a call or a return and on every other way out
+  else in between: it is as if LDXR came right before STXR, behind all that the others did. Where something was loaded in between it can be a wrong answer: whoever takes the first node off a list loads the node's `next` between the two, and that is out
+  of date once others have taken two nodes and put the first one back.
+  - **What is left as the store comes decides.** A pair is *strict* if a register or a flag then hangs on something that was loaded in between, whether anybody reads it or not, or if a branch on such a value had two ways that both lead to a
+    store-exclusive. It is too if a store or a call comes between, and wherever the translator can't follow. All others go by the value, also one with a load that only decides whether to go on to the store: programs count an object's users
+    so, and look at a flag of its class in between. That flag can be out of date then; [plan.md](plan.md) has it among the differences from an ARM CPU. The same source compiled for LSE is a load, a look at the flag and a CAS, which goes by the
+    value on every CPU.
+
+  For strict pairs, and only for them:
+  - **A unit notes that something came between.** At the latest before the STXR it stores a byte into `excl_addr` that makes it no address (`Cpu::BETWEEN`), and so it does before a call or a return and on every other way out
     with a pair open: no unit knows what another one does, so a pair in two units counts as one with something between. The runtime does the same where it lets a vCPU into a unit with the monitor closed, as after an interrupt that the guest
     doesn't see. LDXR writes the address anew. A unit doesn't end inside a pair because another begins there. A page's end can't be helped.
   - **Its STXR is done by hand**, by the way that it takes for another address as well, so the others have the code that they would have without this. It fails unless `Memory::is_kept_alone`: that no other vCPU has stored anything since this vCPU
