@@ -6,7 +6,7 @@
 //! asks, with a device tree of this machine. With `ROOTSTOCK_QEMU` in the environment,
 //! the same machine runs in QEMU.
 #[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
+    not(all(any(target_os = "linux", windows), target_arch = "x86_64")),
     allow(dead_code, reason = "only its tests run without the machine")
 )]
 mod calls;
@@ -27,27 +27,42 @@ mod kvm;
 mod linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod machine;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "windows.rs"]
+mod machine;
+#[cfg_attr(
+    not(all(windows, target_arch = "x86_64")),
+    allow(
+        dead_code,
+        reason = "only its tests run where another hypervisor does this"
+    )
+)]
+mod mov;
 mod places;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod qemu;
 #[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
+    not(all(any(target_os = "linux", windows), target_arch = "x86_64")),
     allow(dead_code, reason = "only its tests run without the machine")
 )]
 mod serial;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sleep;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod start;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stored;
 mod tree;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod whp;
 
 pub use calls::End;
 pub use image::flat;
 pub use linux::{Linux, Placed};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use machine::{Control, Machine, Outcome, Saved};
+pub use machine::Saved;
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+pub use machine::{Control, Machine, Outcome};
 
 /// The device tree that a kernel gets in this machine, without first programs or random bytes.
 #[must_use]

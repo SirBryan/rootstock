@@ -109,12 +109,32 @@ ROOTSTOCK_QEMU=PROGRAM cargo xtask vm
 
 There QEMU itself puts Linux into memory, with a device tree of all its devices.
 
+### On Windows
+
+`Machine` also runs under the Windows Hypervisor Platform, a feature of Windows that has to be on. It has what the monitor's own tests and
+the programs of `bare` need: no Linux, no translation file, no suspending. The monitor and the programs are built as for Linux, and the same tests take
+them from the environment:
+
+```sh
+cargo build --release -p monitor --features selftest --target x86_64-unknown-none
+cargo build --release -p bare --target aarch64-unknown-none-softfloat
+export ROOTSTOCK_MONITOR=$PWD/target/x86_64-unknown-none/release/monitor
+export ROOTSTOCK_BARE=$PWD/target/aarch64-unknown-none-softfloat/release/bare
+cargo test -p run-vm --test machinery -- --ignored --test-threads=1
+BARE_ONLY=exclusives cargo test -p run-vm --test windows -- --ignored
+```
+
+What has passed there: [docs/windows.md](../../docs/windows.md).
+
 ## Where things are
 
 - `src/machine.rs`: the machine, its calls and its serial port. `src/kvm.rs`: KVM's interface.
+- `src/windows.rs`: the machine on Windows. `src/whp.rs`: the interface of its hypervisor. `src/mov.rs`: which access an instruction makes to a device,
+  as nobody says it there.
 - `src/start.rs`: what is in the monitor's memory at its first instruction. `src/calls.rs`: what its calls, its log and the end mean.
 - `src/linux.rs`: where a kernel goes. `src/tree.rs`: the device tree. `src/serial.rs`: the PL011. `src/places.rs`: where
   devices are.
 - `src/qemu.rs`: the same machine in QEMU.
 - `src/image.rs`: `flat`, which makes the monitor's flat file from the linker's ELF file.
-- `tests/machinery.rs`: the monitor's own tests. `tests/guests.rs`: ARM guests.
+- `tests/machinery.rs`: the monitor's own tests. `tests/guests.rs`: ARM guests. `tests/windows.rs`: the programs of `bare` on Windows.
+  `tests/judge`: how such a program's answers are compared with a real chip's.

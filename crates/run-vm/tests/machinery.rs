@@ -1,5 +1,5 @@
-//! The monitor's own machinery on KVM: `cargo xtask vm` builds the monitor and runs these.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+//! The monitor's own machinery on KVM: `cargo xtask vm` builds the monitor and runs these. Most of them run on Windows too: the crate's README.
+#![cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 #[cfg(test)]
 mod tests {
     use run_vm::{End, Machine, Outcome, flat};
@@ -102,6 +102,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn the_cpu_waits_for_work_inside_the_machine_or_not_at_all() {
@@ -263,7 +264,11 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn old_code_ends_at_a_dsb_even_on_vcpus_that_have_no_cpu() {
-        for (cpus, share_one) in [(2, false), (4, false), (2, true), (3, true)] {
+        let each_has_one = [(2, false), (4, false)].into_iter();
+        // The platform on Windows doesn't say that a vCPU has none.
+        let shares = [(2, true), (3, true)].into_iter();
+        for (cpus, share_one) in each_has_one.chain(shares.filter(|_| cfg!(target_os = "linux"))) {
+            #[cfg(target_os = "linux")]
             if share_one {
                 stay_here();
             }
@@ -278,6 +283,7 @@ mod tests {
     }
 
     /// This thread, and those that it starts from now on, stay on the CPU that it is on.
+    #[cfg(target_os = "linux")]
     fn stay_here() {
         // SAFETY: asks for the CPU that this thread runs on.
         let cpu = unsafe { libc::sched_getcpu() };
