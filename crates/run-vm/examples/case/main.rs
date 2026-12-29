@@ -3,10 +3,12 @@
 //! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`. With `--rest` each monitor starts with an empty translation
 //! file, once with some seconds of rest in the case and behind it and once with none, and then once more with what is in that file. With `--own`
 //! each has a vCPU of its own for work that can wait, and then none. With `--rounds` each is started once a round, and what a part takes is compared
-//! with the first one's in the same round.
+//! with the first one's in the same round, and for the last monitor with the best that it ever took: many times that is an error.
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod apart;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+mod best;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod whose;
 
@@ -21,6 +23,7 @@ mod on_kvm {
     use run_vm::{Control, End, Machine, flat};
 
     use crate::apart::{against, word};
+    use crate::best;
     use crate::whose::Whose;
 
     type Error = Box<dyn std::error::Error>;
@@ -151,13 +154,14 @@ mod on_kvm {
                 return Err(format!("there is no case {name}").into());
             }
         }
+        let mut over = 0;
         for (number, case) in CASES.iter().enumerate() {
             if names.is_empty() && ![DISK, ENGINE].contains(&case.name)
                 || names.contains(&case.name)
             {
                 println!("{}", case.name);
                 if let Some(rounds) = rounds {
-                    by_rounds(monitors, &loaded, rounds, case.name, |monitor| {
+                    over += by_rounds(monitors, &loaded, rounds, case.name, |monitor| {
                         let place = Place {
                             monitor,
                             small_pages: false,
@@ -299,6 +303,15 @@ mod on_kvm {
                     told?;
                 }
             }
+        }
+        if rounds.is_some() {
+            println!("SPEED done");
+        }
+        if over != 0 {
+            return Err(format!(
+                "{over} parts are far from the best that they ever took: the lines with SPEED over"
+            )
+            .into());
         }
         Ok(())
     }
@@ -579,7 +592,7 @@ mod on_kvm {
         rounds: usize,
         case: &str,
         start: impl Fn(&[u8]) -> Result<Told, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         if rounds == 0 || monitors.len() < 2 {
             return Err("rounds are of two monitors or more".into());
         }
@@ -623,7 +636,20 @@ mod on_kvm {
                 );
             }
         }
-        Ok(())
+        // Of this tree's, which is the last.
+        let last = monitors.len() - 1;
+        let middles = names.iter().filter_map(|name| {
+            let mut its = times.get(&(name.clone(), last))?.clone();
+            its.sort_by(f64::total_cmp);
+            Some((name.as_str(), its[its.len() / 2]))
+        });
+        let took: Vec<_> = middles.collect();
+        let kept = best::of(include_str!("best.txt"), case);
+        let lines = best::beside(&kept, &took);
+        for (word, line) in &lines {
+            println!("SPEED {word} {case} | {line} | {cpu} | {}", files[last]);
+        }
+        Ok(lines.iter().filter(|(word, _)| *word == "over").count())
     }
 
     /// The places take turns, and the middle of each one's starts counts.

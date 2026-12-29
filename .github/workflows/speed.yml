@@ -1,6 +1,7 @@
 # Times what users feel, the start of a program, a click, a fault, a call of the kernel, against the last release, round by round. Counts of
-# instructions miss what the CPU waits for. It decides nothing: a slower part makes no job red, its line begins with "SPEED slower". Only a run that
-# got to its end says "SPEED done". GitHub's /dev/kvm is itself in a virtual machine, so ways out of the guest cost a multiple there.
+# instructions miss what the CPU waits for. A part that is slower makes no job red, its line begins with "SPEED slower". One that takes a multiple of
+# the best that it ever took does, however many releases have had that: "SPEED over". Only a run that got to its end says "SPEED done". GitHub's
+# /dev/kvm is itself in a virtual machine, so ways out of the guest cost a multiple there.
 name: Speed
 
 on:
@@ -72,7 +73,7 @@ jobs:
       - name: The cases
         shell: bash
         env:
-          CASES: ${{ inputs.cases || 'begin click range events kernel-calls' }}
+          CASES: ${{ inputs.cases || 'begin click range events kernel-calls retain' }}
           ROUNDS: ${{ inputs.rounds || 15 }}
         run: |
           read -r first < others.list
@@ -80,4 +81,3 @@ jobs:
           while read -r other; do before+=(--before "others/$other"); done < others.list
           read -ra cases <<< "$CASES"
           cargo xtask case --rounds "$ROUNDS" "${before[@]}" "${cases[@]}"
-          echo "SPEED done"

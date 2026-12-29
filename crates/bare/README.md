@@ -99,6 +99,11 @@ in the middle, and in 4 of 5 rounds, against each place of the first monitor. Su
 don't: from 27 to 29 December 2026 the start of a program (`begin`) got 18 % slower with 2 % more instructions. So
 [`speed.yml`](../../.github/workflows/speed.yml) compares some cases with the last release each night.
 
+The last release may be slow already: from 0.1.0-beta.1 to 0.1.0-beta.3 a pair of exclusives with a load in between, which code built for older chips has for every
+object it counts, stopped all vCPUs. So [`best.txt`](../run-vm/examples/case/best.txt) keeps the best time that a part ever took on GitHub's machines, and
+this tree's monitor is an error if it takes over 3 times that, or if such a part isn't measured any more (`SPEED over`). The head of the list says who
+changes it. The times are in the lines `SPEED took` of `speed.yml`.
+
 With `--counts` each part is told by itself, once: what every vCPU did, in shares of the time, that the host had no CPU
 for it, and for how long how many were at work at once; and then all that the monitor did.
 

@@ -1,0 +1,2 @@
+# CASE | PART | the best middle time that it ever took on GitHub's machines, whose /dev/kvm is itself in a virtual machine: speed.yml, "SPEED took".
+# Whoever makes a part faster lowers its time here in the same commit. Whoever raises one, or takes it out, gives the reason in the commit.
