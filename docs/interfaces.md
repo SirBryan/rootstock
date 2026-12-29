@@ -260,7 +260,7 @@ pub struct Unit {
     pub exits: Vec<Exit>,             // { host: u32, target: i64, stays: bool }: direct branches that leave, a `jmp`, `call` or conditional jump by 4 bytes each, patchable: host is the opcode's last byte, and host + 1 is 4-aligned
     pub relocs: Vec<Reloc>,
     pub is_region: bool,              // of several pages: nobody goes on in its middle
-    pub low: [u32; 2],                // the vector registers whose bits are zero from 32 on, and those from 64 on, wherever a vCPU goes on in the middle: a bit each
+    pub low: Vec<Low>,                // { first: u32, last: u32, register: u8, from_64: bool }: the zeros that a vCPU must have to go on at the rows that begin from first to last
 }
 pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 }, Site { at: u32 } }
 ```
@@ -320,13 +320,14 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 
 **`enter` says that a vCPU may go on at the row's start whatever it did before**, with the registers where the row's map has them and NZCV where `flags` says. Every register is in its place in the vCPU as well then, which the runtime has filled: the code may count on that until it changes the register, as on what it has stored there itself. So the code from there on counts on nothing but the ARM CPU's state:
 in between a debugger may have written registers, or a signal's handler have been left. False is always right, and is what a row says unless its emitter knows better. It is false where a later row of the unit counts on something that
-an earlier instruction left: a vector register's upper bits known to be zero or its lanes no NaN, a scratch register that still holds a value, flags that are in EFLAGS as well as in memory, the sum that a switch's index comes from, an ISB
+an earlier instruction left: a vector register's lanes known to be no NaN, a scratch register that still holds a value, flags that are in EFLAGS as well as in memory, the sum that a switch's index comes from, an ISB
 that has done the next one's work. It is false also for whatever is no start of an ARM instruction on the unit's main way, and while the pages of programs are open to EL1.
 
-**`Unit.low` says what a vCPU must have to go on at any such row**: zeros in the upper bits of these vector registers. ARM clears them with each scalar result, and x86 takes them from the first source. So a sum that goes round in a loop
+**`Unit.low` says what a vCPU must have to go on at some of these rows**: zeros in the upper bits of a vector register, from 32 or 64 on. ARM clears them with each scalar result, and x86 takes them from the first source. So a sum that goes round in a loop
 needs an instruction that clears them in the very chain that the loop waits for, unless they are known to be zero where the loop begins, which they are if every way there leaves them so. The unit's own code sees to that: nothing is known
 where it is entered by a link, a table or a return, nor behind a call, and what comes in there with a full upper half meets the instruction that clears it. A place that the code counts on it from is no entry. But whoever goes on in the middle came none of these ways. So who takes a vCPU there
 looks at these registers as they are now, as it looks at NZCV, and if one has something there the vCPU goes on in other code. Whoever only goes back to the row that it was at, with no register changed, needs no look.
+What is known where a loop begins is asked at all rows of the unit. Behind an instruction that leaves the zeros itself, as each load of a number does, they are asked from its own row to the last one that counts on them in the same straight run.
 The state is ARM's at every row all the same: an exception in the loop shows the upper halves that the instructions gave.
 
 **Stubs**: where translated code asks the runtime. `call` with `rax`, `rcx`, `rdx` as arguments and results; every other register is kept unless the table says otherwise.
