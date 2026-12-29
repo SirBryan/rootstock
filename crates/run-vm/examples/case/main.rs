@@ -585,7 +585,7 @@ mod on_kvm {
 
     /// Each monitor is started once a round, without counting, and each round begins with another one. A host with other work has another speed each
     /// minute, so a time is compared with the first monitor's in the same round. That one may be given several times, as a control: a part is only
-    /// called slower or faster than it if it is so against each of them.
+    /// called slower or faster than it if it is so against each of them. One of the others that falls is said and left out from there on.
     fn by_rounds(
         files: &[&str],
         monitors: &[Vec<u8>],
@@ -602,9 +602,34 @@ mod on_kvm {
             .map_or("?", |(_, name)| name);
         let mut names: Vec<String> = Vec::new();
         let mut times: BTreeMap<(String, usize), Vec<f64>> = BTreeMap::new();
+        let last = monitors.len() - 1;
+        let mut gone: Vec<&Vec<u8>> = Vec::new();
         for round in 0..rounds {
             for which in (0..monitors.len()).map(|place| (round + place) % monitors.len()) {
-                let told = start(&monitors[which])?;
+                let monitor = &monitors[which];
+                if gone.contains(&monitor) {
+                    continue;
+                }
+                let told = match start(monitor) {
+                    Ok(told) => told,
+                    Err(error) => {
+                        // An old one may have a fault that is mended by now, and then says nothing of this tree's.
+                        let is_last = *monitor == monitors[last];
+                        let word = if is_last { "over" } else { "fell" };
+                        let error = error.to_string();
+                        println!(
+                            "SPEED {word} {case} | {} | round {} | {cpu} | {}\n{error}",
+                            error.lines().next().unwrap_or_default(),
+                            round + 1,
+                            files[which]
+                        );
+                        if is_last {
+                            return Ok(1);
+                        }
+                        gone.push(monitor);
+                        continue;
+                    }
+                };
                 for (name, time) in told.console.lines().filter_map(timed) {
                     if !names.iter().any(|known| known == name) {
                         names.push(name.to_owned());
@@ -637,7 +662,6 @@ mod on_kvm {
             }
         }
         // Of this tree's, which is the last.
-        let last = monitors.len() - 1;
         let middles = names.iter().filter_map(|name| {
             let mut its = times.get(&(name.clone(), last))?.clone();
             its.sort_by(f64::total_cmp);
