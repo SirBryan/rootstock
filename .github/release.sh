@@ -469,9 +469,10 @@ License: GPL-2.0-or-later OR LGPL-3.0-or-later. \`THIRD-PARTY.txt\` in each arch
 EOF
 }
 
-# page TREE: text as a release's page has to have it. There a line's end is a line's end, and a link has no place to begin from.
+# Text as a release's page has to have it. There a line's end is a line's end, and a link has no place to begin from. It leads to the text as it
+# is now: what a guide said on the day of the release may have been wrong, or have changed since.
 page() {
-  sed -E "s#\\]\\(([^):]+)\\)#](${1//&/\\&}/\\1)#g" | awk '
+  sed -E 's#\]\(([^):]+)\)#](https://github.com/steelbrain/rootstock/blob/master/\1)#g' | awk '
     /^```/ { code = !code }
     code || /^```/ || /^ *$/ || /^[-#|]/ { if (NR > 1) print ""; printf "%s", $0; whole = code || /^```/ || /^ *$/ || /^[#|]/; next }
     whole { print ""; printf "%s", $0; whole = 0; next }
@@ -484,7 +485,7 @@ publish() { # nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
   local files=("$4"/rootstock-*.tar.gz "$4/SHA256SUMS")
   (cd "$4" && sha256sum --quiet -c SHA256SUMS) && [[ ${#files[@]} == 4 ]] || die "$4 doesn't have the three archives and their sums"
   notes "$kind" "$version" "$commit" >"$scratch/words"
-  page "https://github.com/steelbrain/rootstock/blob/$commit" <"$scratch/words" >"$scratch/notes"
+  page <"$scratch/words" >"$scratch/notes"
   # While Rootstock is in beta GitHub is to call none of them the latest.
   args=(--target "$commit" --notes-file "$scratch/notes" --prerelease --latest=false)
   case $kind in
@@ -524,7 +525,7 @@ text() { # VERSION
   commit=$(gh release view "v$1" --json targetCommitish --jq .targetCommitish)
   gh api "repos/$GH_REPO/contents/.github/release.sh?ref=$commit" -H 'Accept: application/vnd.github.raw' >"$script"
   notes versioned "$1" "$commit" >"$scratch/words"
-  page "https://github.com/steelbrain/rootstock/blob/$commit" <"$scratch/words" >"$scratch/new"
+  page <"$scratch/words" >"$scratch/new"
   diff "$scratch/page" "$scratch/new" || true
   does versioned gh release edit "v$1" --notes-file "$scratch/new"
 }
