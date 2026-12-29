@@ -126,6 +126,17 @@ Not for others are QEMU's options that begin with `x-`, and the environment vari
 A suspended macOS goes on with the monitor, the QEMU and the disks of its start, all as they were. A state of Rootstock's can't be loaded by TCG, nor one of TCG's by Rootstock: QEMU says so, ends with code 1 before anything of macOS has run, and leaves the
 state's file as it was. So a macOS that was suspended under one goes on under it, or is started anew.
 
+**What doesn't fit is refused while the state is loaded**, before anything has changed. The state and the disks stay as they were, and `query-migrate` has the reason in one sentence: another number of vCPUs, another size of
+memory, a disk that has changed since, a form of the state that this monitor doesn't know, or damage in what the monitor saved. For what only the monitor knows, QEMU starts it once to look, which takes some milliseconds. Both have
+to know that way: `MONITOR_LOOKS` in `monitor_abi.h`. If one of them is older, the monitor refuses at `cont`, when the disks are marked as used and the state is lost.
+
+**What shows only at `cont`:** that a disk can't be marked as used, or that the state's file was cut short and reads as zeros behind that. QEMU ends then, and the state can still be used. If the monitor itself fails later in the
+start, it can't.
+
+**Who copies a virtual machine's folder** while macOS is suspended has to keep the times of the files, as `cp -a` does. A disk with another time counts as changed, and the state is refused. The monitor's part of a state fits
+another PC too, also with a CPU that can do less, as macOS is told what Rootstock has and not what the CPU has. Nobody has tried that with macOS, whose graphics card is in the state as well. A CPU with addresses of fewer than 41
+bits, by `address sizes` in `/proc/cpuinfo`, refuses the state of a PC with more, and the other way round.
+
 ## Versions
 
 The memory that the monitor and QEMU share has a version: `VERSION` in [`crates/abi`](../crates/abi/src/lib.rs), `MONITOR_VERSION` in QEMU. The two
