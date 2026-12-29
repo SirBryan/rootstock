@@ -58,6 +58,8 @@ Monitor ABI 8, as before.
   that starts macOS with more than 16 vCPUs has to look for that first. macOS 27.3 comes up with 20 numbered in a row.
   With more than 16 numbered the other way its kernel stops as it starts ("No redistributor for CPU 16"), and the monitor's log now has a line about that.
 - A line in the log when the guest starts a CPU that the machine doesn't have, with the number that it asked for, and one when the guest resets the machine, with how long after its start.
+- A machine with more vCPUs than the monitor's memory is enough for is refused as it starts, with a sentence that says so. Before, the monitor ended with "memory allocation failed" as one of them was started.
+  The 1 GiB that QEMU gives at the least is enough for 64.
 
 ## 0.1.0-beta.5 - 2026-12-29
 
