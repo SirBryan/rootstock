@@ -1798,13 +1798,26 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn whoever_counts_holders_of_objects_stops_no_other_vcpu() {
-        let (console, log) = console_and_log("retain");
+        stops_no_other_vcpu("retain", " holders counted");
+    }
+
+    /// The same for whoever writes what it has loaded from elsewhere, as compilers make it of an update of a word.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
+    fn whoever_writes_what_it_loaded_from_elsewhere_stops_no_other_vcpu() {
+        let console = stops_no_other_vcpu("write", " words written");
+        assert!(console.contains("0 words are wrong;"), "{console}");
+    }
+
+    /// The others stay in ARM code while this case does its pairs, whose number is in the line that ends so.
+    fn stops_no_other_vcpu(case: &str, end: &str) -> String {
+        let (console, log) = console_and_log(case);
         let number = |line: &str, before: &str, behind: &str| -> Option<u64> {
             let (_, rest) = line.split_once(before)?;
             rest.split_once(behind)?.0.parse().ok()
         };
-        let all =
-            (console.lines()).find_map(|line| line.strip_suffix(" holders counted")?.parse().ok());
+        let all = (console.lines())
+            .find_map(|line| line.strip_suffix(end)?.rsplit(' ').next()?.parse().ok());
         let all: u64 = all.unwrap_or_else(|| panic!("{console}"));
         let alone: u64 = (log.lines())
             .filter_map(|line| number(line, "alone for a pair of exclusives ", " times"))
@@ -1812,6 +1825,7 @@ mod tests {
         // One that an interrupt cuts in two may need it.
         assert!(alone * 1000 < all, "{alone} of {all}\n{console}\n{log}");
         assert!(all > 100_000, "{console}");
+        console
     }
 
     /// A pair of exclusives with another load between them needs all others out of its way for a moment. Nothing may come of that for long

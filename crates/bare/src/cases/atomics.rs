@@ -78,7 +78,8 @@ extern "C" fn main() {
             at,
             "3:",
             "ldxr x2, [x9]",
-            "ldr x5, [x9, #8]",
+            "eor x5, x2, x2",
+            "ldr x5, [x9, x5]",
             "stxr w4, x2, [x9]",
             "cbnz w4, 3b"
         );

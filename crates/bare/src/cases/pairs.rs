@@ -1,4 +1,4 @@
-//! Pairs of an exclusive load and store with another load between them that has a part in what is stored, and what they cost those that have
+//! Pairs of an exclusive load and store with another load between them, by way of the first, that has a part in what is stored, and what they cost those that have
 //! nothing to do with them: one vCPU does the pairs, and seven only run code, a stretch of some 20 us again and again.
 //!
 //! On a real chip the pairs of one vCPU are no matter to the others. A machine that can't watch an address as the chip does may have to stop
@@ -40,7 +40,7 @@ fn adds(loses: bool) -> bool {
     let failed: u32;
     // SAFETY: loads and stores of two statics' words, and registers of its own.
     unsafe {
-        asm!("ldxr {v}, [{a}]", "ldr {b:x}, [{b:x}]", "add {v}, {v}, {b:x}", "add {v}, {v}, #1", "cbz {l:w}, 2f",
+        asm!("ldxr {v}, [{a}]", "eor {f:x}, {v}, {v}", "ldr {b:x}, [{b:x}, {f:x}]", "add {v}, {v}, {b:x}", "add {v}, {v}, #1", "cbz {l:w}, 2f",
             "clrex", ".balign 8", "3: subs {l:x}, {l:x}, #1", "b.ne 3b", "2: stxr {f:w}, {v}, [{a}]",
             a = in(reg) COUNT.at(), b = inout(reg) BESIDE.at() => _, l = inout(reg) if loses { 100 * TURNS } else { 0 } => _,
             v = out(reg) _, f = out(reg) failed, options(nostack))

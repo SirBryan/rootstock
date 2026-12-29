@@ -405,6 +405,7 @@ mod tests {
     const STXR: u32 = 0xc803_7c02; // stxr w3, x2, [x0]
     const LDR: u32 = 0xf940_0044; // ldr x4, [x2]
     const STR: u32 = 0xf900_0023; // str x3, [x1]
+    const LDADD: u32 = 0xf823_0024; // ldadd x3, x4, [x1]
     const RET: u32 = 0xd65f_03c0;
 
     /// How often the unit notes that something came between, before its first store-exclusive and in all.
@@ -449,7 +450,8 @@ mod tests {
         const CMP: u32 = 0xeb01_005f; // cmp x2, x1
         const OUT: u32 = 0x5400_0801; // b.ne +64
         assert_eq!(notes(&[LDXR, CMP, STXR, LDR, RET]), [0; 2]);
-        assert_eq!(notes(&[LDXR, STR, STXR, RET]), [1; 2]);
+        assert_eq!(notes(&[LDXR, LDADD, STXR, RET]), [1; 2]);
+        assert_eq!(notes(&[LDXR, STR, STXR, RET]), [0; 2]);
         // On the way out alone.
         assert_eq!(notes(&[LDXR, CMP, OUT, STXR, RET]), [0, 1]);
         // At the end of the words.
@@ -459,7 +461,7 @@ mod tests {
 
     type Pairs = &'static [(&'static str, &'static [u32])];
 
-    /// Nothing is left of what was loaded between the two as they store.
+    /// Nothing is left as they store of what was loaded between the two by way of the first one's value.
     #[rustfmt::skip]
     const BY_VALUE: Pairs = &[
         ("one up, unless a flag behind a pointer in the word says no", &[
@@ -522,9 +524,30 @@ mod tests {
             0xc806_7c04, // stxr w6,x4,[x0]
             0xd65f_03c0, // ret
         ]),
+        ("an address that moves on with the load, and has nothing to do with the word", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf840_8424, // ldr x4,[x1],#8
+            0xaa03_03e4, // mov x4,x3
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a store", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf900_0023, // str x3,[x1]
+            0xc806_7c05, // stxr w6,x5,[x0]
+            0xd65f_03c0, // ret
+        ]),
+        ("a flag of a class at a fixed address, which goes into the word", &[
+            0xc85f_7c02, // ldxr x2,[x0]
+            0xf940_1024, // ldr x4,[x1,#32]
+            0xf940_0084, // ldr x4,[x4]
+            0xb37f_0082, // bfi x2,x4,#1,#1
+            0xc806_7c02, // stxr w6,x2,[x0]
+            0xd65f_03c0, // ret
+        ]),
     ];
 
-    /// Something is, or it can't be told, or something else than a load comes between.
+    /// Something is, or it can't be told, or something else than a load or a plain store comes between.
     #[rustfmt::skip]
     const STRICT: Pairs = &[
         ("a number taken out of a ring, for behind the store", &[
@@ -561,13 +584,6 @@ mod tests {
             0xc85f_7c02, // ldxr x2,[x0]
             0xf940_0044, // ldr x4,[x2]
             0xf280_0024, // movk x4,#1
-            0xc806_7c05, // stxr w6,x5,[x0]
-            0xd65f_03c0, // ret
-        ]),
-        ("an address that moves on with the load, which is not looked at closer", &[
-            0xc85f_7c02, // ldxr x2,[x0]
-            0xf840_8424, // ldr x4,[x1],#8
-            0xaa03_03e4, // mov x4,x3
             0xc806_7c05, // stxr w6,x5,[x0]
             0xd65f_03c0, // ret
         ]),
@@ -625,12 +641,6 @@ mod tests {
             0xc806_7c05, // stxr w6,x5,[x0]
             0xd65f_03c0, // ret
         ]),
-        ("a store", &[
-            0xc85f_7c02, // ldxr x2,[x0]
-            0xf900_0023, // str x3,[x1]
-            0xc806_7c05, // stxr w6,x5,[x0]
-            0xd65f_03c0, // ret
-        ]),
         ("a call", &[
             0xc85f_7c02, // ldxr x2,[x0]
             0x9400_0001, // bl 1f
@@ -659,7 +669,7 @@ mod tests {
             0xc85f_7c02, // ldxr x2,[x0]
             0xaa02_03e5, // mov x5,x2
             0xaa05_03e7, // 1: mov x7,x5
-            0xf940_0025, // ldr x5,[x1]
+            0xf940_0045, // ldr x5,[x2]
             0xf100_0463, // subs x3,x3,#1
             0x54ff_ffa1, // b.ne 1b
             0xc806_7c07, // stxr w6,x7,[x0]

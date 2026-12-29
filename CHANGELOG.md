@@ -8,6 +8,12 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+### Fixed
+
+- Pairs of LDXR and STXR that load something in between no longer stop the other virtual processors, unless its address comes from what LDXR has read. In an iOS simulator objects whose
+  class changes have such pairs, and still slowed the whole guest down in 0.1.0-beta.4. Those that remain are lists whose first node is taken off by such a pair. [plan.md](docs/plan.md#6-known-differences-from-an-arm-cpu) says which
+  programs could go wrong by it: hand-written ones that read a number at a fixed place between the two, and rely on STXR to fail if that has changed.
+
 ## 0.1.0-beta.4 - 2026-12-29
 
 Monitor ABI 8, as in 0.1.0-beta.3. A machine that was suspended under that one can go on with this one: tried once, with macOS 27.3 on an Intel CPU. But

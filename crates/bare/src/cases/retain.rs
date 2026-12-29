@@ -4,7 +4,16 @@
 //! The count is in the object's first word, with where its class is. A holder more or less is a pair of exclusives with a load in between: from
 //! that word to the class, and from there a flag that says whether the class has a way of its own for this. So runtimes of languages do it that
 //! are built for chips without atomic instructions, for every other line of a program. On a real chip that is some nanoseconds, and nothing to the others.
+//!
+//! And (`take`) threads that take the first node off one list and put it back. What the store then writes was loaded in between, so a machine that can't
+//! watch an address as the chip does has to see to it that nobody else took part meanwhile. It is right only if each node has one owner at a time and
+//! all are there at the end.
+//!
+//! And (`write`) threads that write into a word of their own, by such a pair, what they loaded in between from a place that the word has nothing to do with: a
+//! flag of a class, a number that the compiler has put on the stack, and one that the thread has for itself. Compilers make that of an update of a
+//! word, and for a chip with atomic instructions the same source looks at the value alone. So that has to be as cheap as counting.
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use super::common::{Line, together};
 use super::now;
@@ -13,6 +22,15 @@ use crate::psci::cpu_off;
 use crate::start::number;
 
 static CPUS: Line = Line::new();
+/// What they do.
+static KIND: Line = Line::new();
+const COUNTS: u64 = 0;
+const TAKES: u64 = 1;
+const WRITES: u64 = 2;
+/// The list's first node.
+static FIRST: Line = Line::new();
+/// How often a node had an owner already, or how many words are wrong.
+static TWICE: Line = Line::new();
 /// How many of them have objects in each part, which is a fifth of a second.
 /// One vCPU is the clock.
 const PARTS: [u64; 5] = [0, 1, 2, 4, u64::MAX];
@@ -31,6 +49,138 @@ static ROOT: Line = Line::new();
 pub(crate) fn run(cpus: u64) -> ! {
     CPUS.set(cpus);
     climb(Granule::K16, main)
+}
+
+pub(crate) fn takes(cpus: u64) -> ! {
+    KIND.set(TAKES);
+    run(cpus)
+}
+
+pub(crate) fn writes(cpus: u64) -> ! {
+    KIND.set(WRITES);
+    run(cpus)
+}
+
+/// Adds `more` to the word at `at` by three pairs, a third of it each, and puts a flag of the class into it.
+fn write(at: *mut u64, class: u64, more: u64) {
+    let mut stack = [0_u64; 2];
+    // SAFETY: loads and stores of the word, the class and an array on the stack, and registers of its own.
+    unsafe {
+        asm!(
+            // The flag, by the class's address.
+            "2: ldxr {word}, [{at}]",
+            "ldr {other}, [{class}, #32]",
+            "and {other}, {other}, #4",
+            "orr {word}, {word}, {other}",
+            "add {word}, {word}, {more}",
+            "stlxr {failed:w}, {word}, [{at}]",
+            "cbnz {failed:w}, 2b",
+            // By way of the stack.
+            "str {more}, [{stack}]",
+            "3: ldxr {word}, [{at}]",
+            "str {word}, [{stack}, #8]",
+            "ldr {other}, [{stack}]",
+            "ldr {word}, [{stack}, #8]",
+            "add {word}, {word}, {other}",
+            "stxr {failed:w}, {word}, [{at}]",
+            "cbnz {failed:w}, 3b",
+            // The thread's own.
+            "4: ldaxr {word}, [{at}]",
+            "mrs {other}, tpidrro_el0",
+            "ldr {other}, [{other}]",
+            "add {word}, {word}, {other}",
+            "stlxr {failed:w}, {word}, [{at}]",
+            "cbnz {failed:w}, 4b",
+            at = in(reg) at, class = in(reg) class, more = in(reg) more, stack = in(reg) stack.as_mut_ptr(),
+            word = out(reg) _, other = out(reg) _, failed = out(reg) _,
+            options(nostack)
+        );
+    };
+}
+
+/// Until the part is over. How many pairs it did.
+fn has_words(part: u64) -> u64 {
+    const MORE: u64 = 8;
+    let own = MEMORY.get() + number() as u64 * PAGE;
+    // What the thread has for itself.
+    // SAFETY: memory of ours.
+    unsafe { reach::<u64>(own + OBJECTS * 64).write_volatile(MORE) };
+    set!("tpidrro_el0", own + OBJECTS * 64);
+    let word = |n: u64| (own + n * 64) as *mut u64;
+    // SAFETY: as above.
+    (0..OBJECTS).for_each(|n| unsafe { word(n).write_volatile(0) });
+    let mut turns = 0;
+    while PART.get() == part {
+        (0..OBJECTS).for_each(|n| write(word(n), MEMORY.get(), MORE));
+        turns += 1;
+    }
+    for n in 0..OBJECTS {
+        // SAFETY: as above.
+        let found = unsafe { word(n).read_volatile() };
+        TWICE.add(u64::from(turns != 0 && found != (3 * MORE * turns) | 4));
+    }
+    3 * OBJECTS * turns
+}
+
+/// The list's first node, which is no longer in it, or 0.
+fn take() -> u64 {
+    let node;
+    // SAFETY: loads and stores of a static and of the list's nodes, which are memory of ours, and registers of its own.
+    unsafe {
+        asm!(
+            "2: ldaxr {node}, [{first}]",
+            "cbz {node}, 3f",
+            "ldr {next}, [{node}]",
+            "stxr {failed:w}, {next}, [{first}]",
+            "cbnz {failed:w}, 2b",
+            "b 4f",
+            "3: clrex",
+            "4:",
+            first = in(reg) FIRST.at(), node = out(reg) node, next = out(reg) _, failed = out(reg) _, options(nostack)
+        );
+    };
+    node
+}
+
+/// Puts it in front of the list.
+fn give(node: u64) {
+    // SAFETY: as above.
+    unsafe {
+        asm!(
+            "ldr {old}, [{first}]",
+            "2: str {old}, [{node}]",
+            "3: ldxr {now}, [{first}]",
+            "cmp {now}, {old}",
+            "b.ne 4f",
+            "stlxr {failed:w}, {node}, [{first}]",
+            "cbnz {failed:w}, 3b",
+            "b 5f",
+            "4: clrex",
+            "mov {old}, {now}",
+            "b 2b",
+            "5:",
+            first = in(reg) FIRST.at(), node = in(reg) node, old = out(reg) _, now = out(reg) _, failed = out(reg) _,
+            options(nostack)
+        );
+    };
+}
+
+/// Until the part is over. How many nodes it took and gave back.
+fn has_nodes(part: u64) -> u64 {
+    let mut done = 0;
+    while PART.get() == part {
+        let node = take();
+        if node == 0 {
+            continue;
+        }
+        // SAFETY: the node's second word, which only atomic accesses are to.
+        let owner = unsafe { AtomicU64::from_ptr((node + 8) as *mut u64) };
+        TWICE.add(owner.swap(1, SeqCst));
+        owner.store(0, SeqCst);
+        give(node);
+        done += 1;
+    }
+    done
 }
 
 /// Adds `more` to the count of the object at `at`. Classes and objects are at addresses below 2^47.
@@ -101,6 +251,13 @@ extern "C" fn main() {
         low.map(at, 3, at, NORMAL | PXN | UXN);
     }
     ROOT.set(low.root);
+    let takes = KIND.get() == TAKES;
+    if takes {
+        use_low(low.root);
+        for n in 0..OBJECTS {
+            give(memory + PAGE + n * 64);
+        }
+    }
     together(cpus);
     let hz = read!("cntfrq_el0");
     let wait = |ticks: u64| {
@@ -131,7 +288,12 @@ extern "C" fn main() {
             );
         };
         if having > 0 {
-            tell("a holder counted", having, HELD.get());
+            let what = match KIND.get() {
+                COUNTS => "a holder counted",
+                TAKES => "a node taken and put back",
+                _ => "a word written",
+            };
+            tell(what, having, HELD.get());
         }
         if having < cpus - 1 {
             tell(
@@ -143,7 +305,19 @@ extern "C" fn main() {
         counted += HELD.get();
     }
     PART.set(PARTS.len() as u64 + 1);
-    say!("{counted} holders counted");
+    if takes {
+        let mut left = 0;
+        while take() != 0 {
+            left += 1;
+        }
+        let twice = TWICE.get();
+        say!("{counted} nodes taken, {twice} with an owner, and {left} of {OBJECTS} left");
+    } else if KIND.get() == WRITES {
+        let wrong = TWICE.get();
+        say!("{wrong} words are wrong; {counted} words written");
+    } else {
+        say!("{counted} holders counted");
+    }
 }
 
 pub(crate) fn other() -> ! {
@@ -153,7 +327,11 @@ pub(crate) fn other() -> ! {
         let part = n as u64 + 1;
         PART.wait_for(|now| now >= part);
         if me <= having {
-            HELD.add(has_objects(part));
+            HELD.add(match KIND.get() {
+                COUNTS => has_objects(part),
+                TAKES => has_nodes(part),
+                _ => has_words(part),
+            });
         } else {
             RUN.add(runs_code(part));
         }
