@@ -1009,8 +1009,9 @@ impl Cache {
         let placed = Units::new([&user.code, &kernel.code]);
         let places = Places::default();
         let (tagged, changed, made_room) = (Frames::new(), Frames::new(), Frames::new());
-        // Few frames are in either.
-        let (splits, written) = (changed.beside(), made_room.beside());
+        // Few frames are in any of the four. Of those that made room a full cache knows thousands, so whoever makes a unit would take the
+        // lock for most of what is beside them.
+        let (splits, written) = (changed.beside(), tagged.beside());
         let records = Arc::new(Pages::new(user.code.len() + kernel.code.len(), waits));
         let codes = [user.code.entries(), kernel.code.entries()];
         let code = [user.code, kernel.code].map(|area| Pool::new(area, waits));

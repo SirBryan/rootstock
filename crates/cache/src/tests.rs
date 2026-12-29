@@ -4943,6 +4943,9 @@ fn the_pages_that_came_first_make_room() {
 
     let digest = |frame: u64| b.cache.digest(&page(frame));
     assert!((0..units - 1).all(|frame| digest(frame) == Some(its_digest(frame))));
+    // Whoever makes a unit asks this each time, and is to have the lock for it only where a program did write.
+    let is_known = |frame: u64| b.cache.not_written.has(page(frame).frame);
+    assert!((0..units - 1).all(is_known));
     b.change(1);
     assert_eq!((digest(0), digest(1)), (Some(its_digest(0)), None));
     assert_eq!(digest(2), Some(its_digest(2)));
