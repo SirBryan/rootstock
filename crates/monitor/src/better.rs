@@ -117,7 +117,7 @@ pub(crate) static TOLD: Told = Told {
     next: AtomicU64::new(0),
 };
 
-/// Counts how a vCPU left a region, where that can be told by the place. The last of the three: anything but an interrupt and a fault.
+/// Counts how a vCPU left a region, where that can be told by the place: `rip` is 0 where [`way::enter`](crate::way::enter) knows none. The last of the three: anything but an interrupt and a fault.
 ///
 /// # Safety
 /// That of [`cache::Cache::origin`].

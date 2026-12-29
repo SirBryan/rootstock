@@ -507,6 +507,12 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
         };
         Left::Stub(stub)
     });
+    // These are no calls, or came from a stub's own work, so what stands there is where the vCPU was some time before. That unit may
+    // be gone, and nobody is to ask for it.
+    #[cfg(feature = "checks")]
+    if matches!(left, Left::Back | Left::Stub(Stub::Lookup | Stub::Walk)) {
+        frame.rip = 0;
+    }
     let kept = match el {
         El::El0 => FLAGS,
         El::El1 => FLAGS | ACCESS,

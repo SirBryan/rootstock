@@ -231,6 +231,9 @@ fn registers(b: &mut Bench) {
             same(&after, &call);
             after = jump.clone();
             assert_eq!(b.enter(&mut after), Left::Stub(Stub::Lookup));
+            if cfg!(feature = "checks") {
+                assert_eq!(after.rip, 0, "the last call's place is handed on");
+            }
             after.rip = jump.rip;
             // These are nobody's there: the table is looked into first.
             after.gpr[1..=2].copy_from_slice(&jump.gpr[1..=2]);
