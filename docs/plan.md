@@ -108,12 +108,13 @@ monitor makes it again.
 
 **What the guest was promised has to hold in the new machine**, or the resume is refused by name: the number of vCPUs and interrupts, the memory map, the width of physical addresses, the counter's frequency, the size of a cache line, and each identity
 register as it read it. The new monitor shows those again, whatever its own are, and refuses only what it can't do. What a signed pointer looks like belongs to it too: the guest's memory is full of plain ones.
+The VMM can ask for that while it loads the state, before it marks it as used or changes anything on a disk: `Boot.looks_only`. So a state that is refused stays as good as it was, for the monitor that wrote it.
 
 **How the vCPUs come to a whole moment.** Each parks between two ARM instructions, also those that sleep or are switched off; nobody waits for a parked one. A vCPU that sleeps in `WFI` or `HVC` is shown behind it, as ARM and PSCI allow a wait
 to end at any time. The last one that parks writes what is shared. Parks are numbered, so that a slow vCPU isn't counted twice.
 
 **A state is used once.** From the first ARM instruction on, the disk goes on without it, and a second machine from the same state would destroy the first one's file systems. So the VMM marks it as used before that instruction, for good, and refuses it if a file
-of the machine has another length or time than when it was saved. A disk that was put back with its old length and old time isn't noticed. A state that is refused leaves a machine that starts as after a power cut.
+of the machine has another length or time than when it was saved. A disk that was put back with its old length and old time isn't noticed. Who has nothing left that takes the state starts the machine as after a power cut.
 
 **The counter stands still** while a state is away. So the guest's time of day is behind by the pause until something sets it: for macOS one of reims-vgpu's kexts does, from the machine's clock. A counter that jumps instead was tried: macOS 26 bore up to 12 hours,
 but an open WebGL page in Safari lost its picture at 2 minutes, and programs with time limits of their own ended early.

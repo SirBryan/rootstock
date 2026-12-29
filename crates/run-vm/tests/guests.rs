@@ -1217,6 +1217,72 @@ mod tests {
         assert!(log.contains("no state of a machine"), "{log}");
     }
 
+    /// What no start would take is refused by the look before it, for the same reason, and a look changes nothing: the machine goes on from the same
+    /// state behind it, and the translation file isn't touched. One on another CPU is told of no difference.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_look_at_a_suspended_machine_tells_whether_it_could_go_on() {
+        type Change<'a> = &'a dyn Fn(&mut Machine<'_>);
+        fn state<'a>(machine: &'a mut Machine<'_>) -> &'a mut Vec<u8> {
+            &mut machine.from.as_mut().unwrap().state
+        }
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let own_cpus = std::mem::offset_of!(abi::ImageHeader, own_cpus);
+        let own_cpus = monitor[own_cpus..][..4].try_into().unwrap();
+        assert!(u32::from_le_bytes(own_cpus) & abi::LOOKS != 0);
+        let (number, program) = (0..)
+            .zip(PROGRAMS)
+            .find(|(_, program)| program.name == "exclusives")
+            .unwrap();
+        let machine = || of_program(&monitor, &programs, number, program);
+        let mut first = machine();
+        first.suspend = Some(Duration::ZERO);
+        let saved = first.run().unwrap().saved.expect("it was over at once");
+        let path = std::env::temp_dir().join(format!("look-{}", std::process::id()));
+        let look = |change: Change<'_>| {
+            let mut machine = machine();
+            machine.looks_only = true;
+            machine.from = Some(saved.copy().unwrap());
+            machine.store = Some(path.clone());
+            change(&mut machine);
+            let outcome = machine.run().unwrap();
+            assert!(!path.exists(), "it has made the translation file");
+            assert!(!outcome.log.contains("goes on"), "{}", outcome.log);
+            (outcome.end, outcome.log)
+        };
+        let fits: [Change<'_>; 3] = [&|_| (), &|machine| machine.own_cpu = false, &|machine| {
+            machine.without_sha = true
+        }];
+        for change in fits {
+            let (end, log) = look(change);
+            assert_eq!(end, End::Fits, "{log}");
+        }
+        let middle = saved.state.len() / 2;
+        let reasons: [(&str, Change<'_>); 5] = [
+            ("the number of vCPUs was", &|machine| machine.cpus += 1),
+            ("the AES engine can't be like that", &|machine| {
+                machine.engine.at = 0x1200_0000;
+            }),
+            ("it has form", &|machine| state(machine)[8] ^= 0x80),
+            ("not as it was written", &|machine| {
+                state(machine)[middle] ^= 4;
+            }),
+            ("no state of a machine", &|machine| {
+                state(machine).truncate(middle);
+            }),
+        ];
+        for (reason, change) in reasons {
+            let (end, log) = look(change);
+            assert_eq!(end, End::NoState, "{log}");
+            let last = log.trim_end().lines().last().unwrap();
+            assert!(last.contains(reason), "{last}");
+        }
+        let mut machine = machine();
+        machine.from = Some(saved);
+        assert_eq!(judge(program, &machine.run().unwrap()), None);
+    }
+
     /// Runs a program given by its words as in [`runs_to_its_end`], which is suspended where `is_there` finds its vCPU, and has to switch the
     /// machine off once it goes on. `is_there` has the program's address as well.
     fn goes_on_to_its_end(parts: &[(u64, &[u32])], is_there: impl Fn(&Registers, u64) -> bool) {

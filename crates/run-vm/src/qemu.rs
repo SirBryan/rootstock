@@ -129,7 +129,7 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     if machine.look.is_some() {
         return Err(Error::new("in QEMU, its own debugger looks at registers"));
     }
-    if machine.from.is_some() || machine.suspend.is_some() {
+    if machine.from.is_some() || machine.looks_only || machine.suspend.is_some() {
         return Err(Error::new("a machine in QEMU is QEMU's to suspend"));
     }
     if machine.without_sha || machine.without_avx512 || machine.without_pcid {

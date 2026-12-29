@@ -80,7 +80,7 @@ time, and tells how long the answer took and what a start that failed had said. 
 time that the host had no CPU for its vCPUs. nextest ends a test after 10 minutes.
 
 `Machine::suspend` stops a machine for good after a while, and `Machine::from` has another go on from what
-`Outcome::saved` has of it; `Saved::send` types something meanwhile. `cargo xtask vm suspended` does that to the programs of `bare`, and to Linux, at random moments. `HOPS=100` says
+`Outcome::saved` has of it, or with `Machine::looks_only` only tells whether it could; `Saved::send` types something meanwhile. `cargo xtask vm suspended` does that to the programs of `bare`, and to Linux, at random moments. `HOPS=100` says
 about how often for each, over its whole run, `HOPS_SEED` at which moments, `BARE_ONLY=order` for which program.
 
 With `Machine::store`, or `ROOTSTOCK_STORE=DIRECTORY` for the tests of a kernel, translated code is kept in a file, and

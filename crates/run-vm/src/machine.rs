@@ -162,6 +162,9 @@ pub struct Machine<'a> {
     pub limit: Duration,
     /// The machine goes on from there. All that says what is in memory at the start is not used then.
     pub from: Option<Saved>,
+    /// It doesn't go on from there: the monitor only looks whether it could, and it ends by [`End::Fits`] or [`End::NoState`]. The translation
+    /// file is left alone.
+    pub looks_only: bool,
     /// It is suspended when it has been ready for so long, if it runs so long. That ends it here, by [`End::Suspended`].
     pub suspend: Option<Duration>,
     /// The host sleeps once, when the machine has been ready for so long. Its time-stamp counter has run on by so many seconds
@@ -804,6 +807,7 @@ impl<'a> Machine<'a> {
             terminal: None,
             look: None,
             from: None,
+            looks_only: false,
             suspend: None,
             host_sleeps: None,
             is_there: None,
@@ -925,7 +929,7 @@ impl<'a> Machine<'a> {
         })?;
         let tsc_hz = khz as u64 * 1000;
 
-        let store = self.store.as_deref();
+        let store = self.store.as_deref().filter(|_| !self.looks_only);
         let store = store.map(|path| open(path, self.store_len)).transpose()?;
         let stored = store.as_ref().map(|(_, len)| *len);
         let low = self.monitors(tsc_hz, (own_cpus, waits_inside), stored, from.as_ref())?;
@@ -1106,7 +1110,7 @@ impl<'a> Machine<'a> {
                 .and_then(|(at, len)| common.low.copy(at, len))
                 .unwrap_or_default(),
             cpus: match how {
-                End::Off | End::Reset | End::Suspended => String::new(),
+                End::Off | End::Reset | End::Suspended | End::Fits => String::new(),
                 _ => text.cpus.into_values().collect::<String>() + &port,
             },
             end: how,
@@ -1160,6 +1164,7 @@ impl<'a> Machine<'a> {
             engine: self.engine,
             own_cpus,
             mwait_leaves: (!waits_inside).into(),
+            looks_only: self.looks_only.into(),
             ..Boot::default()
         };
         let (boot, end) = start::place(&self.monitor, &boot)?;

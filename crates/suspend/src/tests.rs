@@ -1,7 +1,9 @@
 //! Machines whose vCPUs, interrupts and engine have been written to at random, out and in again: nothing is missing, and what is wrong is refused.
 extern crate std;
 
+use core::mem::discriminant;
 use std::boxed::Box;
+use std::collections::HashSet;
 use std::string::ToString;
 use std::vec::Vec;
 
@@ -351,17 +353,25 @@ fn what_goes_out_comes_in_whole() {
 fn a_word_that_is_wrong_is_refused_or_taken_as_it_is() {
     let mut random = Random(0xfeed_beef_1234_5679);
     let (mut refused, mut taken) = (0, 0);
+    let (mut kinds, mut promises) = (Vec::new(), Vec::new());
     for _ in 0..20 {
         let words = Whole::random(&mut random).save();
         for at in 0..words.len() {
             let mut wrong = words.clone();
             wrong[at] ^= random.value().max(1);
-            assert!(Whole::load(&wrong).is_err(), "word {at} is not in the sum");
+            let Err(refusal) = Whole::load(&wrong) else {
+                panic!("word {at} is not in the sum");
+            };
+            kinds.push(discriminant(&refusal));
             let wrong = sealed(wrong);
             match Whole::load(&wrong) {
                 Err(refusal) => {
                     refused += 1;
                     assert!(!refusal.to_string().is_empty());
+                    kinds.push(discriminant(&refusal));
+                    if let Refusal::Promise { what, .. } = refusal {
+                        promises.push(what);
+                    }
                 }
                 Ok(whole) => {
                     taken += 1;
@@ -374,6 +384,10 @@ fn a_word_that_is_wrong_is_refused_or_taken_as_it_is() {
         }
     }
     assert!(refused > 5000 && taken > 1000, "{refused} {taken}");
+    // Every reason that there is, and every number that has to be the same.
+    let kinds: HashSet<_> = kinds.into_iter().collect();
+    let promises: HashSet<_> = promises.into_iter().collect();
+    assert_eq!((kinds.len(), promises.len()), (10, 16));
 }
 
 #[test]

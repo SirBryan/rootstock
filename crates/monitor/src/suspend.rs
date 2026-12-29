@@ -102,10 +102,15 @@ pub(crate) fn state() -> Option<Saved<'static>> {
     }
 }
 
-/// Makes this machine, whose vCPUs all wait for [`host::make`] to let them go on, the one that was saved.
+/// Makes this machine, whose vCPUs all wait for [`host::make`] to let them go on, the one that was saved. Where the VMM only asks whether that
+/// works, it hears so, and nothing goes on.
 pub(crate) fn resume(saved: &Saved<'_>) {
     if let Err(refusal) = give(saved) {
         refuse(refusal);
+    }
+    if start::boot().looks_only != 0 {
+        x86::call_vmm(abi::Call::Fits);
+        x86::halt()
     }
     log::log!(
         "monitor: the machine goes on from a state, at {:#x} of its counter",
