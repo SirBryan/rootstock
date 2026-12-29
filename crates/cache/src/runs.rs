@@ -883,8 +883,10 @@ impl Run {
             .map(|(_, says)| says)
     }
 
-    /// A table says that now.
+    /// A table says that now. By it a vCPU has the mark without the log: a page that left and comes again [is noted](Run::note) behind it,
+    /// even if nobody has read of it since it came before. The table may lead elsewhere from its address by now.
     fn note_says(&mut self, says: Arc<Says>) {
+        self.read = self.end();
         self.says.retain(|(_, before)| !before.is_before(&says));
         if self.says.len() == TABLES {
             self.says.remove(0);
@@ -3246,6 +3248,37 @@ mod tests {
             }
             assert!(open > 0);
         }
+    }
+
+    /// A page comes to a run that nobody has the mark of, and leaves it before anybody has read of it. Another comes to its address, and
+    /// then the first one again, by another program's table.
+    #[test]
+    fn a_table_that_leads_elsewhere_says_nothing_of_a_run_that_an_old_page_came_back_to() {
+        let mut run = Run::new();
+        let come = |run: &mut Run, table: u64, frame: u64| {
+            let mut page = Asked::new(key(frame, A));
+            page.found = Some(Mapping::PAGE);
+            page.entry = Some(Said {
+                table,
+                means: 0,
+                at: 0,
+                says: frame,
+            });
+            let before = run.end();
+            run.note(&page.key, false);
+            run.pages.put(&page.key, Mapping::PAGE);
+            let says = match run.says_with(before, [page].iter()) {
+                None if table == 1 => Says::of([page].iter()).map(Arc::new),
+                says => says,
+            };
+            says.into_iter().for_each(|says| run.note_says(says));
+        };
+        come(&mut run, 1, 1);
+        run.pages.take(&key(1, A));
+        come(&mut run, 1, 2);
+        assert_eq!(run.says_now().count(), 1);
+        come(&mut run, 2, 1);
+        assert_eq!(run.says_now().count(), 0);
     }
 
     /// Two pages are at one address, as the table leads elsewhere now, and the new one leaves while a vCPU looks at it.
