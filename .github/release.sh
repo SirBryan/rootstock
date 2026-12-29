@@ -447,7 +447,7 @@ notes() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
 | File | What it is | What it needs |
 |---|---|---|
 | \`rootstock-$2-x86_64.tar.gz\` | \`run-user\`, which runs static arm64 Linux programs as commands, \`linux\`, which starts an arm64 Linux in a virtual machine, and the monitor for whole systems, macOS among them | Linux on x86-64. Virtual machines need KVM |
-| \`rootstock-$2-arm64.tar.gz\` | The same for arm64e software on plain arm64 | Linux on arm64. The monitor needs KVM and QEMU |
+| \`rootstock-$2-arm64.tar.gz\` | \`run-user\` and the monitor for plain arm64, which run arm64e software there | Linux on arm64. The monitor needs KVM and QEMU |
 | \`rootstock-$2-source.tar.gz\` | The complete source of both, dependencies included, and how to build them | |
 | \`SHA256SUMS\` | The sums of these | |
 
