@@ -1770,18 +1770,35 @@ mod tests {
         assert_eq!(left(s(10), s(100), s(400)), s(0));
     }
 
+    /// Keeps the thread that calls this to the first CPU that it may run on.
+    fn stay_on_one_cpu() {
+        // SAFETY: all zeros are a set without a CPU.
+        let mut cpus: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let size = size_of_val(&cpus);
+        // SAFETY: writes the set, which is that large.
+        assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut cpus) }, 0);
+        // SAFETY: looks at a CPU that a set has room for.
+        let may_run = |cpu: &usize| unsafe { libc::CPU_ISSET(*cpu, &cpus) };
+        let first = (0..libc::CPU_SETSIZE as usize).find(may_run).unwrap();
+        // SAFETY: as above.
+        let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a CPU that a set has room for.
+        unsafe { libc::CPU_SET(first, &mut one) };
+        // SAFETY: reads the set, which is that large.
+        assert_eq!(unsafe { libc::sched_setaffinity(0, size, &one) }, 0);
+    }
+
     #[test]
     fn a_thread_that_shares_its_cpu_is_put_off() {
         // SAFETY: asks for this thread's number.
         let task = unsafe { libc::gettid() } as u32;
+        // With more threads than CPUs on all of them, it may be the others that wait.
+        stay_on_one_cpu();
         let before = put_off(task);
-        // It waits for a CPU at least once: there are more threads than CPUs.
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         let end = Instant::now() + Duration::from_millis(100);
         std::thread::scope(|scope| {
-            for _ in 0..=cpus {
-                scope.spawn(|| while Instant::now() < end {});
-            }
+            // It has the same CPU, as its parent has.
+            scope.spawn(|| while Instant::now() < end {});
             while Instant::now() < end {}
         });
         assert!(put_off(task) > before);
