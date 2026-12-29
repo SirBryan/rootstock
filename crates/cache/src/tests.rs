@@ -147,7 +147,7 @@ fn marking() -> (Bench, [&'static MarkSet; 3]) {
     marking_in(bench())
 }
 
-fn marking_in(mut b: Bench) -> (Bench, [&'static MarkSet; 3]) {
+pub(crate) fn marking_in(mut b: Bench) -> (Bench, [&'static MarkSet; 3]) {
     let sets = [(); 3].map(|()| marks());
     b.cache = b.cache.marking(sets.into());
     for cpu in 0..2 {
@@ -2763,6 +2763,34 @@ fn of_many_pages_that_a_kernel_takes_away_none_gets_a_run_of_its_own() {
         assert!(found.is_some());
     }
     assert!(run().eq(before));
+}
+
+/// A program of 40 pages, each of which leads to the next, and whose exits are linked. vCPUs 0 and 1 have found them all, and then
+/// it has ended.
+pub(crate) fn ended(b: &Bench) -> (Vec<Key>, Vec<Found>) {
+    let keys: Vec<Key> = (0..40).map(|n| key(n + 1, A + n * PAGE)).collect();
+    let goes_on = piece(0, PAGE.cast_signed());
+    let units: Vec<Found> = keys
+        .iter()
+        .map(|key| b.place(*key, &goes_on).unwrap())
+        .collect();
+    assert!(b.cache.find(1, &keys[0], 0, b.cache.now(), all).is_some());
+    for pair in units.windows(2) {
+        assert!(b.cache.link(b.asked(pair[0]), pair[1]));
+        assert_eq!(jump(pair[0].host + 3), pair[1].host, "one run");
+    }
+    b.cache.forget(None, only(5), EVERYWHERE);
+    (keys, units)
+}
+
+/// vCPU `cpu` comes to page `at` of a program, whose tables lead to no more than those before it by now.
+pub(crate) fn comes(b: &Bench, cpu: usize, keys: &[Key], at: usize) -> Option<Found> {
+    let there = |pages: &mut [Asked]| {
+        for page in pages {
+            page.found = (page.key <= keys[at]).then_some(Mapping::PAGE);
+        }
+    };
+    b.cache.find(cpu, &keys[at], 0, b.cache.now(), there)
 }
 
 /// A kernel took a page of a library away from one of two programs, and they run by turns. Each finds what it found the last time.

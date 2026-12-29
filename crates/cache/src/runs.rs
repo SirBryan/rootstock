@@ -1040,6 +1040,15 @@ impl Vcpu {
         }
     }
 
+    /// It has found a page of the run by a mapping of [more than a table](Seen::is_wide). Whoever leaves it the mark says so with the same
+    /// hold of its lock, or a `TLBI` for another part of that mapping looks for no run of it.
+    fn goes_wide(&mut self, space: SpaceId, its: Its) {
+        if let Some(seen) = self.seen_mut(space, its) {
+            seen.is_wide = true;
+            self.wide.insert((space, its));
+        }
+    }
+
     fn has(&self, space: SpaceId, its: Its) -> bool {
         self.seen(space, its).is_some_and(|seen| seen.has)
     }
@@ -1116,6 +1125,8 @@ impl Runs {
 
     #[cfg_attr(any(test, feature = "counts"), track_caller)]
     fn vcpu(&self, cpu: usize) -> Guard<'_, Vcpu> {
+        #[cfg(test)]
+        tests::meanwhile();
         self.have(&self.vcpus[cpu])
     }
 
@@ -2232,7 +2243,11 @@ impl Cache {
             let mut vcpu = runs.vcpu(cpu);
             let space = vcpu.space(whose);
             vcpu.let_go(space, (whose.1, number));
-            (vcpu.times == times).then_some(space)
+            let stands = vcpu.times == times;
+            if stands && is_wide(by.bits) {
+                vcpu.goes_wide(space, (whose.1, number));
+            }
+            stands.then_some(space)
         };
         let any = runs.take(number, &mut run, &self.moments, |other| {
             Some(other) != space.map(|space| (cpu, space))
@@ -2401,11 +2416,8 @@ impl Cache {
             for &(cpu, space) in &have {
                 let vcpu = &mut *runs.vcpu(cpu);
                 let is_wide = |seen: &Seen| seen.is_wide;
-                if vcpu.seen(space, (run.whose.1, from)).is_some_and(is_wide)
-                    && let Some(seen) = vcpu.seen_mut(space, (run.whose.1, into))
-                {
-                    seen.is_wide = true;
-                    vcpu.wide.insert((space, (run.whose.1, into)));
+                if vcpu.seen(space, (run.whose.1, from)).is_some_and(is_wide) {
+                    vcpu.goes_wide(space, (run.whose.1, into));
                 }
             }
             to.note(&key, false);
@@ -2928,7 +2940,87 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use core::cell::RefCell;
+    use std::rc::Rc;
+
     use super::*;
+    use crate::tests::{A, Bench, bench_of, comes, ended, image, key, marking_in, only, piece};
+
+    /// How often this thread takes a vCPU's lock before another vCPU does something, once, and what that is.
+    type Meanwhile = (usize, Box<dyn FnOnce()>);
+
+    std::thread_local! {
+        static MEANWHILE: RefCell<Option<Meanwhile>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn meanwhile() {
+        let is_due = |its: &mut Meanwhile| {
+            let is_due = its.0 == 0;
+            its.0 = its.0.saturating_sub(1);
+            is_due
+        };
+        let act = MEANWHILE.with_borrow_mut(|its| its.take_if(is_due));
+        if let Some((_, act)) = act {
+            act();
+        }
+    }
+
+    /// A page comes to a vCPU's run by a mapping of 1 GiB: a new one, or one that comes back. At each place where another vCPU can get in
+    /// between, a `TLBI` for something else sees that this one goes by no such mapping yet. The next `TLBI` names another part of it.
+    #[test]
+    fn a_vcpu_that_keeps_its_mark_as_a_page_comes_by_a_large_mapping_loses_it_by_every_address_of_that()
+     {
+        for comes_back in [false, true] {
+            let mut open = 0;
+            for before in 0.. {
+                let (b, marks) = marking_in(bench_of(1 << 18));
+                let b = Rc::new(b);
+                let keys = if comes_back {
+                    ended(&b).0
+                } else {
+                    let keys = vec![key(1, A), key(2, A + (1 << 14))];
+                    b.place(keys[0], &piece(0, 0)).unwrap();
+                    keys
+                };
+                assert!(comes(&b, 0, &keys, 0).is_some());
+                if !comes_back {
+                    let (now, unit) = (b.cache.now(), image(&piece(0, 0)));
+                    b.cache.place(keys[1], now, None, &unit, &b.at).unwrap();
+                }
+                let other: Rc<Bench> = b.clone();
+                let act = move || {
+                    let runs = other.cache.runs.as_ref().unwrap();
+                    runs.look_for_wider(&other.cache.moments);
+                };
+                MEANWHILE.set(Some((before, Box::new(act))));
+                let by = |pages: &mut [Asked]| {
+                    for page in pages {
+                        page.found = (page.key <= keys[1]).then_some(Mapping {
+                            bits: 30,
+                            ..Mapping::PAGE
+                        });
+                    }
+                };
+                let found = b.cache.find(0, &keys[1], 0, b.cache.now(), by);
+                let is_through = MEANWHILE.take().is_some();
+                assert!(found.is_some());
+                let run = b.cache.inner.lock().number(&keys[1]).unwrap() as usize;
+                let has = || marks[0][run].load(Ordering::SeqCst) != 0;
+                open += usize::from(has());
+                // Whoever was there by such a mapping before is there no more.
+                (0..3).for_each(|cpu| b.cache.quiet(cpu));
+                let elsewhere = A + (1 << 29);
+                b.cache.unmark(Some(&only(5)), elsewhere..=elsewhere);
+                assert!(!has(), "{comes_back}, {before}");
+                if is_through {
+                    break;
+                }
+            }
+            assert!(open > 0);
+        }
+    }
 
     /// However many pages a run has, no list of them is longer: the kernel's may have 65,536, which would be 4.5 MiB in one.
     #[test]
