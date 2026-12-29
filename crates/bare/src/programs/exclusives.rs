@@ -169,7 +169,7 @@ fn alone() {
 
 type Step = fn(cpu: usize);
 /// What all vCPUs do at once. Each step has the memory zeroed before.
-const STEPS: [(&str, Step); 17] = [
+const STEPS: [(&str, Step); 18] = [
     ("add by ldxr and stxr", |_| {
         repeat(|| {
             // SAFETY: an addition to `A`, here and in the steps below.
@@ -331,6 +331,10 @@ const STEPS: [(&str, Step); 17] = [
         list(cpu, if cpu == 0 { 300 } else { 0 });
     }),
     (
+        "objects that all hold, and the last holder of each is told",
+        |_| holders(),
+    ),
+    (
         "a turn that goes round, and whoever waits for it sleeps",
         |cpu| {
             let kicks = kicks();
@@ -410,6 +414,55 @@ fn list(cpu: usize, waits: u64) {
             (at, len) = (node.get(), len + 1);
         }
         A.set(len);
+    }
+}
+
+const OBJECTS: usize = 64;
+/// Each with its count of holders in the upper half, and in the lower one how far behind [`CLASS`] its class is.
+static HELD: [Line; OBJECTS] = [const { Line::new() }; OBJECTS];
+static CLASS: [AtomicU64; 8] = [const { AtomicU64::new(4) }; 8];
+
+/// Adds `more` holders to an object and gives how many it has then, with a load through the object's word between the load-exclusive and its store,
+/// as runtimes do it that ask the class first whether it counts by itself.
+fn holds(object: &Line, more: i64) -> u64 {
+    let now: u64;
+    // SAFETY: loads and stores of the object and its class, and registers of its own.
+    unsafe {
+        asm!("2: ldxr {w}, [{o}]", "add {c}, {b}, {w:w}, uxtw", "ldr {f}, [{c}]", "tbz {f:w}, #2, 3f",
+            "add {f}, {w}, {m}", "stlxr {w:w}, {f}, [{o}]", "cbnz {w:w}, 2b", "b 4f", "3: clrex", "4:",
+            o = in(reg) object.at(), b = in(reg) CLASS.as_ptr(), m = in(reg) more << 32,
+            w = out(reg) _, c = out(reg) _, f = out(reg) now)
+    };
+    now >> 32
+}
+
+/// Each vCPU holds each object once from the start, and more often for a while. Whoever is the last to let go of one says so in the second word of
+/// `A`, whose first one gets how many objects nobody holds in the end.
+fn holders() {
+    let all = CPUS as u64;
+    // Whoever comes first gets them ready, and the others wait for that.
+    if B.0[1].fetch_add(1, SeqCst) == 0 {
+        for (n, object) in (0..).zip(&HELD) {
+            object.set((all << 32) | (n % 8 * 8));
+        }
+        B.set(1);
+    }
+    while B.get() == 0 {
+        spin_loop();
+    }
+    for object in &HELD {
+        for _ in 0..ROUNDS / 100 {
+            if holds(object, 1) < 2 || holds(object, -1) == 0 {
+                wrong();
+            }
+        }
+        if holds(object, -1) == 0 {
+            A.0[1].fetch_add(1, SeqCst);
+        }
+    }
+    if B.0[1].fetch_add(1, SeqCst) == 2 * all - 1 {
+        let free = HELD.iter().filter(|object| object.get() >> 32 == 0);
+        A.set(free.count() as u64);
     }
 }
 

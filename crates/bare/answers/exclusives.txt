@@ -30,4 +30,5 @@ both stores before both loads, with dmb ish: 20000 0, wrong 0
 a pair stored and loaded at once: 100000 100000, wrong 0
 a list taken from and given back to: 3 0, wrong 0
 the same, and one waits before its stxr: 3 0, wrong 0
+objects that all hold, and the last holder of each is told: 64 64, wrong 0
 a turn that goes round, and whoever waits for it sleeps: 20000 0, wrong 0
