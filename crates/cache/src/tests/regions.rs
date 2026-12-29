@@ -139,14 +139,16 @@ fn a_vcpu_that_goes_in_takes_in_every_kind_of_code_that_another_has_written() {
     let two = two();
     let b = &two.b;
     let takes_in = || b.cache.fresh.take_in(2);
+    let quick = two.way();
     assert!(takes_in() && !takes_in());
 
-    let mut unit = piece(0, 0);
-    unit.entries.push(EntryPoint { word: 1, host: 3 });
+    // Its words have other places in the table than the region's.
+    let mut unit = piece(4, 0);
+    unit.entries.push(EntryPoint { word: 5, host: 3 });
     let (its, now) = (key(4, 2 * FAR), b.cache.now());
     let placed = b.cache.place(its, now, None, &image(&unit), &b.at);
     assert!(placed.is_ok() && takes_in(), "a unit");
-    let ways = [0, 1].map(|word| b.find(&its, word).unwrap());
+    let ways = [4, 5].map(|word| b.find(&its, word).unwrap());
     takes_in();
     // One in front of it, and one elsewhere.
     for way in ways {
@@ -155,6 +157,12 @@ fn a_vcpu_that_goes_in_takes_in_every_kind_of_code_that_another_has_written() {
     }
     two.place_region(b.cache.now()).unwrap();
     assert!(takes_in(), "a region");
+    let (.., shut) = gate_of(two.way());
+    assert_eq!(shut, quick, "no other gate was made for it");
+
+    b.place(key(5, 3 * FAR), &piece(0, 0)).unwrap();
+    b.cache.go_in(2);
+    assert!(!takes_in(), "it went in");
 
     b.cache.drop_frame(4);
     assert!(!takes_in(), "nothing was written");
