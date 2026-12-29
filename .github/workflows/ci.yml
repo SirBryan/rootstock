@@ -73,6 +73,16 @@ jobs:
         cargo nextest run --release --locked -p runtime -p cache -p state -p unit
     steps: *steps
 
+  # Ten times as many orders of the vCPUs' steps as a landing tries, for faults that few of them have.
+  orders:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    env:
+      ORDERS: 30000
+      RUN: "cargo nextest run --profile long --release --locked --no-fail-fast -p monitor orders::"
+    steps: *steps
+
   # Few Macs run at a time, and optimized code, which has other races and other timing, takes long to test: so these don't hold up what is about to land.
   after:
     if: github.ref != 'refs/heads/public/next'
