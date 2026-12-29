@@ -85,7 +85,7 @@ use image::{GRAIN, View, block};
 pub use image::{Image, PAGE, REGION_PAGES};
 pub use leads::Lead;
 pub use lines::{LINE, Lines};
-use links::{Link, Links, displacement_of};
+use links::{Link, Links, Straightened, displacement_of};
 pub use lock::Waits;
 use lock::{Guard, Line, Lock};
 use marks::Marks;
@@ -520,9 +520,8 @@ struct Inner {
     asked: u64,
     /// In the order of their moments.
     retired: Queue<(Moment, Retired)>,
-    /// Of the page that waits there first: how many of the links to it go to gates though they have been looked at, and how many of its own
-    /// exits have been.
-    straightened: (usize, usize),
+    /// How far the links of the page that waits there first have been looked at, if some have.
+    straightened: Option<Straightened>,
     /// The bytes its units take in the code areas of EL0 and EL1.
     unfreed: [u32; 2],
     /// Units that have a slot.
@@ -1085,7 +1084,7 @@ impl Cache {
                     lookups: Vec::new(),
                     asked: 0,
                     retired: Queue::new(),
-                    straightened: (0, 0),
+                    straightened: None,
                     unfreed: [0; 2],
                     units: 0,
                     notes: 0,
@@ -3332,10 +3331,10 @@ impl Inner {
     }
 
     /// Has the links from a page to others of its run go there straight, if they may, and if `all` those to it as well: so many are looked
-    /// at, which go off. False if there may be more, and the next call goes on with them. If the page gets or loses units meanwhile it
+    /// at, which go off. False if there are more, and the next call goes on with them. If the page gets or loses units meanwhile it
     /// may miss some, and they keep their gates.
     fn straighten(&mut self, key: &Key, all: bool, left: &mut usize, moments: &Moments) -> bool {
-        let (mut kept, mut own) = core::mem::take(&mut self.straightened);
+        let before = self.straightened.take();
         let Some(page) = self.pages.get(key).filter(|page| !page.asleep) else {
             return true;
         };
@@ -3345,32 +3344,53 @@ impl Inner {
                 return true;
             }
             // What gets a gate from here on is noted anew.
-            if all && (kept, own) == (0, 0) {
+            if all && before.is_none() {
                 code.set_bent(false);
             }
         }
         let level = level(key.ctx);
+        // In order, so that those behind the one that was looked at last are the rest, also if some have gone or come.
         let slots = slots_of(&page.starts);
-        let slots = || slots.iter().copied();
-        let mut links = Vec::new();
-        if all {
-            let to_here = slots().flat_map(|slot| self.bent_to(slot));
-            links.extend(to_here.skip(kept).take(*left));
+        let behind = |last: u32| slots.partition_point(|&slot| slot < last);
+        let (mut slot_of_link, mut next) = (all.then_some(0), None);
+        let (mut slot_of_exit, mut looked) = (0, 0);
+        match before {
+            Some(Straightened::To { slot, link }) => {
+                (slot_of_link, next) = (Some(slot), Some(link))
+            }
+            Some(Straightened::From { slot, exits }) => {
+                (slot_of_link, slot_of_exit, looked) = (None, slot, exits);
+            }
+            None => {}
         }
-        let to_here = links.len();
-        let from_here = slots().flat_map(|slot| self.exits_of(slot));
-        links.extend(from_here.skip(own).take(*left - to_here));
-        let is_through = links.len() < *left;
-        *left -= links.len();
-        own += links.len() - to_here;
-        for (at, exit) in links.into_iter().enumerate() {
-            // Those that have been turned are in another list from then on.
-            kept += usize::from(!self.go_straight(level, exit, moments) && at < to_here);
+        for &slot in slot_of_link.map_or(&[][..], |first| &slots[behind(first)..]) {
+            let first = next.take().filter(|_| slot_of_link == Some(slot));
+            let mut link = first.unwrap_or_else(|| self.linked_to(slot)[0]);
+            while link != NONE {
+                if *left == 0 {
+                    self.straightened = Some(Straightened::To { slot, link });
+                    return false;
+                }
+                *left -= 1;
+                let Link { exit, after, .. } = *self.links.get(link);
+                // One that turns is in another list from then on, and no other one is.
+                self.go_straight(level, exit, moments);
+                link = after;
+            }
         }
-        if !is_through {
-            self.straightened = (kept, own);
+        for &slot in &slots[behind(slot_of_exit)..] {
+            let first = core::mem::take(&mut looked);
+            let first = if slot == slot_of_exit { first } else { 0 };
+            for (exits, exit) in self.exits_of(slot).enumerate().skip(first) {
+                if *left == 0 {
+                    self.straightened = Some(Straightened::From { slot, exits });
+                    return false;
+                }
+                *left -= 1;
+                self.go_straight(level, exit, moments);
+            }
         }
-        is_through
+        true
     }
 
     /// Whether the exit is linked past the gate now.

@@ -2817,6 +2817,44 @@ fn a_page_that_many_links_lead_to_is_led_to_straight_by_some_at_a_time() {
     assert_eq!(straight(), count);
 }
 
+/// As with a function of a library that all programs call.
+#[test]
+fn links_to_a_page_that_stay_as_they_are_are_looked_at_once_each_though_some_go_meanwhile() {
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let of_run = b
+        .place(key(2, B), &piece(0, A.wrapping_sub(B) as i64))
+        .unwrap();
+    assert!(b.cache.find(1, &key(2, B), 0, b.cache.now(), all).is_some());
+    let to = b.place(key(1, A), &piece(0, 0)).unwrap();
+    // The last of all to be looked at.
+    assert!(b.cache.link(b.asked(of_run), to));
+    let count = 20 * AT_ONCE as u32;
+    for n in 0..count {
+        let page = u64::from(n % 2);
+        let page = key(3 + page, FAR + page * PAGE);
+        let by = A.wrapping_sub(page.va_page) as i64;
+        let from = b.place(page, &piece(2 * n, by)).unwrap();
+        assert!(b.cache.link(b.asked(from), to));
+    }
+    (0..2).for_each(|cpu| b.cache.quiet(cpu));
+    let mut calls = 0;
+    let mut goes_on = true;
+    while goes_on {
+        if calls == 3 {
+            b.cache.drop_frame(3);
+            (0..2).for_each(|cpu| b.cache.quiet(cpu));
+        }
+        let mut inner = b.cache.inner.lock();
+        inner.links.looks.set(0);
+        goes_on = b.cache.reclaim(&mut inner);
+        let looks = inner.links.looks.get();
+        assert!(looks <= 8 * AT_ONCE, "{looks} looks in call {calls}");
+        calls += 1;
+    }
+    assert!(calls > 10);
+    assert_eq!(jump(of_run.host + 3), to.host);
+}
+
 #[test]
 fn a_page_that_is_dropped_again_and_again_is_looked_at_once_and_no_other_page_is() {
     let (b, _) = marking();

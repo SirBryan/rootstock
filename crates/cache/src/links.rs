@@ -48,6 +48,18 @@ pub(crate) struct Links {
     all: Chunks<Link>,
     /// The first of those that are free, or [`NONE`].
     free: u32,
+    /// How often one was looked at.
+    #[cfg(test)]
+    pub(crate) looks: core::cell::Cell<usize>,
+}
+
+/// Where [`Inner::straighten`] goes on. Thousands of links may stay as they are, so it doesn't begin at the first of them again.
+#[derive(Clone, Copy)]
+pub(crate) enum Straightened {
+    /// With this link to the gates of a unit, or with those of the next unit if it is [`NONE`].
+    To { slot: u32, link: u32 },
+    /// Behind so many exits of a unit, and all links to the page.
+    From { slot: u32, exits: usize },
 }
 
 impl Links {
@@ -55,6 +67,8 @@ impl Links {
         Links {
             all: Chunks::new(),
             free: NONE,
+            #[cfg(test)]
+            looks: core::cell::Cell::new(0),
         }
     }
 
@@ -68,6 +82,8 @@ impl Links {
     }
 
     pub(crate) fn get(&self, link: u32) -> &Link {
+        #[cfg(test)]
+        self.looks.set(self.looks.get() + 1);
         &self.all[link]
     }
 
@@ -171,6 +187,11 @@ impl Inner {
     fn detach(&mut self, link: u32) {
         let its = self.links.get(link);
         let (to, list, before, after) = (its.to(), its.list(), its.before, its.after);
+        if let Some(Straightened::To { link: next, .. }) = &mut self.straightened
+            && *next == link
+        {
+            *next = after;
+        }
         if after != NONE {
             self.links.all[after].before = before;
         }
@@ -308,16 +329,6 @@ impl Inner {
         let Link { exit, after, .. } = *self.links.get(*first);
         *first = after;
         Some(exit)
-    }
-
-    /// The exits that are linked to a unit by its gate.
-    pub(crate) fn bent_to(&self, slot: u32) -> impl Iterator<Item = u32> + '_ {
-        let [mut linked, _] = self.slots[slot].linked_here;
-        core::iter::from_fn(move || {
-            let link = (linked != NONE).then(|| self.links.get(linked))?;
-            linked = link.after;
-            Some(link.exit)
-        })
     }
 
     /// Has the exits of a unit ask again that are linked to other pages than its own.
