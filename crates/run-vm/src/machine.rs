@@ -63,16 +63,22 @@ const HANGS: Duration = Duration::from_secs(300);
 
 /// A machine that was suspended: all of it but its translation file. With [`Machine::from`] it goes on in a new monitor.
 pub struct Saved {
-    /// The monitor's bytes.
+    /// The monitor's bytes, or from QEMU all that it writes of a machine.
     pub state: Vec<u8>,
+    /// What the ARM system has written to its serial port so far.
+    pub(crate) console: Vec<u8>,
+    /// What this program itself has of the machine: nothing of QEMU's.
+    pub(crate) own: Option<Parts>,
+}
+
+/// All of a machine but what its monitor knows.
+pub(crate) struct Parts {
     ram: Memory,
     firmware: Memory,
     /// The lines of the SPIs, as [`Shared`] has them.
     level: [u64; 16],
     raised: [u64; 16],
     serial: Serial,
-    /// What the ARM system has written to its serial port so far.
-    console: Vec<u8>,
 }
 
 impl Saved {
@@ -81,26 +87,37 @@ impl Saved {
     /// # Errors
     /// The host has no memory for it.
     pub fn copy(&self) -> Result<Saved, Error> {
+        let own = self.own.as_ref().map(|own| {
+            Ok(Parts {
+                ram: own.ram.copied()?,
+                firmware: own.firmware.copied()?,
+                level: own.level,
+                raised: own.raised,
+                serial: own.serial.clone(),
+            })
+        });
         Ok(Saved {
             state: self.state.clone(),
-            ram: self.ram.copied()?,
-            firmware: self.firmware.copied()?,
-            level: self.level,
-            raised: self.raised,
-            serial: self.serial.clone(),
             console: self.console.clone(),
+            own: own.transpose()?,
         })
     }
 
     /// Types something into the serial port, whose line moves as it would in a machine that runs: nobody takes that before it goes on.
-    pub fn send(&mut self, bytes: &[u8]) {
-        let was_up = self.serial.line();
-        self.serial.typed(bytes);
-        if self.serial.line() && !was_up {
+    ///
+    /// # Errors
+    /// It is QEMU's machine, whose serial port nobody reaches while it stands still.
+    pub fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let own = self.own.as_mut();
+        let own = own.ok_or_else(|| Error::new("the serial port is QEMU's"))?;
+        let was_up = own.serial.line();
+        own.serial.typed(bytes);
+        if own.serial.line() && !was_up {
             let (word, bit) = (SERIAL_SPI as usize / 64, 1 << (SERIAL_SPI % 64));
-            self.level[word] |= bit;
-            self.raised[word] |= bit;
+            own.level[word] |= bit;
+            own.raised[word] |= bit;
         }
+        Ok(())
     }
 }
 
@@ -165,7 +182,8 @@ pub struct Machine<'a> {
     /// It doesn't go on from there: the monitor only looks whether it could, and it ends by [`End::Fits`] or [`End::NoState`]. The translation
     /// file is left alone.
     pub looks_only: bool,
-    /// It is suspended when it has been ready for so long, if it runs so long. That ends it here, by [`End::Suspended`].
+    /// It is suspended when it has been ready for so long, if it runs so long. That ends it here, by [`End::Suspended`]. QEMU's counts from
+    /// when it was let go, and is suspended once its monitor has started, if that is later.
     pub suspend: Option<Duration>,
     /// The host sleeps once, when the machine has been ready for so long. Its time-stamp counter has run on by so many seconds
     /// then, or gone back, as one that began anew. The guest is to see nothing of it.
@@ -191,7 +209,7 @@ pub struct Outcome {
     /// errors, and the registers of the vCPU that stopped the machine.
     pub cpus: String,
     pub took: Duration,
-    /// How much of that was behind the monitor's own start. 0 in QEMU, which doesn't tell.
+    /// How much of that was behind the monitor's own start. In QEMU that start is part of it.
     pub ran: Duration,
     /// How often a vCPU had to wait for a disk as it touched memory, and for how long with [`Machine::forgets`], all of them together.
     pub waits: (u64, Duration),
@@ -938,7 +956,9 @@ impl<'a> Machine<'a> {
             None => (self.memory()?, self.firmwares()?, serial),
             Some(saved) => {
                 console = saved.console;
-                (saved.ram, saved.firmware, saved.serial)
+                let own = saved.own;
+                let own = own.ok_or_else(|| Error::new("the machine was suspended in QEMU"))?;
+                (own.ram, own.firmware, own.serial)
             }
         };
         if (ram.len as u64, firmware.len as u64) != (self.ram.len, self.firmware().len.max(PAGE)) {
@@ -1084,12 +1104,14 @@ impl<'a> Machine<'a> {
             Some(None) => return Err(Error::new("the monitor shows no state of the machine")),
             Some(Some(state)) => Some(Saved {
                 state,
-                ram,
-                firmware,
-                level,
-                raised,
-                serial,
                 console: text.console.clone(),
+                own: Some(Parts {
+                    ram,
+                    firmware,
+                    level,
+                    raised,
+                    serial,
+                }),
             }),
         };
         let string = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
@@ -1172,9 +1194,11 @@ impl<'a> Machine<'a> {
         start::fill(&self.monitor, &boot, |at, bytes| low.put(at, bytes))?;
         if let Some(saved) = from {
             low.put(boot.state.at, &saved.state)?;
+        }
+        if let Some(own) = from.and_then(|saved| saved.own.as_ref()) {
             let shared = low.shared();
-            for (to, saved) in [(&shared.level, saved.level), (&shared.raised, saved.raised)] {
-                for (word, value) in to.iter().zip(saved) {
+            for (to, own) in [(&shared.level, own.level), (&shared.raised, own.raised)] {
+                for (word, value) in to.iter().zip(own) {
                     word.store(value, SeqCst);
                 }
             }

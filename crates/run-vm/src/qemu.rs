@@ -4,7 +4,7 @@
 //! What [`Machine`] says of the monitor's heap and cache does not hold here, as QEMU has sizes of its own.
 use crate::Error;
 use crate::calls::End;
-use crate::machine::{Control, Devices, Machine, Outcome, Terminal, Watcher, lock};
+use crate::machine::{Control, Devices, Machine, Outcome, Saved, Terminal, Watcher, lock};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 const LOG: &str = "rootstock: ";
 /// In QEMU's own words, that the monitor asked for the end by its crash call.
 const GAVE_UP: &str = "rootstock: the monitor has stopped";
+/// That a vCPU didn't come to a stop in two seconds, as the machine was to be suspended.
+const TOO_LATE: &str = "the monitor did not tell vCPU";
 const REFUSED: &str = "rootstock: this machine can't run that system";
 const RAM: u64 = 1 << 30;
 /// QEMU's name for its side of the interrupt controller.
@@ -129,8 +131,13 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     if machine.look.is_some() {
         return Err(Error::new("in QEMU, its own debugger looks at registers"));
     }
-    if machine.from.is_some() || machine.looks_only || machine.suspend.is_some() {
-        return Err(Error::new("a machine in QEMU is QEMU's to suspend"));
+    if machine.looks_only || machine.is_there.is_some() {
+        return Err(Error::new(
+            "QEMU itself looks at a state, and shows no registers",
+        ));
+    }
+    if machine.from.as_ref().is_some_and(|from| from.own.is_some()) {
+        return Err(Error::new("the machine was suspended outside QEMU"));
     }
     if machine.without_sha || machine.without_avx512 || machine.without_pcid {
         return Err(Error::new("QEMU shows all that the host's CPU has"));
@@ -159,6 +166,18 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     let (serial, serial_at) = bind("serial")?;
     let mut command = Command::new(program);
     command.args(options(&machine, &directory, &lines_at, &serial_at)?);
+    let state = directory.0.join("state");
+    let plan = Plan {
+        limit: machine.limit,
+        goes_on: machine.from.is_some(),
+        suspend: machine.suspend.map(|after| (after, state.clone())),
+    };
+    let mut console = Vec::new();
+    if let Some(from) = machine.from {
+        let from_there = in_file(&directory.file("from", &from.state)?)?;
+        command.args(["-incoming", &from_there]);
+        console = from.console;
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -176,13 +195,11 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
 
     let wires = Wires::default();
     let text = Mutex::new(Text::default());
-    let limit = machine.limit;
     let (mut watcher, mut listener) = (machine.watcher, machine.listener);
     let (typed, mut shows) = machine.terminal.map(|t| (t.typed, t.shows)).unzip();
     let over = AtomicBool::new(false);
-    let mut console = Vec::new();
     let (tell, events) = channel();
-    let mut asked = None;
+    let (mut asked, mut ran) = (Ok(None), Duration::ZERO);
     std::thread::scope(|scope| {
         let gone = tell.clone();
         scope.spawn(move || {
@@ -217,10 +234,10 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
             let _ = open.send(serial.try_clone()?);
             Ok((lines, serial))
         };
-        asked = control(&events, &mut stdin, connect, wires, started, limit);
-        // A machine that was switched off writes its files and ends by itself.
-        if matches!(asked, Some(End::Off | End::Reset)) {
-            while started.elapsed() < limit && matches!(qemu.0.try_wait(), Ok(None)) {
+        (asked, ran) = control(&events, &mut stdin, connect, wires, started, &plan);
+        // One that was switched off or suspended writes its files and ends by itself.
+        if matches!(asked, Ok(Some(End::Off | End::Reset | End::Suspended))) {
+            while started.elapsed() < plan.limit && matches!(qemu.0.try_wait(), Ok(None)) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -230,8 +247,14 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     });
     let took = started.elapsed();
     let text = text.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let end = asked.unwrap_or_else(|| {
-        if text.own.contains(GAVE_UP) {
+    if text.own.contains(TOO_LATE) {
+        return Err(Error::new(format!("{}\n{}", text.log, text.own)));
+    }
+    // The monitor may have given up just as it was to be suspended.
+    let gave_up = text.own.contains(GAVE_UP);
+    let end = asked?.filter(|end| *end != End::Suspended || !gave_up);
+    let end = end.unwrap_or_else(|| {
+        if gave_up {
             End::Crash
         } else if text.own.contains(REFUSED) {
             End::Refused
@@ -239,20 +262,37 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
             End::Broken(text.own.clone())
         }
     });
+    let saved = if end == End::Suspended {
+        let state = std::fs::read(&state).map_err(|e| failed("reading QEMU's state", &e))?;
+        Some(Saved {
+            state,
+            console: console.clone(),
+            own: None,
+        })
+    } else {
+        None
+    };
     Ok(Outcome {
         cpus: match end {
-            End::Off | End::Reset => String::new(),
+            End::Off | End::Reset | End::Suspended => String::new(),
             _ => text.own,
         },
         end,
-        saved: None,
-        ran: Duration::ZERO,
+        saved,
+        ran,
         waits: (0, Duration::ZERO),
         log: text.log,
         console: String::from_utf8_lossy(&console).into_owned(),
         took,
         timeline: Vec::new(),
     })
+}
+
+/// QEMU's name for a file that a state goes into or comes from.
+fn in_file(path: &Path) -> Result<String, Error> {
+    let name = path.to_str().filter(|name| !name.contains(['"', '\\']));
+    let name = name.ok_or_else(|| Error::new(format!("QEMU can't be told of {path:?}")))?;
+    Ok(format!("file:{name}"))
 }
 
 fn options(
@@ -375,7 +415,8 @@ fn read_errors(stream: impl Read, text: &Mutex<Text>, wires: &Wires, watcher: &m
     }
 }
 
-/// Collects what the ARM system sends, until QEMU closes the port. `shows` gets it as it comes, `listener` by whole lines.
+/// Collects what the ARM system sends, behind what it sent before it was suspended, until QEMU closes the port. `shows` gets it as it comes,
+/// `listener` by whole lines.
 fn read_serial(
     mut stream: UnixStream,
     console: &mut Vec<u8>,
@@ -384,7 +425,7 @@ fn read_serial(
     mut shows: impl FnMut(&[u8]),
 ) {
     let control = Control(Devices::Qemu(wires));
-    let (mut heard, mut some) = (0, [0; 4096]);
+    let (mut heard, mut some) = (console.len(), [0; 4096]);
     while let Ok(many @ 1..) = stream.read(&mut some) {
         shows(&some[..many]);
         console.extend(&some[..many]);
@@ -396,31 +437,76 @@ fn read_serial(
     }
 }
 
-/// Holds QEMU's side of the conversation up to the machine's end. `None`: it stopped without a word
-/// here, and what it wrote to its error stream says why.
+/// What is to be done with a machine beside having it run.
+struct Plan {
+    limit: Duration,
+    /// It was suspended, and QEMU reads its state first.
+    goes_on: bool,
+    /// How long after it was let go it is suspended, and the file for its state.
+    suspend: Option<(Duration, PathBuf)>,
+}
+
+/// Holds our side of the conversation with QEMU up to the machine's end, and says how long that ran. No end: it stopped without a word here,
+/// and what it wrote to its error stream says why.
 fn control(
     events: &std::sync::mpsc::Receiver<Event>,
     stdin: &mut ChildStdin,
     connect: impl Fn() -> std::io::Result<(UnixStream, UnixStream)>,
     wires: &Wires,
     started: Instant,
-    limit: Duration,
-) -> Option<End> {
-    // The answers come in order and are told apart by what is in them.
-    let ask = concat!(
-        r#"{"execute": "qmp_capabilities"}"#,
-        r#"{"execute": "qom-list", "arguments": {"path": "/machine/unattached"}}"#,
-        "\n"
-    );
+    plan: &Plan,
+) -> (Result<Option<End>, Error>, Duration) {
+    let mut let_go = None;
+    let end = talk(events, stdin, connect, wires, started, plan, &mut let_go);
+    (end, let_go.map_or(Duration::ZERO, |at| at.elapsed()))
+}
+
+fn talk(
+    events: &std::sync::mpsc::Receiver<Event>,
+    stdin: &mut ChildStdin,
+    connect: impl Fn() -> std::io::Result<(UnixStream, UnixStream)>,
+    wires: &Wires,
+    started: Instant,
+    plan: &Plan,
+    let_go: &mut Option<Instant>,
+) -> Result<Option<End>, Error> {
     // A QEMU that has already ended says so below.
-    let _ = stdin.write_all(ask.as_bytes());
+    let mut ask = |what: &str| {
+        let _ = writeln!(stdin, "{what}");
+    };
+    const GO: &str = r#"{"execute": "cont"}"#;
+    const IS_THERE: &str = r#"{"execute": "query-status"}"#;
+    const IS_WRITTEN: &str = r#"{"execute": "query-migrate"}"#;
+    const NAP: Duration = Duration::from_millis(1);
+    // The answers come in order and are told apart by what is in them.
+    ask(r#"{"execute": "qmp_capabilities"}"#);
+    ask(r#"{"execute": "qom-list", "arguments": {"path": "/machine/unattached"}}"#);
+    let suspend_at = || Some(Instant::now() + plan.suspend.as_ref()?.0);
+    let (mut next, mut is_asked) = (None, false);
     loop {
-        let left = limit.saturating_sub(started.elapsed());
-        let said = match events.recv_timeout(left) {
+        let left = plan.limit.saturating_sub(started.elapsed());
+        let now = Instant::now();
+        let due = next.map_or(left, |next: Instant| next.saturating_duration_since(now));
+        let said = match events.recv_timeout(due.min(left)) {
             Ok(Event::Said(said)) => said,
-            Ok(Event::Gone) | Err(RecvTimeoutError::Disconnected) => return None,
-            Err(RecvTimeoutError::Timeout) => return Some(End::Late),
+            Ok(Event::Gone) | Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Timeout) => {
+                if started.elapsed() >= plan.limit {
+                    return Ok(Some(End::Late));
+                }
+                if let Some((_, state)) = plan.suspend.as_ref().filter(|_| due < left) {
+                    let to = in_file(state)?;
+                    ask(r#"{"execute": "stop"}"#);
+                    ask(&format!(
+                        r#"{{"execute": "migrate", "arguments": {{"uri": "{to}"}}}}"#
+                    ));
+                    ask(IS_WRITTEN);
+                    (next, is_asked) = (None, true);
+                }
+                continue;
+            }
         };
+        let is = |status: &str| said.contains(&format!(r#""status": "{status}""#));
         if let Some(gic) = name_of(&said, GIC) {
             // QEMU connected before it answered anything.
             if let Ok((lines, serial)) = connect() {
@@ -428,17 +514,37 @@ fn control(
                 *lock(&wires.lines) = Some((BufReader::new(lines), gic));
                 *lock(&wires.serial) = Some(serial);
             }
-            let _ = stdin.write_all(b"{\"execute\": \"cont\"}\n");
+            if plan.goes_on {
+                ask(IS_THERE);
+            } else {
+                ask(GO);
+                (*let_go, next) = (Some(Instant::now()), suspend_at());
+            }
         } else if said.contains(r#""event": "SHUTDOWN""#) {
             if said.contains(r#""guest-shutdown""#) {
-                return Some(End::Off);
+                return Ok(Some(End::Off));
             }
             if said.contains(r#""guest-reset""#) {
-                return Some(End::Reset);
+                return Ok(Some(End::Reset));
             }
-            return None;
-        } else if said.contains(r#""event": "STOP""#) {
-            return None;
+            return Ok(None);
+        } else if said.contains(r#""event": "STOP""#) && !is_asked {
+            return Ok(None);
+        } else if is("failed") && said.contains("has not come to a stop") {
+            // It asked no vCPU, as the monitor is still starting. Of one that it did ask it says more, and `run` looks for that.
+            ask(GO);
+            (next, is_asked) = (Some(Instant::now() + NAP), false);
+        } else if said.contains(r#""error": "#) || is("failed") {
+            return Err(Error::new(format!("QEMU answered {said}")));
+        } else if is("completed") {
+            ask(r#"{"execute": "quit"}"#);
+            return Ok(Some(End::Suspended));
+        } else if is("paused") && let_go.is_none() {
+            ask(GO);
+            (*let_go, next) = (Some(Instant::now()), suspend_at());
+        } else if said.contains(r#""status": "#) {
+            std::thread::sleep(NAP);
+            ask(if is_asked { IS_WRITTEN } else { IS_THERE });
         }
     }
 }

@@ -25,7 +25,8 @@ mod tests {
     /// other tests have theirs below.
     const ABOVE: u64 = 4 << 30;
 
-    /// Whether the machine is made in QEMU, which has the memory of its `virt` where that board has it, and decides itself how a vCPU waits.
+    /// Whether the machine is made in QEMU, which has the memory of its `virt` where that board has it, and decides itself how a vCPU waits and
+    /// whether the monitor has one of its own.
     fn is_in_qemu() -> bool {
         std::env::var_os("ROOTSTOCK_QEMU").is_some()
     }
@@ -211,6 +212,9 @@ mod tests {
             let line = format!("vCPU {cpus} heard nothing for ");
             let deaf = has(&line) || has(" times over 20 ms in spare work");
             assert!(!deaf, "{}", outcome.log);
+            if is_in_qemu() {
+                continue;
+            }
             // Without one the machine is what it was.
             let mut machine = selftest(17, cpus);
             machine.own_cpu = false;

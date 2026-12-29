@@ -1079,7 +1079,10 @@ mod tests {
             let after = random(state) % twice.max(1);
             // It ends some day: a new monitor translates all code again, and may do little else in so short a time.
             machine.suspend = (hops < 2 * most).then_some(Duration::from_nanos(after));
-            let mut outcome = machine.run().unwrap();
+            let run = machine.run();
+            let mut outcome = run.unwrap_or_else(|why| {
+                panic!("start {hops}, to be suspended after {after} ns: {why}")
+            });
             if outcome.end != End::Suspended {
                 return (outcome, hops);
             }
@@ -1125,7 +1128,7 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself" suspended:
+    in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too" suspended:
         a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_17 1
         a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_17 2
         a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_17 3
@@ -1148,13 +1151,13 @@ mod tests {
     /// A `dsb` waits for every vCPU that may still be in dropped code. One that stopped as if it were would never answer, and the one at the
     /// `dsb` never come to its own stop. Mostly KVM's mark for a vCPU without a CPU ends such a wait: not here.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it uses all that the host's KVM has"]
     fn a_vcpu_that_waits_for_one_that_has_stopped_gets_on_and_stops_too_in_remap() {
         stops("remap");
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it uses all that the host's KVM has"]
     fn a_vcpu_that_waits_for_one_that_has_stopped_gets_on_and_stops_too_in_regions() {
         stops("regions");
     }
@@ -1185,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: its state isn't the monitor's alone"]
     fn a_suspended_machine_goes_on_from_its_state_twice_and_no_other_machine_does() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
@@ -1227,7 +1230,7 @@ mod tests {
     /// What no start would take is refused by the look before it, for the same reason, and a look changes nothing: the machine goes on from the same
     /// state behind it, and the translation file isn't touched. One on another CPU is told of no difference.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it looks by itself"]
     fn a_look_at_a_suspended_machine_tells_whether_it_could_go_on() {
         type Change<'a> = &'a dyn Fn(&mut Machine<'_>);
         fn state<'a>(machine: &'a mut Machine<'_>) -> &'a mut Vec<u8> {
@@ -1341,7 +1344,7 @@ mod tests {
     /// Nothing wakes this one. In the machine that goes on it starts anew, as PSCI lets it at any time, and not behind its call. Before that call
     /// is made there is nothing to go on from: the next machine would make it, and sleep for good.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it shows no registers"]
     fn a_suspended_machine_that_slept_by_system_suspend_starts_at_its_orders() {
         let program = [
             0xd2b8_8000_u32, // mov x0, #0xc4000000
@@ -1364,7 +1367,7 @@ mod tests {
 
     /// A vCPU that is kicked before it waits doesn't wait. With the kick lost it would sleep for good.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it shows no registers"]
     fn a_kick_from_before_the_machine_was_suspended_ends_a_wait_behind_that() {
         let program = [
             0xd2b8_6000_u32, // mov x0, #0xc3000000
@@ -1393,7 +1396,7 @@ mod tests {
     /// The vCPU remembers where an interrupt stopped it in the middle of a unit, with where the registers were there. The machine that goes on
     /// has only what ARM knows of that, and nothing of this: the handler, in which it was suspended, goes back by the registers all the same.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it shows no registers"]
     fn a_machine_suspended_in_an_interrupt_goes_back_to_the_middle_of_what_that_stopped() {
         let program = [
             0x1000_4001_u32, // adr x1, #0x800
@@ -1461,7 +1464,7 @@ mod tests {
     /// The VMM tells one vCPU of the devices' lines, whether it is on or off: the first. In the machine that goes on that one is off from the
     /// beginning, and the other one sleeps until something is typed, which the host does when it hears a line.
     #[test]
-    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it shows no registers"]
     fn a_suspended_machine_whose_first_vcpu_was_off_hears_its_devices() {
         let program = [
             0xd2b8_8000_u32, // mov x0, #0xc4000000
@@ -2002,7 +2005,7 @@ mod tests {
 
     /// Most of its time the program is between two words of a command. The state has all that the engine was told, but not the machine's key.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: its `virt` has no AES engine"]
     fn a_machine_that_is_suspended_in_a_command_of_the_aes_engine_ends_it_in_another_monitor() {
         // 11 has keys that come with the command, too.
         for which in [0, 11] {
@@ -2242,7 +2245,7 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: it suspends its machines by itself" linux_suspended:
+    in_parts! { "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; in QEMU too" linux_suspended:
         linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_1_of_4 0
         linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_2_of_4 1
         linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end_3_of_4 2
@@ -2298,7 +2301,7 @@ mod tests {
 
     /// The devices come to rest after the vCPUs, so a line may still move when nobody takes that any more. The machine that goes on begins with it.
     #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: it suspends its machines by itself"]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: nobody types there while it stands still"]
     fn linux_answers_what_was_typed_while_the_machine_stood_still() {
         let (kernels, initramfs) = linux();
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
@@ -2328,7 +2331,7 @@ mod tests {
                 }
                 after *= 2;
             };
-            saved.send(b"echo $((6 * 7))\rexit\r");
+            saved.send(b"echo $((6 * 7))\rexit\r").unwrap();
             let mut second = machine();
             second.from = Some(saved);
             let second = second.run().unwrap();

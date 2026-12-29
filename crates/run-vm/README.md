@@ -110,8 +110,9 @@ The same tests in QEMU, on its `virt` board, with a `qemu-system-aarch64` that h
 ROOTSTOCK_QEMU=PROGRAM cargo xtask vm
 ```
 
-There QEMU itself puts Linux into memory, with a device tree of all its devices. `Machine` can't ask everything of QEMU: it suspends by
-itself, for one, and `virt` has no AES engine. What it can't is refused, not left out in silence.
+There QEMU itself puts Linux into memory, with a device tree of all its devices. `Machine::suspend` has QEMU write
+its machine to a file, and `Machine::from` has a new QEMU go on from there, as a user's does. What `Machine` can't ask of QEMU is refused, not left out in
+silence: `virt` has no AES engine, for one.
 
 So each test says whether it runs there, at the end of the reason that `#[ignore]` or `in_parts!` gives: `; in QEMU too`, or
 `; not in QEMU: ` and why. The second kind is left out where `ROOTSTOCK_QEMU` is set, and the output says how many those are. `cargo xtask check`
