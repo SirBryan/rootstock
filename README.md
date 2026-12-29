@@ -83,8 +83,8 @@ tar xzf rootstock-*-x86_64.tar.gz
 rootstock-*-x86_64/bin/run-user PROGRAM [ARGS...]
 ```
 
-The monitor is loaded by the program that starts the virtual machine. For x86-64 that is [run-vm](crates/run-vm/README.md) so far, which you build from
-source, and macOS needs more ([below](#macos)).
+The monitor is loaded by the program that starts the virtual machine. For x86-64 that is reims-vgpu's QEMU ([below](#macos)), or
+[run-vm](crates/run-vm/README.md) for a Linux, which you build from source.
 
 Beside the versions there is a nightly of each day with a change, which stays for two weeks, and a weekly, which stays for good. Each comes with its complete
 source.
