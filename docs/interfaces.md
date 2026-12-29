@@ -1,15 +1,16 @@
 # Interfaces
 
 How the parts of the translator meet. A change here is a commit of its own, read by whoever works on either side of the call. Everything else inside a crate is
-free to change. First version, 2026-12-26; **bold** marks what is fixed from today, the rest may move until its two sides run together.
+free to change. **Bold** marks the rules that everything else leans on.
 
 ## 1. The whole in ten lines
 
-QEMU starts a KVM virtual machine whose one program is the **monitor**. macOS's memory is the VM's memory. The monitor runs in ring 0, turns ARM code into x86-64
+For a whole system, QEMU starts a KVM virtual machine whose one program is the **monitor**. The guest's memory is the VM's memory. The monitor runs in ring 0, turns ARM code into x86-64
 code with the **translator**, and lets it run on the CPU: ARM programs (EL0) in ring 3, the ARM kernel (EL1) in ring 0. A guest address is used as it is, so an ARM
 load is one x86 load. The x86 page tables are filled by the monitor from the ARM ones, page by page, when first touched. Devices stay in QEMU.
 
-The same translator runs in an ordinary Linux process for tests, and later on macOS's x86-64 kernel.
+For a single program the same translator and runtime work in an ordinary Linux process, `run-user`, which also answers its system calls; the tests use it too.
+On an arm64 host nothing is translated: `inplace` replaces only the instructions that the CPU lacks ([arm64-host.md](arm64-host.md)).
 
 ## 2. Crates
 
