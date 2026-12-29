@@ -56,39 +56,42 @@ Cycles on a Cortex-A72 at 1.8 GHz, the loop taken off, 2026-12-26. The first tab
 | `TLBI` of one page with its `DSB` and `ISB` | 577 |
 | Call to KVM; device read in QEMU | 3390; 13630 |
 
-### Real programs
+### How fast it is
 
-`scripts/programs/loads` in a Linux with 4 KiB pages, one vCPU, on the Cortex-A72 at 1.8 GHz with the monitor of the `dist` profile, 2026-12-26: seconds, the best of three rounds. *Plain* is built for `cortex-a72`,
-*signed* for `armv8.4-a` with `-mbranch-protection=pac-ret`, both by gcc 13 with static musl. The monitor's machine and the ordinary one of KVM have the same kernel, image and 1.5 GiB of memory. Every output is the same.
+Everything in one run on the Cortex-A72 at 1.8 GHz, 2026-12-28: a Linux with 4 KiB pages, one vCPU, with the monitor of the `dist` profile and in an ordinary virtual machine of KVM with the same kernel and image. The best of
+three rounds by the clock. All outputs are the same. *Signed* has no form that this CPU could run by itself: built for `armv8.4-a`, with LSE atomics and signed returns, and in the last four rows for `apple-m1` and `aarch64-linux-pauthtest`, whose
+calls, returns and tables of functions are all signed, as arm64e has them. The two on its left are the same sources for `cortex-a72`, by the same compiler: gcc 13, and clang 23 in the last four rows. Speed is that of the signed program beside the ordinary machine's.
 
-| | Plain, ordinary | Plain, monitor | Signed, monitor | Signed to plain |
+| | Ordinary | Monitor | Monitor, signed | Speed |
 |---|---|---|---|---|
-| awk | 8.92 | 9.14 | 8.85 | 100 % |
-| gzip | 2.68 | 2.73 | 2.73 | 98 % |
-| lua | 4.14 | 4.41 | 4.46 | 92 % |
-| python | 2.83 | 3.17 | 3.17 | 89 % |
-| sha256, busybox | 1.63 | 1.75 | 1.75 | 93 % |
-| sha256, OpenSSL | 1.67 | 1.80 | 1.80 | 92 % |
-| sha3 | 1.58 | 1.64 | 1.64 | 96 % |
-| sort | 2.25 | 2.47 | 2.50 | 90 % |
-| sqlite | 5.01 | 5.39 | 5.40 | 92 % |
-| tcc | 1.95 | 2.22 | 2.20 | 88 % |
-| Mean | | 93 % | 93 % | |
+| sha256 | 1.67 s | 1.71 s | 1.71 s | 98 % |
+| lua | 4.18 s | 4.40 s | 4.45 s | 94 % |
+| sqlite | 5.00 s | 5.44 s | 5.50 s | 91 % |
+| tcc | 1.91 s | 2.13 s | 2.18 s | 88 % |
+| python | 2.84 s | 3.22 s | 3.19 s | 89 % |
+| gzip | 2.70 s | 2.74 s | 2.69 s | 100 % |
+| `find`, five times over 20,000 files, by name and size | 0.37 s | 0.56 s | 0.56 s | 66 % |
+| A pipe between three programs, 100 MB by 512 bytes | 1.29 s | 2.15 s | 2.10 s | 61 % |
+| The same, 400 MB by 4 KiB | 4.07 s | 6.09 s | 6.08 s | 67 % |
+| 1,000 programs started and ended | 0.34 s | 1.11 s | 1.13 s | 30 % |
+| `getpid` | 0.29 µs | 0.97 µs | | 30 % |
+| `read` of 1 byte of /dev/zero | 0.32 µs | 0.99 µs | | 33 % |
+| The same of 4 KiB | 0.91 µs | 2.15 µs | | 42 % |
+| **Every pointer signed** (arm64e) | | | | |
+| sha256 | 1.67 s | 1.71 s | 1.71 s | 98 % |
+| lua | 3.94 s | 4.74 s | 4.95 s | 80 % |
+| sqlite | 5.43 s | 5.85 s | 5.91 s | 92 % |
+| tcc | 2.03 s | 2.23 s | 2.30 s | 88 % |
 
-So signed code costs nothing beside plain code in the same machine. The 7 % are the machine's: page faults, whose two exceptions and `TLBI` are a trap each.
+So a signed program does as well as a plain one. What is lost depends on how often a program goes to the kernel:
 
-**Every pointer signed**, as arm64e does it, costs next to nothing either. Programs built by clang 23 for `cortex-a72`, *plain* for `aarch64-linux-musl` and *signed* for `aarch64-linux-pauthtest`, with calls, returns and tables of
-functions signed; the same machines, day and CPU, the best of four. *Without us* is the signed program in the ordinary machine, with each signed instruction replaced in its file by the one that the monitor puts there.
+- **Next to nothing where it computes**: sha256 and gzip.
+- **A tenth or so where it asks for memory**: each new page takes two faults of the system's, two of ours to map what it did, and a `TLBI`. The lua of the last rows, with musl's allocator, takes about 60,000 of them, which is where its fifth goes.
+- **A third where it lives on system calls**, each of which is two exceptions that go by the monitor (section 6), and two thirds of the time where it does nothing but start programs.
 
-| | Plain, ordinary | Signed, without us | Plain, monitor | Signed, monitor |
-|---|---|---|---|---|
-| lua | 3.96 | 3.98 | 4.88 | 4.86 |
-| sqlite | 5.34 | 5.39 | 5.76 | 5.83 |
-| tcc | 2.05 | 2.11 | 2.30 | 2.32 |
-| Mean | | 98.6 % | 87.5 % | 87.0 % |
+Of what every pointer signed costs, 1.4 % are the instructions that signing adds: the same programs with each signed instruction replaced in the file, in the ordinary machine, 2026-12-26.
 
-So 1.4 % are the instructions that signing adds, and 0.6 % ours. The other 12 % any program pays that asks for new memory as often: this lua, with musl's allocator, takes about 60 000 new pages, and each costs
-two faults of the system's, two of ours to map what it did, and a `TLBI`, 15 µs together (section 8).
+An ordinary machine can't have pages of 16 KiB on this CPU, so there is nothing to put beside those. With them a program asks for a quarter as many (section 8).
 
 ### A host with FEAT_PAuth
 
@@ -352,23 +355,8 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   programs.
 - **A `TLBI`** looks only at the sets of tables that it is for, and in each table only at groups of 32 entries that have ever had something: the CPU leaves bits of a table's descriptor to software, and 16 of them say which.
   Looking at all of every set took 17 % of the time in which programs start and end.
-- **A system call** is two exceptions, `SVC` and `ERET`, and each goes by the monitor, which changes the tables and hands it on. In Linux with 4 KiB pages, 1 vCPU, on a Cortex-A72 at 1.8 GHz, `dist`, 2026-12-28, beside an ordinary
-  machine of KVM with the same kernel and image; the programs are busybox's:
-
-  | | Ordinary | Monitor |
-  |---|---|---|
-  | `getpid` | 0.29 µs | 0.98 µs |
-  | `read` of 1 byte of /dev/zero | 0.32 µs | 1.01 µs |
-  | The same of 4 KiB | 0.91 µs | 2.19 µs |
-  | `find` five times over 20,000 files, by name and size | 0.37 s | 0.54 s |
-  | `grep -r` over them | 0.41 s | 0.63 s |
-  | `dd` of 64 MiB by 512 bytes | 0.86 s | 1.25 s |
-  | `dd` of 6 MiB by 16 bytes | 0.68 s | 1.51 s |
-  | `cp` of 64 MiB, eight times | 0.61 s | 0.65 s |
-  | A pipe between three programs, 100 MB by 512 bytes | 1.30 s | 2.14 s |
-  | The same, 400 MB by 4 KiB | 4.06 s | 6.10 s |
-  | 300 programs started and ended | 0.10 s | 0.32 s |
-
+- **A system call** is two exceptions, `SVC` and `ERET`, and each goes by the monitor, which changes the tables and hands it on. Section 1 has what that costs. Beside those, on the same day, busybox's `grep -r` over 20,000 files took 0.63 s
+  for 0.41 in an ordinary machine, `dd` of 64 MiB by 512 bytes 1.25 for 0.86, `dd` of 6 MiB by 16 bytes 1.51 for 0.68, and `cp` of 64 MiB, eight times, 0.65 for 0.61.
 - **What still traps** at half a microsecond or more: exceptions and `ERET`, `TLBI`, `IC`, the interrupt controller's registers, writes of FPCR and of what changes page tables.
 
 ## 7. How it is checked
@@ -389,7 +377,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 
 - The start of a Linux with 4 KiB pages takes 0.154 s to its first program, 1.53 times as long as the 0.101 s of an ordinary virtual machine. The mark was 1.3, and is missed. About 45 ms are the monitor's own part, 26
   of them the first run of about 1400 pages of code: 14 µs for one that runs itself, most of it for memory that nobody has touched before, and 30 to 60 for a copy. Many small steps would be needed for the rest.
-- A new page of a program costs 15 µs, which is most of what lua, sqlite and tcc lose (section 1). In a system with pages of 16 KiB, as arm64e programs have, there are a quarter as many, and it is 1.1 % of sqlite's time, 2.1 of
+- A new page of a program costs some 13 µs, which is most of what lua, sqlite and tcc lose (section 1). In a system with pages of 16 KiB, as arm64e programs have, there are a quarter as many, and it is 1.1 % of sqlite's time, 2.1 of
   lua's, 2.4 of tcc's and 2.8 of python's, reckoned from their number. None of what was tried helps much:
   - Letting a `TLBI` for one page drop one page of our tables, and not the 64 KiB around it: lua 4 % faster, nothing for tcc and python. Not done.
   - Mapping what the system has just mapped at its `ERET`, before the access comes again: nothing at a start.
