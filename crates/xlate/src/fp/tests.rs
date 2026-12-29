@@ -1182,6 +1182,106 @@ fn sums_of_products_of_halves_never_ask_the_runtime() {
     }
 }
 
+/// SQSHL, UQSHL, SQRSHL and UQRSHL by a register, of H and S.
+fn saturating_shifts() -> Vec<u32> {
+    let forms = vector_forms();
+    let of = |(name, words): (&String, &Vec<u32>)| {
+        let (name, lanes) = name.split_once(' ')?;
+        let names = ["sqshl", "uqshl", "sqrshl", "uqrshl"];
+        let its = names.contains(&name) && (lanes.starts_with('H') || lanes.starts_with('S'));
+        its.then(|| words.clone())
+    };
+    let words = forms.iter().filter_map(of).flatten();
+    let by_a_register = |&word: &u32| matches!(decode(word), Inst::V3 { .. });
+    words.filter(by_a_register).collect()
+}
+
+/// Each took some 400 ns, and codecs, sound and neural networks have them in their inner loops.
+#[test]
+fn saturating_shifts_never_ask_the_runtime() {
+    for word in saturating_shifts() {
+        for features in [Features::default(), Features::AVX512] {
+            let unit = alone(word, Ctx(0), &Plan::new(features));
+            assert!(unit.relocs.is_empty(), "{}", decode(word));
+        }
+    }
+}
+
+#[test]
+fn shifts_by_a_register_saturate_as_on_arm() {
+    let mut random = Random(11);
+    let mut window = Box::new([0; WINDOW_BYTES]);
+    let words = saturating_shifts();
+    assert_eq!(words.len(), 4 * 2 * 3);
+    for features in [Features::default(), run_user::features()] {
+        let mut tester = tester(features).unwrap();
+        for &word in &words {
+            // V2 = V0 and V1, or one of them that itself, with a home in the host's registers or without.
+            for registers in [
+                2 | 1 << 16,
+                1 << 16,
+                1 | 1 << 16,
+                31 | 30 << 5 | 29 << 16,
+                20 | 20 << 5 | 20 << 16,
+            ] {
+                let word = word | registers;
+                let (n, m) = ((word >> 5 & 31) as usize, (word >> 16 & 31) as usize);
+                let (size, _) = lanes_of(&decode(word));
+                for _ in 0..60 {
+                    let mut before = State {
+                        x: [0; 31],
+                        sp: 0,
+                        pc: CODE_AT,
+                        nzcv: 0,
+                        v: core::array::from_fn(|_| {
+                            u128::from(random.bits()) << 64 | u128::from(random.bits())
+                        }),
+                        fpcr: 0,
+                        fpsr: 0,
+                    };
+                    let mut lanes = |mut of: Box<dyn FnMut(&mut Random) -> u64>| {
+                        (0..128 / size.bits()).fold(0, |all, _| {
+                            all << size.bits()
+                                | u128::from(of(&mut random) & crate::vector::ones(size))
+                        })
+                    };
+                    let bits = size.bits() as u64;
+                    // Half of them short, which fit.
+                    before.v[n] = lanes(Box::new(move |random| {
+                        let number = integer(random, size.bits());
+                        let by = random.below(bits) as u32;
+                        let short = (number << (64 - bits)).cast_signed() >> (64 - bits) >> by;
+                        [number, short.cast_unsigned()][random.below(2) as usize]
+                    }));
+                    if m != n {
+                        // Around what counts, and any byte. What is above it has no say.
+                        before.v[m] = lanes(Box::new(move |random| {
+                            let near = random.below(2 * bits + 4).wrapping_sub(bits + 2);
+                            let by = [near, near, random.bits()][random.below(3) as usize];
+                            random.bits() << 8 | by & 0xff
+                        }));
+                    }
+                    let (after, _) = expected(&before, &[word]);
+                    let mut now = before;
+                    let mut memory = Window {
+                        at: WINDOW_AT,
+                        bytes: &mut window,
+                    };
+                    let outcome = tester.run(&[word], &mut now, &mut memory);
+                    assert_eq!(
+                        (outcome, now),
+                        (Outcome::Done, after),
+                        "{} of {:x?} by {:x?}",
+                        decode(word),
+                        before.v[n],
+                        before.v[m]
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Nor does a single tell it from that number: the least normal half less the least product of two halves. The exact model's cases
 /// come by it once in millions.
 #[test]

@@ -81,6 +81,7 @@ for one CPU helps it.
 | `nbody` | Bodies that attract each other, in `f64` |
 | `objc` | Methods found by name, and counts of references |
 | `picture` | A decoder of pictures or video: inverse cosine transforms of 8 by 8 numbers, added to the pixels, with saturating vector instructions |
+| `quantize` | Sums scaled to bytes, rounded and with no overflow, as neural networks, codecs and sound have it |
 | `script` | A hash as a JavaScript engine makes it without a compiler: doubles, each tested for an integer of 32 bits |
 | `sha256` | SHA-256 in plain arithmetic: more values at once than x86-64 has registers |
 | `simd` | Loops that a compiler makes vectors of |

@@ -15,8 +15,8 @@ use crate::vop::*;
 use super::multiply::By;
 use super::shift::{PMOVSX, Right};
 use super::{
-    PABS, PADD, PCMPEQ, PCMPGT, PMAXS, PMAXU, PMINU, PSLL, PSRA, PSRL, PSUB, SLLQ, SLLW, SRAD,
-    SRAW, SRLD, SRLQ, SRLW, covered, of, ones, sign, splat, wider,
+    PABS, PADD, PCMPEQ, PCMPGT, PMAXS, PMAXU, PMINU, PSLL, PSRA, PSRL, PSUB, SLLD, SLLQ, SLLW,
+    SRAD, SRAW, SRLD, SRLQ, SRLW, covered, of, ones, sign, splat, wider,
 };
 
 const PADDS: [Vop; 2] = [VPADDSB, VPADDSW];
@@ -54,7 +54,18 @@ impl Emitter<'_> {
                 Sqdmulh | Sqrdmulh | Sqrdmlah | Sqrdmlsh => {
                     self.multiply_high(op, esz, lanes, [vd, vn], By::Register(vm));
                 }
-                Sqshl | Uqshl | Sqrshl | Uqrshl => self.operate(),
+                Sqshl | Uqshl | Sqrshl | Uqrshl => {
+                    let how = Right {
+                        signed: matches!(op, Sqshl | Sqrshl),
+                        round: matches!(op, Sqrshl | Uqrshl),
+                    };
+                    match esz {
+                        Size::H => self.shift_halves_saturating(how, lanes, [vd, vn, vm]),
+                        Size::S => self.shift_words_saturating(how, lanes, [vd, vn, vm]),
+                        // No program is known that has them where it takes long.
+                        Size::B | Size::D | Size::Q => self.operate(),
+                    }
+                }
                 _ => return Err(Uncovered),
             },
             Inst::VElem {
@@ -823,6 +834,127 @@ impl Emitter<'_> {
         self.asm.vector(VPOR, t0, t0, t1);
         self.saturated(t1, lanes, esz);
         self.vector_finish(d, lanes, esz, t0);
+    }
+
+    // ------------------------------------------------------------------ by a register
+
+    /// SQSHL, UQSHL, SQRSHL and UQRSHL of S.
+    fn shift_words_saturating(&mut self, how: Right, lanes: Lanes, [d, n, m]: [V; 3]) {
+        const S: Size = Size::S;
+        let [t0, t1, t2] = self.vector_scratch();
+        // t1: to the left. t2: ones where that and back is the same number, so where it fits. Counts from 32 on, and those to the
+        // right are among them, make it 0.
+        self.shift_counts(S, t0, m);
+        let from = self.vector_read(n, t2);
+        self.asm.vector(VPSLLVD, t1, from, t0);
+        let back = if how.signed { VPSRAVD } else { VPSRLVD };
+        self.asm.vector(back, t2, t1, t0);
+        let from = self.vector_operand(n);
+        self.vector_compare(PCMPEQ, S, t2, t2, from);
+        if how.signed {
+            // The limit on the number's side.
+            let from = self.vector_read(n, t0);
+            self.vector_shift(SRAD, t0, from, 31);
+            self.vector_flip(t0, t0.into(), splat(S, !sign(S)));
+            self.vector_blend(S, t0, t0, t1, t2);
+        } else {
+            self.vector_flip(t0, t2.into(), !0);
+            self.asm.vector(VPOR, t0, t0, t1);
+        }
+        // What goes to the right fits.
+        let by = self.vector_read(m, t1);
+        self.vector_shift(SLLD, t1, by, 24);
+        self.vector_shift(SRAD, t1, t1, 31);
+        self.asm.vector(VPOR, t1, t1, t2);
+        self.vector_flip(t1, t1.into(), !0);
+        self.saturated(t1, lanes, S);
+        self.shift_counts(S, t1, m);
+        let (right, halve) = if how.signed {
+            (VPSRAVD, SRAD)
+        } else {
+            (VPSRLVD, SRLD)
+        };
+        if how.round {
+            // By one less, and then half of that rounded up.
+            self.vector_flip(t1, t1.into(), splat(S, 0xff));
+        } else {
+            let minus_one = self.asm.constant(!0);
+            self.asm.vector(VPSIGNB, t1, t1, minus_one);
+        }
+        let from = self.vector_read(n, t2);
+        self.asm.vector(right, t1, from, t1);
+        if how.round {
+            self.vector_shift(halve, t2, t1, 1);
+            self.asm.vector(VPSUBD, t1, t1, t2);
+        }
+        // Not into the register at once: beyond the 16th that is done by `k1`, which nobody keeps once QC is written.
+        let by = self.vector_read(m, t2);
+        self.vector_shift(SLLD, t2, by, 24);
+        self.vector_blend(S, t0, t0, t1, t2);
+        self.vector_finish(d, lanes, S, t0);
+    }
+
+    /// The same of H, in 32 bits.
+    fn shift_halves_saturating(&mut self, how: Right, lanes: Lanes, [d, n, m]: [V; 3]) {
+        const S: Size = Size::S;
+        let [t0, t1, t2] = self.vector_scratch();
+        let q = lanes == Lanes::Full;
+        let extend = if how.signed { VPMOVSXWD } else { VPMOVZXWD };
+        self.shift_counts(Size::H, t0, m);
+        self.vector1(VPMOVZXWD.wide_if(q), t0, t0);
+        // t1: to the left, by at most 16: then all but 0 are out of range, and stay in 32 bits.
+        let most = self.asm.constant_twice(splat(S, 16));
+        self.asm.vector(VPMINUD.wide_if(q), t2, t0, most);
+        let from = self.vector_operand(n);
+        self.vector1(extend.wide_if(q), t1, from);
+        self.asm.vector(VPSLLVD.wide_if(q), t1, t1, t2);
+        // t2: to the right.
+        let from = self.vector_operand(n);
+        self.vector1(extend.wide_if(q), t2, from);
+        let (right, halve) = if how.signed {
+            (VPSRAVD, SRAD)
+        } else {
+            (VPSRLVD, SRLD)
+        };
+        if how.round {
+            let bits = self.asm.constant_twice(splat(S, 0xff));
+            self.asm.vector(VPXOR.wide_if(q), t0, t0, bits);
+            self.asm.vector(right.wide_if(q), t2, t2, t0);
+            self.vector_shift(halve.wide_if(q), t0, t2, 1);
+            self.asm.vector(VPSUBD.wide_if(q), t2, t2, t0);
+        } else {
+            let minus_one = self.asm.constant_twice(!0);
+            self.asm.vector(VPSIGNB.wide_if(q), t0, t0, minus_one);
+            self.asm.vector(right.wide_if(q), t2, t2, t0);
+        }
+        let by = self.vector_operand(m);
+        self.vector1(VPMOVZXWD.wide_if(q), t0, by);
+        self.vector_shift(SLLD.wide_if(q), t0, t0, 24);
+        let where_right = t0.0 << 4;
+        self.asm
+            .vector_imm(VBLENDVPS.wide_if(q), t1, t1, t2, where_right);
+        // t0: what is in range. t1: something where that is another number.
+        if how.signed {
+            let most = self.asm.constant_twice(splat(S, 0x7fff));
+            self.asm.vector(VPMINSD.wide_if(q), t0, t1, most);
+            let least = self.asm.constant_twice(splat(S, !0x7fff));
+            self.asm.vector(VPMAXSD.wide_if(q), t0, t0, least);
+        } else {
+            let most = self.asm.constant_twice(splat(S, 0xffff));
+            self.asm.vector(VPMINUD.wide_if(q), t0, t1, most);
+        }
+        self.asm.vector(VPXOR.wide_if(q), t1, t1, t0);
+        for (halves, pack) in [
+            (t0, if how.signed { VPACKSSDW } else { VPACKUSDW }),
+            (t1, VPACKSSDW),
+        ] {
+            if q {
+                self.asm.vector_into(VEXTRACTI128, t2, halves, Some(1));
+            }
+            self.asm.vector(pack, halves, halves, t2);
+        }
+        self.saturated(t1, lanes, Size::H);
+        self.vector_finish(d, lanes, Size::H, t0);
     }
 }
 

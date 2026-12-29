@@ -498,7 +498,7 @@ impl Emitter<'_> {
     }
 
     /// `to` = how far to the left, or 256 less that. Its negative is one `VPSIGNB` with -1 away.
-    fn shift_counts(&mut self, esz: Size, to: Xmm, m: V) {
+    pub(super) fn shift_counts(&mut self, esz: Size, to: Xmm, m: V) {
         let by = self.vector_operand(m);
         self.vector_keep(to, by, splat(esz, 0xff));
     }
