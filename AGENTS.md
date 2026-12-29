@@ -143,3 +143,5 @@ how to use and test it, and where things are. The workspace takes every director
 
 Change the docs in the same commit as the code they describe. They state what is true now; history
 belongs in git.
+
+What a user notices, a new ABI number of the monitor included, gets a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md), in the same commit.

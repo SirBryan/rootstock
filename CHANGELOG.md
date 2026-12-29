@@ -1,0 +1,33 @@
+# Changelog
+
+What someone who uses Rootstock notices. Each release has a section here, the newest first. While Rootstock is in beta, any release may change any
+interface, and says so under "Changed".
+
+The number in "monitor ABI" is `MONITOR_VERSION` of [monitor_abi.h](crates/abi/include/monitor_abi.h). A monitor and the program that starts it, such as
+QEMU, must have the same one.
+
+## Unreleased
+
+## 0.1.0-beta.1 - 2026-12-29
+
+The first release. Monitor ABI 8.
+
+### What it runs
+
+- Static arm64 Linux programs, as commands, on x86-64 Linux: `run-user`.
+- arm64 Linux in a KVM virtual machine on x86-64, with a kernel that uses at most 47 bits of address.
+- On plain arm64 Linux hosts: programs built for arm64e, in a process, and an arm64e Linux in a KVM virtual machine. Tested on a Raspberry Pi 4.
+- arm64e macOS 26 and 27 to the desktop, in a KVM virtual machine on x86-64. This needs a QEMU with an accelerator for Rootstock, which is not published yet,
+  so it can't be done with this release alone.
+
+Tested on AMD Zen 4, 13th-generation Intel Core and ARM Cortex-A72.
+
+### Known limits
+
+- Pointer signatures are not checked.
+- Kernels that use 48 bits of address are refused on x86-64. Many distributions' standard arm64 kernels are such.
+- The guest waits noticeably when other programs keep the PC busy.
+- No breakpoints for debuggers in a guest, and no Intel programs in macOS.
+- Virtual machines need a Linux host.
+
+[README.md](README.md#known-limits) has the whole list.
