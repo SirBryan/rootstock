@@ -5516,6 +5516,40 @@ fn pages_fall_asleep_one_by_one_as_the_last_eighth_fills() {
 }
 
 #[test]
+fn a_page_with_many_links_falls_asleep_ahead_of_need_after_some_were_cut_at_a_time() {
+    let b = bench_of(1 << 16);
+    let units = (1 << 16) / 64;
+    let to = b.place(key(0, A), &piece(0, 0)).unwrap();
+    let left = || {
+        let inner = b.cache.inner.lock();
+        let mut links = inner.linked_to(to.unit.slot);
+        let count = core::iter::from_fn(|| inner.next_linked(&mut links)).count();
+        (count, inner.pages[&key(0, A)].asleep)
+    };
+    let mut before = (0, false);
+    let mut most = 0;
+    for n in 1..units {
+        let at = A + n * PAGE;
+        let from = b.place(key(n, at), &piece(0, A.wrapping_sub(at) as i64));
+        let now = left();
+        most = most.max(before.0 - now.0);
+        // All before the last eighth fills.
+        if n <= 300 {
+            assert!(b.cache.link(b.asked(from.unwrap()), to));
+        }
+        before = left();
+        if before.1 {
+            break;
+        }
+    }
+    assert_eq!(before, (0, true));
+    assert!(
+        (1..=TIRED * LINKS_AT_ONCE).contains(&most),
+        "{most} at once"
+    );
+}
+
+#[test]
 fn whoever_places_finds_room_as_others_quiet_down_in_time() {
     let b = bench();
     let units = CODE as u64 / 64;

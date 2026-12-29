@@ -55,7 +55,8 @@ impl Trial {
         }
     }
 
-    /// The one that goes, if there are more on trial than may stay of so many pages. `came` is that of the page there is.
+    /// The one that goes, if there are more on trial than may stay of so many pages: the same until it has gone. `came` is that of the page
+    /// there is.
     pub(crate) fn next(
         &mut self,
         pages: usize,
@@ -63,11 +64,12 @@ impl Trial {
         came: impl Fn(&Key) -> Option<u64>,
     ) -> Option<Key> {
         while self.count > pages / LAST {
-            let first = self.pages.pop_front()?;
-            self.count -= 1;
+            let first = self.pages.front()?;
             if first.until > now && came(&first.key) == Some(first.came) {
                 return Some(first.key);
             }
+            self.pages.pop_front();
+            self.count -= 1;
         }
         None
     }

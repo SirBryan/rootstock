@@ -35,6 +35,8 @@ impl Counts {
 pub(crate) struct Frames<V> {
     of: BTreeMap<u64, V>,
     counts: Arc<Counts>,
+    /// Where [`Frames::remove_next`] goes on.
+    next: u64,
 }
 
 /// Tells whoever doesn't have the map which frames are not in it.
@@ -56,6 +58,7 @@ impl<V> Frames<V> {
         Frames {
             of: BTreeMap::new(),
             counts: Arc::new(Counts(counts)),
+            next: 0,
         }
     }
 
@@ -64,6 +67,7 @@ impl<V> Frames<V> {
         Frames {
             of: BTreeMap::new(),
             counts: self.counts.clone(),
+            next: 0,
         }
     }
 
@@ -89,6 +93,15 @@ impl<V> Frames<V> {
         if self.of.remove(&frame).is_some() {
             self.counts.set(frame, |count| count - 1);
         }
+    }
+
+    /// Removes the frame behind the one that this removed last, so that each has its turn.
+    pub(crate) fn remove_next(&mut self) -> Option<u64> {
+        let next = self.of.range(self.next..).next();
+        let (&frame, _) = next.or_else(|| self.of.first_key_value())?;
+        self.remove(frame);
+        self.next = frame + 1;
+        Some(frame)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -130,6 +143,22 @@ mod tests {
         assert!(all().any(|frame| absent.has(frame)));
         frames.clear();
         assert!(all().all(|frame| absent.has(frame)));
+    }
+
+    #[test]
+    fn each_frame_goes_in_its_turn_to_make_place_and_those_that_came_since_after_them() {
+        let mut frames = Frames::new();
+        assert_eq!(frames.remove_next(), None);
+        for frame in 1..=4 {
+            frames.get_or_insert_with(frame * PAGE, || ());
+        }
+        let absent = frames.absent();
+        for (gone, comes) in [(1, 1), (2, 7), (3, 2), (4, 0), (7, 9), (9, 3), (0, 5)] {
+            assert_eq!(frames.remove_next(), Some(gone * PAGE));
+            assert!(absent.has(gone * PAGE));
+            frames.get_or_insert_with(comes * PAGE, || ());
+        }
+        assert_eq!(frames.len(), 4);
     }
 
     #[test]

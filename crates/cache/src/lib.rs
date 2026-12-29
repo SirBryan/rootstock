@@ -1017,7 +1017,8 @@ const TIRED: usize = 4;
 const LOOKS: usize = 8;
 
 /// How many digests of dropped pages are kept at most, in some 3 MiB, and how many frames' words that met tags.
-/// Past that all are forgotten. Neither takes more than a 16th of the bytes for notes.
+/// Past that one is forgotten for each that comes: all at once would take the cache's lock for milliseconds. Neither takes more than a 16th
+/// of the bytes for notes.
 const REMEMBERED: usize = 1 << 16;
 
 /// The places in [`Inner::met`]. Two words at one place that take turns are met for ever, so there are more
@@ -1879,13 +1880,10 @@ impl Cache {
             }
             let (now, most) = (inner.tagged.len(), inner.most_remembered());
             regret::filled(regret::Bound::Tagged, now as u64, most as u64);
-            if now >= most {
-                if regret::ON {
-                    let name = |&frame: &u64| regret::hash(&[frame]);
-                    let gone = inner.tagged.keys().map(name);
-                    gone.for_each(|gone| regret::thrown(regret::Bound::Tagged, gone));
-                }
-                inner.tagged.clear();
+            if now >= most
+                && let Some(gone) = inner.tagged.remove_next()
+            {
+                regret::thrown(regret::Bound::Tagged, regret::hash(&[gone]));
             }
             regret::needed(regret::Bound::Tagged, regret::hash(&[frame])).cost(0);
             let words = inner.tagged.get_or_insert_with(frame, Vec::new);
@@ -2423,9 +2421,13 @@ impl Cache {
                 let Some(key) = inner.oldest(levels.clone(), 0, |_| false) else {
                     break;
                 };
+                did = true;
+                // One on trial is awake. It is named again until it has gone.
+                if inner.thin(&key, LINKS_AT_ONCE, false) {
+                    continue;
+                }
                 inner.remember(&key);
                 self.cut(inner, key, None, what);
-                did = true;
             }
         }
         did
@@ -2460,13 +2462,17 @@ impl Cache {
     /// Has a few pages sleep that have been awake for longest, if there is little room left. Who still uses one wakes it, and then it
     /// goes last. So what makes room is what nobody has used for as long as pages sleep. Marks alone don't tell: a page that is used
     /// all the time is asked for once.
+    ///
+    /// One with many links from others falls asleep once few are left, and has more cut at each try.
     fn tire(&self, inner: &mut Inner, level: usize) {
         for (what, levels) in [(Why::Notes, 0..2), (Why::Code, level..level + 1)] {
             for _ in 0..inner.too_few_sleep(what, levels.clone()).min(TIRED) {
                 let Some(key) = inner.awake_longest(levels.clone(), LOOKS, |_| false) else {
                     break;
                 };
-                self.put_to_sleep(inner, key);
+                if !inner.thin(&key, LINKS_AT_ONCE, false) {
+                    self.put_to_sleep(inner, key);
+                }
             }
         }
     }
@@ -2515,6 +2521,13 @@ impl Cache {
             };
             match next {
                 Some(key) => {
+                    while inner.thin(&key, LINKS_AT_ONCE, false) {
+                        inner = inner.give_way();
+                    }
+                    // Others had the lock meanwhile.
+                    if !inner.pages.contains_key(&key) {
+                        continue;
+                    }
                     inner.remember(&key);
                     let before = inner.unfreed;
                     self.cut(&mut inner, key, None, why);
@@ -3712,7 +3725,7 @@ impl Inner {
             return;
         }
         if self.written.len() >= self.most_remembered() {
-            self.written.clear();
+            self.written.remove_next();
         }
         self.written.get_or_insert_with(frame, || ());
     }
@@ -3783,14 +3796,10 @@ impl Inner {
         let used = self.pages.get(key).map_or(0, |page| page.used);
         let (now, most) = (self.made_room.len(), self.most_remembered());
         regret::filled(regret::Bound::Digests, now as u64, most as u64);
-        if now >= most {
-            if regret::ON {
-                let frames = self.made_room.keys();
-                frames.for_each(|&frame| {
-                    regret::thrown(regret::Bound::Digests, regret::hash(&[frame]))
-                });
-            }
-            self.made_room.clear();
+        if now >= most
+            && let Some(gone) = self.made_room.remove_next()
+        {
+            regret::thrown(regret::Bound::Digests, regret::hash(&[gone]));
         }
         let gone = Gone { digest, used: 0 };
         let gone = self.made_room.get_or_insert_with(key.frame, || gone);
