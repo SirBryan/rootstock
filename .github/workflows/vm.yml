@@ -67,7 +67,7 @@ jobs:
         run: |
           case $WHAT in plain) with= ;; *) with=--$WHAT ;; esac
           began=$(date +%s)
-          if timeout 50m cargo xtask vm $with 2>&1 | tee vm.log; then
+          if timeout 50m cargo xtask vm ${with:+"$with"} 2>&1 | tee vm.log; then
             verdict=passed fell=-
           else
             verdict=FAILED
