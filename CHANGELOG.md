@@ -13,7 +13,8 @@ QEMU, must have the same one.
 - Every minute the log says what waits for the monitor's own locks came to: how long vCPUs with something to do waited in all, the longest wait and the
   place in the source that had the lock, and the longest time in which no vCPU ran the guest's code though one waited to, each with the time of day. The time
   of day is there on Linux hosts whose clock is the CPU's counter, as nearly all are. It also says how full the monitor's store of translated code is, how much went to make
-  room there, and the longest that a vCPU was at getting new code and at making room for it.
+  room there, and the longest that a vCPU was at getting new code and at making room for it. If a vCPU had to be alone in the machine for a pair of exclusives,
+  it says how often, and for how long the others were kept out.
 
 ### Faster
 

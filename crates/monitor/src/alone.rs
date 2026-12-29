@@ -152,12 +152,34 @@ impl Alone {
 
 #[cfg(target_os = "none")]
 mod here {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
     use super::{Alone, Time, WHO, WHOLE};
     use crate::{patience, start, x86};
 
     const _: () = assert!((abi::MAX_CPUS as u64) < WHO);
 
     static ALONE: Alone = Alone::new();
+
+    /// For the log: how often one began to keep the others out since the last line, for how long in all, and when the one began that hasn't said yet that
+    /// it is done, or 0.
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+
+    /// How often a vCPU was alone for a pair since this was last asked, and for how many cycles.
+    pub(crate) fn taken() -> [u64; 2] {
+        [&TIMES, &KEPT].map(|sum| sum.swap(0, Relaxed))
+    }
+
+    /// The last one is over, `ended` now or by whoever waited for it.
+    fn note(ended: Option<Time>) {
+        let since = SINCE.swap(0, Relaxed);
+        if since != 0 {
+            let took = ended.map_or(WHOLE * time().unit, |time| time.now.saturating_sub(since));
+            KEPT.fetch_add(took, Relaxed);
+        }
+    }
 
     fn time() -> Time {
         Time {
@@ -189,17 +211,23 @@ mod here {
     /// vCPU does so, or too much is owed.
     pub(crate) fn keep_others_out(cpu: usize, all_out: impl FnOnce(&dyn Fn() -> bool) -> bool) {
         let time = time();
-        if let Some(word) = ALONE.begin(cpu, time)
-            // Half of it is for the try.
-            && !all_out(&|| x86::rdtsc() - time.now < WHOLE * time.unit / 2)
-        {
+        let Some(word) = ALONE.begin(cpu, time) else {
+            return;
+        };
+        note(None);
+        TIMES.fetch_add(1, Relaxed);
+        SINCE.store(time.now, Relaxed);
+        // Half of it is for the try.
+        if !all_out(&|| x86::rdtsc() - time.now < WHOLE * time.unit / 2) {
             ALONE.end(word);
         }
     }
 
     /// The store is done.
     pub(crate) fn done() {
-        ALONE.done(time().unit);
+        let time = time();
+        note(Some(time));
+        ALONE.done(time.unit);
     }
 
     /// Others may end it once its time is over, but not from the moment that the store has begun.

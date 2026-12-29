@@ -1763,6 +1763,11 @@ mod tests {
 
     /// Runs one of the cases, and gives what it says.
     fn goes_through(case: &str) -> String {
+        console_and_log(case).0
+    }
+
+    /// The same, and what the monitor's log says.
+    fn console_and_log(case: &str) -> (String, String) {
         let number = CASES.iter().position(|of| of.name == case).unwrap();
         let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
         machine.cpus = CASES[number].cpus;
@@ -1777,7 +1782,29 @@ mod tests {
             end, console, log, ..
         } = machine.run().unwrap();
         assert_eq!(end, End::Off, "{console}\n{log}");
-        console
+        (console, log)
+    }
+
+    /// How a program counts who holds its objects, where it is built for chips without atomic instructions: a pair of exclusives with a load in
+    /// between, at every turn. That has to go by without anybody else noticing. When each of them had all other vCPUs out of its way, a whole
+    /// machine was five times as slow. It is told by counts, as times say nothing on a host with other work.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
+    fn whoever_counts_holders_of_objects_stops_no_other_vcpu() {
+        let (console, log) = console_and_log("retain");
+        let number = |line: &str, before: &str, behind: &str| -> Option<u64> {
+            let (_, rest) = line.split_once(before)?;
+            rest.split_once(behind)?.0.parse().ok()
+        };
+        let all =
+            (console.lines()).find_map(|line| line.strip_suffix(" holders counted")?.parse().ok());
+        let all: u64 = all.unwrap_or_else(|| panic!("{console}"));
+        let alone: u64 = (log.lines())
+            .filter_map(|line| number(line, "alone for a pair of exclusives ", " times"))
+            .sum();
+        // One that an interrupt cuts in two may need it.
+        assert!(alone * 1000 < all, "{alone} of {all}\n{console}\n{log}");
+        assert!(all > 100_000, "{console}");
     }
 
     /// A pair of exclusives with another load between them needs all others out of its way for a moment. Nothing may come of that for long

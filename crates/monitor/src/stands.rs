@@ -118,7 +118,7 @@ mod on {
 
     use super::{APART, Stretch, Utc, Waiter};
     use crate::percpu::me;
-    use crate::{hearing, host, log, own, patience, start, x86};
+    use crate::{alone, hearing, host, log, own, patience, start, x86};
 
     /// Cycles that they waited since the last telling, all together; the longest wait, and the longest stretch.
     static ALL: AtomicU64 = AtomicU64::new(0);
@@ -253,6 +253,14 @@ mod on {
         );
         if let Some(cache) = host::cache_if_there() {
             tell_of_room(cache, us, now);
+        }
+        // Programs hardly have what this is for. One that had it at every turn made a whole machine five times as slow, and no line said so.
+        let [times, kept] = alone::taken();
+        if times != 0 {
+            log::log!(
+                "monitor: in the same time: a vCPU was alone for a pair of exclusives {times} times, which kept all others out for {} us",
+                us(kept)
+            );
         }
     }
 

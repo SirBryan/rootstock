@@ -1,5 +1,5 @@
-//! Pairs of an exclusive load and store with another load between them, and what they cost those that have nothing to do with them: one
-//! vCPU does the pairs, and seven only run code, a stretch of some 20 us again and again.
+//! Pairs of an exclusive load and store with another load between them that has a part in what is stored, and what they cost those that have
+//! nothing to do with them: one vCPU does the pairs, and seven only run code, a stretch of some 20 us again and again.
 //!
 //! On a real chip the pairs of one vCPU are no matter to the others. A machine that can't watch an address as the chip does may have to stop
 //! all others for each, and then it matters most where nothing comes of a pair: `given up`, where a program goes on without a second try, as a try-lock
@@ -34,12 +34,13 @@ pub(crate) fn run() -> ! {
     climb(Granule::K16, main)
 }
 
-/// Adds 1 to the count by one pair, if its store succeeds. If it `loses` its CPU before that, for some 300 us, the store fails for sure.
+/// Adds 1 to the count by one pair, and what the other load gives, which is 0, if its store succeeds. If it `loses` its CPU before that, for
+/// some 300 us, the store fails for sure.
 fn adds(loses: bool) -> bool {
     let failed: u32;
     // SAFETY: loads and stores of two statics' words, and registers of its own.
     unsafe {
-        asm!("ldxr {v}, [{a}]", "ldr {b:x}, [{b:x}]", "add {v}, {v}, #1", "cbz {l:w}, 2f",
+        asm!("ldxr {v}, [{a}]", "ldr {b:x}, [{b:x}]", "add {v}, {v}, {b:x}", "add {v}, {v}, #1", "cbz {l:w}, 2f",
             "clrex", "3: subs {l:x}, {l:x}, #1", "b.ne 3b", "2: stxr {f:w}, {v}, [{a}]",
             a = in(reg) COUNT.at(), b = inout(reg) BESIDE.at() => _, l = inout(reg) if loses { 100 * TURNS } else { 0 } => _,
             v = out(reg) _, f = out(reg) failed, options(nostack))
