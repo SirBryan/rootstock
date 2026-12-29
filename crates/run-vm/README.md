@@ -17,6 +17,38 @@ It also starts ARM systems. A flat program goes into `load`, with its first inst
 (`Linux`, `Machine::boot`) is placed as arm64's boot protocol asks, with a device tree of this machine and an archive of
 first programs. `Machine::listen` hears each line of the serial port, and `Control::send` types into it.
 
+## Linux from a distribution
+
+`examples/linux.rs` starts an arm64 Linux on an x86-64 Linux host with `/dev/kvm`, with its serial port on your terminal. It builds the
+monitor first, and ends when Linux switches itself off, or at once by Ctrl-]. Alpine's kernel and first programs, as they come:
+
+```sh
+curl -O https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/vmlinuz-rpi
+curl -O https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/netboot/initramfs-rpi
+cargo run --release -p run-vm --example linux -- vmlinuz-rpi initramfs-rpi --append quiet
+```
+
+It looks for Alpine's disk for five seconds, says "Mounting boot media failed" as there is none, and gives a shell. `poweroff -f` ends it. The machine has no
+disk and no network.
+
+After the kernel and the archive with its first programs come `--cpus N` (2), `--memory MIB` (1024), `--append WORDS` for the
+kernel's command line, and `--store FILE`, in which translated code is kept for the next start. That file holds the system's code in
+another form.
+
+**Which kernels start.** A kernel's own addresses may have 47 bits. One with 4 KiB pages and 48, as many distributions' standard kernel has, is
+refused as it turns on its page tables, and no word on its command line that we tried changes that. One with 16 KiB pages that is built for 52
+bits starts, with 47. It is `CONFIG_ARM64_VA_BITS` in a kernel's configuration:
+
+| Kernel | Pages, bits | |
+|---|---|---|
+| Alpine `vmlinuz-rpi`, 6.18.68 | 4 KiB, 39 | starts |
+| Debian 13 `linux-image-*-arm64-16k`, 6.12.117 | 16 KiB, 52 | starts |
+| Debian 13's installer, OpenWrt 25.12.7 | 4 KiB, 48 | refused |
+| Alpine `vmlinuz-virt` and `vmlinuz-lts`, 7.3.9 | 4 KiB, 48 | not tried: packed in a form that has to be unpacked first |
+
+The file has to be a flat `Image`; `file` calls that a "Linux kernel ARM64 boot executable Image". Both that start here are, and Debian's is
+inside its package: `ar p linux-image-*-arm64-16k*.deb data.tar.xz | tar xJ --wildcards './boot/*'`. One with `.gz` behind its name has to go through `gunzip`.
+
 ## Tests
 
 They need Linux on x86-64 with `/dev/kvm`, and a monitor built with its self-tests, so `cargo xtask check` skips them:

@@ -21,11 +21,37 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 type Look<'a> = Box<dyn FnMut(&[Registers]) + 'a>;
+pub(crate) type Shows<'a> = Box<dyn FnMut(&[u8]) + Send + 'a>;
+/// A terminal at the serial port: what somebody types there, and who shows what the ARM system writes.
+pub(crate) struct Terminal<'a> {
+    pub(crate) typed: Receiver<Vec<u8>>,
+    pub(crate) shows: Shows<'a>,
+}
+
+impl Terminal<'_> {
+    /// Hands on what is typed until the machine is `over` or nobody can type any more. `send` may refuse it.
+    pub(crate) fn types(
+        typed: &Receiver<Vec<u8>>,
+        over: &AtomicBool,
+        send: impl Fn(&[u8]) -> Result<(), Error>,
+    ) {
+        while !over.load(SeqCst) {
+            match typed.recv_timeout(Duration::from_millis(20)) {
+                // A machine that takes no interrupt any more has ended for a reason of its own.
+                Ok(bytes) => drop(send(&bytes)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
 type IsThere<'a> = Box<dyn FnMut(&[Registers]) -> bool + 'a>;
 /// So much is between two looks whether a machine is where it is to be [suspended](Machine::suspend_where).
 const TRIES: Duration = Duration::from_millis(1);
@@ -146,6 +172,7 @@ pub struct Machine<'a> {
     pub(crate) monitor: Vec<u8>,
     pub(crate) watcher: Watcher<'a>,
     pub(crate) listener: Watcher<'a>,
+    pub(crate) terminal: Option<Terminal<'a>>,
     pub(crate) look: Option<(Duration, Look<'a>)>,
 }
 
@@ -585,6 +612,7 @@ struct Text<'a> {
     cpus: BTreeMap<u32, String>,
     watcher: Watcher<'a>,
     listener: Watcher<'a>,
+    shows: Option<Shows<'a>>,
 }
 
 pub(crate) fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -710,9 +738,12 @@ impl Common<'_> {
         }
     }
 
-    /// A byte from the serial port. The listener hears of each whole line.
+    /// A byte from the serial port. A terminal shows it, and the listener hears of each whole line.
     fn sent(&self, vcpu: &Fd, byte: u8) {
         let text = &mut *lock(&self.text);
+        if let Some(shows) = &mut text.shows {
+            shows(&[byte]);
+        }
         text.console.push(byte);
         if byte == b'\n' {
             let line = String::from_utf8_lossy(&text.console[text.heard..]);
@@ -770,6 +801,7 @@ impl<'a> Machine<'a> {
             monitor,
             watcher: Box::new(|_, _| ()),
             listener: Box::new(|_, _| ()),
+            terminal: None,
             look: None,
             from: None,
             suspend: None,
@@ -798,6 +830,19 @@ impl<'a> Machine<'a> {
     #[must_use]
     pub fn listen(mut self, listener: impl FnMut(&str, &Control) + Send + 'a) -> Machine<'a> {
         self.listener = Box::new(listener);
+        self
+    }
+
+    /// Joins a terminal to the serial port, for a person: `shows` gets each byte that the ARM system writes, as it comes and before the line
+    /// has its end, while the vCPU that wrote it waits, and what arrives by `typed` is typed there.
+    #[must_use]
+    pub fn terminal(
+        mut self,
+        typed: Receiver<Vec<u8>>,
+        shows: impl FnMut(&[u8]) + Send + 'a,
+    ) -> Machine<'a> {
+        let shows = Box::new(shows);
+        self.terminal = Some(Terminal { typed, shows });
         self
     }
 
@@ -959,6 +1004,7 @@ impl<'a> Machine<'a> {
             counted &= vcpu.count(&self.count);
         }
 
+        let (typed, shows) = self.terminal.map(|t| (t.typed, t.shows)).unzip();
         let text = Text {
             log: Log::default(),
             heard: console.len(),
@@ -966,6 +1012,7 @@ impl<'a> Machine<'a> {
             cpus: BTreeMap::new(),
             watcher: self.watcher,
             listener: self.listener,
+            shows,
         };
         let store = store
             .map(|(file, len)| Stored::new(file, len))
@@ -1006,7 +1053,7 @@ impl<'a> Machine<'a> {
             self.look,
             (self.suspend, self.is_there),
             sleep,
-            self.forgets,
+            (self.forgets, typed),
         );
         let took = started.elapsed();
         let ran = common.ready.get().map_or(Duration::ZERO, Instant::elapsed);
@@ -1241,7 +1288,7 @@ fn run_all(
     mut look: Option<(Duration, Look)>,
     (mut suspend, mut is_there): (Option<Duration>, Option<IsThere>),
     mut sleep: Option<(Duration, u64)>,
-    forgets: Option<Duration>,
+    (forgets, typed): (Option<Duration>, Option<Receiver<Vec<u8>>>),
 ) -> End {
     extern "C" fn nothing(_: libc::c_int) {}
     let signal = libc::SIGRTMIN();
@@ -1293,6 +1340,13 @@ fn run_all(
         if let Some(every) = forgets {
             let tasks = tasks.clone();
             scope.spawn(move || forget(common, &tasks, every));
+        }
+        if let Some(typed) = typed {
+            scope.spawn(move || {
+                Terminal::types(&typed, &common.stop, |bytes| {
+                    Control(Devices::Own(common.devices(None))).send(bytes)
+                });
+            });
         }
         if let Some((cpu, long)) = common.keeps_out {
             scope.spawn(move || {

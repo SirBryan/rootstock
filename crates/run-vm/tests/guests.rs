@@ -10,11 +10,13 @@ mod tests {
     use run_vm::{Control, End, Linux, Machine, Outcome, Saved, flat};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write;
+    use std::io::{Read as _, Write as _};
     use std::iter::repeat;
     use std::ops::RangeInclusive;
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::{Duration, Instant};
@@ -2417,6 +2419,45 @@ mod tests {
     fn taken(line: &str) -> Option<u64> {
         let counts = line.strip_suffix("uart-pl011")?.split_whitespace().skip(1);
         Some(counts.map_while(|count| count.parse::<u64>().ok()).sum())
+    }
+
+    /// `examples/linux.rs` with a pipe in place of the terminal: what is typed arrives, a prompt is shown before its line has an end, and
+    /// it ends with the machine.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    fn linux_in_the_example_has_the_terminal_as_its_console() {
+        let (kernels, _) = linux();
+        let directory = kernels[0].parent().unwrap();
+        let example =
+            std::env::var_os("ROOTSTOCK_LINUX_EXAMPLE").expect("run this by `cargo xtask vm`");
+        let mut child = Command::new(example)
+            .args([&kernels[0], &directory.join("initramfs.cpio")])
+            .args(["--cpus", "2", "--memory", "512"])
+            .args(["--append", "panic=-1 guest.shell"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (mut keys, mut screen) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let mut shown = Vec::new();
+        let mut until = |words: &str| {
+            while !shown.ends_with(words.as_bytes()) {
+                let mut byte = [0];
+                if screen.read(&mut byte).unwrap() == 0 {
+                    panic!("no {words:?} in {}", String::from_utf8_lossy(&shown));
+                }
+                shown.extend(byte);
+            }
+        };
+        until("guest: shell");
+        // No line's end: it stands behind the prompt.
+        keys.write_all(b"printf '%s: ' $((6 * 7)); read x; echo got-$x\r")
+            .unwrap();
+        until("42: ");
+        keys.write_all(b"it\r").unwrap();
+        until("got-it");
+        keys.write_all(b"exit\r").unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     /// Types commands to the shell of the initramfs, and reads the answers. `ROOTSTOCK_LINUX_STARTS` says how

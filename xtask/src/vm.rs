@@ -69,6 +69,10 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             .env("ROOTSTOCK_MONITOR", monitor)
             .env("ROOTSTOCK_BARE", &programs)
             .env(
+                "ROOTSTOCK_LINUX_EXAMPLE",
+                target.join("release/examples/linux"),
+            )
+            .env(
                 "ROOTSTOCK_BETTER",
                 if features.contains("better") { "1" } else { "" },
             )
@@ -115,6 +119,10 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     };
     let for_both = ["--package=bare", &format!("--target={GUEST_TARGET}")];
     if !build("building the ARM programs", &for_both) {
+        return ExitCode::FAILURE;
+    }
+    let example = ["--package=run-vm", "--example=linux"];
+    if linux.is_some() && !build("building the example that starts Linux", &example) {
         return ExitCode::FAILURE;
     }
     let passed = if is_all {

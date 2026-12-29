@@ -4,13 +4,16 @@
 //! What [`Machine`] says of the monitor's heap and cache does not hold here, as QEMU has sizes of its own.
 use crate::Error;
 use crate::calls::End;
-use crate::machine::{Control, Devices, Machine, Outcome, Watcher, lock};
+use crate::machine::{Control, Devices, Machine, Outcome, Terminal, Watcher, lock};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -160,6 +163,8 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     let text = Mutex::new(Text::default());
     let limit = machine.limit;
     let (mut watcher, mut listener) = (machine.watcher, machine.listener);
+    let (typed, mut shows) = machine.terminal.map(|t| (t.typed, t.shows)).unzip();
+    let over = AtomicBool::new(false);
     let mut console = Vec::new();
     let (tell, events) = channel();
     let mut asked = None;
@@ -174,15 +179,22 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
             // Nobody listens any more once the end is known.
             let _ = gone.send(Event::Gone);
         });
-        let (text, wires, console) = (&text, &wires, &mut console);
+        let (text, wires, console, over) = (&text, &wires, &mut console, &over);
         scope.spawn(move || read_errors(stderr, text, wires, &mut watcher));
         // Where QEMU does not get as far as its serial port, `opened` just closes.
         let (open, opened) = channel();
         scope.spawn(move || {
             if let Ok(serial) = opened.recv() {
-                read_serial(serial, console, wires, &mut listener);
+                read_serial(serial, console, wires, &mut listener, |bytes| {
+                    if let Some(shows) = &mut shows {
+                        shows(bytes);
+                    }
+                });
             }
         });
+        if let Some(typed) = typed {
+            scope.spawn(move || Terminal::types(&typed, over, |bytes| wires.send(bytes)));
+        }
         let connect = move || {
             let accept = |from: &UnixListener| from.accept().map(|(stream, _)| stream);
             let (lines, serial) = (accept(&lines)?, accept(&serial)?);
@@ -199,6 +211,7 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
         }
         // Its pipes and sockets close with it, and so the threads end.
         let _ = qemu.0.kill();
+        over.store(true, SeqCst);
     });
     let took = started.elapsed();
     let text = text.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -345,19 +358,23 @@ fn read_errors(stream: impl Read, text: &Mutex<Text>, wires: &Wires, watcher: &m
     }
 }
 
-/// Collects what the ARM system sends, until QEMU closes the port.
-fn read_serial(stream: UnixStream, console: &mut Vec<u8>, wires: &Wires, listener: &mut Watcher) {
+/// Collects what the ARM system sends, until QEMU closes the port. `shows` gets it as it comes, `listener` by whole lines.
+fn read_serial(
+    mut stream: UnixStream,
+    console: &mut Vec<u8>,
+    wires: &Wires,
+    listener: &mut Watcher,
+    mut shows: impl FnMut(&[u8]),
+) {
     let control = Control(Devices::Qemu(wires));
-    let mut stream = BufReader::new(stream);
-    loop {
-        let begin = console.len();
-        let read = stream.read_until(b'\n', console);
-        if console.ends_with(b"\n") && console.len() > begin {
-            let line = String::from_utf8_lossy(&console[begin..]);
+    let (mut heard, mut some) = (0, [0; 4096]);
+    while let Ok(many @ 1..) = stream.read(&mut some) {
+        shows(&some[..many]);
+        console.extend(&some[..many]);
+        while let Some(len) = console[heard..].iter().position(|&byte| byte == b'\n') {
+            let line = String::from_utf8_lossy(&console[heard..heard + len]);
             listener(line.trim_end(), &control);
-        }
-        if !matches!(read, Ok(1..)) {
-            return;
+            heard += len + 1;
         }
     }
 }
