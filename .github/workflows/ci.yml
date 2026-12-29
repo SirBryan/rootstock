@@ -7,8 +7,8 @@ on:
   push:
     # public/next: what is about to land.
     branches: [master, public/next]
-    # Text alone. A README's Rust example is compiled within a day, or with the next code.
-    paths-ignore: ["**.md", LICENSE]
+    # What this doesn't look at: text, whose Rust examples are compiled within a day or with the next code, and how a release is made, which has its own tests.
+    paths-ignore: ["**.md", LICENSE, "LICENSES/**", "docs/**", ".github/ISSUE_TEMPLATE/**", ".github/kept-nightlies", ".github/notices/**", ".github/release.sh", ".github/workflows/release.yml"]
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:
@@ -19,10 +19,9 @@ on:
 permissions:
   contents: read
 
-# Landings come minutes apart. A newer push takes the place of one that waits and lets one that runs end; of a pull request the last state counts, and what is about to
-# land is run as it is.
+# What is pushed is run to its end, each commit by itself, so that master shows for each whether it passed. Of a pull request the last state counts.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/public/next' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Another number each time, so that the runs add up: the first of the random orders that the monitor's tests go through.
