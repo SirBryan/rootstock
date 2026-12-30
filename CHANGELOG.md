@@ -31,6 +31,8 @@ Monitor ABI 8, as before.
 
 ### Faster
 
+- Linux kernels with 48 bits of address, as most distributions build them, no longer take longer to start for each GiB of the guest's memory. A Debian 13 with 8 GiB is up
+  3.8 s earlier on a Xeon 6973P-C.
 - The first start after an update no longer has the host read up to 4 GiB of the translation file ahead that the version before had written and the new
   one can't use.
 - Loops of a few instructions, such as those that clear or copy memory, went at half speed where their code happened to lie in two of the CPU's cache lines.

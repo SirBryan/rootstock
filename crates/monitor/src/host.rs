@@ -933,6 +933,7 @@ impl Monitor {
         let changes = self.shadow.parts_changed();
         if vcpu.private.parts_change != changes {
             vcpu.private.parts_change = changes;
+            vcpu.private.moved = layout().moved();
             if let Some(va) = self.shadow.is_on_programs() {
                 is_on_programs(va);
             }
@@ -974,7 +975,7 @@ impl Monitor {
         }
         // The tests of a stretch keep each kind of access to its own parts.
         let is_users = el == El::El0 || open && !self.shadow.is_kernels(at);
-        at.wrapping_sub(added(is_users))
+        layout().to_arm(at, is_users)
     }
 
     /// Whether there is something to catch up with.

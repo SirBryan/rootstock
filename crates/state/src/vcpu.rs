@@ -195,6 +195,8 @@ pub struct Private {
     pub parts: [u8; 512],
     /// Of which change `parts` tells, as the host counts them.
     pub parts_change: u64,
+    /// In a wide machine: [`moved`](crate::wide::Layout::moved), for units of EL1.
+    pub moved: u64,
 }
 
 /// What a host needs to go to code of a level by itself: its lookup table is current, and this is its return
@@ -264,6 +266,7 @@ impl Vcpu {
             regs: [0; HOST_REGS],
             parts: [Private::NOT_USERS | Private::NOT_KERNELS; 512],
             parts_change: 0,
+            moved: 0,
         },
     };
 }

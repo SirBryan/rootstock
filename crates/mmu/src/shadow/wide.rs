@@ -67,8 +67,10 @@ impl Wide {
             self.on_programs = Some(va);
         }
         let next = (part + 1) % WORDS;
-        let is_free =
-            !programs.contains(&Some(next)) && reserved.is_none_or(|(index, _)| index != next);
+        // Behind the kernel's last part is none, wherever the CPU has it.
+        let is_free = va >> PART != u64::MAX >> PART
+            && !programs.contains(&Some(next))
+            && reserved.is_none_or(|(index, _)| index != next);
         let taken = [Some(part), is_free.then_some(next)];
         for part in taken.into_iter().flatten() {
             self.kernels[part] = true;
@@ -264,6 +266,21 @@ mod tests {
             .into_iter()
             .chain(of_lists)
             .collect()
+    }
+
+    /// It lies beside the monitor's, where programs have nothing of what each of them needs.
+    #[test]
+    fn a_page_in_the_kernels_last_part_takes_no_other() {
+        let mut wide = Wide::new(Layout::FIRST);
+        let va = 0_u64.wrapping_sub(8 << 20);
+        let part = wide.part(va).unwrap();
+        assert_eq!((part, wide.high_part(part)), (45, Some(WORDS - 1)));
+        assert_eq!(wide.take(RESERVED, va, part), [Some(part), None]);
+        assert!(
+            wide.has(RESERVED, va, false) && !wide.has(RESERVED, 0_u64.wrapping_sub(4096), false)
+        );
+        assert!(!wide.has(RESERVED, start(true, 299), false));
+        assert_eq!(Wide::new(Layout::SECOND).part(va), None);
     }
 
     #[test]

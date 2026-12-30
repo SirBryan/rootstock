@@ -1,9 +1,12 @@
 //! A program that has a page at every address below 2^48, all of them the same 2 MiB of memory, and asks for the same word all over: once in
 //! each 512 GiB, and once in each MiB where the monitor is. All these are addresses that a program may have, so each read has to give
-//! what is there. Then the kernel does the same in its half. At last the kernel reads its page at an address that shares x86's with the first
-//! pages of programs, and a program reads those, by turns: there the machine may go on in its second layout. It measures nothing.
+//! what is there. Then the kernel does the same in its half. At the end of that, where x86 has no address and Linux has the window through which it
+//! writes its page tables, there is other memory, and this says how long a store takes. At last the kernel reads its page at an address that shares
+//! x86's with the first pages of programs, and a program reads those, by turns: there the machine may go on in its second layout.
 //!
 //! Its half has 48 bits of address, so only a machine for such kernels can run it.
+use core::arch::asm;
+
 use crate::cases::now;
 use crate::cpu::{SVC, enter, user};
 use crate::mmu::{
@@ -23,6 +26,9 @@ const KERNELS: u64 = 298;
 /// Where Linux has the first pages of programs, and the kernel's part at the same addresses of x86's in the first layout.
 const FIRST_PAGES: u64 = 341;
 const ON_THEM: u64 = 339;
+const LAST: u64 = 511;
+/// How many words are stored in turn there.
+const STORES: u64 = 1 << 15;
 /// `ldr x5, [x0]`, `cmp x5, x4`, `cinc x3, x3, ne`, `add x0, x0, x2`, `subs x1, x1, #1`, `b.ne` to the first, `svc #0`
 const READS: [u32; 7] = [
     0xf940_0005,
@@ -123,6 +129,8 @@ extern "C" fn main() {
     let wrong = wrong.count();
     say!("where the monitor is, the kernel: {wrong} of {words} words wrong");
 
+    in_the_last_part(root, first);
+
     let (mut wrong, since) = (0, now());
     // Whoever starts the machine needs a moment to have it go on in the other layout.
     while now() - since < read!("cntfrq_el0") / 10 {
@@ -134,4 +142,138 @@ extern "C" fn main() {
         wrong += ask(CODE_AT, FIRST_PAGES * PART + 0x3008, 16, 1 << 20);
     }
     say!("where programs begin, the kernel and a program: {wrong} words wrong");
+}
+
+/// Other memory than everywhere else, at the end of the kernel's half. `before` is a table with what the others have.
+fn in_the_last_part(root: u64, before: u64) {
+    const OTHER: u64 = !WORD;
+    let block = fresh(BLOCK >> 14);
+    for at in (block..block + BLOCK).step_by(8) {
+        // SAFETY: memory of ours.
+        unsafe { reach::<u64>(at).write_volatile(OTHER) };
+    }
+    let table = |entry: u64| {
+        let table = fresh(1);
+        for n in 0..512 {
+            // SAFETY: a table of ours.
+            unsafe { reach::<u64>(table + 8 * n).write_volatile(entry) };
+        }
+        table
+    };
+    let first = table(table(block | MEMORY | PXN | UXN) | VALID | TABLE);
+    for (part, table) in [(LAST - 1, before), (LAST, first)] {
+        // SAFETY: the kernel's own root, which has nothing there.
+        unsafe { reach::<u64>(root + 8 * part).write_volatile(table | VALID | TABLE) };
+    }
+    settle();
+    let last = HIGH.wrapping_add(LAST * PART);
+
+    let mut wrong = 0;
+    let mut is = |found: u64, right: u64| wrong += u64::from(found != right);
+    for n in 0..4096 {
+        // The same instructions for that part, for the one beside the monitor's, and for the kernel's first pages behind the monitor.
+        let part = [LAST, LAST, KERNELS + 1, LAST - 1][n as usize % 4];
+        let right = if part == LAST { OTHER } else { WORD };
+        // Each block has the code from its middle on.
+        let at = HIGH.wrapping_add(part * PART + n * BLOCK + 0x3008 + ((n * 40) & 0xffff));
+        reads(at).into_iter().for_each(|found| is(found, right));
+    }
+    // From one part to the other by the offset alone, and where nothing but the instruction itself is at the end of all addresses.
+    is(at_offset::<16>(last - 8), OTHER);
+    is(at_offset::<-16>(last + 8), WORD);
+    is(at_offset::<16>(last + 8), OTHER);
+    is(at_offset::<-16>(0), OTHER);
+    is(at_offset::<16>(0_u64.wrapping_sub(BLOCK)), OTHER);
+
+    // As Linux does, a page at a time, and as it adds to a count.
+    let mut least = u64::MAX;
+    for turn in 1..=8 {
+        let since = now();
+        for page in 0..STORES / 512 {
+            stores(last + page * 4096, turn);
+        }
+        least = least.min(now() - since);
+        let written = (block..).step_by(8).take(STORES as usize);
+        for (n, at) in written.enumerate() {
+            // SAFETY: as above.
+            is(
+                unsafe { reach::<u64>(at).read_volatile() },
+                turn + n as u64 % 512,
+            );
+        }
+    }
+    let counted = adds(last + 0x5000);
+    is(counted[0], 8);
+    // SAFETY: as above.
+    is(
+        unsafe { reach::<u64>(block + 0x5000).read_volatile() },
+        8 + 3,
+    );
+    is(counted[1], 0);
+    say!("where Linux writes its page tables: {wrong} words wrong");
+    let apart = u128::from(least) * 1_000_000_000_000;
+    let picoseconds = apart / u128::from(read!("cntfrq_el0") * STORES);
+    say!("a store there: {picoseconds} ps");
+}
+
+/// What is at an address by loads of each kind, those that change their base too.
+#[inline(never)]
+fn reads(at: u64) -> [u64; 8] {
+    let mut found = [0; 8];
+    let mut base = at;
+    // SAFETY: 32 bytes from there on are mapped, and nobody changes them.
+    unsafe {
+        asm!("ldr {a}, [{at}]", "ldp {b}, {c}, [{at}, #8]", "ldr {d}, [{at}, {n}, lsl #3]", "ldr {e}, [{base}], #8", "ldar {f}, [{base}]",
+            "ldr {g}, [{base}, #8]!", "sub {base}, {base}, #16", "ldrsw {h}, [{base}]",
+            at = in(reg) at, base = inout(reg) base, n = in(reg) 2_u64, a = out(reg) found[0], b = out(reg) found[1], c = out(reg) found[2],
+            d = out(reg) found[3], e = out(reg) found[4], f = out(reg) found[5], g = out(reg) found[6], h = out(reg) found[7],
+            options(nostack, readonly))
+    };
+    // Of the last one there is half, with its sign, and the base is back where it was.
+    let half = found[0] as u32;
+    if found[7] == i64::from(half.cast_signed()) as u64 && base == at {
+        found[7] = found[0];
+    }
+    found
+}
+
+/// The word that lies so far from an address, by an instruction with that offset.
+#[inline(never)]
+fn at_offset<const BY: i64>(base: u64) -> u64 {
+    let base = core::hint::black_box(base);
+    let mut found = 0;
+    for _ in 0..4 {
+        // SAFETY: the word there is mapped.
+        unsafe {
+            asm!("ldur {found}, [{base}, #{by}]", found = out(reg) found, base = in(reg) base, by = const BY, options(nostack, readonly))
+        };
+    }
+    found
+}
+
+/// Stores a number and those that follow in the 512 words of a page.
+#[inline(never)]
+fn stores(page: u64, from: u64) {
+    // SAFETY: the page is mapped, and nobody else has it.
+    unsafe {
+        asm!(".balign 64", "2: str {v}, [{at}], #8", "add {v}, {v}, #1", "subs {n}, {n}, #1", "b.ne 2b",
+            at = inout(reg) page => _, v = inout(reg) from => _, n = inout(reg) 512_u64 => _, options(nostack))
+    };
+}
+
+/// Adds 3 to what is there by pairs of exclusives, each of 1. Returns what was there, and how many failed for good.
+#[inline(never)]
+fn adds(at: u64) -> [u64; 2] {
+    let (mut first, mut failed) = (u64::MAX, 0);
+    for _ in 0..3 {
+        let (was, tries): (u64, u64);
+        // SAFETY: the word is mapped, and nobody else has it.
+        unsafe {
+            asm!("mov {t}, #1000", ".balign 64", "2: ldxr {v}, [{at}]", "add {w}, {v}, #1", "stxr {f:w}, {w}, [{at}]", "cbz {f:w}, 3f",
+                "subs {t}, {t}, #1", "b.ne 2b", "3:", at = in(reg) at, v = out(reg) was, w = out(reg) _, f = out(reg) _, t = out(reg) tries, options(nostack))
+        };
+        first = first.min(was);
+        failed += u64::from(tries == 0);
+    }
+    [first, failed]
 }

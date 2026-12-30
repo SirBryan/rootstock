@@ -302,6 +302,11 @@ impl Emitter<'_> {
 
     /// A host register, a home or `scratch`, with the address in `rn` as an access takes it.
     pub(crate) fn base(&mut self, rn: Reg, scratch: Gpr) -> Gpr {
+        if self.moves() {
+            self.copy(Width::B64, scratch, rn);
+            self.move_last(scratch);
+            return scratch;
+        }
         if !self.takes_tag_out(rn) {
             return self.read(rn, scratch);
         }
@@ -322,12 +327,19 @@ impl Emitter<'_> {
     /// Where a literal is that lies `off` bytes from its instruction.
     pub(crate) fn literal(&mut self, off: i32) -> Mem {
         self.guest_address(RCX, i64::from(self.word()) * 4 + i64::from(off));
-        self.ask(None, RCX);
+        self.ask_of(None, RCX);
         Mem::at(RCX, 0)
     }
 
     /// The base for an address that is `off` bytes from it, and the rest of `off`.
     fn based(&mut self, rn: Reg, off: i32) -> Mem {
+        if self.moves() {
+            // The offset may lead there, or away.
+            let base = self.read(rn, RCX);
+            self.asm.lea(Width::B64, RCX, Mem::at(base, off));
+            self.move_last(RCX);
+            return Mem::at(RCX, 0);
+        }
         if off >= 0 || !self.takes_tag_out(rn) {
             return Mem::at(self.base(rn, RCX), off);
         }
@@ -340,7 +352,7 @@ impl Emitter<'_> {
 
     /// The value of `rn`, whose address is in `base`: that or, if a tag was taken out, a home or `scratch`.
     pub(crate) fn with_tag(&mut self, rn: Reg, base: Gpr, scratch: Gpr) -> Gpr {
-        if self.takes_tag_out(rn) {
+        if self.changes_address(rn) {
             self.read(rn, scratch)
         } else {
             base
@@ -382,7 +394,11 @@ impl Emitter<'_> {
                     scale -= 3;
                 }
                 let mut at = Mem::indexed(base, index, scale, 0);
-                if self.takes_tag_out(rn) {
+                if self.moves() {
+                    self.asm.lea(Width::B64, RCX, at);
+                    self.move_last(RCX);
+                    at = Mem::at(RCX, 0);
+                } else if self.takes_tag_out(rn) {
                     self.asm.lea(Width::B64, RDX, at);
                     self.without_tag(RCX, RDX.into());
                     at = Mem::at(RCX, 0);
@@ -397,9 +413,48 @@ impl Emitter<'_> {
         }
     }
 
+    /// Whether this instruction, of a wide machine's kernel, is to find the kernel's last part where the CPU has it: it has met an address there.
+    /// In a stretch with the pages of programs open that is done by hand.
+    fn moves(&self) -> bool {
+        self.plan.wide
+            && self.ctx.has(unit::Ctx::EL1)
+            && !self.is_open()
+            && self.has_met(self.word())
+    }
+
+    /// Whether what [`Emitter::base`] gives may be another number than the register has.
+    pub(crate) fn changes_address(&self, rn: Reg) -> bool {
+        self.moves() || self.takes_tag_out(rn)
+    }
+
+    /// The address in `at`, a scratch register, becomes the one that has the CPU find it with what is added to all, if it is one of those that
+    /// [`wide::is_moved`] names. Any other stays. It is asked about before that. Uses `rax`, and overwrites EFLAGS.
+    fn move_last(&mut self, at: Gpr) {
+        const PIECE: u8 = 21;
+        const PIECES: i32 = 1 << (wide::PART - PIECE);
+        self.ask_of(None, at);
+        self.asm.mov(Width::B64, RAX, at);
+        self.asm.shift(Width::B64, Shift::Sar, RAX, PIECE);
+        // From 0 on they are now, and the last piece stays without an address.
+        self.asm.alu_imm(Width::B64, Alu::Add, RAX, PIECES);
+        self.asm.alu_imm(Width::B64, Alu::Cmp, RAX, PIECES - 1);
+        let other = self.asm.skip_if(Cc::Ae);
+        let moved = offset_of!(Vcpu, private) + offset_of!(Private, moved);
+        self.asm.alu(Width::B64, Alu::Add, at, Mem::state(moved));
+        self.asm.land(other);
+        self.asm.is_asked(at);
+    }
+
     /// Has the access done by hand if the address in `at` may be in the monitor's part (docs/interfaces.md, section 8). What is said of a
     /// base register holds for all accesses near it. Uses `rax`, and overwrites EFLAGS if it does ask.
     fn ask(&mut self, rn: Option<Reg>, at: Gpr) {
+        // That one was asked about as it was, and is not what `rn` has.
+        if !self.moves() {
+            self.ask_of(rn, at);
+        }
+    }
+
+    fn ask_of(&mut self, rn: Option<Reg>, at: Gpr) {
         // With the pages of programs open the tests of `allowed` say it, or else it is done by hand.
         if !self.plan.wide || self.is_open() {
             return;

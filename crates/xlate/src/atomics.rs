@@ -336,7 +336,7 @@ impl Emitter<'_> {
     /// Frees `rbx` for `cmpxchg16b`, and gives a register with the address in `rn` that is none of its
     /// operands. The first thing an emitter does.
     fn free_for_16_bytes(&mut self, rn: Reg) -> Gpr {
-        if !self.takes_tag_out(rn)
+        if !self.changes_address(rn)
             && let Some(home) = self.home(rn).filter(|&home| home != RBX)
         {
             self.displace(&[RBX]);

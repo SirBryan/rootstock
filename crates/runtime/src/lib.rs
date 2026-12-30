@@ -1112,7 +1112,7 @@ impl<'a> Runtime<'a> {
                         let Some(reach) = reach else {
                             return Way::Stop(Stopped::Lost(rip));
                         };
-                        tag = is_tagged(vcpu, reach);
+                        tag = is_tagged(vcpu, reach) || is_moved(vcpu, reach);
                         // What the unit has added to the address, by whose rights the access has.
                         let added = self.exits.plan.wide.then(|| {
                             if reach.user {
@@ -1677,6 +1677,14 @@ fn without_tag(va: u64) -> u64 {
 /// Whether an access starts at an address of the low half with a tag, which a unit could take out.
 fn is_tagged(vcpu: &Vcpu, reach: Reach) -> bool {
     vcpu.private.ctx.has(Ctx::TBI) && is_low(reach.va) && without_tag(reach.va) != reach.va
+}
+
+/// Whether an access of a wide machine's kernel starts where x86 has no address for it, and a unit could add what leads to another.
+fn is_moved(vcpu: &Vcpu, reach: Reach) -> bool {
+    vcpu.private.moved != 0
+        && vcpu.private.ctx.has(Ctx::EL1)
+        && !reach.user
+        && wide::is_moved(reach.va)
 }
 
 /// Whether the unit would have done an access itself, which it leaves to [`Stub::Mem`], had there been no tag.

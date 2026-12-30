@@ -1135,9 +1135,17 @@ mod tests {
             .filter(|line| line.contains("wrong"));
         let is_right = |line: &str| line.contains(": 0 ");
         assert_eq!(outcome.end, End::Off, "{}", outcome.log);
-        assert_eq!(told.clone().count(), 4);
+        assert_eq!(told.clone().count(), 5);
         assert!(told.into_iter().all(is_right));
         assert!(self::is_right(&outcome), "{}", outcome.log);
+        // By hand each takes some microseconds, as in the second layout.
+        let one = outcome
+            .console
+            .lines()
+            .find_map(|line| line.strip_prefix("a store there: ")?.strip_suffix(" ps"))
+            .unwrap();
+        let ps: u64 = one.parse().unwrap();
+        assert!(ps < 200_000 || matches!(wide, Wide::Second), "{ps} ps");
         outcome.log
     }
 
@@ -2765,6 +2773,38 @@ mod tests {
         let is_done = outcome.console.contains("guest: all is well");
         let log = format!("{}\n{}", outcome.log, outcome.cpus);
         assert!(is_well(&outcome) && is_done, "{log}");
+    }
+
+    /// Linux writes an entry for each 4 KiB of its memory before it does anything else, through a window at the end of its addresses. One with 48 bits has
+    /// that where x86 has no address, and a store there that is done by hand takes 3 us: 0.86 s for each GiB.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: it asks the host for all of the memory at once"]
+    fn linux_with_48_bits_has_mapped_8_gib_in_no_time() {
+        let (kernels, initramfs) = linux();
+        let is_wide = |kernel: &&PathBuf| kernel.to_string_lossy().ends_with("-48");
+        let Some(kernel) = kernels.iter().find(is_wide) else {
+            println!("no kernel with 48 bits");
+            return;
+        };
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let mut machine = start(&monitor, &(kernel.clone(), 4), &initramfs, "");
+        of_size(&mut machine, 8);
+        let (mut began, mut took) = (None, None);
+        let outcome = machine
+            .listen(|line, _| {
+                if line.contains("Booting Linux") {
+                    began = Some(Instant::now());
+                } else if line.contains("Zone ranges") {
+                    took = began.map(|began| began.elapsed());
+                }
+            })
+            .run()
+            .unwrap();
+        let log = format!("{}\n{}", outcome.console, outcome.log);
+        assert!(is_well(&outcome), "{log}");
+        let took = took.unwrap_or_else(|| panic!("it has not said so:\n{log}"));
+        println!("{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
     }
 
     /// A program is moved to each vCPU in turn, for which the one before has to interrupt it.
