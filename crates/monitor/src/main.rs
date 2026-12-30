@@ -165,6 +165,8 @@ mod system;
 mod tables;
 #[cfg(target_os = "none")]
 mod traps;
+#[cfg(any(target_os = "none", test))]
+mod tried;
 #[cfg(target_os = "none")]
 mod vcpus;
 #[cfg(target_os = "none")]

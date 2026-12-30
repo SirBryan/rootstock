@@ -1472,6 +1472,10 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
         return Some(back);
     }
     let first = host.fill(vcpu, access.va, access.write);
+    if first != Ok(false) {
+        // SAFETY: the vCPU was in the unit, and has let go of nothing since.
+        unsafe { host.tries(vcpu, (f.rip, access.va), || registers(f)) };
+    }
     if first == Ok(true) {
         // To the same instruction: no register has been touched.
         counts::enter();

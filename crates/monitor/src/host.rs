@@ -37,6 +37,7 @@ use crate::shares::{self, Shares};
 use crate::suspend;
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
+use crate::tried::Tried;
 use crate::vcpus::{self, El};
 use crate::{
     aes, alone, apart, apic, better, code, codes, counts, guest, heap, hearing, hot, idle, log,
@@ -315,6 +316,7 @@ pub(crate) struct Monitor {
     codes: Codes,
     /// The last access that the ARM system was told it may not do, until that comes again.
     aborted: Option<Aborted>,
+    tried: Box<Tried>,
     /// Those that faulted last, each at a place that its address gives it.
     known: Box<[Option<Known>]>,
     reached: Box<[Option<Reached>]>,
@@ -536,6 +538,7 @@ impl Monitor {
             regime,
             codes: Codes::new(number as usize),
             aborted: None,
+            tried: Box::default(),
             known: vec![None; KNOWN].into(),
             reached: vec![None; REACHED].into(),
             stops: vec![None; STOPS].into(),
@@ -891,6 +894,7 @@ impl Monitor {
                     _ => (write, fault),
                 };
                 counts::about(What::DataAbort);
+                self.tried.gets_on();
                 if at == va {
                     let pc = vcpu.cpu.pc;
                     self.aborted = Some(Aborted {
@@ -966,6 +970,36 @@ impl Monitor {
             self.tell_units(vcpu);
         }
         Ok(mapped)
+    }
+
+    /// The vCPU goes back to the access of `va` at `rip`, or looks for another way to do it. If that goes on for ever, the log says where.
+    ///
+    /// # Safety
+    /// That of [`Cache::origin`].
+    pub(crate) unsafe fn tries(
+        &mut self,
+        vcpu: &Vcpu,
+        (rip, va): (u64, u64),
+        registers: impl FnOnce() -> [u64; 16],
+    ) {
+        if !self.tried.again((rip, va), registers) {
+            return;
+        }
+        cold_path();
+        // SAFETY: the caller's word.
+        let Some(origin) = (unsafe { cache().origin(rip) }) else {
+            return;
+        };
+        let (pc, frame) = (origin.pc, origin.key.frame);
+        let now = fetched(&mut self.shadow, (&self.here, &self.regime), vcpu, pc);
+        let now = now.map(|(frame, _)| frame);
+        let by = self.here.number;
+        system::once(
+            Said::Stands(pc),
+            format_args!(
+                "cpu {by} does not get beyond {pc:#x} ({rip:#x}), whose access to {va:#x} faults again and again. The code is of the page {frame:#x}, and a fetch finds {now:x?}"
+            ),
+        );
     }
 
     /// The ARM address that code of a level meant by one of x86's. `open`: EL1 may reach the pages of programs.
@@ -1894,7 +1928,10 @@ impl Host for Monitor {
             Exception::Brk(immediate) => Trap::Brk(immediate),
             Exception::Undefined(word) => Trap::Undefined(word),
             Exception::FloatTrapped => Trap::FloatTrapped,
-            Exception::Fetch(fault) => Trap::Fetch(fault.0 as u8),
+            Exception::Fetch(fault) => {
+                self.tried.gets_on();
+                Trap::Fetch(fault.0 as u8)
+            }
             Exception::Misaligned => Trap::MisalignedPc,
             Exception::Unaligned(runtime::Access { va, write }) => Trap::Unaligned { va, write },
         };
