@@ -209,6 +209,40 @@ fn any_lane(random: &mut Random) -> Vec<u32> {
     program
 }
 
+/// Operations on 8 bytes, or 16, of registers of which most are known to be zero above their 8 bytes: what has zeros there by itself is
+/// not cleared again.
+fn low_halves(random: &mut Random) -> Vec<u32> {
+    let mut program = Vec::new();
+    for register in [0, 1, 2, 3, 17, 30] {
+        if random.below(8) != 0 {
+            // MOV of 8 bytes to itself
+            program.push(0x0ea0_1c00 | register << 16 | register << 5 | register);
+        }
+    }
+    for _ in 0..4 {
+        let [d, n, m] = [0; 3].map(|_| random.register());
+        let size = random.below(3) << 22;
+        // BSL, BIT, BIF, UABD, SABD, UABA, CMGE, CMHS, CMHI, CMGT, AND, ADD
+        let op = [
+            0x2e60_1c00,
+            0x2ea0_1c00,
+            0x2ee0_1c00,
+            0x2e20_7400 | size,
+            0x0e20_7400 | size,
+            0x2e20_7c00 | size,
+            0x0e20_3c00 | size,
+            0x2e20_3c00 | size,
+            0x2e20_3400 | size,
+            0x0e20_3400 | size,
+            0x0e20_1c00,
+            0x0e20_8400 | size,
+        ][random.below(12) as usize];
+        let full = u32::from(random.below(4) == 0) * UPPER;
+        program.push(op | full | m << 16 | n << 5 | d);
+    }
+    program
+}
+
 /// Two shifts that mostly make a rotation: SHL and SRI, or USHR and SLI, with what may come behind.
 fn rotations(random: &mut Random) -> Vec<u32> {
     let size = 1 + random.below(3);
@@ -732,6 +766,11 @@ fn rounds_of_sha256_do_together_what_they_do_alone() {
 #[test]
 fn a_comparison_and_whether_any_lane_has_it_do_together_what_they_do_alone() {
     together_as_alone(any_lane, 6_000, Features::default()).unwrap();
+}
+
+#[test]
+fn what_is_zero_above_its_sources_is_what_each_leaves_alone() {
+    compare_many(low_halves, 6_000, Features::default()).unwrap();
 }
 
 #[test]

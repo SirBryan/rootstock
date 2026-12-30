@@ -1,4 +1,4 @@
-//! Loops that sum numbers up in a register whose upper half is zero each time they begin again, against the same instructions one at a
+//! Loops that sum numbers up in a register whose upper half is zero each time they begin again, or take lanes from such, against the same instructions one at a
 //! time. Each is also interrupted after every host instruction, and goes on there with registers whose upper halves are full.
 #![cfg(target_arch = "x86_64")]
 
@@ -90,10 +90,25 @@ impl Random {
     }
 }
 
-/// D0 = D0 + D1 and the like: the sum is its own first source.
+/// D0 = D0 + D1 and the like: the sum is its own first source. Or 8 bytes of lanes, of any registers.
 fn sum(random: &mut Random) -> u32 {
     let (d, m) = (random.register(), random.register());
     let double = [0, 1 << 22][usize::from(random.below(4) != 0)];
+    if random.below(3) == 0 {
+        // BSL, BIT, BIF, UABD, SABD, CMHI, CMHS, AND, ADD
+        let op = [
+            0x2e60_1c00,
+            0x2ea0_1c00,
+            0x2ee0_1c00,
+            0x2e20_7400,
+            0x0e60_7400,
+            0x2e60_3400,
+            0x2e20_3c00,
+            0x0e20_1c00,
+            0x0e20_8400,
+        ][random.below(9) as usize];
+        return op | m << 16 | random.register() << 5 | d;
+    }
     match random.below(6) {
         // FMUL, FSUB, and FMADD, whose sum is its third source
         0 => 0x1e20_0800 | double | m << 16 | d << 5 | d,
@@ -135,7 +150,15 @@ fn other(random: &mut Random) -> u32 {
         0x4e08_0400 | one,                      // dup vd.2d, vn.d[0]
         0x9100_04c6,                            // add x6, x6, #1
         0x1e60_2010 | n << 5,                   // fcmpe dn, dn
-    ][random.below(26) as usize]
+        0x0d40_c820 | d,                        // ld1r vd.2s, [x1]
+        0x0e21_2800 | one,                      // xtn vd.8b, vn.8h
+        0x4e21_2800 | one,                      // xtn2 vd.16b, vn.8h
+        0x0f0c_8400 | one,                      // shrn vd.8b, vn.8h, #4
+        0x0e09_0400 | one,                      // dup vd.8b, vn.b[4]
+        0x2e00_2000 | two,                      // ext vd.8b, vn.8b, vm.8b, #4
+        0x2e60_c000 | two,                      // umull vd.4s, vn.4h, vm.4h
+        0x5e18_0400 | one,                      // mov dd, vn.d[1]
+    ][random.below(34) as usize]
 }
 
 /// A loop of three rounds with sums in it, some of which may be passed by, and maybe a call.

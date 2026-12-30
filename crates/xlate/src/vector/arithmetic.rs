@@ -89,7 +89,8 @@ impl Emitter<'_> {
             }
             Sabd | Uabd | Saba | Uaba => {
                 let [t0, t1, _] = self.vector_scratch();
-                let to = self.vector_target(d, lanes, t0);
+                let clear = matches!(op, Sabd | Uabd) && self.is_clear_above(lanes, &[n, m]);
+                let to = self.place_of(d, lanes, clear);
                 let signed = matches!(op, Sabd | Saba);
                 let (a, b) = self.vector_either(n, m, t0);
                 let (min, max) = if signed {
@@ -106,7 +107,7 @@ impl Emitter<'_> {
                 } else {
                     self.asm.vector(of(PSUB, esz), to, t0, t1);
                 }
-                self.vector_finish(d, lanes, esz, to);
+                self.finish_lanes(d, lanes, esz, to, clear);
             }
             Uhadd | Shadd | Urhadd | Srhadd | Uhsub | Shsub if esz == Size::S => {
                 self.halve_words(op, lanes, d, n, m);
@@ -209,7 +210,8 @@ impl Emitter<'_> {
     /// BSL, BIT and BIF: each bit from one of two registers, as a third says.
     fn select_bits(&mut self, op: V3Op, lanes: Lanes, d: V, n: V, m: V) {
         let [t0, t1, _] = self.vector_scratch();
-        let to = self.vector_target(d, lanes, t0);
+        let clear = self.is_clear_above(lanes, &[d, n, m]);
+        let to = self.place_of(d, lanes, clear);
         if self.avx512() {
             // The table's index is d, n and m from its top.
             let table = match op {
@@ -221,7 +223,7 @@ impl Emitter<'_> {
             let b = self.vector_operand(m);
             self.asm.vector_copy(to, old);
             self.asm.vector_imm(VPTERNLOGQ, to, a, b, table);
-            return self.vector_finish(d, lanes, Size::D, to);
+            return self.finish_lanes(d, lanes, Size::D, to, clear);
         }
         // x ^ (x ^ y) & mask
         let (x, y, mask) = if op == V3Op::Bsl {
@@ -240,7 +242,7 @@ impl Emitter<'_> {
         }
         let x = self.vector_operand(x);
         self.asm.vector(VPXOR, to, t0, x);
-        self.vector_finish(d, lanes, Size::D, to);
+        self.finish_lanes(d, lanes, Size::D, to, clear);
     }
 
     // ------------------------------------------------------------------ comparison
@@ -259,8 +261,8 @@ impl Emitter<'_> {
     fn compare_lanes(&mut self, op: V3Op, esz: Size, lanes: Lanes, [d, n, m]: [V; 3]) {
         use V3Op::*;
         let [t0, t1, _] = self.vector_scratch();
-        let clear = matches!(op, Cmgt | Cmhi | Cmtst) && self.is_clear_above(lanes, [n, m]);
-        let to = self.place_of_mask(d, lanes, clear);
+        let clear = matches!(op, Cmgt | Cmhi | Cmtst) && self.is_clear_above(lanes, &[n, m]);
+        let to = self.place_of(d, lanes, clear);
         let table = [VPTESTMB, VPTESTMW, VPTESTMD, VPTESTMQ];
         match op {
             Cmeq => {
@@ -329,13 +331,14 @@ impl Emitter<'_> {
         self.finish_mask(d, lanes, esz, to, clear);
     }
 
-    /// Whether what is above these lanes is zero in both, which are then neither larger nor smaller there, nor have a bit in common.
-    fn is_clear_above(&self, lanes: Lanes, from: [V; 2]) -> bool {
+    /// Whether what is above these lanes is zero in all of them. Then zeros are above a result that is made of their bits or of how far they are apart,
+    /// and above a comparison too, as zeros are neither larger nor smaller than each other and have no bit in common.
+    fn is_clear_above(&self, lanes: Lanes, from: &[V]) -> bool {
         lanes == Lanes::Low && from.iter().all(|&v| self.vector_is_low(v, Size::D))
     }
 
-    /// Where a comparison puts its result. `clear`: it is zero above its lanes by itself.
-    fn place_of_mask(&self, d: V, lanes: Lanes, clear: bool) -> Xmm {
+    /// Where the last instruction may put its result. `clear`: it is zero above its lanes by itself.
+    fn place_of(&self, d: V, lanes: Lanes, clear: bool) -> Xmm {
         let [t0, ..] = self.vector_scratch();
         if clear {
             self.vector_dest(d, t0)
@@ -344,14 +347,19 @@ impl Emitter<'_> {
         }
     }
 
-    /// The end of a comparison, and of what asks behind it whether any of its lanes has ones, or all have: UMAXV or UMINV, which for
-    /// other numbers is six instructions. So hash tables look for a free place, and strings for their end.
-    fn finish_mask(&mut self, d: V, lanes: Lanes, esz: Size, to: Xmm, clear: bool) {
+    /// Has the result, which is where [`Emitter::place_of`] says, in the register.
+    fn finish_lanes(&mut self, d: V, lanes: Lanes, esz: Size, to: Xmm, clear: bool) {
         if clear {
             self.vector_write_low(d, Size::D, to);
         } else {
             self.vector_finish(d, lanes, esz, to);
         }
+    }
+
+    /// The end of a comparison, and of what asks behind it whether any of its lanes has ones, or all have: UMAXV or UMINV, which for
+    /// other numbers is six instructions. So hash tables look for a free place, and strings for their end.
+    fn finish_mask(&mut self, d: V, lanes: Lanes, esz: Size, to: Xmm, clear: bool) {
+        self.finish_lanes(d, lanes, esz, to, clear);
         let Some(Inst::VAcross {
             op: op @ (VAcrossOp::Umaxv | VAcrossOp::Uminv),
             esz: of,
@@ -397,8 +405,8 @@ impl Emitter<'_> {
     /// With zero.
     fn compare_zero(&mut self, op: V2Op, esz: Size, lanes: Lanes, d: V, n: V) {
         let [t0, ..] = self.vector_scratch();
-        let clear = matches!(op, V2Op::Cmgt | V2Op::Cmlt) && self.is_clear_above(lanes, [n, n]);
-        let to = self.place_of_mask(d, lanes, clear);
+        let clear = matches!(op, V2Op::Cmgt | V2Op::Cmlt) && self.is_clear_above(lanes, &[n]);
+        let to = self.place_of(d, lanes, clear);
         match op {
             V2Op::Cmeq | V2Op::Cmgt => {
                 let table = if op == V2Op::Cmeq { PCMPEQ } else { PCMPGT };
