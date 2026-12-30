@@ -220,9 +220,26 @@ impl<T> Lock<T> {
         self.waiting.0.load(Ordering::Relaxed)
     }
 
-    /// A wait until others have had it. By its own place here, not that of whoever [gives way](Guard::give_way).
-    fn leaves(&self) -> Wait {
-        Wait::begins()
+    /// Whether those that waited for it still do, and none has had it since it was had so often.
+    fn is_wanted_still(&self, had: u32) -> bool {
+        self.waiting.0.load(Ordering::Relaxed) != 0 && self.had.load(Ordering::Relaxed) == had
+    }
+
+    /// Leaves it to them for a while. By its own place here, not that of whoever [gives way](Guard::give_way), and apart from that: mostly nobody
+    /// wants it, and then there is no wait to tell of.
+    #[cold]
+    #[inline(never)]
+    fn leave(&self, had: u32) {
+        let mut wait = Wait::begins();
+        for _ in 0..LEFT {
+            if !self.is_wanted_still(had) {
+                break;
+            }
+            let holder = self.held.0.holder();
+            holder.iter().for_each(|holder| wait.sees(holder));
+            (self.waits.pause)(holder.map_or(0, |holder| holder.name));
+        }
+        (self.waits.waited)(&wait.ends());
     }
 
     /// By itself, as [`Lock::lock`] is a part of functions whose frames are large already.
@@ -274,18 +291,9 @@ impl<'a, T> Guard<'a, T> {
         let had = lock.had.load(Ordering::Relaxed);
         drop(self);
         let done = act();
-        let mut wait = lock.leaves();
-        for _ in 0..LEFT {
-            if lock.waiting.0.load(Ordering::Relaxed) == 0
-                || lock.had.load(Ordering::Relaxed) != had
-            {
-                break;
-            }
-            let holder = lock.held.0.holder();
-            holder.iter().for_each(|holder| wait.sees(holder));
-            (lock.waits.pause)(holder.map_or(0, |holder| holder.name));
+        if lock.is_wanted_still(had) {
+            lock.leave(had);
         }
-        (lock.waits.waited)(&wait.ends());
         // What others do in between is what the tests are about.
         #[cfg(test)]
         {
@@ -401,6 +409,18 @@ mod tests {
             drop(held);
             assert_eq!(had, 1);
         });
+    }
+
+    #[test]
+    fn whoever_gives_way_to_nobody_has_not_waited() {
+        static WAITED: AtomicU32 = AtomicU32::new(0);
+        let waits = Waits {
+            waited: |_| _ = WAITED.fetch_add(1, Ordering::Relaxed),
+            ..Waits::SPINNING
+        };
+        let lock = Lock::new(0, waits);
+        drop(lock.lock().give_way());
+        assert_eq!(WAITED.load(Ordering::Relaxed), 0);
     }
 
     #[test]

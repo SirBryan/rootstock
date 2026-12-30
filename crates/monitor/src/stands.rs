@@ -1,10 +1,10 @@
 //! What waits for the monitor's own locks cost those vCPUs that have something to do, for the log of every minute: how long they waited in all, the
-//! longest wait with the place that had the lock, and the longest stretch in which no vCPU ran ARM code though one had some to run. macOS stands as a whole
+//! longest wait with the place that waited, and the longest stretch in which no vCPU ran ARM code though one had some to run. macOS stands as a whole
 //! in one of those, and it may be made of many waits, each too short to be seen by itself. Whoever has a record of late pictures beside this
 //! log finds them by the time of day, which stands beside each.
 //!
-//! **Nobody does anything for this who doesn't wait.** The lock's word [names](regret::locks::Held) the place that took it. Whoever waits [looks](look), at some of
-//! its turns, whether any vCPU is in ARM code. They [count](cache::Cache::ways_in_and_out) their ways in and out, so two looks that find the same count
+//! **Nobody does anything for this who doesn't wait.** With the feature `counts` the lock's word [names](regret::locks::Held) the place that took it, which is
+//! told in place of the one that waited. Whoever waits [looks](look), at some of its turns, whether any vCPU is in ARM code. They [count](cache::Cache::ways_in_and_out) their ways in and out, so two looks that find the same count
 //! know that nobody was there in between, however far apart they are. So a stretch is told if somebody waited in it, and as long as it was from the first look
 //! to the last: up to [`APART`] less at each end. One without a wait isn't seen, as when a single vCPU is at a device and all others sleep.
 //!
@@ -244,7 +244,7 @@ mod on {
     impl Display for Most {
         fn fmt(&self, to: &mut Formatter<'_>) -> core::fmt::Result {
             for (n, sum) in FOR.take::<5>().enumerate() {
-                let between = if n == 0 { "; the most for " } else { ", " };
+                let between = if n == 0 { "; the most at " } else { ", " };
                 let (at, ms) = (Where(sum.holder), hearing::milliseconds(sum.cycles));
                 write!(to, "{between}{at} {ms} ms in {}", sum.times)?;
             }
@@ -259,7 +259,7 @@ mod on {
         let us = |cycles: u64| cycles / (start::boot().tsc_hz / 1_000_000).max(1);
         let now = x86::time_of_day();
         log::log!(
-            "monitor: from the last of these lines until {} ms after the start: vCPUs with something to do waited for the monitor's own locks for {} ms in all, {} us at the longest, for {}, until {}; the longest that none ran ARM code though one waited to was {} us, until {}{Most}",
+            "monitor: from the last of these lines until {} ms after the start: vCPUs with something to do waited for the monitor's own locks for {} ms in all, {} us at the longest, at {}, until {}; the longest that none ran ARM code though one waited to was {} us, until {}{Most}",
             hearing::since_start(),
             hearing::milliseconds(all),
             us(wait),

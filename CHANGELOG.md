@@ -26,6 +26,10 @@ QEMU, must have the same one.
 - What is kept beside translated code takes less memory: 7 % less for the programs that we counted, which leaves room for as much more code where the monitor's memory is full.
   The first start after the update translates everything anew, as after each.
 
+### Changed
+
+- In the log's line of each minute on waits for the monitor's own locks, the place in the source is the one that waited longest. It was the one that had the lock.
+
 ## 0.1.0-beta.7 - 2026-12-30
 
 Monitor ABI 8, as in 0.1.0-beta.6. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the

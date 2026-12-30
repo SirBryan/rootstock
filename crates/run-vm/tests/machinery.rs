@@ -141,7 +141,7 @@ mod tests {
         assert!(number(behind("in all, ")) >= 5000, "{line}");
         assert!(number(behind("one waited to was ")) >= 5000, "{line}");
         assert!(
-            behind(" at the longest, for ").contains("selftest.rs:"),
+            behind(" at the longest, at ").contains("selftest.rs:"),
             "{line}"
         );
         for until in line.split("until ").skip(2) {

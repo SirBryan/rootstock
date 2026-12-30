@@ -193,10 +193,11 @@ fn machinery(number: u32) -> ! {
 }
 
 /// One vCPU holds a lock on purpose until the others have seen for 5 ms that nobody runs ARM code. That is what the log is to say of it: how
-/// long they waited, for which place, and that all stood.
+/// long they waited, where, and that all stood. A monitor that counts knows who had the lock as well, and says that.
 fn waits(number: u32) {
     static WANTED: crate::lock::Lock<()> = crate::lock::Lock::new(());
     static IS_HELD: AtomicU32 = AtomicU32::new(0);
+    static WAITS_AT: AtomicU32 = AtomicU32::new(0);
     if start::boot().cpus == 1 {
         return;
     }
@@ -204,6 +205,7 @@ fn waits(number: u32) {
         while IS_HELD.load(Acquire) == 0 {
             core::hint::spin_loop();
         }
+        WAITS_AT.store(line!() + 1, Relaxed);
         drop(WANTED.lock());
         meet();
         return;
@@ -211,7 +213,7 @@ fn waits(number: u32) {
     // What the tests before had.
     stands::tell();
     let held = WANTED.lock();
-    let line = line!() - 1;
+    let held_at = line!() - 1;
     IS_HELD.store(1, Release);
     let (began, enough) = (x86::rdtsc(), start::boot().tsc_hz / 200);
     while stands::longest().2 < enough {
@@ -222,9 +224,14 @@ fn waits(number: u32) {
     drop(held);
     meet();
     let (waited, place, stood) = stands::longest();
-    let holder = place.location();
-    let is_it = holder.is_some_and(|at| at.file() == file!() && at.line() == line);
-    assert!(is_it, "waited for {holder:?}, not line {line}");
+    let line = if cfg!(feature = "counts") {
+        held_at
+    } else {
+        WAITS_AT.load(Relaxed)
+    };
+    let place = place.location();
+    let is_it = place.is_some_and(|at| at.file() == file!() && at.line() == line);
+    assert!(is_it, "waited at {place:?}, not line {line}");
     assert!(
         waited >= enough && stood >= enough,
         "{waited} and {stood} of {enough}"

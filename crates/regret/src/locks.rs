@@ -1,8 +1,9 @@
-//! Who waits for which lock, for how long, and who had it. A lock's word has who holds it and the place in the program that took it, so whoever waits
-//! knows both, and nobody has to do anything else for that who finds the lock free.
+//! Who waits for which lock, for how long, and who had it. A lock's word has who holds it, so whoever waits knows that, and nobody has to do anything
+//! else for it who finds the lock free.
 //!
-//! What a wait [came to](Waited) is for whoever has the lock to make something of, in every build. With the feature `counts` all waits
-//! of one place for another are counted here as well.
+//! What a wait [came to](Waited) is for whoever has the lock to make something of, in every build. With the feature `counts` the word has the
+//! place in the program that took the lock too, and all waits of one place for another are counted here. Without it the place that waits says
+//! which lock it was: a page that a program misses takes over a hundred, and a hundred instructions more if each has its place.
 use core::panic::Location;
 use core::ptr::{from_ref, with_exposed_provenance};
 use core::sync::atomic::{AtomicU64, Ordering::*};
@@ -39,7 +40,7 @@ impl Place {
     }
 }
 
-/// The word of a lock: who has it, and where that one took it; or 0.
+/// The word of a lock: who has it, and with the feature `counts` where that one took it; or 0.
 pub struct Held(AtomicU64);
 
 /// Who has a lock.
@@ -47,6 +48,7 @@ pub struct Held(AtomicU64);
 pub struct Holder {
     /// What he goes by, which is not 0.
     pub name: u32,
+    /// Nowhere without the feature `counts`.
     pub place: Place,
 }
 
@@ -58,10 +60,15 @@ impl Held {
     }
 
     /// Whether `name` has it now.
-    #[track_caller]
+    #[cfg_attr(any(test, feature = "counts"), track_caller)]
     #[inline(always)]
     pub fn take(&self, name: u32) -> bool {
-        let word = u64::from(Place::here().0) << 32 | u64::from(name);
+        let place = if cfg!(any(test, feature = "counts")) {
+            Place::here()
+        } else {
+            Place::NOWHERE
+        };
+        let word = u64::from(place.0) << 32 | u64::from(name);
         self.0.compare_exchange(0, word, Acquire, Relaxed).is_ok()
     }
 
@@ -86,7 +93,6 @@ impl Held {
 /// A wait that goes on.
 #[must_use]
 pub struct Wait {
-    #[cfg(any(test, feature = "counts"))]
     here: Place,
     since: u64,
     /// Who has the lock, and since when.
@@ -101,18 +107,17 @@ pub struct Waited {
     /// When it began and when it was over, by the CPU's clock. Both are 0 on a CPU whose clock this doesn't know.
     pub since: u64,
     pub until: u64,
-    /// The place that had the lock for longest meanwhile.
+    /// The place that had the lock for longest meanwhile. Where nobody knows it, the one that waited.
     pub holder: Place,
 }
 
 impl Wait {
     /// The caller begins to wait for a lock.
-    #[cfg_attr(any(test, feature = "counts"), track_caller)]
+    #[track_caller]
     #[inline]
     pub fn begins() -> Wait {
         let since = clock();
         Wait {
-            #[cfg(any(test, feature = "counts"))]
             here: Place::here(),
             since,
             now: (Place::NOWHERE, since),
@@ -123,11 +128,15 @@ impl Wait {
     /// This one has the lock at this moment.
     #[inline]
     pub fn sees(&mut self, holder: &Holder) {
+        let place = match holder.place {
+            Place::NOWHERE => self.here,
+            place => place,
+        };
         if self.now.0 == Place::NOWHERE {
             // Whoever has it when the wait begins may well have had it before.
-            self.now.0 = holder.place;
-        } else if self.now.0 != holder.place {
-            self.turns_to(holder.place, clock());
+            self.now.0 = place;
+        } else if self.now.0 != place {
+            self.turns_to(place, clock());
         }
     }
 
@@ -428,6 +437,16 @@ mod tests {
     }
 
     /// Of several that had the lock one after the other it says who kept others waiting.
+    #[test]
+    fn a_wait_for_a_lock_that_has_no_place_names_the_one_that_waits() {
+        let mut wait = Wait::begins();
+        wait.sees(&Holder {
+            name: 7,
+            place: Place::NOWHERE,
+        });
+        assert_eq!(line(wait.ends().holder), line!() - 5);
+    }
+
     #[test]
     fn a_wait_names_who_had_the_lock_for_longest() {
         let mut wait = Wait::begins();

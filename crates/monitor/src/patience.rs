@@ -320,7 +320,11 @@ pub(crate) fn pause_for_holder(holder: u32) {
 
 /// How vCPUs wait for the cache's locks.
 pub(crate) const WAITS: cache::Waits = cache::Waits {
-    name,
+    // There is no cache before all have an area.
+    name: || {
+        may_wait();
+        me().number + 1
+    },
     pause: |holder| match holder {
         0 => pause_for_lock(),
         holder => pause_for_holder(holder),

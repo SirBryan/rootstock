@@ -61,14 +61,10 @@ struct Full {
 impl Full {
     /// Full for so long that as many units have gone as there is room for. A vCPU without work makes room ahead, as there mostly is one.
     fn new() -> Full {
-        Full::waiting(Waits::SPINNING)
-    }
-
-    fn waiting(waits: Waits) -> Full {
         let [user, kernel] = levels(AREA, 4096);
         let at = At(user.code.run(0));
         let marks = (0..CPUS).map(|_| marks()).collect();
-        let cache = Cache::new_for(user, kernel, CPUS, 16, waits).marking(marks);
+        let cache = Cache::new_for(user, kernel, CPUS, 16, Waits::SPINNING).marking(marks);
         let full = Full {
             b: Bench { cache, at },
             pages: AtomicU64::new(1),
@@ -320,21 +316,18 @@ fn a_large_unit_doesnt_go_for_the_places_of_its_gates() {
 #[test]
 #[cfg(all(target_arch = "x86_64", not(feature = "orders")))]
 fn a_vcpu_that_waits_long_for_each_page_that_goes_may_stop_after_a_few() {
-    std::thread_local!(static OTHERS_TAKE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
-    let full = Full::waiting(Waits {
-        waited: |_| {
-            let since = locks::clock();
-            while locks::clock() - since < OTHERS_TAKE.get() {
-                std::hint::spin_loop();
-            }
-        },
-        ..Waits::SPINNING
-    });
+    let full = Full::new();
     let cache = &full.b.cache;
     let before = cache.tally().pages;
-    OTHERS_TAKE.set(LONG / 2);
-    cache.make_room(&page(1 << 20), 0, 3, &mut || true);
-    OTHERS_TAKE.set(0);
+    let others_take = || {
+        let since = locks::clock();
+        while locks::clock() - since < LONG / 2 {
+            std::hint::spin_loop();
+        }
+    };
+    crate::lock::others::acting(others_take, || {
+        cache.make_room(&page(1 << 20), 0, 3, &mut || true)
+    });
     let went = before - cache.tally().pages;
     assert!(
         (1..=STEPS_ENOUGH as u64).contains(&went),
