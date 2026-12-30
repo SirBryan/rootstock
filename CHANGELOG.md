@@ -8,6 +8,11 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+### Fixed
+
+- A lock-free list, or another pair of exclusive instructions with something in between, waits no longer for a slow device. While one virtual processor read or wrote a device's
+  register, such a pair of any other failed again and again until the device had answered: over 6 million times in 3 s in our test. All betas before this one had that.
+
 ## 0.1.0-beta.6 - 2026-12-30
 
 Monitor ABI 8, as in 0.1.0-beta.5.1. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the

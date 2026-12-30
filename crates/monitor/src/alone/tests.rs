@@ -20,8 +20,10 @@ enum Do {
     GiveUp,
     /// A store in ARM code, behind some other instructions.
     Store,
+    /// It waits for a device for longer than anybody is kept out, and nobody waits for it. Then it stores in ARM code.
+    Device,
 }
-use Do::{GiveUp, Pair, Store};
+use Do::{Device, GiveUp, Pair, Store};
 
 /// A fault that the histories have to find.
 #[derive(Clone, Copy, PartialEq)]
@@ -35,6 +37,8 @@ enum Plant {
     WaitsInVain,
     /// The others may end it also while it stores.
     NotFirm,
+    /// Whoever comes back from a device goes in as if it had been there all the time.
+    ComesBack,
 }
 
 struct World {
@@ -139,8 +143,15 @@ impl World {
         match what {
             Pair => while !self.pair(cpu) {},
             GiveUp => drop(self.pair(cpu)),
-            Store => {
-                self.go_in(cpu);
+            Store | Device => {
+                if matches!(what, Device) {
+                    (0..2 * WHOLE * UNIT).for_each(|_| self.step());
+                }
+                if matches!(what, Device) && self.plant == Plant::ComesBack {
+                    self.is_inside[cpu].set(true);
+                } else {
+                    self.go_in(cpu);
+                }
                 // For longer than anybody waits for it.
                 (0..8).for_each(|_| self.step());
                 self.stores.set(self.stores.get() + 1);
@@ -176,7 +187,8 @@ fn went(does: [&[Do]; CPUS], plant: Plant, choice: Choice) -> Ran {
     ran
 }
 
-const HISTORIES: [[&[Do]; CPUS]; 4] = [
+const HISTORIES: [[&[Do]; CPUS]; 5] = [
+    [&[Pair, Pair, Pair], &[Device, Store], &[Device]],
     [&[Pair, Pair], &[Store, Store, Store], &[Store, Store]],
     [&[Pair, Pair], &[Pair, Store], &[Pair]],
     [&[GiveUp, Store, Pair], &[Store, Store], &[Pair, Store]],
@@ -212,6 +224,7 @@ fn each_fault_in_keeping_others_out_is_seen() {
         Plant::WaitsForNobody,
         Plant::WaitsInVain,
         Plant::NotFirm,
+        Plant::ComesBack,
     ] {
         let seen: Vec<_> = HISTORIES.map(|does| is_seen(does, plant)).into();
         std::println!("{}: {seen:?}", plant as usize);

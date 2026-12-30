@@ -2256,7 +2256,8 @@ mod tests {
             .filter_map(|line| line.split_once("us at most, of ")?.1.split_once(';'))
             .map(|(times, _)| times.parse().unwrap())
             .collect();
-        assert_eq!(times.len(), 3, "{console}");
+        // Three TLBIs, and a pair of exclusives that has to be alone.
+        assert_eq!(times.len(), 4, "{console}");
         assert!(times.iter().all(|&times| times > 50), "{console}");
     }
 
