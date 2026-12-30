@@ -15,9 +15,8 @@ Monitor ABI 8, as before.
 - In all betas before this one, up to 900 KB of what was translated last before a machine shut down could be missing from the translation file, once the
   monitor's memory was in small pieces. The next start translated it again. Now it is written, and the monitor's log says so if anything on its way to the
   file is not in it.
-- In all betas before this one a program could run another program's code. It took two programs that share a page of code and have different pages behind it at the same
-  addresses, and room being made for new code in the very moment in which one of them came to the shared page. A test with orders of steps chosen at random found it; we know of
-  nobody who met it.
+- In all betas before 0.1.0-beta.5.1 a program could run another program's code. That version closed one way in which it could happen. The second and rarer one, which its
+  section below names, is closed now too.
 - Once the room for translated code was full, as it is after some minutes with many programs or an iOS simulator, a virtual processor that made room for more finished that
   before it took an interrupt. Now an interrupt can stop it between two pieces of that work, and it goes on afterwards. Where eight wanted room at once, one of them still heard nothing for
   up to 6.8 ms in our test, on a Zen 4 with nothing else to do.
@@ -67,6 +66,25 @@ Monitor ABI 8, as before.
 - A line in the log when the guest starts a CPU that the machine doesn't have, with the number that it asked for, and one when the guest resets the machine, with how long after its start.
 - A machine with more vCPUs than the monitor's memory is enough for is refused as it starts, with a sentence that says so. Before, the monitor ended with "memory allocation failed" as one of them was started.
   The 1 GiB that QEMU gives at the least is enough for 64.
+
+## 0.1.0-beta.5.1 - 2026-12-29
+
+This is 0.1.0-beta.5 with one fault mended, and nothing else in it is changed. Monitor ABI 8, as there, and the state of a suspended machine has the same form.
+
+### Fixed
+
+- A virtual processor could run code of a page that its own program doesn't have, and that program could then crash or compute something wrong. It took two programs that have a page of code
+  in common, on two virtual processors, and the monitor throwing out translated code of that page at the moment in which one of them came to it. It is in every beta so far, since
+  0.1.0-beta.1. One of our tests with random orders of events found it. We haven't seen it in a guest, but can't tell how often it happened in one.
+  This closes one way in which it could happen, not all: see below.
+
+A test of its own holds it: `a_unit_that_goes_as_a_vcpu_looks_at_its_tables_is_not_what_it_finds`.
+
+### Known limits
+
+- There is a second and rarer way to the same fault, over what a virtual processor remembers of the calls that it is in. We found it by reading the source, and a test has shown
+  its steps one by one, but no whole run with it. The next version closes it.
+- And all those of [0.1.0-beta.5](CHANGELOG.md#010-beta5---2026-12-29).
 
 ## 0.1.0-beta.5 - 2026-12-29
 
