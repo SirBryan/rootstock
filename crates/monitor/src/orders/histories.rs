@@ -7095,6 +7095,9 @@ fn two_pages(is_far: bool, global: bool) -> (BTreeMap<u64, u64>, u64, u64, u64) 
 
 /// Each history with a region, for a second page in the first one's table and in the next. In some order a vCPU has to be in it.
 ///
+/// Only a monitor that is built with `better` makes regions, which no release has been. But not all that falls here has to do with one: the unit
+/// that a vCPU had found before its page's mark was found out by a history with a region that had gone by then.
+///
 /// One of the cache's own tests holds what these can't, as all words of the model's pages change together: that each page has the region on
 /// record until all were quiet, also if none of its own units goes (`a_region_goes_alone_as_one_of_its_words_changes`). No test holds that
 /// the record says by how large a mapping a page was found: the marks of the page's run have a `TLBI` wait already.
