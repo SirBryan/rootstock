@@ -2604,10 +2604,16 @@ fn a_return_goes_to_no_code_that_its_vcpu_dropped_for_itself() {
     }
 }
 
+in_parts! { who_lost_a_mark_is_waited_for_though_it_was_quiet_before_the_moment_came of 4:
+    who_lost_a_mark_is_waited_for_though_it_was_quiet_before_the_moment_came_1_of_4 1
+    who_lost_a_mark_is_waited_for_though_it_was_quiet_before_the_moment_came_2_of_4 2
+    who_lost_a_mark_is_waited_for_though_it_was_quiet_before_the_moment_came_3_of_4 3
+    who_lost_a_mark_is_waited_for_though_it_was_quiet_before_the_moment_came_4_of_4 4
+}
+
 /// Whoever takes a mark stands still before it says when that was. Until then the vCPU may go on without the mark, calls and returns
 /// included. A third vCPU's drop makes it empty its return stack meanwhile, and then it calls again, or not. Once the first goes on, that is
 /// to count for nothing: it waits for the vCPU, whose stack leads into what it took.
-#[test]
 fn who_lost_a_mark_is_waited_for_though_it_was_quiet_before_the_moment_came() {
     use Do::Start;
     let its = Drop::Page {
