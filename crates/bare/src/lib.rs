@@ -129,6 +129,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "order-el0-last" ORDERED
     "order-el0-all" ORDERED
     "remap" RACERS
+    "overtaken" 2
     "recode" RACERS
     "regions" RACERS
     "straddle-16k" 4

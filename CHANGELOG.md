@@ -31,6 +31,10 @@ Monitor ABI 8, as before.
 - If the monitor had no memory left just as it was to write code to the translation file, that code was left out of it. Now it goes there once there is some, or a
   little at a time as the machine shuts down.
 - On a host that keeps nothing of the translation file in memory, `bin/linux` could ask for a part of it again and again and never have it whole. It then translated that code anew.
+- On arm64 hosts a program or a kernel could be told that nothing answers at an address that was fine, if another virtual processor gave the page back in the
+  very moment of the access. It took an access that the monitor does by hand, such as
+  an atomic that is not aligned.
+- On arm64 hosts a virtual processor could stop at one access for good, if the system had cleared the access flag of the code that ran, as macOS does.
 
 ### Faster
 

@@ -1,0 +1,3 @@
+an entry that comes and goes: 0 faults for another reason, the last 0x0; 0 sums lost
+# 0 of 40000 met no entry
+code whose access flag is cleared, and that then loads: 32 of 32 came to the end

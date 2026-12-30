@@ -15,6 +15,7 @@ mod keys;
 mod kicked;
 mod messages;
 mod order;
+mod overtaken;
 mod paging;
 mod pieces;
 mod pointers;
@@ -68,6 +69,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "devices" => devices::run(),
         _ if name.starts_with("order") => order::run(),
         "remap" => remap::run(),
+        "overtaken" => overtaken::run(),
         "recode" => recode::run(),
         "regions" => regions::run(),
         "endings" => endings::run(),
@@ -110,6 +112,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "code" => code::other(number),
         name if name.starts_with("order") => order::other(number),
         "remap" => remap::other(number),
+        "overtaken" => overtaken::other(),
         "recode" => recode::other(number),
         "regions" => regions::other(number),
         "hot" => hot::other(number),
