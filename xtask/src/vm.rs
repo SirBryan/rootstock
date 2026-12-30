@@ -27,6 +27,10 @@ const LINUX: &str = "linux_";
 const IN_QEMU: &str = "; in QEMU too";
 const NOT_IN_QEMU: &str = "; not in QEMU: ";
 
+/// The test that a monitor which counts is not asked, as it can't pass: it tells of what was hot in earlier starts like one that makes second
+/// versions, but makes none and looks for nothing hot.
+const NOT_WITH_COUNTS: &str = "what_was_hot_in_one_start_is_known_at_the_next";
+
 /// Builds the monitor with its self-tests and the ARM programs of `bare`, and runs the ignored tests of run-vm on them.
 /// `tests` go to nextest as they are: a filter, or its options. But for a first `--counts`: then the monitor counts what
 /// leaves translated code, and the tests that start Linux show it. With `--checks` it compares what vCPUs may enter with
@@ -88,12 +92,20 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     let is_in_qemu = std::env::var_os("ROOTSTOCK_QEMU").is_some();
     if is_in_qemu {
         match of_run_vm(root) {
-            Ok(tests) => left_out.extend(tests.into_iter().filter(|test| !test.is_in_qemu())),
+            Ok(tests) => {
+                let others = tests.into_iter().filter(|test| !test.is_in_qemu());
+                left_out.extend(others.map(|test| test.name));
+            }
             Err(error) => {
                 eprintln!("xtask: reading run-vm's tests: {error}");
                 return ExitCode::FAILURE;
             }
         }
+    }
+    let in_qemu = left_out.len();
+    let counts = features.contains("counts");
+    if counts {
+        left_out.push(NOT_WITH_COUNTS.to_owned());
     }
     // The programs' kernel is one with 48 bits of address there, and their file has the same name.
     let target_wide = target.join("wide");
@@ -109,7 +121,7 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             nextest.arg("--");
         }
         for test in &left_out {
-            nextest.args(["--skip", &test.name]);
+            nextest.args(["--skip", test]);
         }
         nextest
             .env("CARGO_TARGET_DIR", &target)
@@ -199,11 +211,11 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     } else {
         of_release()
     };
-    if !left_out.is_empty() {
-        eprintln!(
-            "NOT RUN: {} tests that say that they don't run in QEMU",
-            left_out.len()
-        );
+    if in_qemu != 0 {
+        eprintln!("NOT RUN: {in_qemu} tests that say that they don't run in QEMU");
+    }
+    if counts {
+        eprintln!("NOT RUN: {NOT_WITH_COUNTS}, which asks for second versions of hot code");
     }
     match linux {
         None => eprintln!("NOT RUN: Linux, as ROOTSTOCK_LINUX isn't set"),

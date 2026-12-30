@@ -737,7 +737,7 @@ mod tests {
             let outcome = machine.run().unwrap();
             assert_eq!(judge(&PROGRAMS[number], &outcome), None);
             let lines = || outcome.log.lines();
-            // Only a monitor that makes second versions says so.
+            // Only a monitor that makes second versions says so, and one that counts, which `cargo xtask vm` doesn't ask.
             let told = lines().rfind(|line| line.contains("of earlier starts "));
             let Some((_, told)) = told.and_then(|line| line.split_once("of earlier starts "))
             else {
