@@ -26,6 +26,10 @@ const PF: u64 = 1 << 26;
 const LOWER: u32 = 25;
 const IRQ: u64 = 0x480;
 const TURNS: u64 = 60_000;
+/// An interrupt comes after so many ticks at most.
+const TICKS: usize = 200;
+/// After so many in a row that found a program where the last one had left it, that becomes twice as much.
+const STUCK: u32 = 8;
 
 fn flags(n: bool, z: bool, c: bool, v: bool, result: u64, af: bool) -> u64 {
     [
@@ -197,9 +201,13 @@ fn turns(has: bool) {
     let mut interrupts = 0;
     let mut is_over = [false; 2];
     let mut now = 0;
+    // A virtual machine in another may need more than those to come back to the program, which would never get on then.
+    let (mut ticks, mut stuck) = (TICKS, 0);
     while is_over != [true; 2] {
         now = if is_over[now ^ 1] { now } else { now ^ 1 };
-        set!("cntv_tval_el0", 1 + random.below(200) as u64);
+        set!("cntv_tval_el0", 1 + random.below(ticks) as u64);
+        let place = |frame: &Frame| (frame.elr, frame.x[5]);
+        let before = place(&programs[now].frame);
         set!("cntv_ctl_el0", 1);
         programs[now].go(has);
         set!("cntv_ctl_el0", 2);
@@ -209,11 +217,16 @@ fn turns(has: bool) {
                 end(interrupt);
             }
             interrupts += 1;
+            let is_stuck = place(&programs[now].frame) == before;
+            stuck = if is_stuck { stuck + 1 } else { 0 };
+            if stuck == STUCK {
+                (ticks, stuck) = ((ticks * 2).min(TICKS << 8), 0);
+            }
         } else {
             is_over[now] = true;
         }
     }
-    say!("# {interrupts} interrupts");
+    say!("# {interrupts} interrupts, {ticks} ticks at most before each");
     for Program { frame, asks, .. } in &programs {
         let shown = if has && *asks != 0 { !0 } else { !(PF | AF) };
         let [mut a, mut b] = [0x1234_5678_9abc_def1, 0x0fed_cba9_8765_4321_u64];
