@@ -255,7 +255,7 @@ What else a guest is less protected by:
 
 | What | When |
 |---|---|
-| A program may be able to read its kernel's memory by speculation (Meltdown) | On Intel CPUs with that fault. Kernel and programs share one set of page tables, and the guest is told that its CPU is free of it. The monitor's log says so if the host's CPU doesn't say that it is |
+| A program may be able to read its kernel's memory, and the monitor's, by speculation (Meltdown) | On Intel CPUs with that fault. Kernel, programs and monitor share one set of page tables, and the guest is told that its CPU is free of it. The monitor's log says so if the host's CPU doesn't say that it is |
 | Branch targets are not checked (BTI), and memory has no tags (MTE) | Always. The guest is told so |
 | The guest's kernel can write to the monitor's memory, if it stores to a wild address | On x86-64. The monitor's own code is read-only and it lies at a random place between unmapped pages. **The host isn't in reach**: its border is that of the virtual machine, which is KVM's and the VMM's |
 | A program can reach its own copy of its registers, and read translated code and lookup tables, at an address where ARM would refuse it | On x86-64, if it guesses the random place. Its own stores reach nothing there that another program uses later, but the translated code that it could read may be another program's |

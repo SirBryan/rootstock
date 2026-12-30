@@ -65,7 +65,8 @@ that CPU. Programs that mostly make system calls or start others run at 30 % to 
   guest has less protection against its own bugs than on a CPU that checks them. In macOS, System Integrity Protection stays on.
 - On x86-64 the guest's kernel can write to the monitor's memory. The host is out of reach: its border is the virtual
   machine's.
-- On an Intel CPU with the fault called Meltdown, a program in the guest may be able to read the guest's kernel. The
+- On an Intel CPU with the fault called Meltdown, a program in the guest may be able to read the memory of the guest's
+  kernel and of the monitor, which are both inside the virtual machine. It can't reach the host's memory this way. The
   monitor's log says so unless the CPU reports that it is free of it.
 - On x86-64 a guest whose kernel uses 48 bits of address runs slower than one with 47 or fewer: 17 programs took 5.0 % more in the middle and
   19 % at most. Many distributions build their standard arm64 kernel so. `run-vm` starts them ([which ones](crates/run-vm/README.md#linux-from-a-distribution));
