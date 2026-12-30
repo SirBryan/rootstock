@@ -47,7 +47,8 @@ program can ask for the same between two of its own instructions: see [`counts.r
 `counts: late:` tell what halted vCPUs saw over a millisecond late, and for how much of that the host had no CPU: see
 [`late.rs`](src/late.rs). Lines with `counts: locks:` tell for each pair of
 places how long one waited for a lock while the other had it. Lines with `counts: deaf` tell what the monitor did in one piece for over 0.2 ms while no interrupt
-could reach the vCPU, how often, and how long at most: see [`deaf.rs`](src/deaf.rs). Lines with `quiet:` tell what stood when no vCPU had had work for three seconds, and again
+could reach the vCPU, how often, and how long at most: see [`deaf.rs`](src/deaf.rs). Those with `counts: busy` tell the same without
+the waits for other vCPUs, which last as long as the host leaves those without a CPU. Lines with `quiet:` tell what stood when no vCPU had had work for three seconds, and again
 when that was over: see [`quiet.rs`](src/quiet.rs). Lines with `counts: regret` tell
 what had to go for want of room and was needed again: see [`regret`](../regret/README.md). Lines with `counts: exits:` tell what the monitor leaves the machine for by itself, how
 often and how long: see [`exits.rs`](src/exits.rs). Such a monitor also keeps what each vCPU did when, who woke whom and who waited for whom,

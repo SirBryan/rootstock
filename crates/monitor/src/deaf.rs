@@ -14,18 +14,31 @@ pub(crate) struct Deaf {
     since: (u64, u64),
     /// The longest part so far, and what that was.
     most: (u64, u64),
+    /// How many cycles of it went to waits for other vCPUs.
+    waited: u64,
+}
+
+/// One that is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stretch {
+    /// Its length in cycles, and what is left of that without the waits for other vCPUs: those may have had no CPU.
+    pub(crate) length: u64,
+    pub(crate) busy: u64,
+    /// The part that took at least half of it, or else what all of it was about.
+    pub(crate) what: u64,
 }
 
 impl Deaf {
     pub(crate) const NEW: Deaf = Deaf {
         since: (0, 0),
         most: (0, 0),
+        waited: 0,
     };
 
     pub(crate) fn begins(&mut self, now: u64, stolen: u64) {
         *self = Deaf {
             since: (now, stolen),
-            most: (0, 0),
+            ..Deaf::NEW
         };
     }
 
@@ -36,19 +49,28 @@ impl Deaf {
         }
     }
 
-    /// It is over, and was about `all`. Gives its length in cycles and what it was, if there was one: the part that took at least
-    /// half of it, or else `all`. `hz`: cycles in a second.
-    pub(crate) fn ends(&mut self, now: u64, stolen: u64, all: u64, hz: u64) -> Option<(u64, u64)> {
+    /// `cycles` more of it were a wait for others.
+    pub(crate) fn waited(&mut self, cycles: u64) {
+        self.waited += cycles;
+    }
+
+    /// It is over, and was about `all`. Gives it, if there was one. `hz`: cycles in a second.
+    pub(crate) fn ends(&mut self, now: u64, stolen: u64, all: u64, hz: u64) -> Option<Stretch> {
         let Deaf {
             since: (since, before),
             most: (most, part),
+            waited,
         } = core::mem::replace(self, Deaf::NEW);
         if since == 0 {
             return None;
         }
         let without = stolen.saturating_sub(before) / 1000 * (hz / 1_000_000);
         let length = (now - since).saturating_sub(without);
-        Some((length, if most * 2 >= length { part } else { all }))
+        Some(Stretch {
+            length,
+            busy: length.saturating_sub(waited),
+            what: if most * 2 >= length { part } else { all },
+        })
     }
 }
 
@@ -81,6 +103,15 @@ mod tests {
 
     const HZ: u64 = 3_000_000_000;
 
+    /// One in which it waited for nobody.
+    fn busy(length: u64, what: u64) -> Option<Stretch> {
+        Some(Stretch {
+            length,
+            busy: length,
+            what,
+        })
+    }
+
     #[test]
     fn a_stretch_is_told_by_the_part_that_took_most_of_it() {
         let mut deaf = Deaf::NEW;
@@ -88,7 +119,7 @@ mod tests {
         deaf.had(7, 100);
         deaf.had(8, 5000);
         deaf.had(9, 200);
-        assert_eq!(deaf.ends(7000, 0, 1, HZ), Some((6000, 8)));
+        assert_eq!(deaf.ends(7000, 0, 1, HZ), busy(6000, 8));
     }
 
     #[test]
@@ -96,7 +127,7 @@ mod tests {
         let mut deaf = Deaf::NEW;
         deaf.begins(1000, 0);
         (0..10).for_each(|part| deaf.had(part, 500));
-        assert_eq!(deaf.ends(7000, 0, 77, HZ), Some((6000, 77)));
+        assert_eq!(deaf.ends(7000, 0, 77, HZ), busy(6000, 77));
     }
 
     #[test]
@@ -105,7 +136,24 @@ mod tests {
         deaf.begins(1000, 5000);
         // 10 us, of 40.
         let end = deaf.ends(1000 + 120_000, 15_000, 1, HZ);
-        assert_eq!(end, Some((90_000, 1)));
+        assert_eq!(end, busy(90_000, 1));
+    }
+
+    #[test]
+    fn a_wait_for_others_is_no_work() {
+        let mut deaf = Deaf::NEW;
+        deaf.begins(1000, 0);
+        deaf.had(7, 1500);
+        deaf.waited(4000);
+        deaf.had(8, 4000);
+        let its = Stretch {
+            length: 6000,
+            busy: 2000,
+            what: 8,
+        };
+        assert_eq!(deaf.ends(7000, 0, 1, HZ), Some(its));
+        deaf.begins(8000, 0);
+        assert_eq!(deaf.ends(8100, 0, 1, HZ), busy(100, 1));
     }
 
     #[test]
@@ -125,6 +173,6 @@ mod tests {
         deaf.ends(7000, 0, 1, HZ);
         assert_eq!(deaf.ends(8000, 0, 1, HZ), None);
         deaf.begins(9000, 0);
-        assert_eq!(deaf.ends(9100, 0, 1, HZ), Some((100, 1)));
+        assert_eq!(deaf.ends(9100, 0, 1, HZ), busy(100, 1));
     }
 }

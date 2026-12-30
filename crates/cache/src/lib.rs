@@ -513,6 +513,8 @@ struct Inner {
     swept: [u32; 2],
     /// As [`Tally::largest_go`].
     largest_go: [u64; 2],
+    /// As [`Tally::most_notes_at_once`].
+    most_notes_at_once: usize,
     /// When what went for the last stretch gets free.
     last_stretch: Moment,
     /// Where the last access by hand for a tag was, at a place by its ARM physical address.
@@ -646,6 +648,8 @@ pub struct Tally {
     /// Of the call of [`Cache::make_room`] for which the most code went, the bytes that were asked for in one piece, or 0 if the oldest pages
     /// went, and those that went.
     pub largest_go: [u64; 2],
+    /// The bytes of notes that one call of [`Cache::make_room`] took at most.
+    pub most_notes_at_once: usize,
     /// Those made from words that are others now, and those made again as an address turned out to have a tag.
     pub changed: u64,
     pub tagged: u64,
@@ -1168,6 +1172,7 @@ impl Cache {
                     splits,
                     swept: [0; 2],
                     largest_go: [0; 2],
+                    most_notes_at_once: 0,
                     last_stretch: Moment::PAST,
                     changed,
                     compared: Vec::new(),
@@ -2523,7 +2528,7 @@ impl Cache {
             let runs = self.runs.as_ref();
             runs.is_some_and(|runs| !runs.is_unused(number, &self.moments))
         };
-        let (mut passed_by, mut went) = (0, 0);
+        let (mut passed_by, mut went, mut notes) = (0, 0, 0);
         let (mut pages, mut stops) = (0, false);
         while !stops && lacks(&inner, went) {
             let awake: usize = inner.by_age[0][levels.clone()]
@@ -2546,10 +2551,11 @@ impl Cache {
                         continue;
                     }
                     inner.remember(&key);
-                    let before = inner.unfreed;
+                    let (before, noted) = (inner.unfreed, inner.unfreed_notes);
                     self.cut(&mut inner, key, None, why);
                     let level = level(key.ctx);
                     went += u64::from(inner.unfreed[level] - before[level]);
+                    notes += inner.unfreed_notes - noted;
                     pages += 1;
                 }
                 None if has_more => passed_by += LOOKS,
@@ -2560,6 +2566,7 @@ impl Cache {
         if matches!(why, Why::Code) {
             inner.note_go(0, went);
         }
+        inner.most_notes_at_once = inner.most_notes_at_once.max(notes);
         let is_short = stops && lacks(&inner, went);
         (inner, is_short)
     }
@@ -2845,6 +2852,7 @@ impl Cache {
             gone_for_notes: gone(Why::Notes),
             gone_for_code: gone(Why::Code),
             largest_go: inner.largest_go,
+            most_notes_at_once: inner.most_notes_at_once,
             changed: gone(Why::Changed),
             tagged: gone(Why::Tagged),
             dropped: gone(Why::Dropped),

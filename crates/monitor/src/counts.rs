@@ -207,6 +207,8 @@ mod on {
     const KINDS: [&str; 5] = ["nGnRnE", "nGnRE", "nGRE", "GRE", "normal memory"];
     /// So many of them the log gets.
     const TOLD: usize = 30;
+    /// And so many of those that the longest work without an ear was.
+    const BUSIEST: usize = 5;
     /// No interrupt is to wait for so many microseconds for anything that this program does in one piece.
     const DEAF: u64 = 200;
     const SECONDS: u64 = 10;
@@ -223,6 +225,8 @@ mod on {
         slots: [Slot; SLOTS],
         /// What it had no ear for interrupts for, longer than [`DEAF`], and the longest of these in place of the sum.
         deaf: [Slot; SLOTS],
+        /// The same without the waits for other vCPUs.
+        busy: [Slot; SLOTS],
         ear: Cell<Deaf>,
         /// The same as `slots` with the parts, for what had any.
         whole: [Slot; SLOTS],
@@ -266,6 +270,7 @@ mod on {
         const EMPTY: Table = Table {
             slots: [const { empty() }; SLOTS],
             deaf: [const { empty() }; SLOTS],
+            busy: [const { empty() }; SLOTS],
             ear: Cell::new(Deaf::NEW),
             whole: [const { empty() }; SLOTS],
             words: [const { empty() }; WORDS],
@@ -538,12 +543,16 @@ mod on {
             let mut ear = self.ear.get();
             let was = ear.ends(now, patience::stolen(), number(what), hz);
             self.ear.set(ear);
-            if let Some((length, what)) = was
-                && length > hz / 1_000_000 * DEAF
-                && let Some(slot) = slot(&self.deaf, what)
-            {
-                slot.1.store(slot.1.load(Relaxed) + 1, Relaxed);
-                slot.2.fetch_max(length, Relaxed);
+            let Some(its) = was else {
+                return;
+            };
+            for (slots, length) in [(&self.deaf, its.length), (&self.busy, its.busy)] {
+                if length > hz / 1_000_000 * DEAF
+                    && let Some(slot) = slot(slots, its.what)
+                {
+                    slot.1.store(slot.1.load(Relaxed) + 1, Relaxed);
+                    slot.2.fetch_max(length, Relaxed);
+                }
             }
         }
 
@@ -810,6 +819,9 @@ mod on {
         mine.waited.set((to, what));
         add(&mine.slots, number(what), cycles, (!goes_on).into());
         mine.had(what, cycles);
+        let mut ear = mine.ear.get();
+        ear.waited(cycles);
+        mine.ear.set(ear);
         let now = mine.now.get();
         mine.now.set(Now {
             parts: now.parts + cycles,
@@ -852,7 +864,7 @@ mod on {
         // Another vCPU may be adding to its own meanwhile, and then keeps a count that was to go.
         for table in &TABLES {
             let of_reasons = table.slots.iter().chain(&table.whole).chain(&table.deaf);
-            for slot in of_reasons.chain(&table.words) {
+            for slot in of_reasons.chain(&table.busy).chain(&table.words) {
                 slot.1.store(0, Relaxed);
                 slot.2.store(0, Relaxed);
             }
@@ -970,6 +982,14 @@ mod on {
         for (number, (times, cycles)) in deaf.into_iter().take(TOLD) {
             log::log!(
                 "counts: deaf for over {DEAF} us {times:>6} times, {:>6} us at most: {}",
+                cycles / mhz.max(1),
+                name(number)
+            );
+        }
+        let busy = longest(TABLES.iter().flat_map(|table| &table.busy));
+        for (number, (times, cycles)) in busy.into_iter().take(BUSIEST) {
+            log::log!(
+                "counts: busy without an ear for over {DEAF} us {times:>6} times, {:>6} us at most: {}",
                 cycles / mhz.max(1),
                 name(number)
             );

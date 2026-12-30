@@ -215,6 +215,10 @@ mod on_kvm {
                         }
                         println!("{file}");
                         tell_parts(&told);
+                        // Older ones, which stand before the last, don't say all that it needs.
+                        if case.name == "rush" && monitors.last() == Some(file) {
+                            makes_room_gently(&told.log)?;
+                        }
                         let gone = thrown_out(&told.log);
                         // These are about it.
                         if gone != 0
@@ -387,14 +391,51 @@ mod on_kvm {
         }
     }
 
+    /// The last number that the monitor's log has behind this name.
+    fn last_of(log: &str, name: &str) -> Option<u64> {
+        let (_, said) = log.rsplit_once(name)?;
+        said.split([',', ' ']).next()?.parse().ok()
+    }
+
     /// How many units went to make room for others, by the last that the monitor's log says of it.
     fn thrown_out(log: &str) -> u64 {
-        let last = |name| {
-            let (_, said) = log.rsplit_once(name)?;
-            said.split([',', ' ']).next()?.parse::<u64>().ok()
-        };
-        let gone = ["gone_for_notes: ", "gone_for_code: "].map(last);
+        let gone = ["gone_for_notes: ", "gone_for_code: "].map(|name| last_of(log, name));
         gone.into_iter().flatten().sum()
+    }
+
+    /// Whether whoever makes room does it in small bites, and hears what it is called for between them. The first bound needs no clock. The second
+    /// is without the host's pauses and the waits for vCPUs that had no CPU, so it holds on a host with fewer CPUs than the machine too.
+    fn makes_room_gently(log: &str) -> Result<(), Error> {
+        /// One request takes less than this part of all that the notes ever took.
+        const PART: u64 = 32;
+        /// For so many microseconds no vCPU works without an ear for an interrupt.
+        const BUSY: u64 = 15_000;
+        let [bite, all] = ["most_notes_at_once: ", "most_notes: "].map(|name| last_of(log, name));
+        let (bite, all) = (bite.ok_or("no count of bites")?, all.ok_or("no notes")?);
+        let busy = log
+            .lines()
+            .filter_map(|line| line.split_once("counts: busy without an ear for over "))
+            .filter_map(|(_, line)| line.split_once(" times, ")?.1.split_once(" us at most: "))
+            // Neither the VMM's writes to the console nor the telling of all this is what the case is about.
+            .filter(|(_, what)| {
+                let told = ["fault: by hand", "an instruction's work"];
+                !told.iter().any(|name| what.starts_with(name))
+            })
+            .filter_map(|(us, _)| us.trim().parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        println!(
+            "  one request took {bite} of {all} bytes of notes at most; a vCPU worked for {busy} us at most without an ear"
+        );
+        if bite == 0 || bite * PART > all {
+            return Err(format!("one request for room took {bite} of {all} bytes of notes").into());
+        }
+        if busy > BUSY {
+            return Err(
+                format!("a vCPU worked for {busy} us without an ear for interrupts").into(),
+            );
+        }
+        Ok(())
     }
 
     /// As the linker made it, or flat already.
