@@ -1808,7 +1808,8 @@ mod tests {
             ];
             let mut machine = Machine::new(monitor.clone());
             machine.limit = Duration::from_secs(10);
-            machine.arm_entry = machine.ram.at + 0x8000;
+            // QEMU has the device tree in the first MiB.
+            machine.arm_entry = machine.ram.at + (2 << 20);
             let bytes = program.iter().flat_map(|word| word.to_le_bytes());
             machine.load.push((machine.arm_entry, bytes.collect()));
             let outcome = machine.run().unwrap();
