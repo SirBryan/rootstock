@@ -109,6 +109,7 @@ pub struct Shown {
     pub second: u64, pub second_mask: u64,   // the same of the second one (section 7)
     pub tpidrro_el0: u64,
     pub cntvct_offset: u64, pub cntvct_mul: u64,
+    pub unfinished: u64,                  // not 0: the next `dsb` has maintenance to finish (section 9, rule 7)
 }
 /// Ring 3 has no address for it.
 #[repr(C, align(4096))]
@@ -120,7 +121,6 @@ pub struct Private {
     pub lookup: u64, pub lookup_mask: u64,
     pub tpidr_el1: u64,
     pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47, on a wide machine 2^48 (section 8)
-    pub unfinished: u64,                  // not 0: the next `dsb` has maintenance to finish (section 9, rule 7)
     pub recalled: u64,                    // the page of EL1's last `ic ivau`, if no `dsb` came since (rule 8), or 1
     pub may_switch: u64,                  // 1: units of EL1 may note a write of a TTBR and go on, if PAN is set (section 8)
     pub switched: u64,                    // 1: one has, and the host has not seen to it yet
@@ -348,7 +348,7 @@ The state is ARM's at every row all the same: an exception in the loop shows the
 | `SysRead`, `SysWrite` | A system register that is more than a word of `Vcpu`; also FPSR, a write of FPCR, and `MSR` of an immediate |
 | `Quick` | `ICC_IAR0`, `ICC_IAR1`, `ICC_EOIR0`, `ICC_EOIR1` and `ICC_SGI1R`, which each interrupt of a kernel takes several of. `ecx` has the register's number, bits 20 to 5 of the word. The host may do it and return, with the value in `rax` and every register but the scratch ones kept; then `Private.pending` has `el1::LOOK` if an interrupt waits behind it, and an SGI is as much behind the vCPU's earlier stores as by the long way. If not, it has changed nothing, and the runtime takes it for `SysRead` or `SysWrite`. Also a write of `CNTV_TVAL` that the unit does not do itself |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
-| `DsbIsh` | Where queued maintenance must be finished: in EL1 only if `Private.unfinished` says so; `DMB` is emitted inline, and `ISB` is nothing (rule 7) |
+| `DsbIsh` | Where queued maintenance must be finished: if `Shown.unfinished` says so; `DMB` is emitted inline, and `ISB` is nothing (rule 7) |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
 | `Moved` | `rax` = ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made, with `rdx` = 0. Or that couldn't be read then: `rdx` = one more than the word that the unit is to be made from again, now |
 | `Tables` | Nothing but that the host follows the page tables, as it does whenever a unit has been left (section 8). The instruction that found `Private.switched` set begins again behind it |
@@ -1217,7 +1217,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk. A unit that it
    has made by then is right for the page that it finds there if its own words are the same (`Image::is_of`), and needs no making again. After some tries
    the vCPU takes its interrupts first: a program may write code beside code that others run for as long as it likes.
-7. **TLBI and `ic` are queued and finished at the `dsb`.** `ISB` has nothing left to do: such a `dsb` leaves the unit, and a write of a register that changes how code runs does, too. The host says which `dsb` that is: `Private.unfinished` is not 0 from a TLBI or an `ic` on, of either level and whatever it dropped, until a `dsb` has finished it, or at once where no other vCPU has to be waited for. Any other `dsb` of EL1 is a locked operation in the unit; EL0 cannot read the field, so all of its leave. The `dsb` returns only when no vCPU uses what was dropped, or will.
+7. **TLBI and `ic` are queued and finished at the `dsb`.** `ISB` has nothing left to do: such a `dsb` leaves the unit, and a write of a register that changes how code runs does, too. The host says which `dsb` that is: `Shown.unfinished` is not 0 from a TLBI or an `ic` on, of either level and whatever it dropped, until a `dsb` has finished it, or at once where no other vCPU has to be waited for. Any other `dsb`, of either level, is a locked operation in the unit: a program that writes code does one in front of each `ic`, for its stores. The `dsb` returns only when no vCPU uses what was dropped, or will.
    **It asks and waits only for vCPUs that are in translated code.** `enter` says that this vCPU is, in two words of its own: which x86 tables it uses, and that it is in units. Then it has a full barrier, works through the log of
    TLBIs, and compares the latest moment that a `dsb` has waited for with the one at which it was last quiet. If it was not quiet since, it ends at once with `Left::Interrupted`, and the runtime looks the unit up again. Every way out clears both words by plain
    stores, which come behind all of the unit's own loads and stores, as x86 keeps their order. A `dsb` says which moment it waits for, and has a full barrier before it reads the words. So either the `dsb` sees the
