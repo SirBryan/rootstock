@@ -70,6 +70,8 @@ use Do::{Await, Call, Give, Nap, Off, Rest, Run, Spare, Tell, Timer};
 use Do::{On, Raise, Sleep, Take, Vain};
 
 thread_local! {
+    /// How often a vCPU has watched its word.
+    static WATCHED: Cell<u64> = const { Cell::new(0) };
     /// How often a vCPU was told of its timer before that was to come.
     static EARLY: Cell<u64> = const { Cell::new(0) };
 }
@@ -525,6 +527,7 @@ impl Cpu for Vcpu<'_> {
             "vCPU {} watches though others want its CPU",
             self.number
         );
+        WATCHED.set(WATCHED.get() + 1);
         let waits = || self.waits(end, || word.load(SeqCst) == value);
         without_need(&self.own().asleep, waits);
     }
@@ -668,6 +671,7 @@ fn a_call_ends_a_wait_whenever_it_comes() {
     let first = [Tell(2), Rest, Tell(2), Rest, Tell(2), Rest, Run(3)];
     let second = [Rest, Tell(1), Rest, Tell(1), Rest, Tell(1), Run(3)];
     all_orders(2, &[&first, &second]);
+    assert!(WATCHED.get() > 0, "no short wait had a vCPU watch");
 }
 
 /// A lock goes to and fro between two vCPUs. A kick that is lost is lost for good, whether it comes before the wait, as it begins, while the
