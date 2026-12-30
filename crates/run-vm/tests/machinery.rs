@@ -20,6 +20,10 @@ mod tests {
         machine.cpus = cpus;
         machine.arm_entry = SELFTEST;
         machine.arm_x0 = test;
+        if cpus >= 16 {
+            // The usual 64 MiB are barely enough for so many, and a monitor that counts keeps its timeline and its tables there too.
+            machine.heap = 80 << 20;
+        }
         machine
     }
 

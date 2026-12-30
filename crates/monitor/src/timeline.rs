@@ -8,10 +8,10 @@
 //! A busy vCPU leaves translated code up to a million times a second, mostly for less than a microsecond. So a stretch goes on
 //! over visits to other states until the vCPU has been away for [`SHORTEST`], and says how much of it they were.
 //!
-//! The block, all numbers little-endian. 8 bytes each: [`MAGIC`], the number of vCPUs, ticks of the time-stamp counter in a second,
+//! The block, all numbers little-endian. 8 bytes each: [`MAGIC`], the number of the guest's vCPUs, ticks of the time-stamp counter in a second,
 //! records in a ring, the counter at the start, [`SHORTEST`] in ticks. From 64 on, 64 bytes for each vCPU, 8 bytes each: how many records it has
 //! written; the state that it is in now, and since when; the state and begin of the stretch that isn't written yet. From
-//! [`HEADER`] on the rings, one behind the other. Record `n` of a vCPU is at `n` modulo the length of its ring.
+//! [`HEADER`] on the rings, one behind the other, and behind the guest's that of the monitor's own vCPU, if there is one. Record `n` of a vCPU is at `n` modulo the length of its ring.
 //!
 //! One instruction of a program leaves an instant of its own: `hlt` with 0x7a11, 0x7a12 or 0x7a13. The last does nothing else.
 
@@ -222,6 +222,8 @@ mod block {
     /// Where the block is, by the guest's physical address, or 0 before there is one, and the records in a ring.
     static AT: AtomicU64 = AtomicU64::new(0);
     static LENGTH: AtomicU64 = AtomicU64::new(0);
+    /// How long the block is.
+    static END: AtomicU64 = AtomicU64::new(0);
     static SHORTEST: AtomicU64 = AtomicU64::new(0);
     /// By which vCPU each was called and when, as [`Record::cause`] has it, or 0.
     static CALLED: [AtomicU64; abi::MAX_CPUS as usize] =
@@ -240,7 +242,8 @@ mod block {
             return;
         };
         let len = crate::frames::FRAME << order;
-        let length = (len - HEADER) / (u64::from(boot.cpus) * size_of::<Record>() as u64);
+        let rings = u64::from(boot.cpus + boot.own_cpus);
+        let length = (len - HEADER) / (rings * size_of::<Record>() as u64);
         let shortest = boot.tsc_hz / 500_000;
         let words = [
             MAGIC,
@@ -255,6 +258,7 @@ mod block {
         }
         SHORTEST.store(shortest, Relaxed);
         LENGTH.store(length, Relaxed);
+        END.store(len, Relaxed);
         AT.store(at, Release);
         log::log!("counts: timeline at {at:#x}, {len} bytes");
     }
@@ -273,7 +277,13 @@ mod block {
         let (count, length) = (own(at, 0), LENGTH.load(Relaxed));
         let number = count.load(Relaxed);
         let place = u64::from(me().number) * length + number % length;
-        let to = heap::reach(at + HEADER + place * size_of::<Record>() as u64).cast::<Record>();
+        let from = HEADER + place * size_of::<Record>() as u64;
+        // What lies behind the block is somebody else's.
+        assert!(
+            from + size_of::<Record>() as u64 <= END.load(Relaxed),
+            "a vCPU without a ring"
+        );
+        let to = heap::reach(at + from).cast::<Record>();
         // SAFETY: inside this vCPU's ring, which nobody else writes. The host may read a record half-written if it reads while
         // this runs, and leaves out those that aren't counted.
         unsafe { to.write_volatile(record) };
