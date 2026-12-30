@@ -68,8 +68,7 @@ that CPU. Programs that mostly make system calls or start others run at 30 % to 
 - On an Intel CPU with the fault called Meltdown, a program in the guest may be able to read the guest's kernel. The
   monitor's log says so unless the CPU reports that it is free of it.
 - On x86-64 a guest whose kernel uses 48 bits of address runs slower than one with 47 or fewer: 17 programs took 5.0 % more in the middle and
-  19 % at most. In about one start in 63 such a kernel chooses a random place (KASLR) that x86 has for programs too,
-  and they run more than 6 times slower: start it again, or with `nokaslr` on its command line. Many distributions build their standard arm64 kernel so. `run-vm` starts them ([which ones](crates/run-vm/README.md#linux-from-a-distribution));
+  19 % at most. Many distributions build their standard arm64 kernel so. `run-vm` starts them ([which ones](crates/run-vm/README.md#linux-from-a-distribution));
   reims-vgpu's QEMU still refuses them, as it doesn't know the call yet that this needs.
 - When other programs keep the PC busy, the guest waits noticeably for its turn.
 - With a program such as Chrome open, dragging and scrolling in macOS can stutter, more so with more virtual processors than the CPU has fast cores. When a

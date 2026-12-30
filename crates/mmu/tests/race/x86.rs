@@ -12,7 +12,7 @@
 //! - A TLB with two entries for an address uses either.
 //! - An interrupt arrives late, and a CPU may stand still for a long time, as the host may stop it.
 use crate::arm::{Guest, Use};
-use el1::wide;
+use el1::wide::Layout;
 use mmu::{Hardware, Shape, Tables};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -163,7 +163,7 @@ pub(crate) const RESERVED: (usize, u64) = (300, 0x7777_7000 | 3);
 
 pub(crate) struct World {
     /// Something is added to each of the ARM system's addresses: docs/interfaces.md, section 8.
-    pub(crate) wide: bool,
+    pub(crate) wide: Option<Layout>,
     pub(crate) random: Random,
     pub(crate) rates: Rates,
     pub(crate) broken: Broken,
@@ -249,7 +249,7 @@ impl Machine {
         Machine {
             turns: (0..shape.cpus).map(|_| Condvar::new()).collect(),
             world: Mutex::new(World {
-                wide: false,
+                wide: None,
                 forwards: random.one_in(2),
                 random,
                 rates,
@@ -517,10 +517,10 @@ impl World {
 
     /// Where the CPU has an ARM address, for an access with the rights of EL0 or of EL1.
     fn place_of(&self, va: u64, user: bool) -> Option<u64> {
-        if !self.wide {
+        let Some(layout) = self.wide else {
             return Some(va);
-        }
-        let at = va.wrapping_add(if user { wide::EL0 } else { wide::EL1 });
+        };
+        let at = va.wrapping_add(layout.added(user));
         let bits = at.cast_signed() >> 47;
         (bits == 0 || bits == -1).then_some(at)
     }

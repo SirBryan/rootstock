@@ -139,6 +139,19 @@ pub enum Wide {
     WhenAsked,
     /// From the start.
     Always,
+    /// From the start, in the layout that the monitor asks for where the kernel lies badly for the first.
+    Second,
+}
+
+impl Wide {
+    /// What the machine goes on as, once its monitor has asked.
+    fn next(self) -> Option<Wide> {
+        match self {
+            Wide::WhenAsked => Some(Wide::Always),
+            Wide::Always => Some(Wide::Second),
+            Wide::Never | Wide::Second => None,
+        }
+    }
 }
 
 /// What to run. [`Machine::new`] has a default for all but the monitor.
@@ -928,24 +941,28 @@ impl<'a> Machine<'a> {
             return qemu::run(self, program.as_ref());
         }
         clock::check()?;
-        let (first, wider) = self.run_once()?;
-        if !wider {
-            return Ok(first);
+        let (mut all, mut wider) = self.run_once()?;
+        while wider {
+            let Some(next) = self.wide.next() else {
+                return Err(Error::new("the monitor asks for a wide machine once more"));
+            };
+            self.wide = next;
+            self.from = all.saved.take();
+            self.limit = self.limit.saturating_sub(all.took);
+            self.suspend = self.suspend.map(|after| after.saturating_sub(all.ran));
+            let host_sleeps = self.host_sleeps.take();
+            self.host_sleeps = host_sleeps.map(|(after, by)| (after.saturating_sub(all.ran), by));
+            let last;
+            (last, wider) = self.run_once()?;
+            all = Outcome {
+                log: all.log + &last.log,
+                took: all.took + last.took,
+                ran: all.ran + last.ran,
+                waits: (all.waits.0 + last.waits.0, all.waits.1 + last.waits.1),
+                ..last
+            };
         }
-        self.wide = Wide::Always;
-        self.from = first.saved;
-        self.limit = self.limit.saturating_sub(first.took);
-        self.suspend = self.suspend.map(|after| after.saturating_sub(first.ran));
-        let host_sleeps = self.host_sleeps.take();
-        self.host_sleeps = host_sleeps.map(|(after, by)| (after.saturating_sub(first.ran), by));
-        let (last, _) = self.run_once()?;
-        Ok(Outcome {
-            log: first.log + &last.log,
-            took: first.took + last.took,
-            ran: first.ran + last.ran,
-            waits: (first.waits.0 + last.waits.0, first.waits.1 + last.waits.1),
-            ..last
-        })
+        Ok(all)
     }
 
     /// Until this monitor ends, and whether it ended so that the machine goes on as a wide one.
@@ -1260,6 +1277,7 @@ impl<'a> Machine<'a> {
                 Wide::Never => 0,
                 Wide::WhenAsked => abi::MAY_WIDEN,
                 Wide::Always => abi::WIDE,
+                Wide::Second => abi::WIDE_SECOND,
             },
             ..Boot::default()
         };

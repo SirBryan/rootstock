@@ -48,8 +48,9 @@ jobs:
           start 4 0
           fixed=$took
           # The kernel elsewhere (KASLR). By the lowest 16 bits this one would move its map of all memory an eighth, and 15 sixteenths, of the way up,
-          # where programs would take 10 and 6 times as long. The others say where the kernel itself lies.
-          for place in 4611686018427396096 13835058055282225152; do
+          # where programs would take 10 and 6 times as long. The others say where the kernel itself lies: the third is where programs have their first
+          # pages, and the machine goes on in its second layout.
+          for place in 4611686018427396096 13835058055282225152 3001086201689022464; do
             start 4 "$place"
             [ "$took" -lt $((2 * fixed + 5)) ] || { echo "::error::$took s with --place $place, and $fixed s with 0"; exit 1; }
           done

@@ -151,7 +151,7 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     if lacks || !machine.waits_inside {
         return Err(Error::new("QEMU uses all that the host's KVM has"));
     }
-    if machine.wide == Wide::Always {
+    if matches!(machine.wide, Wide::Always | Wide::Second) {
         return Err(Error::new("QEMU has no wide machine"));
     }
     if machine.engine.at != 0 {

@@ -30,6 +30,8 @@ mod tests {
     const NOT_YET: &[&str] = &[];
     /// What the monitor says of a machine that its kernel has made a wide one.
     const WIDENED: &str = "the machine goes on as a wide one";
+    /// And of one whose kernel has a page where programs begin.
+    const MOVED: &str = "the machine goes on in the second layout";
 
     /// Whether there are machines with another CPU than the host's, and such as macOS's. The one that is made in QEMU has the host's CPU, and
     /// its firmware is where Linux has it.
@@ -71,7 +73,7 @@ mod tests {
     ) -> (Option<String>, String) {
         let mut machine = of_program(monitor, programs, number, program).listen(listen);
         set(&mut machine);
-        let begins_wide = machine.wide == Wide::Always;
+        let begins_wide = matches!(machine.wide, Wide::Always | Wide::Second);
         let outcome = machine.run().unwrap();
         println!("{}: {:?}", program.name, outcome.took);
         regions(&outcome.log);
@@ -756,8 +758,9 @@ mod tests {
         MacOs,
         MacOsWithoutAvx512,
         Linux,
-        /// Those of a wide machine, whose kernel has 48 bits of address.
+        /// Those of a wide machine, whose kernel has 48 bits of address, in the first layout or in the second.
         Wide,
+        WideSecond,
     }
 
     impl Homes {
@@ -769,10 +772,21 @@ mod tests {
                 (true, false, 1) => &[Homes::MacOs],
                 (true, false, _) => &[Homes::MacOsWithoutAvx512],
                 // `recode` and `remap`, `regions`, `exclusives` and those behind it, and all that aren't among the longest.
-                (true, true, 9 | 11 | 13 | 15 | 17) => {
-                    &[Homes::MacOsWithoutAvx512, Homes::Linux, Homes::Wide]
-                }
+                (true, true, 9 | 11 | 13 | 15 | 17) => &[
+                    Homes::MacOsWithoutAvx512,
+                    Homes::Linux,
+                    Homes::Wide,
+                    Homes::WideSecond,
+                ],
                 (true, true, _) => &[Homes::MacOsWithoutAvx512, Homes::Linux],
+            }
+        }
+
+        fn wide(self) -> Option<Wide> {
+            match self {
+                Homes::Wide => Some(Wide::Always),
+                Homes::WideSecond => Some(Wide::Second),
+                _ => None,
             }
         }
 
@@ -782,8 +796,8 @@ mod tests {
                 machine.firmware = (1 << 20, vec![0; 1 << 16]);
             }
             machine.without_avx512 = self == Homes::MacOsWithoutAvx512;
-            if self == Homes::Wide {
-                machine.wide = Wide::Always;
+            if let Some(wide) = self.wide() {
+                machine.wide = wide;
             }
         }
     }
@@ -916,7 +930,7 @@ mod tests {
         for (number, program, registers) in part(which).flat_map(each) {
             let name = program.name;
             let set = |machine: &mut Machine<'_>| harder(machine, registers);
-            let programs = if registers == Homes::Wide {
+            let programs = if registers.wide().is_some() {
                 &with_48_bits
             } else {
                 &programs
@@ -1055,13 +1069,25 @@ mod tests {
     }
 
     /// The monitor is in the same 48 bits of address as the two halves of the guest, and each access asks whether its address is there. One that
-    /// did not would read what the monitor has, or change it.
+    /// did not would read what the monitor has, or change it. A machine whose kernel is where programs begin goes on in the second layout, once.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it has no wide machine"]
     fn a_wide_machine_gives_what_is_mapped_where_the_monitor_is() {
+        for (wide, widened, moved) in [
+            (Wide::WhenAsked, 1, 1),
+            (Wide::Always, 0, 1),
+            (Wide::Second, 0, 0),
+        ] {
+            let log = all_parts(wide);
+            let count = |what| log.matches(what).count();
+            assert_eq!((count(WIDENED), count(MOVED)), (widened, moved), "{log}");
+        }
+    }
+
+    fn all_parts(wide: Wide) -> String {
         let number = CASES.iter().position(|of| of.name == "parts").unwrap();
         let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
-        machine.wide = Wide::Always;
+        machine.wide = wide;
         machine.heap = heap();
         machine.ram = Span {
             at: RAM,
@@ -1076,10 +1102,41 @@ mod tests {
             .console
             .lines()
             .filter(|line| line.contains("wrong"));
-        let is_right = |line: &str| line.contains(": 0 of ");
+        let is_right = |line: &str| line.contains(": 0 ");
         assert_eq!(outcome.end, End::Off, "{}", outcome.log);
-        assert_eq!(told.clone().count(), 3);
+        assert_eq!(told.clone().count(), 4);
         assert!(told.into_iter().all(is_right));
+        assert!(self::is_right(&outcome), "{}", outcome.log);
+        outcome.log
+    }
+
+    /// A machine that is saved and goes on, as a wide one in each layout. A saved one says nothing of that, and so it is asked for again.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: it has no wide machine"]
+    fn a_wide_machine_is_suspended_in_either_layout_and_goes_on() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE_WIDE");
+        let mut state = seed();
+        for (name, wide) in ["paging-4k", "code"]
+            .into_iter()
+            .flat_map(|name| [Wide::WhenAsked, Wide::Always, Wide::Second].map(|wide| (name, wide)))
+        {
+            let number = PROGRAMS.iter().position(|of| of.name == name).unwrap();
+            let program = &PROGRAMS[number];
+            let machine = || {
+                let mut machine = of_program(&monitor, &programs, number, program);
+                machine.wide = wide;
+                machine
+            };
+            let ran = machine().run().unwrap().ran;
+            let (outcome, hops) = hop(machine, ran, &mut state, |_| ());
+            println!("{name} as {wide:?} ran {ran:?}; suspended {hops} times");
+            assert_eq!(
+                judge::judge(program, &outcome, true),
+                None,
+                "{name}, {wide:?}"
+            );
+        }
     }
 
     /// Nobody tells the machine what its kernel will ask for. Once it does, a new monitor goes on behind that instruction.

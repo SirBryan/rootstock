@@ -22,6 +22,7 @@ mod tests {
         Use, WINDOWS, page_of_tables,
     };
     use crate::x86::{Broken, Machine, On, Pending, RESERVED, Random, Rates};
+    use el1::wide::Layout;
     use mmu::{Access, Failed, Filled, Hardware, Op, Regime, Shadow, Shape, Tables, walk};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -47,8 +48,9 @@ mod tests {
     impl Vcpu<'_> {
         fn new(on: On<'_>, shape: Shape) -> Vcpu<'_> {
             let mut shadow = Shadow::new(&on, shape, on.cpu, Some(RESERVED));
-            if on.step().wide {
-                shadow.widen(&on);
+            let wide = on.step().wide;
+            if let Some(layout) = wide {
+                shadow.widen(&on, layout);
             }
             let regime = on.step().guest.spaces[0].regime;
             let mut v = Vcpu {
@@ -123,7 +125,7 @@ mod tests {
                 (false, true, false),
                 (false, true, true),
             ][kind];
-            let is_wide = on.step().wide;
+            let is_wide = on.step().wide.is_some();
             // PAN is none of the CPU's business in a wide machine.
             let ac = ac && (user || !is_wide);
             let what = Use {
@@ -620,7 +622,7 @@ mod tests {
                     .fill(&on, regime, va, Access::Read, false, false);
                 // As the kernel's own pages of the low half are in a wide machine.
                 if let Ok(Filled::ByHand(leaf)) = filled
-                    && on.step().wide
+                    && on.step().wide.is_some()
                 {
                     if leaf.at(va) != pa {
                         on.step()
@@ -761,7 +763,12 @@ mod tests {
     }
 
     /// One run. What went wrong, or how much happened.
-    fn run(seed: u64, wide: bool, broken: Broken, trace: bool) -> Result<(Counts, u64), String> {
+    fn run(
+        seed: u64,
+        wide: Option<Layout>,
+        broken: Broken,
+        trace: bool,
+    ) -> Result<(Counts, u64), String> {
         let mut random = Random(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let shape = Shape {
             cpus: 2 + random.below(3),
@@ -840,7 +847,7 @@ mod tests {
     fn search(
         from: u64,
         count: u64,
-        wide: bool,
+        wide: Option<Layout>,
         broken: Broken,
         all: bool,
     ) -> (Failures, Counts, u64) {
@@ -881,15 +888,20 @@ mod tests {
 
     #[test]
     fn no_access_goes_where_a_finished_dsb_forbids() {
-        look_for_one_that_does(false);
+        look_for_one_that_does(None);
     }
 
     #[test]
     fn no_access_of_a_wide_machine_does_either() {
-        look_for_one_that_does(true);
+        look_for_one_that_does(Some(Layout::FIRST));
     }
 
-    fn look_for_one_that_does(wide: bool) {
+    #[test]
+    fn nor_does_one_in_the_second_layout() {
+        look_for_one_that_does(Some(Layout::SECOND));
+    }
+
+    fn look_for_one_that_does(wide: Option<Layout>) {
         let (from, count) = seeds();
         let (failures, counts, steps) = search(
             from,
@@ -935,7 +947,7 @@ mod tests {
             Broken::Held,
             Broken::Writes,
         ] {
-            let (failures, ..) = search(0, 20_000, false, broken, false);
+            let (failures, ..) = search(0, 20_000, None, broken, false);
             println!("{broken:?}: {failures:?}");
             assert!(!failures.is_empty(), "{broken:?} went unnoticed");
         }

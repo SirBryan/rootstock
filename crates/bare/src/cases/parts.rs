@@ -1,8 +1,10 @@
 //! A program that has a page at every address below 2^48, all of them the same 2 MiB of memory, and asks for the same word all over: once in
 //! each 512 GiB, and once in each MiB where the monitor is. All these are addresses that a program may have, so each read has to give
-//! what is there. Then the kernel does the same in its half. It measures nothing.
+//! what is there. Then the kernel does the same in its half. At last the kernel reads its page at an address that shares x86's with the first
+//! pages of programs, and a program reads those, by turns: there the machine may go on in its second layout. It measures nothing.
 //!
 //! Its half has 48 bits of address, so only a machine for such kernels can run it.
+use crate::cases::now;
 use crate::cpu::{SVC, enter, user};
 use crate::mmu::{
     Granule, HIGH, MEMORY, PXN, READ_ONLY, TABLE, USER, UXN, VALID, WIDE, climb, fresh, reach,
@@ -14,9 +16,13 @@ const PART: u64 = 1 << 39;
 const BLOCK: u64 = 1 << 21;
 /// Where the code is in each block, behind the words.
 const CODE_AT: u64 = 1 << 20;
-/// Where the monitor is, as docs/interfaces.md, section 8, has it: this part of a program's addresses and this one of the kernel's.
+/// Where the monitor is, as docs/interfaces.md, section 8, has it: this part of a program's addresses, and of the kernel's this one or the next, by
+/// the layout.
 const PROGRAMS: u64 = 300;
 const KERNELS: u64 = 298;
+/// Where Linux has the first pages of programs, and the kernel's part at the same addresses of x86's in the first layout.
+const FIRST_PAGES: u64 = 341;
+const ON_THEM: u64 = 339;
 /// `ldr x5, [x0]`, `cmp x5, x4`, `cinc x3, x3, ne`, `add x0, x0, x2`, `subs x1, x1, #1`, `b.ne` to the first, `svc #0`
 const READS: [u32; 7] = [
     0xf940_0005,
@@ -105,12 +111,27 @@ extern "C" fn main() {
     let first = table(second | VALID | TABLE);
     let root = read!("ttbr1_el1") & 0xffff_ffff_f000;
     let start = HIGH + KERNELS * PART;
-    // SAFETY: the kernel's own root, which has nothing there.
-    unsafe { reach::<u64>(root + 8 * KERNELS).write_volatile(first | VALID | TABLE) };
+    for part in [KERNELS, KERNELS + 1, ON_THEM] {
+        // SAFETY: the kernel's own root, which has nothing there.
+        unsafe { reach::<u64>(root + 8 * part).write_volatile(first | VALID | TABLE) };
+    }
     settle();
+    let words = 2 * words;
     let reads = (0..words).map(|n| start + 0x3008 + (n << 20));
     // SAFETY: the memory that is there from here on, for reading alone.
     let wrong = reads.filter(|&at| unsafe { (at as *const u64).read_volatile() } != WORD);
     let wrong = wrong.count();
     say!("where the monitor is, the kernel: {wrong} of {words} words wrong");
+
+    let (mut wrong, since) = (0, now());
+    // Whoever starts the machine needs a moment to have it go on in the other layout.
+    while now() - since < read!("cntfrq_el0") / 10 {
+        for n in 0..16 {
+            let at = HIGH + ON_THEM * PART + 0x3008 + (n << 20);
+            // SAFETY: as above.
+            wrong += u64::from(unsafe { (at as *const u64).read_volatile() } != WORD);
+        }
+        wrong += ask(CODE_AT, FIRST_PAGES * PART + 0x3008, 16, 1 << 20);
+    }
+    say!("where programs begin, the kernel and a program: {wrong} words wrong");
 }

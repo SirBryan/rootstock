@@ -24,7 +24,8 @@ use cache::{
     PlaceError, SiteId, Table, Took, Walks, WayBack,
 };
 use regret::{Bound, locks};
-use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS, wide};
+use state::host::{ADDED, RETURNS};
+use state::{Cpu, Plan, Ready, Vcpu, wide};
 use unit::notes::Notes;
 use unit::{AWAY, Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
 
@@ -1107,7 +1108,15 @@ impl<'a> Runtime<'a> {
                             return Way::Stop(Stopped::Lost(rip));
                         };
                         tag = is_tagged(vcpu, reach);
-                        without_address(vcpu, host, (word, reach), self.exits.plan.wide)
+                        // What the unit has added to the address, by whose rights the access has.
+                        let added = self.exits.plan.wide.then(|| {
+                            if reach.user {
+                                wide::EL0
+                            } else {
+                                self.frame.gpr[usize::from(ADDED)]
+                            }
+                        });
+                        without_address(vcpu, host, (word, reach), added)
                     };
                     let way = match answer {
                         // The registers have gone to places where a region has something else.
@@ -1631,16 +1640,12 @@ fn without_address(
     vcpu: &mut Vcpu,
     host: &mut impl Host,
     (word, reach): (u32, Reach),
-    is_wide: bool,
+    added: Option<u64>,
 ) -> AfterFault {
     let Reach {
         va, read, write, ..
     } = reach;
-    let missing = if is_wide {
-        without_place(reach, reach.user || !vcpu.private.ctx.has(Ctx::EL1))
-    } else {
-        not_canonical(reach)
-    };
+    let missing = added.map_or_else(|| not_canonical(reach), |added| without_place(reach, added));
     if let Some(end) = missing {
         // x86 looks at all addresses of an access before the tables. ARM goes by the first that fails,
         // and that may be one before the end of the low half.
@@ -1657,10 +1662,8 @@ fn without_address(
     }
 }
 
-/// [`not_canonical`] for a wide machine, where something is added to the address, by the rights of EL0 or EL1. Its accesses may also go
-/// round the end of x86's addresses.
-fn without_place(reach: Reach, users: bool) -> Option<u64> {
-    let added = if users { wide::EL0 } else { wide::EL1 };
+/// [`not_canonical`] for a wide machine, where this is added to the address. Its accesses may also go round the end of x86's addresses.
+fn without_place(reach: Reach, added: u64) -> Option<u64> {
     let has_place = |va: u64| {
         let at = va.wrapping_add(added).cast_signed();
         at << 16 >> 16 == at

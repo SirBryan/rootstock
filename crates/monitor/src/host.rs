@@ -25,7 +25,7 @@ use runtime::{
     AfterFault, Aside, CodePage, Exception, Fault, Frame, Homes, Host, Left, Memory, Next,
     PAGE_WORDS, Part, Runtime, Stopped, SysReg, Translate, Undone,
 };
-use state::{Plan, Private, Vcpu};
+use state::{Plan, Private, Vcpu, wide::Layout};
 use unit::{Ctx, SpaceId};
 
 use crate::aes::Quick;
@@ -569,19 +569,11 @@ impl Monitor {
     }
 
     /// The machine goes on in a new monitor, as a wide one, from behind this instruction. Here it ends.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "at the start alone, for microseconds"
-    )]
     fn widen(&mut self, vcpu: &mut Vcpu) -> ! {
         log::log!(
             "monitor: this kernel uses 48 bits of address: the machine goes on as a wide one"
         );
-        // The first vCPU is about to do it, and waits for nobody.
-        while !TOLD.load(Acquire) {
-            core::hint::spin_loop();
-        }
-        x86::call_vmm(abi::Call::Wider);
+        ask_for_wider();
         // As one that sleeps, it does what others ask of it, and parks.
         match self.sleep(vcpu, After::Next, None, |_, _| None::<Infallible>) {}
     }
@@ -928,6 +920,9 @@ impl Monitor {
         let changes = self.shadow.parts_changed();
         if vcpu.private.parts_change != changes {
             vcpu.private.parts_change = changes;
+            if let Some(va) = self.shadow.is_on_programs() {
+                is_on_programs(va);
+            }
             for (index, part) in vcpu.private.parts.iter_mut().enumerate() {
                 let [users, kernels] = self.shadow.parts_of(index);
                 *part = if users { 0 } else { Private::NOT_USERS }
@@ -2112,13 +2107,18 @@ pub(crate) fn closed(vcpu: &Vcpu) -> bool {
         || vcpu.private.pan != 0 && vcpu.private.regs[Place::Sctlr as usize] & 1 != 0
 }
 
-/// What a wide machine adds to the ARM system's addresses, for accesses with EL0's rights or with EL1's.
-pub(crate) const fn added(users: bool) -> u64 {
-    if users {
-        state::wide::EL0
+/// Where a wide machine has the kernel's half.
+pub(crate) fn layout() -> Layout {
+    if start::boot().wide == abi::WIDE_SECOND {
+        Layout::SECOND
     } else {
-        state::wide::EL1
+        Layout::FIRST
     }
+}
+
+/// What a wide machine adds to the ARM system's addresses, for accesses with EL0's rights or with EL1's.
+pub(crate) fn added(users: bool) -> u64 {
+    layout().added(users)
 }
 
 /// A word of the ARM system's memory, at a multiple of 4.
@@ -2138,7 +2138,38 @@ fn copy(from: u64, to: &mut [u32]) -> bool {
     })
 }
 
-/// The ARM system wants page tables that this machine can't have. That is no fault of the monitor's, and the machine ends without a crash.
+/// Has the VMM go on with this machine in a new monitor, as `abi::Call::Wider` says. It returns at once.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "at the start alone, for microseconds"
+)]
+fn ask_for_wider() {
+    // The first vCPU is about to do it, and waits for nobody.
+    while !TOLD.load(Acquire) {
+        core::hint::spin_loop();
+    }
+    x86::call_vmm(abi::Call::Wider);
+}
+
+/// The kernel has this page where x86's addresses are those that each program needs, which would be slow for good. It isn't so in the second layout,
+/// for which the machine is stopped as for being saved, whenever the VMM gets to it. This vCPU goes on until then.
+fn is_on_programs(va: u64) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Relaxed) {
+        return;
+    }
+    if start::boot().wide == abi::WIDE_SECOND {
+        log::log!(
+            "monitor: the kernel has a page at {va:#x}, where the CPU has what programs need, in either layout: programs are many times slower"
+        );
+        return;
+    }
+    log::log!(
+        "monitor: the kernel has a page at {va:#x}, where the CPU has what programs need: the machine goes on in the second layout"
+    );
+    ask_for_wider();
+}
+
 /// Whether all that these registers lack is a wide machine, and the VMM can make this one wide.
 fn may_widen(registers: &Registers) -> bool {
     let wide = Registers {
@@ -2148,6 +2179,7 @@ fn may_widen(registers: &Registers) -> bool {
     start::boot().wide == abi::MAY_WIDEN && Regime::new(&wide).is_ok()
 }
 
+/// The ARM system wants page tables that this machine can't have. That is no fault of the monitor's, and the machine ends without a crash.
 fn refused(refused: Refused) -> Regime {
     log::log!("monitor: {refused}");
     x86::call_vmm(abi::Call::Refused);

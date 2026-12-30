@@ -13,7 +13,7 @@ use crate::layout;
 use crate::lock::Once;
 use crate::paging::ADDRESS;
 use crate::x86::{self, CR4_PCIDE};
-use crate::{guest, heap, log, patience, shares, start};
+use crate::{guest, heap, host, log, patience, shares, start};
 
 /// 64 bits of a table.
 const WORD: u64 = 8;
@@ -115,7 +115,7 @@ pub(crate) fn shadow(number: usize) -> Shadow {
     let here = Here { number };
     let mut shadow = Shadow::new(&here, MEMORY.get().shape, number, Some((slot, ours)));
     if start::boot().is_wide() {
-        shadow.widen(&here);
+        shadow.widen(&here, host::layout());
     }
     shadow
 }
@@ -209,7 +209,7 @@ impl Hardware for Here {
 
     fn forget(&self, va: u64) {
         let at = if start::boot().is_wide() {
-            state::wide::to_x86(va)
+            host::layout().to_x86(va)
         } else {
             Some(va)
         };

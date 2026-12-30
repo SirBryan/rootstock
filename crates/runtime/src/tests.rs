@@ -18,7 +18,7 @@ use std::sync::mpsc::Sender;
 
 use cache::store::{Act, File, Identity, InMemory, Profile, Room, Sink};
 use cache::{Area, Asked, Gates, Level, Lines, Mapping, MarkSet};
-use state::{Cpu, Features, Flags, to_arm};
+use state::{Cpu, Features, Flags, to_arm, wide::Layout};
 use unit::notes::Ways;
 use unit::{EntryPoint, Exit, Home, Low, MapId, Reloc, Row};
 
@@ -2774,7 +2774,7 @@ fn a_misaligned_access_is_told_as_a_write_if_it_reads_nothing() {
                 user: false,
             };
             machine.unaligned = Some(Access { va: 0, write: read });
-            let answer = without_address(vcpu, machine, (0, reach), false);
+            let answer = without_address(vcpu, machine, (0, reach), None);
             assert!(answer == AfterFault::Next(Next::Leave));
             assert_eq!(machine.unaligned, Some(Access { va, write: !read }));
         }
@@ -2803,28 +2803,31 @@ fn an_access_that_is_not_canonical_faults_at_the_first_such_address() {
 
 #[test]
 fn an_access_that_has_no_place_in_a_wide_machine_faults_at_the_first_such_address() {
-    let first = |va, bytes, user| {
+    let first = |va, bytes, added| {
         let reach = Reach {
             va,
             bytes,
             read: true,
             write: false,
-            user,
+            user: false,
         };
-        without_place(reach, user)
+        without_place(reach, added)
     };
     let (end, start) = (1 << 48, !0 << 48);
+    let users = wide::EL0;
     // All of the low half has one, where x86's addresses go round to 0 too.
-    assert_eq!(first((1 << 47) - 8, 16, true), None);
-    assert_eq!(first(end - 8, 8, true), None);
-    assert_eq!(first(end - 8, 16, true), Some(end));
-    assert_eq!(first(start, 8, true), Some(start));
-    // The kernel's have none in the low half, and none in their own's last TiB.
-    let last = wide::SHIFT.wrapping_neg();
-    assert_eq!(first(0x1000, 8, false), Some(0x1000));
-    assert_eq!(first(start, 8, false), None);
-    assert_eq!(first(last - 8, 8, false), None);
-    assert_eq!(first(last - 8, 16, false), Some(last));
+    assert_eq!(first((1 << 47) - 8, 16, users), None);
+    assert_eq!(first(end - 8, 8, users), None);
+    assert_eq!(first(end - 8, 16, users), Some(end));
+    assert_eq!(first(start, 8, users), Some(start));
+    // The kernel's have none in the low half, and none at the end of their own.
+    for (layout, last) in [(Layout::FIRST, !0 << 40), (Layout::SECOND, !0 << 39)] {
+        let kernels = layout.added(false);
+        assert_eq!(first(0x1000, 8, kernels), Some(0x1000));
+        assert_eq!(first(start, 8, kernels), None);
+        assert_eq!(first(last - 8, 8, kernels), None);
+        assert_eq!(first(last - 8, 16, kernels), Some(last));
+    }
 }
 
 #[test]
