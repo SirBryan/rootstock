@@ -80,7 +80,7 @@ pub(crate) fn file(variable: &str) -> Vec<u8> {
 /// --better` is there for.
 pub(crate) fn heap() -> u64 {
     let is_better = std::env::var("ROOTSTOCK_BETTER").is_ok_and(|its| !its.is_empty());
-    if is_better { 448 << 20 } else { 64 << 20 }
+    if is_better { 512 << 20 } else { 64 << 20 }
 }
 
 /// A machine that runs one of the ARM programs.

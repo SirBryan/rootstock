@@ -36,6 +36,8 @@ Monitor ABI 8, as before.
 
 - The kernel's translated code no longer has more room set aside than it takes: 96 MiB at most, where it was an eighth of all. A monitor with 3.5 GiB has 100 MiB more for
   programs that way, so more of them fit before the first translated code has to go.
+- What the monitor keeps about translated code takes less room, and now the code itself gets what that left empty. A monitor with 4 GiB has some 200 MiB more for
+  programs' code, an eighth, before the first of it has to go.
 - Linux kernels with 48 bits of address, as most distributions build them, no longer take longer to start for each GiB of the guest's memory. A Debian 13 with 8 GiB is up
   3.8 s earlier on a Xeon 6973P-C.
 - The first start after an update no longer has the host read up to 4 GiB of the translation file ahead that the version before had written and the new

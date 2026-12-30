@@ -1,10 +1,10 @@
 //! Who may take how much of the memory. All shares and their reasons are here.
 //!
-//! [`divide`] puts the border between the heap and translated code where what is kept about programs' code has six sevenths of the
-//! code's room, so that both run full at about the same time. macOS 27.3 had 0.69 to 0.72 bytes of notes for one of programs' code
-//! after some ten minutes with many programs and a full translation file, and 0.83 in a start that had made all of it: there the notes
-//! are full first, with as much code as fits where both have the same room. With 4 GiB and eight vCPUs that is
-//! some 45 % for code. Of the memory for code the kernel's has an eighth, and at most [`KERNELS`]: with its tables that is what the largest
+//! [`divide`] puts the border between the heap and translated code where what is kept about programs' code has two thirds of the
+//! code's room. macOS 27.3 had 0.52 to 0.68 bytes of notes for one of programs' code as the first of the two ran full: 0.52 to 0.61 with
+//! ten programs, 0.68 with a browser. While units go for others it falls, there to 0.53 within a quarter of an hour, so then the notes have
+//! some room to spare. With 4 GiB and eight vCPUs that is half for code. Of the memory for code the kernel's has an eighth, and at most
+//! [`KERNELS`]: with its tables that is what the largest
 //! of some hundred starts took and half as much again, 46 to 49 MiB of code nearly always and 55 once. If that runs full all the same, the
 //! kernel's pages go that nobody has used for longest, and come back from the translation file: a program's go only for programs. Up to
 //! 64 MiB, half of all is for code, and a quarter of that the kernel's. In EL0's part 32 MiB are for
@@ -57,7 +57,7 @@ pub(crate) struct Shares {
 pub(crate) fn divide(heap: u64, end: u64, cpus: u64) -> u64 {
     let all = end - heap;
     let least = (all / 2).min(64 * MIB);
-    let is_enough = |code: &u64| 6 * programs(*code) >= 7 * notes(all - code, cpus);
+    let is_enough = |code: &u64| 2 * programs(*code) >= 3 * notes(all - code, cpus);
     let code = (least..all).step_by(LARGE as usize).find(is_enough);
     (end - code.unwrap_or(least)).next_multiple_of(LARGE)
 }
@@ -161,7 +161,7 @@ mod tests {
         assert!(has_better(heap - 8 * 32 * MIB));
         // The tests of whole machines have so much, and no more room for these. Those of `cargo xtask vm --better` have more.
         assert!(!has_better(64 * MIB));
-        let heap = divide(0, 512 * MIB, 4);
+        let heap = divide(0, 576 * MIB, 4);
         assert!(has_better(heap - 4 * 32 * MIB));
     }
 
@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_have_six_sevenths_of_the_room_of_programs_code() {
+    fn notes_have_two_thirds_of_the_room_of_programs_code() {
         for (all, cpus) in [
             (4096, 8),
             (4096, 2),
@@ -210,16 +210,16 @@ mod tests {
             let (code, notes) = (all * MIB - start, notes(start - 7 * MIB, cpus));
             let programs = programs(code);
             assert!(
-                (programs * 6 / 7).abs_diff(notes) <= 4 * MIB,
+                (programs * 2 / 3).abs_diff(notes) <= 4 * MIB,
                 "{programs} and {notes} of {all} MiB, {cpus} vCPUs"
             );
         }
     }
 
     #[test]
-    fn macos_has_nearly_half_for_code() {
+    fn macos_has_half_for_code() {
         let code = 4096 * MIB - divide(7 * MIB, 4096 * MIB, 8);
-        assert!(code.abs_diff(1834 * MIB) < 32 * MIB, "{} MiB", code / MIB);
+        assert!(code.abs_diff(2046 * MIB) < 32 * MIB, "{} MiB", code / MIB);
         let kernel = kernel(code);
         assert_eq!(kernel, KERNELS);
         let tables = [lookups(kernel), lookups_of_programs(code - kernel)];
