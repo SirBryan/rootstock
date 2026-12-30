@@ -102,6 +102,8 @@ enum State {
 
 /// An address space that uses a region.
 struct Use {
+    /// Its own: whoever closed it may find another one of the same region behind it.
+    number: u64,
     owner: Owner,
     at: u64,
     len: u64,
@@ -114,6 +116,8 @@ struct Use {
 struct Regions {
     all: Vec<Region>,
     uses: Vec<Use>,
+    /// The number of the last use.
+    last: u64,
     /// The code that has no more room within reach, by 2 MiB.
     hopeless: Vec<(Owner, u64)>,
     pages: usize,
@@ -124,6 +128,7 @@ struct Regions {
 static REGIONS: Lock<Regions> = Lock::new(Regions {
     all: Vec::new(),
     uses: Vec::new(),
+    last: 0,
     hopeless: Vec::new(),
     pages: 0,
     marked: Vec::new(),
@@ -352,7 +357,7 @@ fn claim(regime: &Regime, owner: Owner, at: u64, len: u64) -> bool {
     let Some(watched) = free(regime, at, len) else {
         return false;
     };
-    {
+    let number = {
         let mut regions = REGIONS.lock();
         let is_taken = regions
             .used(owner)
@@ -361,19 +366,23 @@ fn claim(regime: &Regime, owner: Owner, at: u64, len: u64) -> bool {
         if is_taken || regions.all.iter().any(is_another) || !regions.mark(&watched) {
             return false;
         }
+        regions.last += 1;
+        let number = regions.last;
         regions.uses.push(Use {
+            number,
             owner,
             at,
             len,
             state: State::Asked,
             watched: watched.clone(),
         });
-    }
+        number
+    };
     // Who writes there asks from now on, and who was about to has done it.
     tables::clear_all();
     let still = free(regime, at, len).as_ref() == Some(&watched);
     let mut regions = REGIONS.lock();
-    let asked = |one: &Use| one.owner == owner && one.at == at && one.state == State::Asked;
+    let asked = |one: &Use| one.number == number && one.state == State::Asked;
     let Some(n) = regions.uses.iter().position(asked) else {
         return false;
     };
@@ -454,26 +463,25 @@ impl Regions {
         }
     }
 
-    /// Lets nobody in any more. Afterwards, without the lock, [`left`] makes sure that all are out.
-    fn close(&mut self, which: impl Fn(&Use) -> bool) -> Vec<(Owner, u64)> {
+    /// Lets nobody in any more, and gives the numbers of these uses, of which others may have closed some. Afterwards, without
+    /// the lock, [`left`] makes sure that all are out.
+    fn close(&mut self, which: impl Fn(&Use) -> bool) -> Vec<u64> {
         let which = self.uses.iter_mut().filter(|one| which(one));
         which
             .map(|one| {
                 one.state = State::Closed;
-                (one.owner, one.at)
+                one.number
             })
             .collect()
     }
 }
 
 /// Waits until no vCPU is in the regions that were closed, and forgets that they were used. This vCPU has no lock.
-fn left(closed: &[(Owner, u64)]) {
+fn left(closed: &[u64]) {
     tables::clear_all();
     vcpu::all_have_left();
     let mut regions = REGIONS.lock();
-    regions
-        .uses
-        .retain(|one| !closed.contains(&(one.owner, one.at)));
+    regions.uses.retain(|one| !closed.contains(&one.number));
     regions.unmark();
 }
 

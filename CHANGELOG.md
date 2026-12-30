@@ -17,6 +17,8 @@ QEMU, must have the same one.
   machines (EPYC 9V45), in a test.
 - Under Windows macOS could stand still for minutes while other programs used all of the PC's CPUs: its virtual processors slept in a row for one lock of the
   kernel's, and each was given a CPU only some 3 ms after it was woken. While wakes are that late, one that waits for a lock stays awake for a while first.
+- On arm64 hosts a program or a kernel could be told that its code is missing, at an address where it never was. That could happen when two virtual processors
+  found at once that the room for the code that replaces single instructions was full. We found it by reading, and have seen it only with a pause made on purpose.
 
 ### Faster
 
