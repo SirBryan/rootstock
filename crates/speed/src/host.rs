@@ -208,13 +208,7 @@ pub(crate) fn translated<T>(
     };
     let mut os = StdOs::new().map_err(|error| format!("the standard streams: {error}"))?;
     let plan = Plan::new(features());
-    let mut translator = Watched {
-        translator: Translator::new(plan.clone()),
-        asked: Vec::new(),
-        made: Vec::new(),
-        words: 0,
-        bytes: 0,
-    };
+    let mut translator = Watched::new(&plan);
     let (mut run, ended) =
         measured(|| run_then(&program, HWCAP, &mut os, &mut translator, &plan, None, then));
     let (end, seen) = ended.map_err(|error| format!("{file}: {error}"))?;
@@ -301,6 +295,16 @@ struct Watched {
 }
 
 impl Watched {
+    fn new(plan: &Plan) -> Watched {
+        Watched {
+            translator: Translator::new(plan.clone()),
+            asked: Vec::new(),
+            made: Vec::new(),
+            words: 0,
+            bytes: 0,
+        }
+    }
+
     /// The time that all it was asked for takes, once the CPU has seen it before.
     fn again(&mut self) -> Duration {
         const TIMES: u32 = 20;
@@ -362,6 +366,14 @@ impl Translate for Watched {
             .sum::<u64>();
         self.bytes += out.code.len() as u64;
         done
+    }
+
+    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+        self.translator.goes_on(word, ctx)
+    }
+
+    fn learns(&self, word: u32) -> bool {
+        self.translator.learns(word)
     }
 
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
@@ -462,4 +474,31 @@ fn compare(file: &str, names: &[&str]) -> Result<(), String> {
 /// The geometric mean, in per cent.
 pub(crate) fn mean(shares: &[f64]) -> f64 {
     100.0 * (shares.iter().map(|share| share.ln()).sum::<f64>() / shares.len() as f64).exp()
+}
+
+#[cfg(test)]
+mod tests {
+    use by_hand::Translator;
+    use run_user::features;
+    use runtime::Translate;
+    use state::Plan;
+    use unit::Ctx;
+
+    use super::Watched;
+
+    /// Else it shows and times code that users don't get.
+    #[test]
+    fn a_translator_that_is_watched_answers_as_it_does_alone() {
+        const FSQRT: u32 = 0x1e21_c000; // fsqrt s0, s0
+        const NOP: u32 = 0xd503_201f;
+        const UDF: u32 = 0;
+        let plan = Plan::new(features());
+        let (watched, alone) = (Watched::new(&plan), Translator::new(plan.clone()));
+        assert!(watched.learns(FSQRT) && watched.goes_on(NOP, Ctx::default()));
+        for word in [FSQRT, NOP, UDF] {
+            assert_eq!(watched.learns(word), alone.learns(word));
+            let ctx = Ctx::default();
+            assert_eq!(watched.goes_on(word, ctx), alone.goes_on(word, ctx));
+        }
+    }
 }
