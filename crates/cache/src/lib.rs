@@ -1065,6 +1065,9 @@ const MET: usize = 1 << 10;
 /// came, as one that had ended was never seen behind the first 32. To look at one in use takes some 50 ns.
 const LOOKED_AT: usize = 32;
 
+/// About so many ARM addresses are in the code of one of macOS's units: 8.6.
+const PCS: usize = 9;
+
 /// So many links of a page that is about to sleep, to go or to leave its run are cut before others may have the cache's lock: some 20 us.
 /// The order model has small pages.
 const LINKS_AT_ONCE: usize = if cfg!(feature = "orders") { 1 } else { 32 };
@@ -3137,19 +3140,28 @@ impl Inner {
             return;
         };
         let further = key.va_page.wrapping_sub(from.va_page);
-        for slot in slots_of(&page.starts) {
+        let slots = slots_of(&page.starts);
+        // The page has slept for a while, so all of it comes from memory. To wait for one unit after the other took 1.7
+        // times as long.
+        self.placed.fetch_pcs(&slots);
+        let area = &mut self.code[level(key.ctx)].area;
+        let mut pcs = Vec::with_capacity(slots.len() * PCS);
+        for &slot in &slots {
             let unit = self.placed.of(slot);
-            for at in unit.notes().pcs() {
-                let at = unit.at + at;
-                self.code[level(key.ctx)].area.add(at, further);
-            }
+            let its = unit.pcs().map(|at| unit.at + at);
+            pcs.extend(its.inspect(|&at| area.fetch(at)));
+        }
+        for at in pcs {
+            area.add(at, further);
+        }
+        for &slot in &slots {
             self.free_gates(level(key.ctx), slot);
             self.move_guesses(key.ctx, slot, further);
             self.placed.give(slot, *key);
         }
         self.fresh.wrote();
         // What it leads to is right only from the same address. With runs it was cut as the page fell asleep.
-        for slot in slots_of(&page.starts) {
+        for slot in slots {
             if self.runs.is_none() {
                 self.cut_own(slot, key);
             }
@@ -4109,14 +4121,16 @@ impl Inner {
         let Some(page) = self.pages.get_mut(key) else {
             return false;
         };
-        let starts = core::mem::take(&mut page.starts);
+        let (code, starts) = (page.code, core::mem::take(&mut page.starts));
         let slots = slots_of(&starts);
         let can = slots
             .iter()
             .all(|&slot| self.placed.generation(slot) != u32::MAX);
         if can {
+            // As in `take_over`: nobody has used the page for a while.
+            self.fetch_exits(level(key.ctx), &slots);
             // First, as whoever finds a unit takes the generation it has as long as it is there.
-            if let Some(code) = self.records.code(page.code) {
+            if let Some(code) = self.records.code(code) {
                 code.set_run(Code::ASLEEP);
                 // No link from or to another page stays.
                 code.set_bent(false);
@@ -4348,7 +4362,7 @@ impl<'a> Ready<'a> {
         };
         let stubs = u32::from(exits) + u32::from(sites);
         let code = u32::try_from(view.code.len()).ok()?;
-        let notes: Box<[u8]> = view.notes.into();
+        let notes = placed::to_keep(view.notes);
         Some(Ready {
             len: gate
                 .checked_add(code)?

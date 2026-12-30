@@ -348,7 +348,21 @@ nobody is in, is not in, as no form of it was faster everywhere. Time against th
 | As many as have moved already | 1.14 / 1.40 | 2.6 / 5.8 | 1.57 / 1.25 |
 | All of the page | 1.14 / 1.43 | 1.13 / 0.95 | 0.63 / 0.79 |
 
-There is little to win: a page takes some 5 us, and a start of macOS with a login and some programs moved 55,000, or 0.3 s of all vCPUs together. macOS's libraries, which are such pages by the thousand, stay at one address until it restarts.
+macOS's own libraries, which are such pages by the thousand, stay at one address until it restarts. A browser's don't: its second start in macOS moved 21,000 pages for some ten programs that have the same library, each at an address of its own. In a bench with such
+pages (`cargo timed -p cache --bench cache -- wakes`: 17 units a page, 1,088 bytes of code and 794 of notes a unit, more in all than any CPU's cache holds) the first lookup of a page took 17 us with one vCPU, and 43 with four, about half of it in waits for the
+cache's lock. Most of the 17 is memory that nobody has used for a while: the units' notes, the code with ARM addresses in it, the jumps and stubs of links that are cut.
+
+So all of a page's lines are asked for (`PREFETCHT0`) before the first is used, as it moves and as it falls asleep, and where a unit has ARM addresses is found from the end of its notes, without the rest. By turns with the monitor before, three times each, AMD EPYC
+7763 in a VM with four CPUs, `dist`, 30 December 2026, in us:
+
+| | before | with it |
+|---|--:|--:|
+| ten programs begin, one vCPU: a page's first lookup | 16.3, 16.9, 16.8 | 12.4, 13.3, 12.7 |
+| the same, four vCPUs | 65.0, 42.7, 42.9 | 36.2, 37.9, 38.7 |
+| a page of 50 units comes to another address (`-- moves`, medians) | 15.1, 15.2, 15.5 | 7.1, 7.2, 7.2 |
+
+`slide`, `begins` and `alive`, whose pages are few and at hand, took 0.96 to 1.03 of the time before, as the same monitor against itself did. To ask for a page's memory as it goes for good, to make room, gained nothing (a 64th of the room at once: 84, 97 and 100 ms before,
+82, 86 and 94 with it).
 
 ### A build of many short processes
 

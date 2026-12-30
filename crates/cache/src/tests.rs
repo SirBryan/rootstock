@@ -4027,6 +4027,35 @@ fn a_program_that_begins_again_finds_its_units_though_a_vcpu_never_leaves_its_co
     assert!(takes >= 3, "the lock was taken {takes} times");
 }
 
+/// Where a unit's code has ARM addresses is said by the end of its notes, and by the notes themselves if there are too many.
+#[test]
+fn a_moved_units_addresses_all_go_up_however_many_there_are() {
+    for count in [0, 1, 40, 70_000_u32] {
+        let (b, _) = marking_in(bench_of(1 << 20));
+        let old = key(2, B);
+        let mut unit = piece(0, 8);
+        unit.code.resize(8 + 8 * count as usize, 0);
+        let pc = |n: u32| Reloc::GuestPc {
+            at: 8 + 8 * n,
+            add: (n % 16).into(),
+        };
+        unit.relocs = (0..count).map(pc).collect();
+        let at = b.place(old, &unit).unwrap().host;
+        assert!(b.find(&old, 0).is_some());
+        b.cache.forget(None, only(5), EVERYWHERE);
+        (0..2).for_each(|cpu| b.cache.quiet(cpu));
+        let new = key(2, FAR);
+        assert!(b.find(&new, 0).is_none(), "it falls asleep");
+        (0..2).for_each(|cpu| b.cache.quiet(cpu));
+        assert_eq!(b.find(&new, 0).unwrap().host, at);
+        assert_eq!(b.cache.tally().taken_over, 1);
+        for n in 0..count {
+            let its = u64::from_le_bytes(read(at + u64::from(8 + 8 * n)));
+            assert_eq!(its, FAR + u64::from(n % 16), "{n} of {count}");
+        }
+    }
+}
+
 #[test]
 fn units_asleep_go_to_another_address_that_has_the_frame_once_nobody_is_in_them() {
     let pc_of = |found: Found| u64::from_le_bytes(read(found.host + 8));
