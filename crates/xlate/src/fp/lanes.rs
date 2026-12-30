@@ -867,10 +867,25 @@ impl Emitter<'_> {
         let nan = self.lanes_of(shape, sign(shape.esz) - (1 << digits));
         self.asm.vector(VPAND, w, t, nan);
         self.asm.vector(VPOR, u, u, w);
-        let signs = shape.packed(VMOVMSKPS, VMOVMSKPD);
-        self.asm.general_from(signs, Width::B32, RAX, t);
-        self.tell_invalid_if(shape);
+        if shape.lanes == Lanes::One && self.flags_wait() {
+            self.tell_invalid_beside_flags(t, w);
+        } else {
+            let signs = shape.packed(VMOVMSKPS, VMOVMSKPD);
+            self.asm.general_from(signs, Width::B32, RAX, t);
+            self.tell_invalid_if(shape);
+        }
         self.write_lanes(vd, shape, u, shape.lanes != Lanes::One);
+    }
+
+    /// Notes in FPSR that an operation was invalid if the lowest lane of `t` is all ones, and not if it is zero. Overwrites `t` and `w`.
+    /// EFLAGS stays: compilers put the root of a ray between the comparison that says if it meets a ball and its reader.
+    fn tell_invalid_beside_flags(&mut self, t: Xmm, w: Xmm) {
+        let fpsr = Mem::state(core::mem::offset_of!(state::Cpu, fpsr));
+        self.vector_shift(SRLD, t, t, 31);
+        // The four bytes alone, which were stored just now.
+        self.asm.vector(VMOVD, w, Xmm(0), fpsr);
+        self.asm.vector(VPOR, t, t, w);
+        self.asm.vector_store(VMOVD_STORE, fpsr, t);
     }
 
     /// Notes in FPSR that an operation was invalid if `eax` has the bit of any lane. Overwrites it.

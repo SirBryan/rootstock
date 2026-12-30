@@ -68,6 +68,8 @@ Monitor ABI 8, as before.
   the 13th generation, by its own bench.
 - Code that finds 1 / sqrt(x) from ARM's estimate and steps of Newton's, as graphics and physics do to make a vector one long, takes 12 % less
   time in a loop of our own on a Ryzen 7 7840HS.
+- Loops went on slower for as long as they ran once one of their numbers had raised an exception of the CPU, as the root of a number below zero does, or once
+  a pointer with a tag had been met. They no longer do. A loop that looks for the ball that a ray meets takes 12 % less time on a Core i9-13900H.
 - Pictures and neural networks that are calculated in numbers of 16 bits take 17 to 19 % less time, in loops of our own on a Core i9-13900H. They still take several
   times as long as in numbers of 32 bits, as x86 has no arithmetic on these.
 

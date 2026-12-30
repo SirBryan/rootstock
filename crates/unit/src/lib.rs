@@ -408,6 +408,20 @@ impl Words {
             *words |= 1 << (word % 64);
         }
     }
+
+    pub fn remove(&mut self, word: u32) {
+        if let Some(words) = self.0.get_mut(word as usize / 64) {
+            *words &= !(1 << (word % 64));
+        }
+    }
+
+    /// Adds all words of the page in front of this one.
+    pub fn add_all_before(&mut self, word: u32) {
+        for (at, words) in (0..).step_by(64).zip(&mut self.0) {
+            let before = word.saturating_sub(at);
+            *words |= if before < 64 { (1 << before) - 1 } else { !0 };
+        }
+    }
 }
 
 /// A piece of translated code.
@@ -581,6 +595,17 @@ mod tests {
         assert!(SpaceId::all_of(5).contains(&own) && !SpaceId::all_of(4).contains(&own));
         assert_eq!(own.asid(), 5);
         assert!(SpaceId::own(u16::MAX, u8::MAX) < SpaceId::GLOBAL);
+    }
+
+    #[test]
+    fn words_in_front_of_one_are_added_and_no_other() {
+        for word in [0, 1, 63, 64, 65, 4095, 4096] {
+            let mut words = Words::NONE;
+            words.add_all_before(word);
+            assert!((0..4096).all(|at| words.has(at) == (at < word)), "{word}");
+            words.remove(63);
+            assert!(!words.has(63) && (word < 2 || words.has(0)), "{word}");
+        }
     }
 
     fn row(host: u32, word: u32) -> Row {

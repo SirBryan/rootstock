@@ -682,6 +682,7 @@ impl<'a> Runtime<'a> {
                     };
                     self.cache.tagged(frame, &mut self.tagged);
                     let before = word.checked_sub(1).map(|before| words[before as usize]);
+                    let goes_on = before.is_some_and(|before| translator.goes_on(before, key.ctx));
                     match kept {
                         Some(_) if has_ends => {}
                         Some((kept, digest)) if !is_written => {
@@ -691,9 +692,16 @@ impl<'a> Runtime<'a> {
                     }
                     *self.splits = Words::NONE;
                     self.cache.splits(frame, &mut self.splits);
-                    let is_copy = returns
-                        && *self.ends != Words::NONE
-                        && before.is_some_and(|before| translator.goes_on(before, key.ctx));
+                    let is_copy = returns && *self.ends != Words::NONE && goes_on;
+                    // While these were done by hand, units began behind them. Now nobody comes there but over the code in front.
+                    for &tagged in &self.tagged {
+                        self.ends.remove(u32::from(tagged) + 1);
+                    }
+                    if returns && goes_on {
+                        // A loop in it would be entered in the middle, with the flags saved there in each round, and the vCPU would stay
+                        // in it. So it leaves for the unit of that loop, which others may have already.
+                        self.ends.add_all_before(word);
+                    }
                     let known = &mut self.known;
                     let hints = Hints {
                         tagged: &self.tagged,

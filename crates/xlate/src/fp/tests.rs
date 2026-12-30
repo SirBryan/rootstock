@@ -6,6 +6,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::{format, vec};
+use core::ops::Range;
 use std::{is_x86_feature_detected, println};
 
 use a64::{Cond, Fp1Op, Fp2Op, Inst, Lanes, Reg, Size, V, V2Op, V3Op, VNarrowOp, decode};
@@ -1402,19 +1403,29 @@ fn roots_learn_of_negative_numbers() {
         if plan.features.has(Features::AVX512) && !is_x86_feature_detected!("avx512vl") {
             continue;
         }
-        for (&word, [d, n]) in words.iter().flat_map(|word| {
-            [[0, 1], [1, 1], [30, 17], [15, 31]].map(|registers| (word, registers))
+        for (&word, [d, n], flags_wait) in words.iter().flat_map(|word| {
+            [
+                ([0, 1], false),
+                ([1, 1], true),
+                ([30, 17], false),
+                ([15, 31], true),
+                ([2, 3], true),
+            ]
+            .map(|(registers, wait)| (word, registers, wait))
         }) {
             let translator = Counting(Translator::new(plan.clone()), 0);
             let mut tester = Tester::new(translator, plan.clone()).unwrap();
             let root = word & !0x3ff | n << 5 | d;
-            // mov vn, v20 before it, subs x1, x1, #1 and b.ne to the first behind it.
-            let words = [
+            // mov vn, v20 before it, subs x1, x1, #1 before or behind it, and b.ne to the first.
+            let mut words = [
                 0x4ea0_1c00 | 20 << 16 | 20 << 5 | n,
                 root,
                 0xf100_0421,
                 0x54ff_ffa1,
             ];
+            if flags_wait {
+                words.swap(1, 2);
+            }
             let inst = decode(root);
             let size = match inst {
                 Inst::Fp1 { size, .. } | Inst::V2 { esz: size, .. } => size,
@@ -1478,6 +1489,151 @@ fn roots_learn_of_negative_numbers() {
                 }
             }
         }
+    }
+}
+
+/// Notes where each unit begins, and the words that it has.
+struct Noting(Translator, Vec<(u32, Vec<Range<u32>>)>);
+
+impl Translate for Noting {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        hints: &Hints<'_>,
+        peek: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        let done = self.0.translate(words, entry, ctx, hints, peek, out);
+        self.1.push((entry, out.used.clone()));
+        done
+    }
+
+    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+        self.0.goes_on(word, ctx)
+    }
+
+    fn learns(&self, word: u32) -> bool {
+        self.0.learns(word)
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.0.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.0.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.0.reach(vcpu, word)
+    }
+}
+
+/// Runs a loop of five instructions, whose second is done by hand at first and whose last goes back while `subs x1, x1, #1` says so,
+/// from `now` on. No unit that has the second is to begin behind the loop's first, or to end in it.
+///
+/// In front of it are so many times cbnz x2, .+8 and nop: of a unit with many entries most are not known to others.
+fn runs_as_a_whole(mut tester: Tester<Noting>, front: usize, turn: &[u32; 5], now: &mut State) {
+    let mut words = [0xb500_0042, 0xd503_201f].repeat(front);
+    let first = words.len() as u32;
+    words.extend(turn);
+    let mut window = Box::new([0; WINDOW_BYTES]);
+    let mut memory = Window {
+        at: WINDOW_AT,
+        bytes: &mut window,
+    };
+    let rounds = now.x[1];
+    assert_eq!(tester.run(&words, now, &mut memory), Outcome::Done);
+    let made = &tester.translator().1;
+    let has = |of: &[Range<u32>], word| of.iter().any(|words| words.contains(&word));
+    for (entry, words) in made.iter().filter(|(_, words)| has(words, first + 1)) {
+        assert!(
+            *entry <= first && (first..first + 5).all(|word| has(words, word)),
+            "{:#x}, {rounds} rounds: {made:?}",
+            turn[1]
+        );
+    }
+}
+
+fn noting() -> Result<Tester<Noting>, Error> {
+    let plan = Plan::new(Features::default());
+    Tester::new(Noting(Translator::new(plan.clone()), Vec::new()), plan)
+}
+
+const FRONTS_AND_ROUNDS: [(usize, u64); 6] =
+    [(0, 2), (0, 20), (0, 1000), (12, 2), (12, 20), (12, 1000)];
+
+/// Behind an exception the vCPU goes on at the next instruction. If a unit that begins there has the whole loop, it saves the flags in
+/// the middle of it in each round, as compilers have the root of `x > 0 ? sqrt(x) : other` between the comparison and the choice, and
+/// the vCPU stayed in that for as long as the loop ran. Nor is the loop's own unit to end there for good.
+#[test]
+fn a_loop_is_not_entered_behind_an_exception() {
+    let four = power_of_two(Size::S, 2);
+    let (minus, infinity) = (1 << 31, 0x7f80_0000);
+    // fsqrt s0, s1, which learns to do without help; and fadd s0, s1, s3, which doesn't, or not yet.
+    for (operation, one, other) in [
+        (0x1e21_c020, minus | four, 0),
+        (0x1e23_2820, infinity, minus | infinity),
+    ] {
+        // fcmp s1, #0.0; the operation; fcsel s0, s0, s2, gt; subs x1, x1, #1; b.ne.
+        let turn = [
+            0x1e20_2028,
+            operation,
+            0x1e22_cc00,
+            0xf100_0421,
+            0x54ff_ff81,
+        ];
+        for (front, rounds) in FRONTS_AND_ROUNDS {
+            let mut now = State {
+                x: [0; 31],
+                sp: 0,
+                pc: CODE_AT,
+                nzcv: 0,
+                v: [!0; 32],
+                fpcr: 0,
+                fpsr: 0,
+            };
+            now.x[1] = rounds;
+            (now.v[1], now.v[3]) = (u128::from(one), u128::from(other));
+            let (after, _) = expected(&now, &turn[..3]);
+            runs_as_a_whole(noting().unwrap(), front, &turn, &mut now);
+            assert_eq!((now.v, now.fpsr), (after.v, after.fpsr), "{operation:#x}");
+        }
+    }
+}
+
+/// As behind an exception. The unit is gone once the first tags were met, so there is none to go back to.
+#[test]
+fn a_loop_is_not_entered_behind_an_access_done_by_hand() {
+    // cmp x5, #0; ldr x3, [x2]; csel x4, x5, x3, ne; subs x1, x1, #1; b.ne.
+    let turn = [
+        0xf100_00bf,
+        0xf940_0043,
+        0x9a83_10a4,
+        0xf100_0421,
+        0x54ff_ff81,
+    ];
+    for (front, rounds) in FRONTS_AND_ROUNDS {
+        let mut now = State {
+            x: [7; 31],
+            sp: 0,
+            pc: CODE_AT,
+            nzcv: 0,
+            v: [!0; 32],
+            fpcr: 0,
+            fpsr: 0,
+        };
+        (now.x[1], now.x[2]) = (rounds, WINDOW_AT | 0xa5 << 56);
+        runs_as_a_whole(noting().unwrap(), front, &turn, &mut now);
+        assert_eq!((now.x[1], now.x[3], now.x[4]), (0, 0, 7));
     }
 }
 
