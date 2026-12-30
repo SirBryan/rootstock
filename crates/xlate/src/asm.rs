@@ -1225,6 +1225,12 @@ impl Asm {
         self.byte(0x9e);
     }
 
+    /// CF, PF, AF, ZF and SF are those of `ah`, and OF stays.
+    pub(crate) fn ah_to_flags(&mut self) {
+        self.lose_flags();
+        self.byte(0x9e);
+    }
+
     /// Inverts CF: between the forms after an addition and after a subtraction.
     pub(crate) fn invert_carry(&mut self) {
         self.byte(0xf5);

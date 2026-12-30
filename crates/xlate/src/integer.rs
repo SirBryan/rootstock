@@ -1502,7 +1502,7 @@ impl Emitter<'_> {
     }
 
     /// Jumps that are taken if the test doesn't hold.
-    fn skip_unless(&mut self, test: Test) -> [Option<Short>; 2] {
+    pub(crate) fn skip_unless(&mut self, test: Test) -> [Option<Short>; 2] {
         match test {
             Test::Always => [None, None],
             Test::Never => [Some(self.asm.skip()), None],
@@ -1540,6 +1540,8 @@ impl Emitter<'_> {
         let branch = self.word() + length as u32;
         let to = i64::from(branch) + i64::from(off / 4);
         let next = i64::from(branch) + 1;
+        // The branch may lead to somebody who reads the flags, and the way straight on overwrite them.
+        let live_on = live && self.are_flags_needed_at(length + 1);
         for _ in 0..length {
             self.fuse();
         }
@@ -1565,10 +1567,10 @@ impl Emitter<'_> {
                 None if holds(cond, nzcv) => {
                     self.go_with(test.not(), to, live.then_some((nzcv, branch)));
                 }
-                None if live && self.is_inside(next) => {
+                None if live_on && self.is_inside(next) => {
                     self.go_with(test.not(), next, Some((nzcv, branch)));
                 }
-                None if live => self.skip_with(test.not(), nzcv),
+                None if live_on => self.skip_with(test.not(), nzcv),
                 _ => {
                     let place = compares.map_or(length, |skipped| number + 1 + skipped);
                     let new = self.skip_unless(test).into_iter().flatten();
@@ -1648,7 +1650,7 @@ impl CompareIf {
 }
 
 /// Whether a condition holds for these flags.
-fn holds(cond: Cond, nzcv: u8) -> bool {
+pub(crate) fn holds(cond: Cond, nzcv: u8) -> bool {
     let [n, z, c, v] = [8, 4, 2, 1].map(|flag| nzcv & flag != 0);
     match cond {
         Cond::Eq => z,

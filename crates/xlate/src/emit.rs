@@ -1521,6 +1521,31 @@ impl<'a> Emitter<'a> {
         self.steps[self.at + usize::from(self.fused) - 1].live
     }
 
+    /// The conditions, a bit for each, of the first instruction straight on that has some, if it finds this one's flags.
+    pub(crate) fn next_conditions(&self) -> u16 {
+        /// What a compiler puts between is a constant or two.
+        const FAR: usize = 8;
+        let from = self.at + usize::from(self.fused);
+        let words = self.word() + u32::from(self.fused)..;
+        for (word, step) in words.zip(self.steps[from..].iter().take(FAR)) {
+            let conditions = step.inst.conditions();
+            if step.word != word || step.leader {
+                return 0;
+            }
+            if conditions != 0 || step.defs.nzcv != 0 {
+                return conditions;
+            }
+        }
+        0
+    }
+
+    /// Whether flags may be read before they are written from so many instructions after this one on, straight on. Ask before any is taken in.
+    pub(crate) fn are_flags_needed_at(&self, later: usize) -> bool {
+        let step = self.steps.get(self.at + later);
+        let step = step.filter(|step| step.word as usize == self.word() as usize + later);
+        step.is_none_or(|step| step.needs != 0)
+    }
+
     /// Whether the flags are overwritten on the way straight on, whose first step is `at` and has this word,
     /// before anything needs them in memory.
     fn flags_die(&self, at: usize, word: u32) -> bool {

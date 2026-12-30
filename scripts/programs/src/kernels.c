@@ -750,6 +750,89 @@ static void estimates_first(void) {
 }
 static u64 estimates_say(void) { return sum(to, 4 * DIRECTIONS); }
 
+/* tones: 256 by 64 pixels of a photo with much light and dark get the curves of a screen, one number at a time: each goes by x to the
+   power of y, which is a function of its own, in single precision outside and in double inside, as a system's library has it. */
+enum { TONES = 256 * 64 };
+static struct {
+	double by, log;
+} pieces[16];
+static u64 roots[32];
+
+#if defined __aarch64__ || defined __FMA__
+#define PRODUCT_AND(a, b, c) __builtin_fma(a, b, c)
+#else
+#define PRODUCT_AND(a, b, c) ((a) * (b) + (c))
+#endif
+
+static double log_of(double x) { /* of 2, for x near 1 */
+	double t = (x - 1) / (x + 1), by = t, sum = 0;
+	for (int n = 1; n < 40; n += 2, by *= t * t) sum += by / n;
+	return sum * 2.8853900817779268;
+}
+
+static void tones_first(void) {
+	bytes_first();
+	for (int i = 0; i < 16; i++) { /* 0.75 to 1.5 */
+		double middle = i < 8 ? 1 + (i + 0.5) / 16 : (1 + (i + 0.5) / 16) / 2;
+		pieces[i].by = 1 / middle, pieces[i].log = log_of(middle);
+	}
+	double step = 2, root = 1;
+	for (int i = 0; i < 5; i++) step = __builtin_sqrt(step);
+	for (u64 i = 0; i < 32; i++, root *= step) memcpy(roots + i, &root, 8), roots[i] -= i << 47;
+}
+
+FEW static float power(float x, float y) {
+	u32 bits, much;
+	memcpy(&bits, &x, 4), memcpy(&much, &y, 4);
+	if (bits - 0x800000 >= 0x7f800000 - 0x800000 || 2 * much - 1 >= 0xfeffffff) return x == 0 ? 0 : x;
+	int at = bits >> 19 & 15;
+	u32 whole = (bits >> 23) - 127 + (at >= 8), rest = bits - (whole << 23);
+	float part;
+	memcpy(&part, &rest, 4);
+	double r = PRODUCT_AND((double)part, pieces[at].by, -1.0), log = pieces[at].log + (double)(s32)whole, square = r * r;
+	double high = PRODUCT_AND(0.28853900817779268, r, -0.36067376022224085), low = PRODUCT_AND(0.48089834696298783, r, -0.72134752044448170);
+	log = PRODUCT_AND(1.4426950408889634, r, log);
+	log = PRODUCT_AND(high, square * square, PRODUCT_AND(low, square, log));
+	double to = log * y;
+	if (!(to > -126 && to < 127)) return to < 0 ? 0 : 1e30f;
+	double near = to + 0x1.8p47;
+	u64 which;
+	memcpy(&which, &near, 8);
+	r = to - (near - 0x1.8p47);
+	u64 scale = roots[which % 32] + (which << 47);
+	double by;
+	memcpy(&by, &scale, 8);
+	square = r * r;
+	low = PRODUCT_AND(0.69314718055994531, r, 1.0), high = PRODUCT_AND(0.055504108664821580, r, 0.24022650695910071);
+	return PRODUCT_AND(high, square, low) * by;
+}
+
+FEW static void tones_work(void) {
+	static float light[TONES][3];
+	float least = 1e30f, most = 0, all = 0;
+	for (int i = 0; i < TONES; i++) {
+		const u8 *in = from + 8 * i;
+		float by = 1 << (in[6] & 7);
+		for (int c = 0; c < 3; c++) light[i][c] = (in[2 * c] | in[2 * c + 1] << 8) * by / 65535.0f;
+		float is = 0.2126f * light[i][0] + 0.7152f * light[i][1] + 0.0722f * light[i][2];
+		least = is < least ? is : least, most = is > most ? is : most, all += is;
+	}
+	float middle = all / TONES;
+	for (int i = 0; i < TONES; i++) {
+		float is = 0.2126f * light[i][0] + 0.7152f * light[i][1] + 0.0722f * light[i][2] + 1e-6f;
+		float less = power(is / middle, 0.8f), by = less / (1 + less) / is;
+		for (int c = 0; c < 3; c++) {
+			float it = light[i][c] * by;
+			it = it > 0.0031308f ? 1.055f * power(it, 1 / 2.4f) - 0.055f : 12.92f * it;
+			it = it > 1 ? 1 : it;
+			to[4 * i + c] = (int)(it * 255 + 0.5f);
+		}
+		to[4 * i + 3] = 255;
+	}
+}
+
+static u64 tones_say(void) { return sum(to, TONES * 4); }
+
 /* calls: how far a point is from a tree of shapes, in double precision and by small functions called through pointers, as
    a ray tracer without vectors has it. */
 struct point {
@@ -893,6 +976,7 @@ static const struct {
 	{"video", video_first, video_work, 15, video_says, 0x4f35483b480faf44},
 	{"ray", ray_first, ray_work, 2, ray_says, 0x77da5ab153a25803},
 	{"estimates", estimates_first, estimates_work, 100, estimates_say, 0xde334f777fff02cc},
+	{"tones", tones_first, tones_work, 6, tones_say, 0xf45f51903f19870e},
 	{"calls", calls_first, calls_work, 12, calls_say, 0xcae8f56439da23ac},
 	{"far", far_first, far_work, 8, far_says, 0x64dbc0da787},
 	{"atomics", atomics_first, atomics_work, 15, atomics_say, 0x7c6e54475da0bf8b},

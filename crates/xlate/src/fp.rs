@@ -41,6 +41,7 @@ use unit::Ctx;
 
 use crate::asm::{Alu, Cc, Count, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Vm, Vop, Width, Xmm};
 use crate::emit::{Done, Emitter, Form, Test, Uncovered};
+use crate::integer::holds;
 use crate::vector::number_bits;
 use crate::vop::*;
 
@@ -52,6 +53,32 @@ const AS_MXCSR: u8 = 4;
 /// Added: it doesn't tell.
 const QUIET: u8 = 8;
 const TO_ZERO: u8 = 3 | QUIET;
+
+/// `ax` with EFLAGS as [`Form::Compare`] in `ah`, that stand for NZCV in all bits of `live`, if a comparison may leave such ones.
+fn as_compared(nzcv: u8, live: u8, swapped: bool) -> Option<u32> {
+    const CF: u32 = 1;
+    const PF: u32 = 1 << 2;
+    const ZF: u32 = 1 << 6;
+    let (less, greater) = if swapped { (0, CF) } else { (CF, 0) };
+    let results = [
+        (0b1000, less),
+        (0b0110, ZF),
+        (0b0010, greater),
+        (0b0011, ZF | PF | CF),
+    ];
+    let one = results.iter().find(|(its, _)| (its ^ nzcv) & live == 0);
+    one.map(|(_, eflags)| eflags << 8)
+}
+
+/// Whether one test does for one of these conditions, a bit for each, behind a comparison with its operands exchanged, and two without.
+/// For GE and GT, and their inverses, it is the other way round.
+fn is_swapped(conditions: u16) -> bool {
+    use Cond::{Cc, Cs, Hi, Ls, Mi, Pl};
+    let swapped = [Cs, Cc, Mi, Pl, Hi, Ls];
+    swapped
+        .iter()
+        .any(|&cond| conditions >> cond as u16 & 1 != 0)
+}
 
 /// The instruction for S or for D.
 fn by(size: Size, single: Vop, double: Vop) -> Vop {
@@ -681,11 +708,12 @@ impl Emitter<'_> {
     /// NaN is not, on either side.
     fn fused_multiply(&mut self, op: Fp3Op, size: Size, vd: V, [vn, vm, va]: [V; 3]) {
         let [t, u, w] = self.vector_scratch();
-        let (single, double) = match op {
-            Fp3Op::Madd => (VFMADD231SS, VFMADD231SD),
-            Fp3Op::Msub => (VFNMADD231SS, VFNMADD231SD),
-            Fp3Op::Nmadd => (VFNMSUB231SS, VFNMSUB231SD),
-            Fp3Op::Nmsub => (VFMSUB231SS, VFMSUB231SD),
+        // Into the addend, and into the first factor.
+        let ((single, double), into_factor) = match op {
+            Fp3Op::Madd => ((VFMADD231SS, VFMADD231SD), (VFMADD132SS, VFMADD132SD)),
+            Fp3Op::Msub => ((VFNMADD231SS, VFNMADD231SD), (VFNMADD132SS, VFNMADD132SD)),
+            Fp3Op::Nmadd => ((VFNMSUB231SS, VFNMSUB231SD), (VFNMSUB132SS, VFNMSUB132SD)),
+            Fp3Op::Nmsub => ((VFMSUB231SS, VFMSUB231SD), (VFMSUB132SS, VFMSUB132SD)),
         };
         if size == Size::H {
             for (to, from) in [(t, va), (u, vn), (w, vm)] {
@@ -745,7 +773,23 @@ impl Emitter<'_> {
                 known_n || !enough
             };
         // If it traps, it has written nothing.
-        let direct = va == vd && clean && !self.one_nan() && !self.flushes();
+        let untested = !self.one_nan() && !self.flushes();
+        let direct = untested && va == vd && clean;
+        // x86 may take either factor's NaN first where the product goes into one.
+        let factors = match m {
+            _ if direct || !untested || enough && !known_n => None,
+            _ if vn == vd => Some((n, m)),
+            Vm::Reg(m) if vm == vd => Some((m, n.into())),
+            _ => None,
+        };
+        if let Some((to, other)) = factors
+            && self.is_clean(vd, size)
+        {
+            let (single, double) = into_factor;
+            self.asm.vector(by(size, single, double), to, a, other);
+            self.vector_write_low(vd, size, to);
+            return self.numbers_from_one(numbers, size, vd);
+        }
         let to = if direct { a } else { t };
         self.asm.vector_copy(to, a);
         self.asm.vector(by(size, single, double), to, n, m);
@@ -919,25 +963,74 @@ impl Emitter<'_> {
     }
 
     fn compare_float(&mut self, signal: bool, size: Size, vn: V, vm: Option<V>) {
-        /// For these one test does with the operands exchanged, and two without. For GE and GT, and
-        /// their inverses, it is the other way round.
-        const SWAPPED: u16 = 1 << Cond::Cs as u16
-            | 1 << Cond::Cc as u16
-            | 1 << Cond::Mi as u16
-            | 1 << Cond::Pl as u16
-            | 1 << Cond::Hi as u16
-            | 1 << Cond::Ls as u16;
         if !signal && !self.is_alternate() && self.compare_and_choose(size, vn, vm) {
             return;
         }
-        let read = self.next().map_or(0, |next| next.conditions());
-        let swapped = read & SWAPPED != 0;
+        let swapped = is_swapped(self.next_conditions());
+        self.floats_compared(signal, swapped, size, vn, vm);
+        self.set_flags(Form::Compare { swapped });
+    }
+
+    /// EFLAGS = what a comparison says.
+    fn floats_compared(&mut self, signal: bool, swapped: bool, size: Size, vn: V, vm: Option<V>) {
         if signal && size != Size::H && self.meets_nans() {
             self.signal_flags(swapped, size, vn, vm);
         } else {
             self.float_flags(signal, swapped, size, vn, vm);
         }
+    }
+
+    /// FCCMP and the B.cond behind it: a comparison and a branch for each. Its constant only says where to go, and is made flags on the way
+    /// to somebody who reads them. False, and nothing is done, if that is not what comes.
+    fn compare_float_and_go(
+        &mut self,
+        cond: Cond,
+        nzcv: u8,
+        signal: bool,
+        size: Size,
+        [vn, vm]: [V; 2],
+    ) -> bool {
+        let Some((
+            Inst::BCond {
+                cond: then, off, ..
+            },
+            live,
+        )) = self.ahead(0)
+        else {
+            return false;
+        };
+        let branch = self.word() + 1;
+        let to = i64::from(branch) + i64::from(off / 4);
+        let next = i64::from(branch) + 1;
+        let live_on = self.are_flags_needed_at(2);
+        let (way, live) = if holds(then, nzcv) {
+            (Some(to), live != 0)
+        } else {
+            (live_on.then_some(next), live_on)
+        };
+        // Both ways would have to meet behind the branch with flags in one form.
+        if live && (self.has_intels_flags() || way == Some(next) && !self.is_inside(next)) {
+            return false;
+        }
+        self.fuse();
+        self.done(0);
+        let test = self.test(cond);
+        let past = if let Some(way) = way {
+            self.go_with(test.not(), way, live.then_some((nzcv, branch)));
+            [None, None]
+        } else {
+            self.skip_unless(test)
+        };
+        let swapped = is_swapped(1 << then as u16);
+        self.floats_compared(signal, swapped, size, vn, Some(vm));
         self.set_flags(Form::Compare { swapped });
+        self.done(1);
+        let test = self.test(then);
+        self.go_with(test, to, None);
+        for past in past.into_iter().flatten() {
+            self.asm.land(past);
+        }
+        true
     }
 
     fn compare_float_if(&mut self, cond: Cond, nzcv: u8, signal: bool, size: Size, vn: V, vm: V) {
@@ -945,35 +1038,38 @@ impl Emitter<'_> {
         if self.inverts_carry(cond) && !self.have_saved() {
             return;
         }
+        if self.compare_float_and_go(cond, nzcv, signal, size, [vn, vm]) {
+            return;
+        }
         let test = self.test(cond);
-        let otherwise = Flags::from_arm(u32::from(nzcv) << 28).0;
-        self.asm.mov_imm(RAX, otherwise.into());
-        let (first, second) = match test {
-            Test::Always => (None, None),
-            Test::Never => (Some(self.asm.skip()), None),
-            Test::One(a) => (Some(self.asm.skip_if(a.not())), None),
-            Test::Both(a, b) => {
-                let first = self.asm.skip_if(a.not());
-                (Some(first), Some(self.asm.skip_if(b.not())))
+        let swapped = is_swapped(self.next_conditions());
+        // The flags of a comparison will do for those that somebody reads, or NZCV has to be made of it.
+        let compared = as_compared(nzcv, self.live_flags(), swapped);
+        let swapped = swapped && compared.is_some();
+        if compared.is_none() {
+            let otherwise = Flags::from_arm(u32::from(nzcv) << 28).0;
+            self.asm.mov_imm(RAX, otherwise.into());
+        }
+        let not = self.skip_unless(test);
+        self.floats_compared(signal, swapped, size, vn, Some(vm));
+        let Some(otherwise) = compared else {
+            self.compared_to_ax(false);
+            for not in not.into_iter().flatten() {
+                self.asm.land(not);
             }
-            Test::Either(a, b) => {
-                let holds = self.asm.skip_if(a);
-                let not = self.asm.skip_if(b.not());
-                self.asm.land(holds);
-                (Some(not), None)
-            }
+            self.asm.ax_to_flags();
+            return self.set_flags(Form::Borrow);
         };
-        if signal && size != Size::H && self.meets_nans() {
-            self.signal_flags(false, size, vn, Some(vm));
-        } else {
-            self.float_flags(signal, false, size, vn, Some(vm));
+        if test != Test::Always {
+            let done = self.asm.skip();
+            for not in not.into_iter().flatten() {
+                self.asm.land(not);
+            }
+            self.asm.mov_imm(RAX, otherwise.into());
+            self.asm.ah_to_flags();
+            self.asm.land(done);
         }
-        self.compared_to_ax(false);
-        for not in [first, second].into_iter().flatten() {
-            self.asm.land(not);
-        }
-        self.asm.ax_to_flags();
-        self.set_flags(Form::Borrow);
+        self.set_flags(Form::Compare { swapped });
     }
 
     // ------------------------------------------------------------------ rounding and conversion
