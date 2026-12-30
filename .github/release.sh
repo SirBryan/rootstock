@@ -552,7 +552,8 @@ notes() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
   echo "[The README](https://github.com/steelbrain/rootstock#readme) says what it can run, which CPUs it was tested on, and its limits."
   echo
   case $1 in
-    nightly) echo "This is a nightly build of commit $3. It goes away after two weeks." ;;
+    nightly) echo "This is a nightly build of commit $3. It goes away after two weeks." && echo &&
+      echo "Most nightlies translate otherwise than the version before, and then don't use its translation file: the first start after a change is as slow as a very first one." ;;
     weekly) echo "This is the weekly build, of commit $3. Weekly builds stay." ;;
     versioned) changes "$2" && echo && echo "Built from commit $3." ;;
     rehearsal) echo "This is a test of how releases are made. It goes away at once." ;;
