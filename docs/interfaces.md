@@ -76,6 +76,9 @@ half is in use there. Rust's code in an ordinary program is of the legacy form: 
 out to it. The monitor's target has no vector registers for Rust. `a64_tests::places` holds units to this, and `cargo
 xtask check` the inline assembly.
 
+**So the ARM program's stay in the CPU while the monitor does something on a short way**, and whatever assembly there writes one gives all 256 bits back.
+SHA's doesn't, so whoever hashes there does it behind `x86::keep_vectors`. `cargo xtask vm` looks for both in the built monitor (`xtask/src/kept.rs`).
+
 ```rust
 /// One vCPU: three parts at fixed distances, so `rbp` reaches all of them in ring 0. The vCPUs lie one after the other in guest-physical memory.
 #[repr(C)] pub struct Vcpu { pub cpu: Cpu, pub shown: Shown, pub private: Private }

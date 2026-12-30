@@ -10,10 +10,10 @@ QEMU, must have the same one.
 
 ### Fixed
 
-- A program could find wrong values in up to eleven of its vector registers, which hold its floating-point numbers and much of what is copied. It had to be one that writes
-  code as it runs, as Java and web browsers do, and to be interrupted between telling the CPU of new code (`ic ivau`) and waiting for that (`dsb`), by a
-  kernel that then changes page tables with those values still in the CPU, on a PC whose CPU has the SHA instructions: every Ryzen, and Intel's from about 2021 on. All
-  betas before this one had that. We found it by reading, and know of no program that has met it.
+- A program that writes code as it runs could find other values in ten of its vector registers (V0 to V7, V16 and V17), if it had something in them between telling
+  the CPU of new code (`ic ivau`) and waiting for that (`dsb`), and the kernel went to another program just then. It takes a PC whose CPU has the SHA instructions: every
+  Ryzen, and Intel's from about 2021 on. All betas before this one had that. We found it by reading. Engines such as Java's call a function for these two steps, and any
+  function may change these registers, so we know of no program that it did harm to.
 - A lock-free list, or another pair of exclusive instructions with something in between, waits no longer for a slow device. While one virtual processor read or wrote a device's
   register, such a pair of any other failed again and again until the device had answered: over 6 million times in 3 s in our test. All betas before this one had that.
 - On a host that is a virtual machine itself, a program could stand for good at a lock or a list that it takes something from with a pair of exclusives. It has to be alone for

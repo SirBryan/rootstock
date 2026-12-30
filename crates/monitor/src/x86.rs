@@ -155,6 +155,9 @@ pub(crate) type Vectors = [[u128; 2]; 16];
 
 /// Runs something that may use vector registers where the ARM program's are still in the CPU. The first 16 are as they were behind it,
 /// all 256 bits of them. Without AVX-512 there are no others, and nothing of the monitor's touches those.
+///
+/// `cargo xtask vm` goes by its name: who hashes on a short way does it behind this (`xtask/src/kept.rs`).
+#[inline(never)]
 pub(crate) fn keep_vectors<T>(run: impl FnOnce() -> T) -> T {
     let kept = vectors();
     let done = run();
@@ -163,6 +166,7 @@ pub(crate) fn keep_vectors<T>(run: impl FnOnce() -> T) -> T {
 }
 
 /// Reads them.
+#[inline(always)]
 pub(crate) fn vectors() -> Vectors {
     let mut now = Vectors::default();
     // SAFETY: there is room for 16 of 32 bytes each, nothing else changes, and the start has checked that the CPU has AVX.
@@ -174,6 +178,7 @@ pub(crate) fn vectors() -> Vectors {
 }
 
 /// Writes them.
+#[inline(always)]
 pub(crate) fn set_vectors(to: &Vectors) {
     // SAFETY: it only reads, and Rust has nothing in these registers: the monitor's target has none for it.
     unsafe {

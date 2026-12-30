@@ -14,7 +14,8 @@ cargo build --profile dist -p monitor --target x86_64-unknown-none
 cargo xtask vm      # builds it with its self-tests and runs them in virtual machines
 ```
 
-`cargo xtask vm` needs Linux on x86-64 with `/dev/kvm`. What `cargo build` makes is an ELF file; `run_vm::flat` turns it
+`cargo xtask vm` needs Linux on x86-64 with `/dev/kvm`, and `objdump`, with which it looks whether anything in the built monitor loses what an ARM
+program has in the CPU's vector registers. What `cargo build` makes is an ELF file; `run_vm::flat` turns it
 into the flat file a VMM loads. The tests that start Linux run only where `ROOTSTOCK_LINUX` names a directory with kernels, as
 [`run-vm`](../run-vm/README.md#tests) says. Elsewhere they are left out, and the last line is `NOT RUN: Linux, as ROOTSTOCK_LINUX isn't set`.
 

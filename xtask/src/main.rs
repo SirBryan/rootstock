@@ -6,6 +6,7 @@ mod case;
 mod check;
 mod disk;
 mod frames;
+mod kept;
 mod manifests;
 mod programs;
 mod referee;

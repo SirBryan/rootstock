@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use crate::check::Part;
-use crate::frames;
+use crate::{frames, kept};
 
 const SELFTEST: &str = "--features=selftest";
 pub(crate) const TARGET: &str = "x86_64-unknown-none";
@@ -162,11 +162,11 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         let is_right = features != SELFTEST
             || frames::built(root, &[]).is_some_and(|file| {
                 // What tests are built in may have other functions in one.
-                let are_small = frames::are_small(&file);
+                let is_fine = frames::are_small(&file) & kept::are_kept(&file);
                 // One test, so one of the parts has it.
                 let has_it = part.is_none_or(Part::is_first);
                 let tests = ["-E", ON_USERS];
-                (!has_it || run_beside("the file that users get", &file, &tests)) && are_small
+                (!has_it || run_beside("the file that users get", &file, &tests)) && is_fine
             });
         let Some(file) = frames::built(root, &[features]) else {
             return false;
@@ -176,7 +176,7 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             &file,
             &[&share[..], &["-E", ON_DIST]].concat(),
         );
-        frames::are_small(&file) && passed && is_right
+        frames::are_small(&file) & kept::are_kept(&file) && passed && is_right
     };
     let of_release = || {
         if !build("building the monitor", &monitor) {
@@ -185,7 +185,8 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         let file = target.join(TARGET).join("release/monitor");
         // Before the tests: behind a `--` it would be one's name.
         let tests = [&share[..], &tests].concat();
-        succeeded("the tests on KVM", test(&file, &tests).status())
+        let are_kept = kept::are_kept(&file);
+        succeeded("the tests on KVM", test(&file, &tests).status()) && are_kept
     };
     let for_both = ["--package=bare", &format!("--target={GUEST_TARGET}")];
     let wide = ["--package=bare", "--features=wide", for_both[1]];
