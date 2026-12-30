@@ -288,8 +288,37 @@ impl<'a, T> Guard<'a, T> {
         (lock.waits.waited)(&wait.ends());
         // What others do in between is what the tests are about.
         #[cfg(test)]
-        std::thread::yield_now();
+        {
+            std::thread::yield_now();
+            others::act();
+        }
         (lock.lock(), done)
+    }
+}
+
+/// What others do each time that this thread gives way, for tests that need no luck for it.
+#[cfg(test)]
+pub(crate) mod others {
+    use alloc::boxed::Box;
+    use core::cell::RefCell;
+
+    use super::std;
+
+    std::thread_local!(static ACT: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) });
+
+    /// Has them do that while `its` runs. As they do it they give way to nobody.
+    pub(crate) fn acting<R>(act: impl FnMut() + 'static, its: impl FnOnce() -> R) -> R {
+        ACT.set(Some(Box::new(act)));
+        let done = its();
+        ACT.set(None);
+        done
+    }
+
+    pub(super) fn act() {
+        if let Some(mut act) = ACT.take() {
+            act();
+            ACT.set(Some(act));
+        }
     }
 }
 

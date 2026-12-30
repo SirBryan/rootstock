@@ -19,6 +19,7 @@ use crate::area::load_16;
 use crate::runs::{Parting, split};
 
 mod between;
+mod gives_way;
 #[cfg(target_os = "linux")]
 mod growth;
 mod lines;
