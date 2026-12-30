@@ -19,6 +19,7 @@ libc.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 bare.workspace = true
+cache.workspace = true
 image.workspace = true
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]

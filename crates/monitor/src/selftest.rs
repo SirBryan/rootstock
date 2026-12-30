@@ -58,7 +58,8 @@ pub(crate) fn run(number: u32, test: u64) -> ! {
         16 => pages::left(number),
         17 => beside::own(number),
         18 => cases::relay(number),
-        19 => in_places(number),
+        19 => in_places(number, false),
+        20 => in_places(number, true),
         _ => log::crash(format_args!("no self-test {test}")),
     }
 }
@@ -345,11 +346,12 @@ fn crumbs(number: u32) {
     });
 }
 
-/// What goes to the translation file does so whole where it lies in more places than one list for the VMM can name.
-fn in_places(number: u32) -> ! {
+/// What goes to the translation file does so whole where it lies in more places than one list for the VMM can name, or its first bytes don't, if the
+/// machine ends behind the first list.
+fn in_places(number: u32, cut: bool) -> ! {
     const WORDS: u64 = 100 << 10;
     if number == 0 {
-        apart::in_crumbs(|| store::writes(WORDS));
+        apart::in_crumbs(|| store::writes(WORDS, cut));
     }
     end(number)
 }

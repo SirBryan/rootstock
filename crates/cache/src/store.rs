@@ -1034,6 +1034,48 @@ impl Store {
     }
 }
 
+/// A record of a file that isn't as it was written, though its batch's index says that it is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Torn {
+    /// Where its batch begins in the file, and how many records are before it there.
+    pub batch: usize,
+    pub number: usize,
+    /// Where its bytes are in the file.
+    pub bytes: Range<usize>,
+}
+
+/// How many records a file has, and those that are [`Torn`]. A machine makes the units of these once more, so they cost time alone. For whoever checks
+/// that a machine which had the time to finish has left none.
+pub fn torn(file: &dyn File) -> (usize, Vec<Torn>) {
+    let (ring, _) = Ring::open(file);
+    let (mut count, mut torn) = (0, Vec::new());
+    let (mut at, end) = (ring.places().start, ring.places().end);
+    while at < end {
+        let Ok(index) = Index::read(file, ring.blocks(), at) else {
+            at += 1;
+            continue;
+        };
+        let (batch, place) = (ring.blocks().at(at), place(&index.identity));
+        for (number, (record, _)) in index.records(at).enumerate() {
+            let range = record.range();
+            let bytes = batch + range.start..batch + range.end;
+            let its = file
+                .one(bytes.start, bytes.len())
+                .map(|its| sum(place.wrapping_add(record.start.into()), &its).to_le_bytes());
+            count += 1;
+            if its != Ok(record.sum) {
+                torn.push(Torn {
+                    batch,
+                    number,
+                    bytes,
+                });
+            }
+        }
+        at += (index.len / ALIGN) as u64;
+    }
+    (count, torn)
+}
+
 /// Goes over the units of a file whose bytes mean what they do here, by whatever translator, but for those of [regions](Region). For whoever
 /// counts what units are like.
 pub fn units(file: &dyn File, mut each: impl FnMut(&Image)) {
@@ -1504,6 +1546,47 @@ mod tests {
                 "{kept} bytes kept"
             );
         }
+    }
+
+    /// A monitor gives a batch's first block last, and its machine may end before or behind that.
+    #[test]
+    fn a_batch_without_its_first_block_is_not_there_and_the_next_one_goes_to_its_place() {
+        let (a, b, c) = (full(0), full(4), full(8));
+        let many: Vec<_> = (3..43).map(|page| (PageDigest(page), Ctx(0), &b)).collect();
+        let mut whole = Batches::new();
+        whole.add(&IDENTITY, &[(ONE, Ctx(0), &a)]);
+        let place = whole.ring.end();
+        whole.add(&IDENTITY, &many);
+        let end = whole.ring.end();
+        let at = whole.ring.blocks().at(place);
+        assert!(end > place + 2, "{} blocks", end - place);
+        assert_eq!(torn(&Bytes(&whole.bytes)), (41, Vec::new()));
+        for is_there in [false, true] {
+            let mut bytes = whole.bytes.clone();
+            if !is_there {
+                bytes[at..][..ALIGN].fill(0);
+            }
+            let ring = Store::open(&Bytes(&bytes), &wanted(&IDENTITY), usize::MAX).ring;
+            assert_eq!(ring.end(), if is_there { end } else { place });
+            let mut next = Batches { bytes, ring };
+            next.add(&IDENTITY, &[(TWO, Ctx(0), &c)]);
+            let count = if is_there { 42 } else { 2 };
+            assert_eq!(torn(&Bytes(&next.bytes)), (count, Vec::new()));
+            for (page, unit, is_there) in [
+                (ONE, &a, true),
+                (PageDigest(3), &b, is_there),
+                (PageDigest(42), &b, is_there),
+                (TWO, &c, true),
+            ] {
+                let found = get(&next.bytes, page, Ctx(0));
+                assert_eq!(found.first(), is_there.then_some(unit));
+            }
+        }
+        // The other way round its head says that all is there.
+        whole.bytes[at + ALIGN..][..ALIGN].fill(0);
+        let (count, torn) = torn(&Bytes(&whole.bytes));
+        assert_eq!(count, 41);
+        assert!(!torn.is_empty() && torn.iter().all(|record| record.batch == at));
     }
 
     #[test]

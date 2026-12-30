@@ -101,6 +101,21 @@ mod tests {
         bytes.split_off(first.map_or(bytes.len(), |first| first * 4096))
     }
 
+    /// A translation file's bytes.
+    struct Whole(Vec<u8>);
+
+    impl cache::store::File for Whole {
+        fn size(&self) -> usize {
+            self.0.len()
+        }
+
+        fn read(&self, at: usize, to: &mut [u8]) -> bool {
+            let bytes = at.checked_add(to.len());
+            let bytes = bytes.and_then(|end| self.0.get(at..end));
+            bytes.inspect(|bytes| to.copy_from_slice(bytes)).is_some()
+        }
+    }
+
     /// The units in a translation file that were made as somebody needed them, by its batches: `cache`'s `store.rs` has their form. What
     /// was made with more care, and what is known of pages, is not in it.
     #[derive(Default)]
@@ -115,6 +130,9 @@ mod tests {
         /// Reads what came since. Returns the bytes of units, and how many units came again: the file had one for each of their words. Where
         /// an idle vCPU has made all of a page's units anew, those before are no longer there.
         fn read(&mut self, path: &Path) -> (usize, usize) {
+            // A monitor compares the sums, and makes what isn't as it was written once more. A machine that ended or was suspended leaves none of that.
+            let (records, torn) = cache::store::torn(&Whole(std::fs::read(path).unwrap()));
+            assert!(torn.is_empty(), "of {records} records: {torn:?}");
             let mut bytes = batches(path);
             // The last units may end in zeros.
             bytes.resize(bytes.len() + 4096, 0);

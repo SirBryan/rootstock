@@ -257,17 +257,38 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn what_lies_in_many_places_of_memory_is_whole_in_the_translation_file() {
-        let path = std::env::temp_dir().join(format!("in-places-{}", std::process::id()));
-        let mut machine = selftest(19, 1);
+        let words = in_places(19);
+        let mut words = (0_u64..).zip(&words);
+        assert!(words.all(|(number, word)| *word == number.to_le_bytes()));
+    }
+
+    /// A batch starts with a head that says what follows. The place of one that a suspended machine had given the VMM only in part had that head and
+    /// zeros behind it: each start read it for nothing, and no other batch ever went there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
+    fn what_a_machine_that_ends_has_not_given_whole_has_no_first_bytes_in_the_translation_file() {
+        let words = in_places(20);
+        let (first, rest) = words.split_at(4096 / 8);
+        assert!(first.iter().all(|word| *word == [0; 8]));
+        let there = (4096 / 8..).zip(rest);
+        let there = there.filter(|(number, word)| **word == u64::to_le_bytes(*number));
+        let there = there.count();
+        assert!(there > 0 && there < rest.len(), "{there} of {}", rest.len());
+    }
+
+    /// The words that a self-test has written to a translation file from places all over the memory.
+    #[cfg(target_os = "linux")]
+    fn in_places(test: u64) -> Vec<[u8; 8]> {
+        let path = std::env::temp_dir().join(format!("in-places-{test}-{}", std::process::id()));
+        let mut machine = selftest(test, 1);
         machine.store = Some(path.clone());
         machine.store_len = 64 << 20;
         let outcome = machine.run().unwrap();
         let file = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         ends(&outcome, &End::Off);
-        let words = &file.as_chunks::<8>().0[..100 << 10];
-        let mut words = (0_u64..).zip(words);
-        assert!(words.all(|(number, word)| *word == number.to_le_bytes()));
+        file.as_chunks::<8>().0[..100 << 10].to_vec()
     }
 
     #[test]

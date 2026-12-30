@@ -242,16 +242,17 @@ pub(crate) fn finish(kept: &Kept<'_>) {
     );
 }
 
-/// Has so many words written to the file's first bytes, each with its number, from more places than two lists have.
+/// Has so many words written to the file's first bytes, each with its number, from more places than two lists have. If it is `cut`, no list goes
+/// there but the first.
 #[cfg(feature = "selftest")]
-pub(crate) fn writes(words: u64) {
+pub(crate) fn writes(words: u64, cut: bool) {
     let mut bytes = Vec::with_capacity(words as usize * 8);
     (0..words).for_each(|word| bytes.extend(word.to_le_bytes()));
     let parts = heap::parts(bytes.as_ptr(), bytes.len() as u64).count();
     assert!(parts as u64 > 2 * ITEMS, "it lies in {parts} places");
     FILE.hand(Vec::from([Act::Write { to: 0, bytes }]));
     #[expect(clippy::disallowed_methods, reason = "nobody else wants anything")]
-    while !FILE.ready() {
+    while !(if cut { is_through() } else { FILE.ready() }) {
         core::hint::spin_loop();
     }
     assert!(FILE.took(), "some of it is not in the file");
@@ -442,11 +443,14 @@ impl Host for Disk {
         for act in acts {
             let (what, range) = match act {
                 Act::Write { to, bytes } => {
-                    let mut to = to as u64;
+                    let (mut to, first) = (to as u64, list.next.len());
                     for (at, len) in heap::parts(bytes.as_ptr(), bytes.len() as u64) {
                         list.next.push(item(Do::Write, at, to, len));
                         to += len;
                     }
+                    // The first bytes say what the others are. A machine that is suspended between two lists never gives the second: then nobody
+                    // is to find the first ones, and what is written next takes that place.
+                    list.next[first..].rotate_left(1);
                     list.writes.push(bytes);
                     continue;
                 }
