@@ -101,6 +101,9 @@ A test of its own holds it: `a_unit_that_goes_as_a_vcpu_looks_at_its_tables_is_n
 
 - There is a second and rarer way to the same fault, over what a virtual processor remembers of the calls that it is in. We found it by reading the source.
   Our tests can show it step by step; we haven't seen it in a guest. It is closed in the next version.
+- There is a third way, in all versions so far: a page of code is taken from one program while another still has it at the same address, and a virtual processor of the first has looked
+  for that page right before. It can then run the page's old code for a moment. A test that tries random orders of such steps found it on 29 December; we know of no guest that met it.
+  The next version closes it too.
 - And all those of [0.1.0-beta.5](CHANGELOG.md#010-beta5---2026-12-29).
 
 ## 0.1.0-beta.5 - 2026-12-29
