@@ -1048,6 +1048,9 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
 
 **`abi`.** `crates/abi/src/lib.rs` is the reference: the machine's memory layout, the state each vCPU starts in, `Boot`, `Shared`, and the calls. In short:
 - The monitor is a flat file. The VMM puts it, its heap, the code cache, `Boot` and `Shared` below 4 GiB, and starts all vCPUs at once in 64-bit mode, on page tables that map everything at its own address.
+- **Where the kernel's translated code begins stands in the image's header**: `ImageHeader.own_cpus` has from bit 16 (`KERNELS_CODE`) on how many MiB before the end of `Boot.cache` that is, as the VMM gave it, rounded down to
+  2 MiB. The code fills some 40 MiB from there up. No other code runs as much, so where a host has few large pages a VMM takes some for it before the guest has its memory. It is a hint that nothing else rests on: a wrong one
+  costs these pages. It doesn't hold where the memory for code is less than eight times as long, as the kernel's part is smaller then, and a VMM leaves it. 0: the monitor is older and doesn't say.
 - **ARM physical addresses below 4 GiB are placed elsewhere** (`Boot::guest_physical`), since the x86 APIC pages would fall into the ARM machine's PCI window.
 - **Device access: the monitor does one plain `mov` of 1 to 8 bytes at the device's guest-physical address**, which leaves the VM as an ordinary MMIO exit. Doorbells with an `ioeventfd` then work
   as they do for x86-64 guests. What the guest maps as ARM device memory always goes this way; what it maps as normal memory is mapped, whatever is behind it.
