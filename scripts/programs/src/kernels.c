@@ -555,6 +555,44 @@ static void half_first(void) {
 }
 static u64 half_says(void) { return sum(to, ACROSS * DOWN); }
 
+/* pixels: a picture of 640 by 400 in three bytes a pixel becomes one of four, with red and blue changed and all of it opaque, and that one is
+   laid half over another in three bytes, where it isn't clear, as drawing and saving pictures do. */
+enum { PIXELS = 640 * 400 };
+FEW static void to_four(u8 *restrict out, const u8 *restrict in) {
+	for (int i = 0; i < PIXELS; i++) {
+		out[4 * i] = in[3 * i + 2];
+		out[4 * i + 1] = in[3 * i + 1];
+		out[4 * i + 2] = in[3 * i];
+		out[4 * i + 3] = 255;
+	}
+}
+FEW static void half_over(u8 *restrict out, const u8 *restrict in) {
+#ifdef __aarch64__
+	for (int i = 0; i < PIXELS; i += 16) {
+		uint8x16x4_t over = vld4q_u8(in + 4 * i);
+		uint8x16x3_t under = vld3q_u8(out + 3 * i);
+		uint8x16_t clear = vcltq_u8(over.val[3], vdupq_n_u8(128));
+		for (int c = 0; c < 3; c++) under.val[c] = vbslq_u8(clear, under.val[c], vrhaddq_u8(under.val[c], over.val[2 - c]));
+		vst3q_u8(out + 3 * i, under);
+	}
+#else
+	for (int i = 0; i < PIXELS; i++)
+		for (int c = 0; c < 3; c++)
+			if (in[4 * i + 3] > 127) out[3 * i + c] = (out[3 * i + c] + in[4 * i + 2 - c] + 1) >> 1;
+#endif
+}
+static void pixels_first(void) {
+	bytes_first();
+	memset(spare, 0, sizeof spare);
+	memset(to, 0, sizeof to);
+}
+static void pixels_work(void) {
+	memset(to, 0, 3 * PIXELS);
+	to_four(spare, from);
+	half_over(to, spare);
+}
+static u64 pixels_say(void) { return sum(spare, 4 * PIXELS) ^ sum(to, 3 * PIXELS); }
+
 /* jpeg: the second half of a decoder: 8 by 8 pieces are turned back into pixels, colours are made twice as wide, and
    all of it becomes RGBA. */
 enum { PIECES = 512 };
@@ -1123,6 +1161,7 @@ static const struct {
 	{"layer", bytes_first, layer, 15, sums_say, 0xad20f832405b6067},
 	{"matrix-bytes", bytes_first, matrix_work, 8, matrix_says, 0x20fe5d9136ffec2e},
 	{"half", half_first, half_work, 100, half_says, SAME(0xf757844889b26f28, 0xdf7e9aa296f437e7)},
+	{"pixels", pixels_first, pixels_work, 40, pixels_say, 0x7bc8eef7242f61bf},
 	{"jpeg", jpeg_first, jpeg_work, 12, jpeg_says, 0x20151ddb0d1c21c2},
 	{"png", png_first, png_work, 8, to_says, 0x854751da623ee3fa},
 	{"video", video_first, video_work, 15, video_says, 0x4f35483b480faf44},

@@ -659,6 +659,31 @@ fn a_disassembler_reads_the_rarer_forms() {
                 text,
             );
         }
+        let text = format!("vpermb zmm{to},zmm{a},zmm{b}");
+        add(&mut asm, &|asm| asm.vector(VPERMB.widest(), d, n, m), text);
+        let text = format!("vinserti32x4 zmm{to},zmm{a},xmm{b},0x2");
+        let insert = VINSERTI128.widest();
+        add(&mut asm, &|asm| asm.vector_imm(insert, d, n, m, 2), text);
+        let text = format!("vinserti64x4 zmm{to},zmm{a},ymm{b},0x1");
+        add(
+            &mut asm,
+            &|asm| asm.vector_imm(VINSERTI64X4, d, n, m, 1),
+            text,
+        );
+        let text = format!("vextracti32x4 xmm{to},zmm{a},0x3");
+        let extract = VEXTRACTI128.widest();
+        add(
+            &mut asm,
+            &|asm| asm.vector_into(extract, d, n, Some(3)),
+            text,
+        );
+        let text = format!("vmovups ZMMWORD PTR [rsi],zmm{to}");
+        let store = VMOVUPS_STORE.widest();
+        add(
+            &mut asm,
+            &|asm| asm.vector_store(store, Mem::at(RSI, 0), d),
+            text,
+        );
         let text = format!("vpmovdw xmm{to},ymm{a}");
         add(
             &mut asm,

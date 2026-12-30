@@ -5,6 +5,7 @@ dot-unsigned kernels 200 dot-unsigned
 dot-mixed kernels 200 dot-mixed
 matrix-bytes kernels 200 matrix-bytes
 half kernels 200 half
+pixels kernels 200 pixels
 jpeg kernels 200 jpeg
 png kernels 200 png
 video kernels 200 video

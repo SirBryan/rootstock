@@ -37,6 +37,9 @@ QEMU, must have the same one.
 - On CPUs without AVX-512 code that uses more vector registers than there is room for keeps in the CPU what it writes often, before what it only reads. The product of matrices with four rows
   by eight columns takes 29 % less time on a Core i9-13900H, with six rows 6 %, and a loop that sums something up while it uses 15 other registers 16 %.
 - Programs that write code as they run, as Java and browsers do, wait less: the first of the two `DSB`s around each `IC IVAU` no longer stops the virtual processor.
+- Pictures with three or four bytes a pixel, as libjpeg-turbo and OpenCV read and write them, and other data by threes: an LD3 or ST3 takes 1.4 to 4 times less time on a Ryzen 7 8745H, and
+  with 32 or 64 bits an element 1.4 to 3.6 times less on a Core i9-13900H. A program of ours that
+  changes the order of a picture's colours and lays it over another takes 19 % less on the Ryzen.
 
 ### Changed
 

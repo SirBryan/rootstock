@@ -309,6 +309,8 @@ pub(crate) const VBROADCASTI128: Vop = Vop::new(P66, 2, 0x5a, W0, E0).wide();
 pub(crate) const VPERMQ: Vop = Vop::new(P66, 3, 0x00, W1, E1).wide();
 pub(crate) const VINSERTI128: Vop = Vop::new(P66, 3, 0x38, W0, E0).wide();
 pub(crate) const VEXTRACTI128: Vop = Vop::new(P66, 3, 0x39, W0, E0).wide();
+// The upper half of 512 bits.
+pub(crate) const VINSERTI64X4: Vop = Vop::new_evex(P66, 3, 0x3a, W1).widest();
 pub(crate) const VPERM2I128: Vop = Vop::new(P66, 3, 0x46, W0, NO).wide();
 pub(crate) const VSHA512MSG1: Vop = Vop::new(PF2, 2, 0xcc, W0, NO).wide();
 pub(crate) const VSHA512MSG2: Vop = Vop::new(PF2, 2, 0xcd, W0, NO).wide();
@@ -389,6 +391,7 @@ evex! {
     VPBLENDMB     P66 2 0x66 W0,
     VPBLENDMW     P66 2 0x66 W1,
     VPERMI2B      P66 2 0x75 W0,
+    VPERMB        P66 2 0x8d W0,
     VPCMPUD       P66 3 0x1e W0,
     VPCMPUQ       P66 3 0x1e W1,
     VPCMPD        P66 3 0x1f W0,

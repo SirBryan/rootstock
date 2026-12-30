@@ -279,6 +279,8 @@ pub(crate) struct Vop {
     vex: bool,
     /// 256 bits instead of 128.
     wide: bool,
+    /// 512 bits, and `wide` too.
+    widest: bool,
     /// Under the mask register `k1`: what its lanes do that are off.
     masked: Option<Off>,
 }
@@ -391,6 +393,7 @@ impl Vop {
             evex,
             vex: true,
             wide: false,
+            widest: false,
             masked: None,
         }
     }
@@ -410,6 +413,15 @@ impl Vop {
 
     pub(crate) const fn wide_if(self, wide: bool) -> Vop {
         Vop { wide, ..self }
+    }
+
+    /// The same on 512 bits, which AVX-512 has. Constants for it come from [`Asm::constant_four`].
+    pub(crate) const fn widest(self) -> Vop {
+        Vop {
+            wide: true,
+            widest: true,
+            ..self
+        }
     }
 
     /// A comparison in the form that writes the mask register.
@@ -1688,6 +1700,21 @@ impl Asm {
         Vm::Constant(index)
     }
 
+    /// A constant for a source of 512 bits, the lowest part first.
+    pub(crate) fn constant_four(&mut self, four: [u128; 4]) -> Vm {
+        let known = self.constants.windows(4).position(|known| known == four);
+        let index = known.unwrap_or_else(|| {
+            self.constants.extend(four);
+            self.constants.len() - 4
+        }) as u16;
+        for pair in [index, index + 2] {
+            if !self.pairs.contains(&pair) {
+                self.pairs.push(pair);
+            }
+        }
+        Vm::Constant(index)
+    }
+
     /// A constant for [`Vm::Constant`]. The same value is kept once.
     pub(crate) fn constant(&mut self, value: u128) -> Vm {
         let known = self.constants.iter().position(|&known| known == value);
@@ -1738,10 +1765,11 @@ impl Asm {
             Vm::Mem(_) | Vm::Constant(_) => 0,
         };
         if let Vm::Constant(index) = rm {
-            let whole = !op.wide || self.pairs.contains(&index) || is_half(op);
+            let pair = |index| self.pairs.contains(&index);
+            let whole = !op.wide || is_half(op) || pair(index) && (!op.widest || pair(index + 2));
             debug_assert!(whole, "half a constant: {op:?}");
         }
-        if (reg | v | high) >= 16 || !op.vex || op.masked.is_some() {
+        if (reg | v | high) >= 16 || !op.vex || op.masked.is_some() || op.widest {
             return self.evex(op, reg, v, rm, immediate);
         }
         let rm = self.vector_added(rm);
@@ -1804,7 +1832,7 @@ impl Asm {
         }
     }
 
-    /// The form that reaches registers 16 to 31.
+    /// The form that reaches registers 16 to 31, and 512 bits.
     fn evex(&mut self, op: Vop, reg: u8, v: u8, rm: Vm, immediate: u8) {
         assert!(op.evex.is_some(), "no form for 32 registers: {op:?}");
         let rm = self.vector_added(rm);
@@ -1818,7 +1846,7 @@ impl Asm {
             not(reg >> 3) << 7 | not(x) << 6 | not(b) << 5 | not(reg >> 4) << 4 | op.map,
             u8::from(op.evex == Some(true)) << 7 | (!v & 15) << 3 | 4 | op.prefix,
             u8::from(op.masked == Some(Off::Zero)) << 7
-                | u8::from(op.wide) << 5
+                | (u8::from(op.wide) + u8::from(op.widest)) << 5
                 | not(v >> 4) << 3
                 | (u8::from(op.masked.is_some()) * MASK),
             op.opcode,
