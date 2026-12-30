@@ -15,6 +15,9 @@ Monitor ABI 8, as before.
 - In all betas before this one, up to 900 KB of what was translated last before a machine shut down could be missing from the translation file, once the
   monitor's memory was in small pieces. The next start translated it again. Now it is written, and the monitor's log says so if anything on its way to the
   file is not in it.
+- In all betas before this one a program could run another program's code. It took two programs that share a page of code and have different pages behind it at the same
+  addresses, and room being made for new code in the very moment in which one of them came to the shared page. A test with orders of steps chosen at random found it; we know of
+  nobody who met it.
 - Once the room for translated code was full, as it is after some minutes with many programs or an iOS simulator, a virtual processor that made room for more finished that
   before it took an interrupt. Now an interrupt can stop it between two pieces of that work, and it goes on afterwards. Where eight wanted room at once, one of them still heard nothing for
   up to 6.8 ms in our test, on a Zen 4 with nothing else to do.
