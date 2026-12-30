@@ -136,7 +136,8 @@ pub(crate) struct Zeros {
     /// For each register, which of its lanes are known to be no NaN: a bit for each S, and above them one
     /// for each D. Known from a comparison for less, which traps for a quiet NaN as for a signaling one, and
     /// from there on for a result whose operands are all known: only an invalid operation makes a NaN of
-    /// numbers, and that traps. After a trap the runtime goes on in a new unit, which knows nothing.
+    /// numbers, and that traps. After a trap the runtime goes on in a new unit, which knows nothing. The two bits above are for all lanes
+    /// of S together, the place in [`NO_SMALLER`] of what they are known for.
     numbers: [u8; 32],
     /// The upper halves of the CPU's registers 0 to 15 are clear, while [`crate::asm::Asm::halves_writes`] is this.
     clear: Option<u32>,
@@ -196,6 +197,10 @@ impl Zeros {
         numbers != 0 || same.is_some() || rounds.is_some() || spread.is_some() || clear.is_some()
     }
 }
+
+/// Each lane of S is zero or no smaller than 2 to the power of minus this: nothing known; an estimate of a root, whose operand is below
+/// 2^128; a step of Newton's; and a product of the two, half of which is no denormal number yet.
+const NO_SMALLER: [Option<u8>; 4] = [None, Some(64), Some(47), Some(125)];
 
 /// The bits of [`Zeros::numbers`] for these lanes, S or D.
 pub(crate) const fn number_bits(lanes: Lanes, esz: Size) -> u8 {
@@ -336,6 +341,25 @@ impl Emitter<'_> {
     /// From here on they are.
     pub(crate) fn vector_numbers_are(&mut self, register: V, bits: u8) {
         self.zeros.numbers[usize::from(register.0)] |= bits;
+    }
+
+    /// What each lane of S is no smaller than if it is not zero: 2 to the power of minus this, which is at most 125. `None`: not known.
+    pub(crate) fn vector_no_smaller(&self, register: V) -> Option<u8> {
+        let place = self.zeros.numbers[usize::from(register.0)] >> 6;
+        self.counted_on(place != 0);
+        NO_SMALLER[usize::from(place)]
+    }
+
+    /// The register was just written, and that holds for all of its lanes. Any other value is not remembered as it is, but as the
+    /// next larger one that there is.
+    pub(crate) fn vector_is_no_smaller(&mut self, register: V, than: u8) {
+        let place = match than {
+            ..=47 => 2,
+            48..=64 => 1,
+            65..=125 => 3,
+            _ => 0,
+        };
+        self.zeros.numbers[usize::from(register.0)] |= place << 6;
     }
 
     /// Whether two registers are known to be equal.

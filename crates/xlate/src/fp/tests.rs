@@ -986,6 +986,70 @@ fn estimates_are_those_of_arm_for_all_digits() {
     }
 }
 
+/// Three of Newton's steps from an estimate of a root, and two from one of a reciprocal. What is known of a register from the instructions
+/// before leaves looks out, and each step here is one that could need them: for a NaN, zero, the infinite, and the largest and the least.
+#[test]
+fn steps_from_estimates_are_those_of_arm_for_any_operand() {
+    // FRSQRTE V2, V1; and three times FMUL V3, V1, V2; FRSQRTS V4, V3, V2; FMUL V2, V2, V4. FRECPE V5, V1; and twice FRECPS V6, V1, V5;
+    // FMUL V5, V5, V6. FRSQRTS V7, V4, V6; FRSQRTS V8, V2, V1; FMLA V8, V2, V4
+    let root = [0x6e22_dc23, 0x4ea2_fc64, 0x6e24_dc42].repeat(3);
+    let one = [0x4e25_fc26, 0x6e26_dca5].repeat(2);
+    let last = [0x4ea6_fc87, 0x4ea1_fc48, 0x4e24_cc48];
+    let full: Vec<u32> = [&[0x6ea1_d822][..], &root, &[0x4ea1_d825], &one, &last].concat();
+    let low = full.iter().map(|word| word & !(1 << 30)).collect();
+    // The same of one lane: FMUL and FMADD are other instructions.
+    let root = [0x1e22_0823, 0x5ea2_fc64, 0x1e24_0842].repeat(3);
+    let one = [0x5e25_fc26, 0x1e26_08a5].repeat(2);
+    let last = [0x5ea6_fc87, 0x5ea1_fc48, 0x1f04_2048];
+    let single = [&[0x7ea1_d822][..], &root, &[0x5ea1_d825], &one, &last].concat();
+    let numbers = borders(Size::S, 0);
+    let mut random = Random(9);
+    let mut window = Box::new([0; WINDOW_BYTES]);
+    for features in [Features::default(), Features::AVX512] {
+        if features == Features::AVX512 && !is_x86_feature_detected!("avx512vbmi") {
+            continue;
+        }
+        let mut tester = tester(features).unwrap();
+        for words in [&full, &low, &single] {
+            let program = Program {
+                words: words.clone(),
+                vectors: [1; 4],
+                generals: [31; 3],
+                size: Size::S,
+                packed: true,
+                integers: false,
+                brain: false,
+                shortened: false,
+            };
+            for turn in 0..4000 {
+                let mut before = start(&mut random, &program);
+                // Now and then with FZ, with DN and with both.
+                before.fpcr = [0, 0, 1 << 24, 1 << 25, 3 << 24][turn % 5];
+                before.v[1] = (0..4).fold(0, |all, _| {
+                    let special = random.below(8) == 0;
+                    let number = if special {
+                        numbers[random.below(numbers.len() as u64) as usize]
+                    } else {
+                        random.bits() >> 33
+                    };
+                    all << 32 | u128::from(number)
+                });
+                let (after, loose) = expected(&before, words);
+                let mut now = before;
+                let mut memory = Window {
+                    at: WINDOW_AT,
+                    bytes: &mut window,
+                };
+                let outcome = tester.run(words, &mut now, &mut memory);
+                now.fpsr = now.fpsr & !loose | after.fpsr & loose;
+                assert_eq!(outcome, Outcome::Done);
+                let told = || describe(&program, &before, &after, &now);
+                assert!(now == after, "{}", told());
+            }
+        }
+    }
+}
+
 /// For a host with these features: with AVX-512, 32 vector registers instead of 16.
 fn tester(features: Features) -> Result<Tester<Translator>, Error> {
     let plan = Plan::new(features);

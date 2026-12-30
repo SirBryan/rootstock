@@ -215,6 +215,8 @@ pub(crate) enum Away {
     /// To the runtime, which does the access by hand, and then to the next instruction by a way out. But if a unit has
     /// written a register of the page tables since the host last followed them, as [`Away::Tables`].
     ByHand(Option<u32>),
+    /// To the runtime, which does the instruction, that accesses nothing, and then to the next one by a way out.
+    Operate,
     /// Has the host follow the page tables, and then back into the same instruction at this position, where nothing has been
     /// done yet and no scratch register holds anything.
     Tables(u32),
@@ -1215,6 +1217,15 @@ impl<'a> Emitter<'a> {
         self.asm.aim(jump, back);
     }
 
+    /// The runtime has done the instruction `word` of the step `at`, and the vCPU goes on with the next one by a way out.
+    fn go_on_elsewhere(&mut self, at: usize, word: u32) {
+        self.flags = Flags::SAVED;
+        self.rearrange(self.maps.plan(), word, 0);
+        self.open_users(false, word, 0);
+        self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
+        self.exit(&self.steps[at], i64::from(word) + 1);
+    }
+
     /// Calls the runtime off the main way, in a row that begins here.
     fn stub_aside(&mut self, id: Stub, word: u32, commit: u16) {
         self.stub_since(self.asm.position(), id, word, commit);
@@ -1331,11 +1342,11 @@ impl<'a> Emitter<'a> {
                         self.asm.land(current);
                     }
                     self.stub_aside(Stub::Mem(0), word, commit);
-                    self.flags = Flags::SAVED;
-                    self.rearrange(self.maps.plan(), word, 0);
-                    self.open_users(false, word, 0);
-                    self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
-                    self.exit(&self.steps[cold.at], i64::from(word) + 1);
+                    self.go_on_elsewhere(cold.at, word);
+                }
+                Away::Operate => {
+                    self.stub_aside(Stub::Op(0), word, commit);
+                    self.go_on_elsewhere(cold.at, word);
                 }
                 Away::Flags(nzcv, back) => {
                     // With the feature `count` there is a row before this one.
@@ -2095,6 +2106,12 @@ impl<'a> Emitter<'a> {
     pub(crate) fn rare_if(&mut self, cc: Cc) {
         let jump = self.asm.jump_if(cc);
         self.leave(jump, Away::Through(Stub::Op(0), 0), false);
+    }
+
+    /// The same where this unit counts on what `cc` says from here on: the vCPU goes on with the next instruction through a lookup.
+    pub(crate) fn rare_elsewhere_if(&mut self, cc: Cc) {
+        let jump = self.asm.jump_if(cc);
+        self.leave(jump, Away::Operate, false);
     }
 
     /// The same behind changes that have all been put back, so that the instruction can be started again.

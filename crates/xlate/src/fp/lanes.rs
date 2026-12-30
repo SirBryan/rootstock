@@ -624,8 +624,11 @@ impl Emitter<'_> {
         let m = self.second(vm, shape, u);
         let bits = number_bits(shape.lanes, shape.esz);
         let known = self.vector_has_numbers(vn, bits) && self.vector_has_numbers(vm, bits);
+        let is_product = op.all[0] == VMULPS;
+        let than = is_product.then(|| self.factors_no_smaller(shape.esz, vn, vm));
         self.calculate(op, shape, vd, n, m, clear);
         self.numbers_from(known, shape, vd);
+        self.product_is_no_smaller(vd, than.flatten());
     }
 
     /// FABD.
@@ -889,30 +892,78 @@ impl Emitter<'_> {
         let [t, u, w] = self.vector_scratch();
         let n = self.source(vn, shape, w);
         let m = self.source(vm, shape, u);
-        self.trap_nans(shape, t, n, m.into());
+        let known = self.trap_unknown_nans(shape, t, [(vn, n), (vm, m)]);
         let [n, m] = self.zero_together(shape, n, m);
         let two = self.lanes_of(shape, power(shape.esz, 1));
         self.vector1(VMOVAPS, t, two);
         self.asm.vector(shape.of(NMADD), t, n, m);
         self.write_lanes(vd, shape, t, shape.lanes != Lanes::Low);
+        self.numbers_from(known, shape, vd);
     }
 
-    /// FRSQRTS: half of 3 - n * m, rounded once. So it is 1.5 - n/2 * m, but where the half is a denormal
-    /// number, which can be short of a bit, and with FPCR.FZ set would be zero.
+    /// FRSQRTS: half of 3 - n * m, rounded once. So it is 1.5 less one factor times half of the other. But where that half is a
+    /// denormal number, it can be short of a bit, and with FPCR.FZ set it would be zero. So half is taken of the second factor if that is
+    /// known to be large enough, as in a step of Newton's, which has the estimate there, and else of the first, after a look at it.
     fn root_step(&mut self, shape: Shape, vd: V, vn: V, vm: V) {
         let [t, u, w] = self.vector_scratch();
         let n = self.source(vn, shape, w);
         let m = self.source(vm, shape, u);
-        self.trap_nans(shape, t, n, m.into());
-        self.between_zero_and(least(shape.esz) + 1, shape, t, n);
-        self.rare_if_any(shape, t);
+        let known = self.trap_unknown_nans(shape, t, [(vn, n), (vm, m)]);
         let half = self.lanes_of(shape, power(shape.esz, -1));
-        self.asm.vector(shape.of(MUL), w, n, half);
-        let [w, m] = self.zero_together(shape, w, m);
+        let factors = if shape.esz == Size::S && self.vector_no_smaller(vm).is_some() {
+            self.asm.vector(shape.of(MUL), u, m, half);
+            [n, u]
+        } else {
+            self.between_zero_and(least(shape.esz) + 1, shape, t, n);
+            self.rare_if_any(shape, t);
+            self.asm.vector(shape.of(MUL), w, n, half);
+            [w, m]
+        };
+        let [n, m] = self.zero_together(shape, factors[0], factors[1]);
         let from = self.lanes_of(shape, one_and_a_half(shape.esz));
         self.vector1(VMOVAPS, t, from);
-        self.asm.vector(shape.of(NMADD), t, w, m);
+        self.asm.vector(shape.of(NMADD), t, n, m);
         self.write_lanes(vd, shape, t, shape.lanes != Lanes::Low);
+        self.numbers_from(known, shape, vd);
+        if shape.esz == Size::S {
+            // The product has 48 digits, so what is left of 3 is zero or no less than 2^-46.
+            self.vector_is_no_smaller(vd, 47);
+        }
+    }
+
+    /// [Traps](Emitter::trap_nans) for a NaN in one of two registers with these values, unless none is known to be there. Whether that is
+    /// known then: if so, the result is a number too.
+    fn trap_unknown_nans(&mut self, shape: Shape, scratch: Xmm, of: [(V, Xmm); 2]) -> bool {
+        let [(vn, n), (vm, m)] = of;
+        let bits = number_bits(shape.lanes, shape.esz);
+        if self.vector_has_numbers(vn, bits) && self.vector_has_numbers(vm, bits) {
+            return true;
+        }
+        self.trap_nans(shape, scratch, n, m.into());
+        if self.is_checked() {
+            return false;
+        }
+        self.vector_numbers_are(vn, bits);
+        self.vector_numbers_are(vm, bits);
+        true
+    }
+
+    /// `vd` has got the product of two registers of which this is [known](Emitter::factors_no_smaller).
+    pub(super) fn product_is_no_smaller(&mut self, vd: V, than: Option<u8>) {
+        if let Some(than) = than {
+            self.vector_is_no_smaller(vd, than);
+        }
+    }
+
+    /// What a product of singles is [no smaller than](Emitter::vector_no_smaller), if it is not zero and both factors are known to be large
+    /// enough for a product that is no denormal number, nor has a half that is one.
+    pub(super) fn factors_no_smaller(&self, esz: Size, vn: V, vm: V) -> Option<u8> {
+        if esz != Size::S {
+            return None;
+        }
+        let n = self.vector_no_smaller(vn)?;
+        let than = n.checked_add(self.vector_no_smaller(vm)?)?;
+        (than <= 125).then_some(than)
     }
 
     // ------------------------------------------------------------------ neighbours

@@ -637,8 +637,10 @@ impl Emitter<'_> {
             self.asm.vector(VXORPS, to, to, sign);
         }
         let known = [vn, vm].map(|v| self.vector_has_numbers(v, number_bits(Lanes::One, size)));
+        let than = self.factors_no_smaller(size, vn, vm);
         self.write_float(vd, size, to, clean);
         self.numbers_from_one(known == [true; 2], size, vd);
+        self.product_is_no_smaller(vd, than);
     }
 
     /// x86 gives its second operand for two zeros, so it is asked both ways round.
