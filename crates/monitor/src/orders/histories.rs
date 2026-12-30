@@ -4313,9 +4313,14 @@ fn who_is_let_in_at_a_shut_gate_is_in_no_page_that_went_meanwhile() {
             let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], global);
             words.insert(last(1) + 8, page(frame(1), !global));
             let again = [Tell, Await(2)];
-            // Without a change of memory, both programs have the same page there.
+            // Without a change of memory, both programs have the same page there. And a `TLBI` for an ASID takes nothing from pages that are
+            // global, so its `dsb` waits for nobody.
             let is_same = matches!(change[0], Tlbi(..));
-            let lacks = if is_same { &[Event::Other][..] } else { &[] };
+            let lacks = match (is_same, global) {
+                (true, GLOBAL) => &[Event::Other, Event::Waits][..],
+                (true, _) => &[Event::Other],
+                _ => &[],
+            };
             hold_without(
                 lacks,
                 &History {
@@ -8527,14 +8532,15 @@ impl Helped {
         hold_without(lacks, &history);
         hold_stops(&history, &[(helper, 1, 200)], &[0, 1, 2, helper]);
         hold_stops(&history, &[(helper, 1, 200)], &[1, 2, 0, helper]);
+        // The second one may need some 200 steps to where its change meets anybody.
         hold_stops(
             &history,
-            &[(helper, 3, 120), (0, 7, 200)],
+            &[(helper, 3, 120), (0, 7, 260)],
             &[helper, 1, 2, 0],
         );
         hold_stops(
             &history,
-            &[(helper, 3, 120), (1, 7, 200)],
+            &[(helper, 3, 120), (1, 7, 260)],
             &[helper, 2, 0, 1],
         );
     }

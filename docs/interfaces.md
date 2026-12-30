@@ -1165,7 +1165,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **What the cache knows of a unit stays as long as its memory**, and is freed in the same step. It changes only as the page moves to another address, once every vCPU has been quiet since nothing leads there any more. But for the number of its run, which changes with the lock held while others read it. So a vCPU that left a unit may read it without the lock until its own next
    `quiet` (`Cache::origin`, `Cache::behind`): before that the unit's place cannot be another's, whoever dropped it.
    **The return stack holds host addresses**, so a vCPU empties both of its own before each `quiet`: it points them at a sentinel pair that matches no
-   ARM address, and a return there goes to `Lookup`. When the space changes, it empties EL0's, and of EL1's the entries for the low half.
+   ARM address, and a return there goes to `Lookup`. It does so too if anything was dropped while it looked for code, as the look may get it a mark: a unit that has gone may lead to a gate that this mark opens. When the space changes, it empties EL0's, and of EL1's the entries for the low half.
    EL0 and EL1 have a stack each, not two addresses of one: ring 0 never returns through an address that ring 3 could write.
    Each has an unmapped page at both ends. A push that runs into one is no ARM fault: the monitor empties the stack and repeats the push. It is the push alone that is done
    again, so BL and BLR may have written X30 by then.
