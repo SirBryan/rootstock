@@ -4099,6 +4099,55 @@ fn the_links_between_a_page_and_others_are_cut_some_at_a_time_and_its_own_stay()
     assert_eq!(b.follow(exits[0]), Some((A, Some(to))));
 }
 
+/// A page that came first, and 3,000 units of another that lead to its unit, in room for 4,096.
+fn one_that_all_call() -> (Bench, Found) {
+    let b = bench_of(1 << 18);
+    let to = b.place(key(1, A), &piece(0, 0)).unwrap();
+    for n in 0..3000 {
+        let page = B + n / 1000 * PAGE;
+        let unit = piece(2 * (n % 1000) as u32, A.wrapping_sub(page) as i64);
+        let from = b.place(key(2 + n / 1000, page), &unit).unwrap();
+        assert!(b.cache.link(b.asked(from), to));
+    }
+    (b, to)
+}
+
+fn linked_to(b: &Bench, to: Found) -> usize {
+    let inner = b.cache.inner.lock();
+    let mut links = inner.linked_to(to.unit.slot);
+    core::iter::from_fn(|| inner.next_linked(&mut links)).count()
+}
+
+#[test]
+fn others_have_their_turn_while_a_page_that_thousands_lead_to_goes() {
+    // It lies in the way of more bytes in one piece than are free.
+    let (b, to) = one_that_all_call();
+    let (mut before, mut turns) = (None, 0);
+    let is_called = &mut || {
+        // It is gone behind the last.
+        if b.cache.inner.lock().pages.contains_key(&key(1, A)) {
+            let now = linked_to(&b, to);
+            assert!(before.is_none_or(|before| now + LINKS_AT_ONCE >= before));
+            (before, turns) = (Some(now), turns + 1);
+        }
+        false
+    };
+    b.cache.make_room(&key(0, A), 100 << 10, 0, is_called);
+    assert_eq!(b.find(&key(1, A), 0), None);
+    assert!(turns > 50, "{turns} turns");
+}
+
+#[test]
+fn whoever_is_called_while_it_clears_a_piece_stops() {
+    let (b, to) = one_that_all_call();
+    b.cache.make_room(&key(0, A), 100 << 10, 0, &mut || true);
+    let left = linked_to(&b, to);
+    assert!((1..3000).contains(&left), "{left} links are left");
+    // It is not kept from having it later.
+    b.cache.make_room(&key(0, A), 100 << 10, 1, &mut || false);
+    assert!(b.cache.spaces[0].is_held(100 << 10, &key(0, A)));
+}
+
 /// Eight pages of one run, which vCPUs 0 and 1 have found. The first of the last three has left it, and the run that it is in now.
 fn parting(b: &Bench) -> (Vec<Key>, [u32; 2], Parting) {
     let keys: Vec<Key> = (0..8).map(|n| key(1 + n, A + n * PAGE)).collect();

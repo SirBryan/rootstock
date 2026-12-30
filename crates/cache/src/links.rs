@@ -525,11 +525,14 @@ impl Inner {
     /// Cuts links from other pages to one, as when it falls asleep, or, if it `parts` with its run, has the straight ones [go to
     /// gates](Inner::bend), but no more than so many. Whether there may be more.
     pub(crate) fn thin(&mut self, key: &Key, most: usize, parts: bool) -> bool {
-        let Some(page) = self.pages.get(key) else {
-            return false;
-        };
-        let (level, slots, mut done) = (level(key.ctx), slots_of(&page.starts), 0);
-        for slot in slots {
+        let slots = self.pages.get(key).map(|page| slots_of(&page.starts));
+        self.thin_some(key, &slots.unwrap_or_default(), most, parts)
+    }
+
+    /// The same for some units of the page.
+    pub(crate) fn thin_some(&mut self, key: &Key, slots: &[u32], most: usize, parts: bool) -> bool {
+        let (level, mut done) = (level(key.ctx), 0);
+        for &slot in slots {
             let links = self.linked_to(slot).into_iter();
             for mut linked in links.skip(usize::from(parts)) {
                 while linked != NONE {
