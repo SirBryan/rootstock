@@ -11,8 +11,8 @@
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{
-    aes, apart, apic, code, guest, heap, host, layout, log, own, patience, percpu, shares, traps,
-    vcpus, waits, x86,
+    aes, apart, apic, code, counts, guest, heap, host, layout, log, own, patience, percpu, shares,
+    traps, vcpus, waits, x86,
 };
 use abi::Boot;
 use core::arch::global_asm;
@@ -393,6 +393,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     if number == 0 {
         // SAFETY: the first vCPU, once, before `ONLINE` lets another load the gates.
         unsafe { traps::init() };
+        counts::begin();
         ONLINE.store(1, Release);
     }
     #[expect(

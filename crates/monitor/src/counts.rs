@@ -133,6 +133,7 @@ mod off {
     use runtime::Left;
     use state::Vcpu;
 
+    pub(crate) fn begin() {}
     pub(crate) fn enter() {}
     pub(crate) fn left(_: bool, _: &Left) {}
     pub(crate) fn looked_up(_: &Vcpu, _: &Left) {}
@@ -183,7 +184,11 @@ mod on {
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
     use core::cell::{Cell, UnsafeCell};
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{
+        AtomicBool, AtomicPtr, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    };
+    use core::{ptr, slice};
 
     use a64::{SysOp, SysReg};
     use runtime::{Hints, Host, Left, Part, Peek, Reach, Translate, Undone};
@@ -193,6 +198,7 @@ mod on {
     use super::{Target, Them, What};
     use crate::deaf::{Deaf, Wait};
     pub(crate) use crate::exits::timed as exit;
+    use crate::frames::FRAME;
     use crate::lock::Lock;
     use crate::{
         apic, exits, heap, hearing, host, late, log, patience, percpu, quiet, samples, start,
@@ -291,8 +297,8 @@ mod on {
         };
     }
 
-    static TABLES: [Table; abi::MAX_CPUS as usize] =
-        [const { Table::EMPTY }; abi::MAX_CPUS as usize];
+    /// The first of [`each`], once there are some.
+    static TABLES: AtomicPtr<Table> = AtomicPtr::new(ptr::null_mut());
     /// Nobody's, for [`cost`]. It is of whoever holds [`TELLING`].
     static TRIED: Table = Table::EMPTY;
     /// One vCPU tells at a time.
@@ -303,8 +309,38 @@ mod on {
     /// Whether a program has asked for sums, so that they are its own.
     static ASKED: AtomicBool = AtomicBool::new(false);
 
+    /// How many vCPUs there are, the monitor's own among them.
+    fn vcpus() -> usize {
+        start::boot().cpus as usize + 1
+    }
+
+    /// Gets a table for each vCPU. For the first one, before another is let on. They are no statics, as the image has to fit where the
+    /// VMM puts it, and sixty-four of them were most of that.
+    pub(crate) fn begin() {
+        let len = (vcpus() * size_of::<Table>()) as u64;
+        let Some(at) = heap::zeroed_row(len.div_ceil(FRAME)) else {
+            log::crash(format_args!("the heap is too small for the counts"))
+        };
+        let first = heap::reach(at).cast::<Table>();
+        for n in 0..vcpus() {
+            // SAFETY: so many tables fit into the frames.
+            let table = unsafe { first.add(n) };
+            // SAFETY: the frames are ours alone and aligned for any type. `TRIED` is as it began: nobody tells before there are tables.
+            unsafe { ptr::copy_nonoverlapping(&raw const TRIED, table, 1) };
+        }
+        TABLES.store(first, Release);
+    }
+
+    /// Each vCPU's, by its number.
+    fn each() -> &'static [Table] {
+        let first = TABLES.load(Acquire);
+        assert!(!first.is_null(), "counted before there are tables");
+        // SAFETY: `begin` has made so many there, for good.
+        unsafe { slice::from_raw_parts(first, vcpus()) }
+    }
+
     fn mine() -> &'static Table {
-        &TABLES[percpu::me().number as usize]
+        &each()[percpu::me().number as usize]
     }
 
     /// A number other than 0 for each, and back.
@@ -481,7 +517,7 @@ mod on {
         }
 
         fn changes(&self, now: u64, to: u32) {
-            let is_tried = core::ptr::eq(self, &TRIED);
+            let is_tried = ptr::eq(self, &TRIED);
             self.at[0].store(to.into(), Relaxed);
             self.at[1].store(now, Relaxed);
             self.line(|line| timeline::change(line, now, to, !is_tried));
@@ -521,7 +557,7 @@ mod on {
             if length <= longest.load(Relaxed) || length < start::boot().tsc_hz / 1000 {
                 return;
             }
-            let its = (0..).zip(&TABLES).filter(|&(cpu, _)| cpus >> cpu & 1 != 0);
+            let its = (0..).zip(each()).filter(|&(cpu, _)| cpus >> cpu & 1 != 0);
             let its = its.map(|(cpu, table)| {
                 let [at, since] = table.at.each_ref().map(|its| its.load(Relaxed));
                 (now.saturating_sub(since), cpu, at)
@@ -862,7 +898,7 @@ mod on {
         }
         ASKED.store(true, Relaxed);
         // Another vCPU may be adding to its own meanwhile, and then keeps a count that was to go.
-        for table in &TABLES {
+        for table in each() {
             let of_reasons = table.slots.iter().chain(&table.whole).chain(&table.deaf);
             for slot in of_reasons.chain(&table.busy).chain(&table.words) {
                 slot.1.store(0, Relaxed);
@@ -942,7 +978,7 @@ mod on {
     /// Writes all counts to the log.
     pub(crate) fn tell() {
         let _telling = TELLING.lock();
-        let all = summed(TABLES.iter().flat_map(|table| &table.slots));
+        let all = summed(each().iter().flat_map(|table| &table.slots));
         let total: u64 = all.iter().map(|&(_, (_, cycles))| cycles).sum();
         let mhz = start::boot().tsc_hz / 1_000_000;
         log::log!(
@@ -958,7 +994,7 @@ mod on {
                 name(number)
             );
         }
-        let words = summed(TABLES.iter().flat_map(|table| &table.words));
+        let words = summed(each().iter().flat_map(|table| &table.words));
         let timed: u64 = words.iter().map(|&(_, (times, _))| times).sum();
         let picoseconds = cost().map(|cycles| cycles * 1_000_000 / mhz.max(1));
         log::log!(
@@ -968,7 +1004,7 @@ mod on {
             start::boot().cpus
         );
         // The lines above are without their parts, which have lines of their own, one for all that they were parts of.
-        let whole = summed(TABLES.iter().flat_map(|table| &table.whole));
+        let whole = summed(each().iter().flat_map(|table| &table.whole));
         for (number, (times, cycles)) in whole.into_iter().take(TOLD) {
             log::log!(
                 "counts: with its parts {:6.2} % {times:>10} times {:>8} ns  {}",
@@ -978,7 +1014,7 @@ mod on {
             );
         }
         // The longest first.
-        let deaf = longest(TABLES.iter().flat_map(|table| &table.deaf));
+        let deaf = longest(each().iter().flat_map(|table| &table.deaf));
         for (number, (times, cycles)) in deaf.into_iter().take(TOLD) {
             log::log!(
                 "counts: deaf for over {DEAF} us {times:>6} times, {:>6} us at most: {}",
@@ -986,7 +1022,7 @@ mod on {
                 name(number)
             );
         }
-        let busy = longest(TABLES.iter().flat_map(|table| &table.busy));
+        let busy = longest(each().iter().flat_map(|table| &table.busy));
         for (number, (times, cycles)) in busy.into_iter().take(BUSIEST) {
             log::log!(
                 "counts: busy without an ear for over {DEAF} us {times:>6} times, {:>6} us at most: {}",
@@ -994,7 +1030,7 @@ mod on {
                 name(number)
             );
         }
-        let waited = (0..).zip(&TABLES).map(|(cpu, table)| {
+        let waited = (0..).zip(each()).map(|(cpu, table)| {
             let [began, length, who, at, long] =
                 table.stood.each_ref().map(|its| its.load(Relaxed));
             (length, cpu, began + length, who, at, long)
@@ -1086,7 +1122,7 @@ mod on {
             "counts: {asked} branches to an address in a register asked, {one} remember one, {two} two, {three} three, {four} four; {ended} gave up"
         );
         // By instruction, what was done on registers.
-        let numbers = summed(TABLES.iter().flat_map(|table| &table.numbers));
+        let numbers = summed(each().iter().flat_map(|table| &table.numbers));
         for (number, (times, cycles)) in numbers.into_iter().take(TOLD) {
             let met: Vec<_> = (0..MET.len())
                 .filter(|bit| number >> 32 >> bit & 1 != 0)

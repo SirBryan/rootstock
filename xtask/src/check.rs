@@ -231,6 +231,21 @@ const STEPS: &[Step] = &[
         target_dir: "target/check-bare",
         env: &[],
     },
+    // The same linked: its script refuses what takes more room than QEMU has for it.
+    Step {
+        name: "linked",
+        args: &[
+            "build",
+            "--locked",
+            "--target=x86_64-unknown-none",
+            "--package=monitor",
+            "--features=selftest,counts,better,work",
+        ],
+        packages: Packages::Named,
+        rest: &[],
+        target_dir: "target/check-bare",
+        env: &[],
+    },
     Step {
         name: "monitor-arm64",
         args: &[
