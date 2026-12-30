@@ -2099,9 +2099,16 @@ mod tests {
             machine.host_sleeps = Some((Duration::from_millis(400), seconds));
             let outcome = machine.run().unwrap();
             if outcome.end != End::Off {
-                // Its own CPUs may have gone out of step: then the guest saw what any program sees there.
                 let host = counters::compared();
-                panic!("{seconds} s: {:?}\n{}\n{host}", outcome.end, outcome.log);
+                // Then the guest saw what any program sees there, and such a host has no answer.
+                if host.is_out_of_step && outcome.end == End::Reset {
+                    println!("{seconds} s: not to be asked here\n{}", host.text);
+                    return;
+                }
+                panic!(
+                    "{seconds} s: {:?}\n{}\n{}",
+                    outcome.end, outcome.log, host.text
+                );
             }
             println!("{seconds} s: ran {:?}", outcome.ran);
             // Its own 0.96 s, and the 0.3 s in which no vCPU ran.

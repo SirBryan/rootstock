@@ -27,8 +27,15 @@ struct Seen {
     least: i64,
 }
 
-/// What there is to say of it, for whoever has seen a guest's time step back.
-pub(crate) fn compared() -> String {
+/// What came of a comparison.
+pub(crate) struct Compared {
+    /// Any program on this host sees time step back, a guest's too.
+    pub(crate) is_out_of_step: bool,
+    pub(crate) text: String,
+}
+
+/// Compares them, for whoever has seen a guest's time step back.
+pub(crate) fn compared() -> Compared {
     let cpus = own_cpus();
     let pairs: Vec<_> = (cpus.iter().enumerate())
         .flat_map(|(n, &one)| cpus[n + 1..].iter().map(move |&two| [one, two]))
@@ -52,14 +59,21 @@ pub(crate) fn compared() -> String {
         }
     }
     if looked == 0 {
-        return "this host's own counters could not be compared".to_owned();
+        return Compared {
+            is_out_of_step: false,
+            text: "this host's own counters could not be compared".to_owned(),
+        };
     }
-    if text.is_empty() {
+    let is_out_of_step = !text.is_empty();
+    if !is_out_of_step {
         text = format!(
             "this host's own counters are in step now: in {looked} pairs of CPUs each was at least {least} ticks ahead of what the other had just read"
         );
     }
-    text
+    Compared {
+        is_out_of_step,
+        text,
+    }
 }
 
 /// The CPUs that this process may run on.
