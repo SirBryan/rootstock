@@ -854,10 +854,15 @@ fn put_down((number, thread): (usize, usize), frame: &Frame, is_at_call: bool) {
     });
 }
 
-/// Waits for so many ticks of the counter, then an interrupt comes.
+/// Waits for so many ticks of the counter, then an interrupt comes. Right before the way to a thread: one that is there by then is taken before
+/// the thread does anything, on a CPU too, and behind a wait for a lock that may be each time.
 fn set_timer(ticks: usize) {
     set!("cntv_cval_el0", now() + ticks as u64);
     set!("cntv_ctl_el0", 1);
+}
+
+fn stop_timer() {
+    set!("cntv_ctl_el0", 2);
 }
 
 fn run_all(cpu: usize, kind: usize) {
@@ -887,22 +892,29 @@ fn run_all(cpu: usize, kind: usize) {
         SYSTEM.with(|system| system.go_on(number, &mut random));
         let next = SYSTEM.with(|system| {
             let next = system.next(&mut random)?;
-            system.programs[next.0].threads[next.1].is_running = true;
-            Some(next)
+            let its = &mut system.programs[next.0].threads[next.1];
+            its.is_running = true;
+            Some((next, its.vain))
         });
-        let Some(thread) = next else {
+        let Some((thread, mut vain)) = next else {
             continue;
         };
         SWITCHES.fetch_add(1, SeqCst);
         let mut frame = take_up(thread, &mut last);
-        set_timer(1 + random.below(slice));
+        let mut is_timed = false;
         let is_at_call = loop {
+            if !is_timed {
+                // Even so the way may take longer than that on a slow host, so a thread that gets nowhere has more and more time.
+                set_timer(1 + random.below(slice << (vain / 8).min(8)));
+                is_timed = true;
+            }
             enter(&mut frame);
             if frame.vector == IRQ {
                 let interrupt = acknowledge();
-                set_timer(1 + random.below(slice));
+                stop_timer();
                 end(interrupt);
                 INTERRUPTS.fetch_add(1, SeqCst);
+                (vain, is_timed) = (vain + 1, false);
                 if !gets_on(cpu, thread, &frame) || random.below(2) == 0 {
                     break false;
                 }
@@ -911,6 +923,7 @@ fn run_all(cpu: usize, kind: usize) {
                 if !at_call(kind, thread, &mut frame, &mut random) || left == 0 {
                     break true;
                 }
+                vain = 0;
             } else if !has_missed(cpu, thread, &frame) {
                 left = left.saturating_sub(1);
                 break false;
@@ -918,7 +931,7 @@ fn run_all(cpu: usize, kind: usize) {
         };
         put_down(thread, &frame, is_at_call);
     }
-    set!("cntv_ctl_el0", 2);
+    stop_timer();
     maintain!("tlbi vmalle1");
     SYSTEM.with(|system| {
         if let Some(region) = system.regions.get_mut(last.region) {
