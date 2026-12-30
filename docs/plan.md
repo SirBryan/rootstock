@@ -87,7 +87,7 @@ macOS runs on QEMU's `vmapple` machine. Its kernel and libraries are as Apple sh
 
 What it needs beside the monitor are other projects:
 
-- [Ambrosia](https://github.com/steelbrain/ambrosia), the firmware that loads macOS's kernel. It runs translated, too. Revision 46bcc124 is the first that leaves the kernel as it is; 0.1.6 and earlier start macOS as well, but change its kernel.
+- [Ambrosia](https://github.com/steelbrain/ambrosia), the firmware that loads macOS's kernel. It runs translated, too. From 0.1.7 on it leaves the kernel as it is; earlier versions start macOS as well, but change its kernel.
 - [reims-vgpu](https://github.com/steelbrain/reims-vgpu), the graphics device, with the kexts and the Metal driver that macOS loads for it, and `reims-ctl`, which sets up and starts the machines.
 - [qemu-reims-vgpu](https://github.com/steelbrain/qemu-reims-vgpu), the QEMU that has this device. Our accelerator goes on top of it.
 - [metal2vulkan](https://github.com/steelbrain/metal2vulkan), which reims-vgpu uses to run Metal's shaders on the host's Vulkan.
