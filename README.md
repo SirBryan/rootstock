@@ -138,8 +138,8 @@ start. On an arm64 host it goes by QEMU: [crates/monitor-arm64](crates/monitor-a
 macOS from Apple, makes the virtual machine and starts it, with the desktop drawn by the PC's graphics card. `reims-ctl doctor` says whether your
 PC and your version of it can use Rootstock. Where they can't, QEMU emulates the CPU by itself, which is much slower.
 
-On 29 December 2026 none of reims-vgpu's own releases had Rootstock in it yet. Until one has, build it
-[from source](https://github.com/steelbrain/reims-vgpu/blob/master/docs/install-from-source.md), which brings Rootstock along. Its
+Of reims-vgpu's own [releases](https://github.com/steelbrain/reims-vgpu/releases) the nightly builds for Linux on x86-64 have Rootstock in them, since that of 30 December 2026. Building it
+[from source](https://github.com/steelbrain/reims-vgpu/blob/master/docs/install-from-source.md) brings Rootstock along too. Its
 [install page](https://github.com/steelbrain/reims-vgpu/blob/master/docs/install.md) says what else it needs, Linux 7.2 or later among it.
 
 The accelerator that connects QEMU with Rootstock is part of reims-vgpu's QEMU. [docs/qemu.md](docs/qemu.md) says how to build and start it by hand.

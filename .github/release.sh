@@ -44,7 +44,7 @@ arm64  bin/run-user                run-user      --bin run-user       aarch64-un
 '
 
 # What can load the monitor for x86-64 today. For the README in the archive and for the release's text.
-loaded_by="The QEMU of https://github.com/steelbrain/reims-vgpu loads the monitor for x86-64 and runs macOS with it. On 29 December 2026 none of its releases had that yet: until one has, build it from source."
+loaded_by="The QEMU of https://github.com/steelbrain/reims-vgpu loads the monitor for x86-64 and runs macOS with it. Its nightly builds for Linux have both in them, since that of 30 December 2026: https://github.com/steelbrain/reims-vgpu/releases."
 
 die() {
   echo "release.sh: $*" >&2
@@ -188,9 +188,9 @@ EOF
   if [[ $1 == x86_64 ]]; then
     cat <<EOF
 bin/linux KERNEL [INITRAMFS] [--cpus N] [--memory MIB] [--append WORDS] [--store FILE]
-  Starts an arm64 Linux in a virtual machine, with its console on your terminal. Ctrl-] ends it at once. You need the right to use /dev/kvm. A kernel
-  may use 47 bits of address: https://github.com/steelbrain/rootstock/tree/master/crates/run-vm#linux-from-a-distribution says which
-  do, and where to get one.
+  Starts an arm64 Linux in a virtual machine, with its console on your terminal. Ctrl-] ends it at once. You need the right to use /dev/kvm. Kernels
+  with 47 bits of address or fewer run faster than those with 48: https://github.com/steelbrain/rootstock/tree/master/crates/run-vm#linux-from-a-distribution
+  says which do, and where to get one.
 
 monitor/monitor.bin
   Runs a whole arm64 system in a KVM virtual machine. It is the file that a virtual machine monitor loads, by the rules in
