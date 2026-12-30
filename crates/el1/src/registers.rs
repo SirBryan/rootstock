@@ -13,7 +13,9 @@ use crate::access::Registers;
 use crate::identity::Absent;
 use crate::identity::{self, Identity};
 use crate::interrupt::{LOOK, acknowledge, kicked};
-use crate::place::{Place, at_el1, go, psr, pstate, sctlr, set_context, set_pstate};
+use crate::place::{
+    Place, at_el1, follow_steps, go, mdscr, psr, pstate, sctlr, set_context, set_pstate,
+};
 use crate::{Machine, timer};
 
 /// What a write leaves for the caller to do. Each vCPU does its own.
@@ -132,6 +134,8 @@ enum After {
     Context,
     /// If one of these bits changes.
     Paging(u64),
+    /// The same.
+    Steps(u64),
     Timers,
 }
 
@@ -267,13 +271,12 @@ static ROWS: &[Row] = &[
     word(SysReg::DBGWVR1_EL1, Place::Dbgwvr1, !3),
     word(SysReg::DBGWCR1_EL1, Place::Dbgwcr1, 0x1f1f_ffff).idle(1),
     word(SysReg::MDCCINT_EL1, Place::Mdccint, 3 << 29),
-    // SS, TDCC, KDE, MDE.
     word(
         SysReg::MDSCR_EL1,
         Place::Mdscr,
-        1 | 1 << 12 | 1 << 13 | 1 << 15,
+        mdscr::SS | mdscr::TDCC | mdscr::KDE | mdscr::MDE,
     )
-    .idle(1),
+    .after(After::Steps(mdscr::SS | mdscr::KDE)),
     fixed(SysReg::MDRAR_EL1, 0).read_only(),
     made(SysReg::OSLAR_EL1).write_only(),
     made(SysReg::OSLSR_EL1).read_only(),
@@ -282,9 +285,9 @@ static ROWS: &[Row] = &[
     // The debugger's channel: nobody is at its other end, so it is empty and never full.
     fixed(SysReg::MDCCSR_EL0, 0)
         .read_only()
-        .el0(El0::Mdscr(1 << 12)),
-    fixed(SysReg::DBGDTR_EL0, 0).el0(El0::Mdscr(1 << 12)),
-    fixed(SysReg::DBGDTRRX_EL0, 0).el0(El0::Mdscr(1 << 12)),
+        .el0(El0::Mdscr(mdscr::TDCC)),
+    fixed(SysReg::DBGDTR_EL0, 0).el0(El0::Mdscr(mdscr::TDCC)),
+    fixed(SysReg::DBGDTRRX_EL0, 0).el0(El0::Mdscr(mdscr::TDCC)),
     identity(SysReg::MIDR_EL1),
     identity(SysReg::MPIDR_EL1),
     identity(SysReg::REVIDR_EL1),
@@ -523,7 +526,11 @@ pub fn write(
             set_context(vcpu, el1);
             Effect::Paging
         }
-        After::Nothing | After::Paging(_) => Effect::Nothing,
+        After::Steps(bits) if changed & bits != 0 => {
+            follow_steps(vcpu);
+            Effect::Reenter
+        }
+        After::Nothing | After::Paging(_) | After::Steps(_) => Effect::Nothing,
         After::Context => {
             let el1 = at_el1(vcpu);
             set_context(vcpu, el1);
@@ -581,7 +588,7 @@ pub fn plain(register: SysReg) -> Option<Plain> {
     let asks = match row.after {
         _ if !row.write => u64::MAX,
         After::Nothing => row.idle,
-        After::Paging(bits) => bits | row.idle,
+        After::Paging(bits) | After::Steps(bits) => bits | row.idle,
         After::Context | After::Timers => u64::MAX,
     };
     Some(Plain {
@@ -691,7 +698,11 @@ fn change(vcpu: &mut Vcpu, machine: &Machine<'_>, register: SysReg, value: u64) 
             vcpu.cpu.set_fpsr((value & FPSR_WRITABLE) as u32);
             return Some(Effect::Reenter);
         }
-        SysReg::OSLAR_EL1 => Place::OsLock.set(vcpu, value & 1),
+        SysReg::OSLAR_EL1 => {
+            Place::OsLock.set(vcpu, value & 1);
+            follow_steps(vcpu);
+            return Some(Effect::Reenter);
+        }
         _ => {
             timer::write(vcpu, register, value, machine.now)?;
             return Some(Effect::Deadline(timer::update(vcpu, machine)));

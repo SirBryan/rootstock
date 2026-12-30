@@ -8,6 +8,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `exceptions` | Entry and return of every kind of exception, with ESR, FAR, ELR and SPSR, at EL1 and EL0 |
 | `registers` | Which bits of each system register keep what is written |
 | `psci` | vCPUs switched on and off |
+| `steps` | One instruction at a time, as a debugger has it: what each kind leaves behind, at EL0 and EL1 |
 | `floating` | Floating point switched off and on, and at its first use, as kernels do |
 | `signed` | Signed returns, calls and loads, and the checks behind them, at both levels, many times over; constants among such code, read by loads of all kinds |
 | `paging-16k`, `paging-4k` | Page tables with either granule: rights, sizes, faults, memory types, TLBI, address spaces, AT |

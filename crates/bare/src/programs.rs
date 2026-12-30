@@ -26,6 +26,7 @@ mod registers;
 mod remap;
 mod rests;
 mod signed;
+mod steps;
 mod straddle;
 mod tables;
 mod threads;
@@ -94,6 +95,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "hot" => hot::run(),
         "allocator" => allocator::run(),
         "signed" => signed::run(),
+        "steps" => steps::run(),
         "tables" => tables::run(),
         "pointers" => pointers::run(),
         "paging-16k" => paging::run(Granule::K16),

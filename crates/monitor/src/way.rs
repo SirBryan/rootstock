@@ -74,8 +74,8 @@ pub(crate) struct Way {
     host: Cell<*mut Monitor>,
     /// The level whose code runs, from [`enter`] until it is back.
     inside: Cell<Option<El>>,
-    /// One instruction is to run.
-    trap: Cell<bool>,
+    /// Nothing goes a short way in this [`enter`]: one instruction is to run, of x86's or of ARM's.
+    alone: Cell<bool>,
     /// Why code left, if not by a stub.
     left: Cell<Option<Left>>,
     /// An interrupt came that nobody has been told of.
@@ -230,7 +230,7 @@ impl Way {
     unsafe fn asks<'a>(&self) -> Option<(&'a mut Vcpu, &'a mut Monitor)> {
         // SAFETY: the `enter` that this is in does nothing with it until it is back.
         let vcpu = unsafe { &mut *self.vcpu.get() };
-        if self.trap.get() || self.noted.get() {
+        if self.alone.get() || self.noted.get() {
             return None;
         }
         // SAFETY: as above, and so for the caller of `enter`, which had it to itself.
@@ -444,7 +444,8 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
     let me = percpu::me();
     let way = &me.way;
     let trap = frame.eflags & TRAP != 0;
-    frame.eflags &= !TRAP;
+    let alone = frame.eflags & (TRAP | Frame::ALONE) != 0;
+    frame.eflags &= !(TRAP | Frame::ALONE);
     if way.noted.replace(false) {
         return Left::Interrupted;
     }
@@ -476,7 +477,7 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
         way.land.set(code::land());
         way.landing.set(vcpu as *mut Vcpu as u64 + LANDING as u64);
     }
-    way.trap.set(trap);
+    way.alone.set(alone);
     way.vcpu.set(vcpu);
     way.inside.set(Some(el));
     // Entered by a jump and left by one, all the way from the loop that calls this: translated code calls and returns by
@@ -902,7 +903,7 @@ unsafe extern "sysv64" fn svc(pushed: &mut Pushed, behind: u64, immediate: u64) 
     let way = &percpu::me().way;
     // SAFETY: that of the `enter` that this is in, which does nothing until it is back.
     let vcpu = unsafe { &mut *way.vcpu.get() };
-    if way.trap.get() {
+    if way.alone.get() {
         return Short::Leave;
     }
     // SAFETY: as in `enter`: the stub has just written it.
@@ -1020,7 +1021,7 @@ fn segments(el: El) -> (u64, u64) {
 #[cfg(feature = "selftest")]
 pub(crate) fn eret_leaves(vcpu: &mut Vcpu, host: &mut Monitor, alone: bool) -> bool {
     let way = &percpu::me().way;
-    way.trap.set(alone);
+    way.alone.set(alone);
     way.vcpu.set(vcpu);
     way.serve(Some(host));
     let mut pushed = Pushed {
@@ -1031,7 +1032,7 @@ pub(crate) fn eret_leaves(vcpu: &mut Vcpu, host: &mut Monitor, alone: bool) -> b
     // SAFETY: the vCPU and the host are the caller's, who does nothing with them meanwhile.
     let short = unsafe { eret(&mut pushed) };
     // These are for the `enter` around it, which there is none of here.
-    way.trap.set(false);
+    way.alone.set(false);
     way.left.set(None);
     matches!(short, Short::Leave)
 }
@@ -1354,9 +1355,9 @@ pub(crate) fn exception(f: &mut traps::Frame) -> Option<Back> {
     let way = &me.way;
     let inside = in_code(way, f);
     Some(match (f.vector, inside) {
-        (DEBUG, Some(_)) if way.trap.get() => leave(way, f, Left::Interrupted),
+        (DEBUG, Some(_)) if way.alone.get() => leave(way, f, Left::Interrupted),
         // The one instruction went to a stub, whose way out needs no more of it.
-        (DEBUG, None) if way.trap.get() && f.flags & TRAP != 0 => {
+        (DEBUG, None) if way.alone.get() && f.flags & TRAP != 0 => {
             f.flags &= !TRAP;
             Back::Any
         }

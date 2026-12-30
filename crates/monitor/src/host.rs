@@ -2007,6 +2007,7 @@ impl Host for Monitor {
                 Trap::Svc(immediate)
             }
             Exception::Brk(immediate) => Trap::Brk(immediate),
+            Exception::Stepped(word) => Trap::Step(word),
             Exception::Undefined(word) => Trap::Undefined(word),
             Exception::FloatTrapped => Trap::FloatTrapped,
             Exception::Fetch(fault) => {
@@ -2017,6 +2018,14 @@ impl Host for Monitor {
             Exception::Unaligned(runtime::Access { va, write }) => Trap::Unaligned { va, write },
         };
         self.raise(vcpu, trap)
+    }
+
+    fn to_step(&mut self, vcpu: &mut Vcpu) -> Option<bool> {
+        el1::to_step(vcpu)
+    }
+
+    fn has_stepped(&mut self, vcpu: &mut Vcpu) {
+        el1::has_stepped(vcpu);
     }
 
     fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault {

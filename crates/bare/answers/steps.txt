@@ -1,0 +1,65 @@
+one by one: vector 400 esr cb000022 spsr 60000000 elr +4 then 000003c5, x0 0x1
+one by one: vector 400 esr cb000022 spsr 60000000 elr +8 then 000003c5, x0 0x2
+one by one: vector 400 esr cb000022 spsr 00000000 elr +12 then 000003c5, x0 0x3
+one by one: vector 400 esr cb000022 spsr 00000000 elr +20 then 000003c5, x0 0x3
+one by one: vector 400 esr cb000022 spsr 00000000 elr +24 then 000003c5, x0 0x3
+one by one: vector 400 esr 56000fff spsr 00000000 elr +28 then 000003c5, x0 0x3
+conditions: vector 400 esr cb000022 spsr 60000000 elr +4 then 000003c5, x0 0x2
+conditions: vector 400 esr cb000022 spsr 60000000 elr +12 then 000003c5, x0 0x2
+conditions: vector 400 esr cb000022 spsr 60000000 elr +12 then 000003c5, x0 0x2
+conditions: vector 400 esr cb000022 spsr 60000000 elr +12 then 000003c5, x0 0x2
+a branch to itself: vector 400 esr cb000022 spsr 60000000 elr +0 then 000003c5, x0 0x0
+a branch to itself: vector 400 esr cb000022 spsr 60000000 elr +0 then 000003c5, x0 0x0
+a branch to itself: vector 400 esr cb000022 spsr 60000000 elr +0 then 000003c5, x0 0x0
+a call: vector 400 esr cb000022 spsr 60000000 elr +12 then 000003c5, x0 0x0
+a call: vector 400 esr cb000022 spsr 60000000 elr +4 then 000003c5, x0 0x0
+a call: vector 400 esr cb000022 spsr 60000000 elr +8 then 000003c5, x0 0x7
+a call: vector 400 esr cb000022 spsr 60000000 elr +16 then 000003c5, x0 0x7
+a call: vector 400 esr cb000022 spsr 60000000 elr +20 then 000003c5, x0 0x7
+a call: vector 400 esr 56000fff spsr 60000000 elr +24 then 000003c5, x0 0x7
+a pointer: vector 400 esr cb000022 spsr 60000000 elr +4 then 000003c5, x0 0x0
+a pointer: vector 400 esr cb000022 spsr 60000000 elr +12 then 000003c5, x0 0x0
+a pointer: vector 400 esr cb000022 spsr 60000000 elr +16 then 000003c5, x0 0x0
+a pointer: vector 400 esr 56000fff spsr 60000000 elr +20 then 000003c5, x0 0x0
+memory: vector 400 esr cb000022 spsr 60000000 elr +4 then 000003c5, x0 0x0
+memory: vector 400 esr cb000022 spsr 60000000 elr +8 then 000003c5, x0 0x0
+memory: vector 400 esr cb000022 spsr 60000000 elr +12 then 000003c5, x0 0x0
+memory: vector 400 esr 56000fff spsr 60000000 elr +16 then 000003c5, x0 0x0
+registers: vector 400 esr cb000022 spsr 60000000 elr +4 then 000003c5, x0 0x0
+registers: vector 400 esr cb000022 spsr 00000000 elr +8 then 000003c5, x0 0x0
+registers: vector 400 esr cb000022 spsr 00000000 elr +12 then 000003c5, x0 0x0
+registers: vector 400 esr cb000022 spsr 00000000 elr +16 then 000003c5, x0 0x0
+registers: vector 400 esr cb000022 spsr 00000000 elr +20 then 000003c5, x0 0x0
+registers: vector 400 esr 56000fff spsr 00000000 elr +24 then 000003c5, x0 0x0
+a breakpoint: vector 400 esr f2000001 spsr 60200000 elr +0 then 000003c5, x0 0x0
+undefined: vector 400 esr 02000000 spsr 60200000 elr +0 then 000003c5, x0 0x0
+a register of the kernel: vector 400 esr 02000000 spsr 60200000 elr +0 then 000003c5, x0 0x0
+a system call: vector 400 esr 56000001 spsr 60000000 elr +4 then 000003c5, x0 0x0
+behind it: vector 400 esr ca000022 spsr 60000000 elr +4 then 000003c5, x0 0x0
+behind it: vector 400 esr cb000022 spsr 60000000 elr +8 then 000003c5, x0 0x0
+behind it: vector 400 esr 56000fff spsr 60000000 elr +12 then 000003c5, x0 0x0
+nothing is to be done: vector 400 esr ca000022 spsr 60000000 elr +0 then 000003c5, x0 0x0
+nothing is to be done: vector 400 esr cb000022 spsr 60000000 elr +4 then 000003c5, x0 0x0
+switched off: vector 400 esr 56000fff spsr 60000000 elr +12 then 000003c5, x0 0x0
+at el1, 0x1
+at el1: vector 200 esr 56000001 spsr 600001c5 elr +12 then 000003c5, x0 0x1
+at el1, 0x2001
+at el1: vector 200 esr cf000022 spsr 600001c5 elr +4 then 000003c5, x0 0x0
+at el1: vector 200 esr cf000022 spsr 600001c5 elr +8 then 000003c5, x0 0x1
+at el1: vector 200 esr 56000001 spsr 600001c5 elr +12 then 000003c5, x0 0x1
+at el1: vector 200 esr ce000022 spsr 600001c5 elr +12 then 000003c5, x0 0x1
+at el1: vector 200 esr cf000022 spsr 600001c5 elr +16 then 000003c5, x0 0x1
+exclusives: vector 400 esr cb000062 spsr 60000000 elr +4 then 000003c5, x0 0x0
+exclusives: vector 400 esr cb000022 spsr 60000000 elr +8 then 000003c5, x0 0x1
+exclusives: vector 400 esr cb000022 spsr 60000000 elr +12 then 000003c5, x0 0x1
+exclusives: vector 400 esr cb000022 spsr 60000000 elr +16 then 000003c5, x0 0x1
+exclusives: vector 400 esr cb000062 spsr 60000000 elr +20 then 000003c5, x0 0x1
+exclusives: vector 400 esr cb000022 spsr 60000000 elr +24 then 000003c5, x0 0x1
+exclusives: vector 400 esr 56000fff spsr 60000000 elr +28 then 000003c5, x0 0x1
+a load of nothing: vector 400 esr 92000007 spsr 60200000 elr +0 far 1000008000 then 000003c5, x0 0x0
+the same, mended: vector 400 esr cb000022 spsr 60000000 elr +4 then 000003c5, x0 0x0
+the same, mended: vector 400 esr cb000022 spsr 60000000 elr +8 then 000003c5, x0 0x1
+the same, mended: vector 400 esr 56000fff spsr 60000000 elr +12 then 000003c5, x0 0x1
+a load that isn't aligned: vector 400 esr 92000021 spsr 60200000 elr +0 far 1000005fff then 000003c5, x0 0x0
+a branch to nothing: vector 400 esr cb000022 spsr 60000000 elr 100000c000 then 000003c5, x0 0x0
+a branch to nothing: vector 400 esr 82000007 spsr 60200000 elr 100000c000 far 100000c000 then 000003c5, x0 0x0

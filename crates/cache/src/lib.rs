@@ -3508,7 +3508,9 @@ impl Inner {
         let (from_run, target_run) = (self.placed.run(slot), self.placed.run(to.unit.slot));
         let (from, target) = (from.key(), target.key());
         // One context is one level, so both are in one area.
-        if !self.placed[slot].is_live() || pc != to.pc || from.ctx != target.ctx {
+        // Behind one instruction for a debugger the vCPU comes back.
+        let is_step = from.ctx.has(Ctx::SINGLE_STEP);
+        if !self.placed[slot].is_live() || pc != to.pc || from.ctx != target.ctx || is_step {
             self.linking[GONE] += 1;
             return false;
         }
@@ -3750,6 +3752,9 @@ impl Inner {
 
     /// Has code find a new unit by the gate in front of it, if there is room for that in the second table.
     fn offer(&mut self, ctx: Ctx, entry: Entry) {
+        if ctx.has(Ctx::SINGLE_STEP) {
+            return;
+        }
         let level = level(ctx);
         let mut lookups = self.lookups.iter();
         let of_ctx = lookups.find(|lookup| lookup.ctx == ctx);
@@ -4075,7 +4080,7 @@ impl Inner {
         let Some(key) = self.live(to.unit).map(Placed::key) else {
             return false;
         };
-        if key.ctx != table.ctx {
+        if key.ctx != table.ctx || key.ctx.has(Ctx::SINGLE_STEP) {
             return false;
         }
         let level = level(table.ctx);

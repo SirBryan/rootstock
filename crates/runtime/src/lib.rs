@@ -81,6 +81,12 @@ pub struct Runtime<'a> {
     asks: Asks,
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
+    /// The vCPU does one instruction, for [`Ctx::SINGLE_STEP`], and comes back whatever that is.
+    steps: bool,
+    /// That instruction isn't done: the vCPU has come back to do it, or what is left of it, once more.
+    undone: bool,
+    /// The word of the last such instruction, and where it led.
+    stepped: Option<(u64, u32)>,
     /// Since when it has been getting code that nobody had at hand, if it did so when it last looked for some.
     gets_code: Option<u64>,
     /// The same for room.
@@ -263,6 +269,9 @@ impl<'a> Runtime<'a> {
             dropped: 0,
             asks: Asks::Host,
             interrupted: false,
+            steps: false,
+            undone: false,
+            stepped: None,
             gets_code: None,
             room_since: None,
             tried: None,
@@ -338,6 +347,17 @@ impl<'a> Runtime<'a> {
         mut exit: Option<ExitId>,
     ) -> Way {
         let pc = vcpu.cpu.pc;
+        self.steps = false;
+        if vcpu.private.ctx.has(Ctx::SINGLE_STEP)
+            && let Some(to_step) = host.to_step(vcpu)
+        {
+            if !to_step {
+                let stepped = self.stepped.take().filter(|&(to, _)| to == pc);
+                let word = stepped.map(|(_, word)| word);
+                return after(host.exception(vcpu, Exception::Stepped(word)), pc);
+            }
+            self.steps = true;
+        }
         if !pc.is_multiple_of(4) {
             return after(host.exception(vcpu, Exception::Misaligned), pc);
         }
@@ -354,7 +374,7 @@ impl<'a> Runtime<'a> {
         }
         let asks = core::mem::replace(&mut self.asks, Asks::Host);
         // It may go on in the middle of what one unit has already.
-        let returns = exit.is_none() && asks == Asks::Host;
+        let returns = exit.is_none() && asks == Asks::Host && !self.steps;
         let mut tries = 0;
         let (to, table) = loop {
             // Translated code would go there without asking, so the way back from a system call or an exception takes no walk and
@@ -453,7 +473,43 @@ impl<'a> Runtime<'a> {
             *ready = Ready { ctx, returns };
         }
         self.frame.gpr[usize::from(RETURNS)] = ready.returns;
-        self.inside(vcpu, host, translator)
+        if self.steps {
+            self.begin_step(vcpu, host);
+        }
+        let way = self.inside(vcpu, host, translator);
+        if self.steps {
+            self.end_step(vcpu, host, &way);
+        }
+        way
+    }
+
+    /// Before the one instruction of a unit that is made for a step.
+    #[cold]
+    fn begin_step(&mut self, vcpu: &Vcpu, host: &mut impl Host) {
+        let origin = self.origin(self.frame.rip);
+        let word = origin.and_then(|origin| host.word(vcpu, origin.key.frame));
+        self.stepped = word.map(|word| (vcpu.cpu.pc, word));
+        self.undone = false;
+    }
+
+    /// Behind it, if it is done: it may have to be done once more.
+    #[cold]
+    fn end_step(&mut self, vcpu: &mut Vcpu, host: &mut impl Host, way: &Way) {
+        let stepped = self.stepped.take();
+        if let Way::To(to, _) = *way
+            && !self.undone
+            // An exception that it had leads out of the steps, and has said by itself whether it was done.
+            && host.to_step(vcpu).is_some()
+        {
+            host.has_stepped(vcpu);
+            self.stepped = stepped.map(|(_, word)| (to, word));
+        }
+    }
+
+    /// The way back to an instruction that isn't done.
+    fn anew(&mut self, pc: u64) -> Way {
+        self.undone = true;
+        Way::To(pc, None)
     }
 
     /// Lets go of everything dropped, if anything was since the last time, and of the last program's code if the space changed. True
@@ -632,7 +688,8 @@ impl<'a> Runtime<'a> {
                 self.cache.free();
                 continue;
             }
-            let kept = self.kept.map(|kept| {
+            // Nothing in the file is for a debugger, which asks for a few instructions, each by itself.
+            let kept = self.kept.filter(|_| !self.steps).map(|kept| {
                 let digest = || {
                     let known = self.cache.digest(&key);
                     known.unwrap_or_else(|| {
@@ -695,6 +752,10 @@ impl<'a> Runtime<'a> {
                     }
                     *self.splits = Words::NONE;
                     self.cache.splits(frame, &mut self.splits);
+                    if self.steps {
+                        // A branch to itself leaves as well.
+                        self.splits.add(word);
+                    }
                     let is_copy = returns && *self.ends != Words::NONE && goes_on;
                     // While these were done by hand, units began behind them. Now nobody comes there but over the code in front.
                     for &tagged in &self.tagged {
@@ -807,6 +868,9 @@ impl<'a> Runtime<'a> {
 
     /// Notes where the vCPU was stopped by an interrupt or a fault, as it will mostly come back there.
     fn stopped(&mut self, origin: &Origin, moves: &Moves, interrupted: bool) {
+        if self.steps {
+            return;
+        }
         // SAFETY: the vCPU has just left the unit, and is not away.
         let Some(place) = (unsafe { self.cache.left_at(origin) }) else {
             return;
@@ -999,6 +1063,9 @@ impl<'a> Runtime<'a> {
             if self.interrupted {
                 self.frame.eflags |= Frame::TRAP;
             }
+            if self.steps {
+                self.frame.eflags |= Frame::ALONE;
+            }
             if cfg!(debug_assertions) {
                 let origin = self.origin(self.frame.rip);
                 assert!(self.interrupted || origin.is_some(), "no unit is entered");
@@ -1027,7 +1094,7 @@ impl<'a> Runtime<'a> {
                         // SAFETY: the vCPU left the unit that it is of just now.
                         Some(exit) => unsafe { self.cache.follow(self.number, exit) }
                             .and_then(|(_, found)| found)
-                            .filter(|_| !self.interrupted),
+                            .filter(|_| !self.interrupted && !self.steps),
                         None => self.jump(vcpu, host, pc),
                     };
                     if let Some(found) = found {
@@ -1066,6 +1133,7 @@ impl<'a> Runtime<'a> {
                     };
                     if let Some(found) = found
                         && !self.interrupted
+                        && !self.steps
                     {
                         self.go_straight(found);
                         None
@@ -1113,7 +1181,7 @@ impl<'a> Runtime<'a> {
                         && !access.is_some_and(is_hinted)
                         && self.is_outdated(origin, true)
                     {
-                        return Way::To(origin.pc, None);
+                        return self.anew(origin.pc);
                     }
                     let mut tag = false;
                     let answer = if let Some(access) = access {
@@ -1137,7 +1205,7 @@ impl<'a> Runtime<'a> {
                     let way = match answer {
                         // The registers have gone to places where a region has something else.
                         AfterFault::Next(Next::Resume) if origin.region.is_some() => {
-                            Some(Way::To(origin.pc, None))
+                            Some(self.anew(origin.pc))
                         }
                         AfterFault::Next(Next::Resume) => {
                             self.frame.rip = origin.mended(rip);
@@ -1148,7 +1216,7 @@ impl<'a> Runtime<'a> {
                             onwards(next)
                         }
                         AfterFault::ByHand if is_anothers && self.is_outdated(origin, true) => {
-                            Some(Way::To(origin.pc, None))
+                            Some(self.anew(origin.pc))
                         }
                         AfterFault::ByHand => by_hand(vcpu, host, translator, 0, word)
                             .or_else(|| self.met(tag, origin))
@@ -1192,6 +1260,7 @@ impl<'a> Runtime<'a> {
                         let moves = self.exits.moves(&origin);
                         self.take(vcpu, &origin, &moves);
                         self.stopped(&origin, &moves, true);
+                        self.undone = true;
                         Some(after(host.interrupted(vcpu), origin.pc))
                     }
                     // Inside an instruction, or in the stub of an exit: go on step by step.
@@ -1213,7 +1282,9 @@ impl<'a> Runtime<'a> {
         let (pc, ctx, space) = (host.target(vcpu, pc), ctx(vcpu), host.space(vcpu));
         let el1 = ctx.has(Ctx::EL1);
         let level = usize::from(el1);
-        if self.interrupted || !pc.is_multiple_of(4) {
+        // Where the vCPU does one instruction and comes back, only the runtime goes.
+        let steps = ctx.has(Ctx::SINGLE_STEP);
+        if self.interrupted || steps || !pc.is_multiple_of(4) {
             return None;
         }
         let table = self.tables[level]?;
@@ -1347,7 +1418,7 @@ impl<'a> Runtime<'a> {
             return Ok(word);
         }
         let again = Way::To(origin.pc, None);
-        self.asks = Asks::Page;
+        (self.asks, self.undone) = (Asks::Page, true);
         let n = (origin.pc - origin.key.va_page) as usize / 4;
         let page = match host.code_page(vcpu, origin.pc) {
             Ok(page) if cache::frame(page.frame, page.words) == frame => page,
@@ -1367,7 +1438,7 @@ impl<'a> Runtime<'a> {
         // Any other that the unit doesn't have is arithmetic or a branch, which reach no memory of the guest's.
         let word = words.get(n).copied().filter(|word| is_read_again(*word));
         at.word = word;
-        self.asks = Asks::Host;
+        (self.asks, self.undone) = (Asks::Host, false);
         word.ok_or(Way::Stop(Stopped::Lost(self.frame.rip)))
     }
 
@@ -1394,6 +1465,15 @@ impl<'a> Runtime<'a> {
             ))
         };
         let next = match stub {
+            // Of all that lead to an exception, these alone are done then.
+            Stub::Svc | Stub::Hvc if self.steps => {
+                host.has_stepped(vcpu);
+                let exception = match stub {
+                    Stub::Svc => Exception::Svc(immediate),
+                    _ => Exception::Hvc(immediate),
+                };
+                return raise(vcpu, host, exception);
+            }
             Stub::Svc => return raise(vcpu, host, Exception::Svc(immediate)),
             Stub::Hvc => return raise(vcpu, host, Exception::Hvc(immediate)),
             Stub::Brk => return raise(vcpu, host, Exception::Brk(immediate)),

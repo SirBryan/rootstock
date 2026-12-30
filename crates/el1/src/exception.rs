@@ -8,7 +8,9 @@ use unit::{Ctx, FlagsAt};
 use crate::access::{Access, Fault, Leaf};
 use crate::identity::Absent;
 use crate::interrupt::{LOOK, kicked};
-use crate::place::{self, Place, at_el1, go, psr, sctlr, set_pstate, tcr};
+use crate::place::{
+    self, Place, at_el1, follow_steps, go, psr, renew_steps, sctlr, set_pstate, tcr,
+};
 use crate::registers::{self, Why, check, check_field};
 use crate::{Machine, timer};
 
@@ -18,6 +20,8 @@ pub enum Trap {
     /// With their immediates.
     Svc(u16),
     Brk(u16),
+    /// `cpu.pc` is behind the one instruction that was to be done: this word, if that is known.
+    Step(Option<u32>),
     /// The word is undefined, or not allowed here: a register, an operation or `wfi` that the kernel keeps
     /// from programs, or floating point while it is off. Which of these is found out from the word.
     Undefined(u32),
@@ -65,6 +69,7 @@ mod class {
     pub(super) const MISALIGNED_PC: u64 = 0x22;
     pub(super) const DATA: u64 = 0x24;
     pub(super) const MISALIGNED_SP: u64 = 0x26;
+    pub(super) const STEP: u64 = 0x32;
     pub(super) const BRK: u64 = 0x3c;
 }
 
@@ -76,6 +81,11 @@ const WRITE: u64 = 1 << 6;
 const MAINTENANCE: u64 = 1 << 8;
 /// ISS of a trap that AArch32 has with conditions: always.
 const ALWAYS: u64 = 1 << 24 | 0b1110 << 20;
+
+/// ISS of a step: the status code, that EX is known, and EX, which says that the instruction was a load-exclusive.
+const STEPPED: u64 = 0b10_0010;
+const STEPPED_KNOWN: u64 = 1 << 24;
+const STEPPED_EXCLUSIVE: u64 = 1 << 6;
 
 /// All instructions have 32 bits.
 const fn syndrome(class: u64, iss: u64) -> u64 {
@@ -91,6 +101,14 @@ pub fn raise(vcpu: &mut Vcpu, trap: Trap) -> u64 {
     let (esr, far) = match trap {
         Trap::Svc(immediate) => (syndrome(class::SVC, immediate.into()), None),
         Trap::Brk(immediate) => (syndrome(class::BRK, immediate.into()), None),
+        Trap::Step(word) => {
+            let of = |word| match decode(word) {
+                Inst::LoadEx { .. } | Inst::LoadExPair { .. } => STEPPED_KNOWN | STEPPED_EXCLUSIVE,
+                _ => STEPPED_KNOWN,
+            };
+            let iss = STEPPED | word.map_or(0, of);
+            (syndrome(abort(class::STEP), iss), None)
+        }
         Trap::Undefined(word) => (undefined(vcpu, word), None),
         Trap::FloatTrapped => (syndrome(class::FP, ALWAYS), None),
         Trap::Fetch(status) => (syndrome(abort(class::FETCH), status.into()), Some(pc)),
@@ -144,7 +162,7 @@ pub(crate) fn enter(vcpu: &mut Vcpu, kind: u64, from: u64) -> u64 {
     go(vcpu, true, true);
     let control = Place::Sctlr.get(vcpu);
     let mut pstate = Place::Pstate.get(vcpu);
-    pstate = pstate & !(psr::IL | psr::UAO | psr::SSBS) | psr::DAIF;
+    pstate = pstate & !(psr::IL | psr::SS | psr::UAO | psr::SSBS) | psr::DAIF;
     if control & sctlr::DSSBS != 0 {
         pstate |= psr::SSBS;
     }
@@ -162,14 +180,26 @@ pub fn pstate(vcpu: &Vcpu) -> u64 {
     let level = if at_el1(vcpu) { psr::EL1 } else { 0 };
     let nzcv = u64::from(to_arm(FlagsAt::Saved, vcpu.cpu.flags, 0));
     let pan = vcpu.private.pan * psr::PAN;
-    place::pstate(vcpu) | level | nzcv | pan
+    (place::pstate(vcpu) | level | nzcv | pan) & !psr::STEPS
+}
+
+/// For a vCPU whose context has [`Ctx::SINGLE_STEP`], or had it until an exception: whether it is to do an instruction before the exception that
+/// ends the step. `None`: steps are off where it is now, and from here on the context says so.
+pub fn to_step(vcpu: &mut Vcpu) -> Option<bool> {
+    renew_steps(vcpu).then(|| Place::Pstate.get(vcpu) & psr::SS != 0)
+}
+
+/// Says that such a vCPU has done the instruction.
+pub fn has_stepped(vcpu: &mut Vcpu) {
+    let pstate = Place::Pstate.get(vcpu);
+    Place::Pstate.set(vcpu, pstate & !psr::SS);
 }
 
 /// Gives a vCPU that is as [`reset`] leaves it, but for its control registers, PSTATE as [`pstate`] tells it of another, and SP_EL0 and SP_EL1.
 /// `None`: no vCPU can have it between two instructions, so far as is known here. Then nothing has changed.
 pub fn set_state(vcpu: &mut Vcpu, state: u64, [sp_el0, sp_el1]: [u64; 2]) -> Option<()> {
     // Where IL is set, its exception comes before the next instruction.
-    const KEPT: u64 = psr::RETURNED & !psr::IL;
+    const KEPT: u64 = psr::RETURNED & !psr::IL | psr::SS;
     let (el1, own) = match state & psr::MODE {
         0b0_0000 => (false, false),
         0b0_0100 => (true, false),
@@ -188,6 +218,7 @@ pub fn set_state(vcpu: &mut Vcpu, state: u64, [sp_el0, sp_el1]: [u64; 2]) -> Opt
     set_pstate(vcpu, state & (KEPT | psr::SP));
     vcpu.private.pan = u64::from(state & psr::PAN != 0);
     vcpu.cpu.flags = Flags::from_arm((state & psr::NZCV) as u32);
+    follow_steps(vcpu);
     Some(())
 }
 
@@ -236,6 +267,12 @@ pub fn eret(vcpu: &mut Vcpu, fetch: impl FnOnce(&Vcpu, u64) -> Result<(), u8>) -
     vcpu.cpu.excl_addr = Cpu::RESET.excl_addr;
     vcpu.cpu.pc = untagged(vcpu, Place::Elr.get(vcpu));
     let pc = vcpu.cpu.pc;
+    if pstate & (psr::IL | psr::STEPS) == 0 {
+        return pc;
+    }
+    if pstate & psr::STEPS != 0 {
+        step(vcpu, spsr);
+    }
     if pstate & psr::IL == 0 {
         pc
     } else if !pc.is_multiple_of(4) {
@@ -245,6 +282,18 @@ pub fn eret(vcpu: &mut Vcpu, fetch: impl FnOnce(&Vcpu, u64) -> Result<(), u8>) -
     } else {
         synchronous(vcpu, syndrome(class::ILLEGAL_STATE, 0), None, pc)
     }
+}
+
+/// The rest of an `ERET` while MDSCR_EL1.SS is set. The context says still whether steps were on.
+#[cold]
+fn step(vcpu: &mut Vcpu, spsr: u64) {
+    // Where they were on already, this was the instruction that was to be done.
+    let was_on = vcpu.private.ctx.has(Ctx::SINGLE_STEP);
+    let to_step = if was_on { 0 } else { spsr & psr::SS };
+    let pstate = Place::Pstate.get(vcpu) & !psr::SS;
+    Place::Pstate.set(vcpu, pstate | to_step);
+    // Which clears it again where they are off.
+    renew_steps(vcpu);
 }
 
 /// An address to go to, without a tag where addresses of code can have one.

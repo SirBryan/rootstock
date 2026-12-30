@@ -8,6 +8,14 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+### Fixed
+
+- A debugger in a guest can go on from a breakpoint and step through a program. Until now the CPU did not stop behind the one instruction that a debugger asks for, so the program ran on to its end or crashed: in gdb
+  after the first breakpoint, in lldb after the first or second. Watchpoints still don't work.
+- In `run-vm` a virtual processor that reads the translation file no longer waits while another thread of the process maps or unmaps memory, on Linux 6.5 and later. It asked the kernel with
+  `mincore` what of the file is in memory, which stands in line for that. In QEMU, whose accelerator asked in the same way on file systems such as bcachefs, all of them stood for up to
+  0.38 s at a time after a suspended macOS went on. The accelerator needs the same change of its own.
+
 ### Faster
 
 - Where the monitor's memory is full, as on a PC with 8 GB, the translated code of pages in use no longer goes for places of 64 bytes that belong to it and lie in the way of other code. In a start of macOS with
@@ -17,12 +25,6 @@ QEMU, must have the same one.
   2 %, others up to 1 %. To translate code takes 6 % more instructions than before.
 - What is kept beside translated code takes less memory: 7 % less for the programs that we counted, which leaves room for as much more code where the monitor's memory is full.
   The first start after the update translates everything anew, as after each.
-
-### Fixed
-
-- In `run-vm` a virtual processor that reads the translation file no longer waits while another thread of the process maps or unmaps memory, on Linux 6.5 and later. It asked the kernel with
-  `mincore` what of the file is in memory, which stands in line for that. In QEMU, whose accelerator asked in the same way on file systems such as bcachefs, all of them stood for up to
-  0.38 s at a time after a suspended macOS went on. The accelerator needs the same change of its own.
 
 ## 0.1.0-beta.7 - 2026-12-30
 

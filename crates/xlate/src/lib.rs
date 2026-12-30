@@ -124,7 +124,11 @@ fn translate_with(
     peek: &mut dyn Peek,
     out: &mut Unit,
 ) {
-    let limit = request.limit.max(1);
+    let limit = if request.ctx.has(Ctx::SINGLE_STEP) {
+        1
+    } else {
+        request.limit.max(1)
+    };
     let (words, entry, ctx) = (request.words, request.entry, request.ctx);
     let together = |all: &Rounds| {
         // A word that has met something else goes by itself.
@@ -162,7 +166,8 @@ fn translate_with(
 /// Whether these rounds of SHA-512 may be done together: [`vector::rounds`].
 fn can_be_together(plan: &Plan, ctx: Ctx, all: &Rounds) -> bool {
     // What was counted was an instruction.
-    let as_always = cfg!(feature = "count") || ctx.has(Ctx::FP_TRAPPED);
+    let as_always =
+        cfg!(feature = "count") || ctx.has(Ctx::FP_TRAPPED) || ctx.has(Ctx::SINGLE_STEP);
     // The words are worked on where they are.
     let has_home = |v: &a64::V| matches!(plan.map.v[usize::from(v.0)], Home::Reg(_));
     // They are done in more registers than a wide machine has.

@@ -29,6 +29,8 @@ impl Frame {
     /// frame as the code left it, and enters with it if it is set there or PAN is not in the way; so what
     /// goes on where it was finds them as it had them. In the frame of an EL0 it is never set.
     pub const OPEN: u64 = 1 << 18;
+    /// None of EFLAGS': the host does nothing by itself behind what leaves the code, so that the runtime hears of each. It is good for one entry too.
+    pub const ALONE: u64 = 1 << 32;
 
     /// Everything zero but what the CPU wants set.
     pub const RESET: Frame = Frame {
@@ -144,6 +146,8 @@ pub enum Exception {
     Svc(u16),
     Hvc(u16),
     Brk(u16),
+    /// [`Ctx::SINGLE_STEP`] is set, and the one instruction is done: this word, if that is known. [`Cpu::pc`] is where it led.
+    Stepped(Option<u32>),
     /// The word.
     Undefined(u32),
     Eret,
@@ -392,6 +396,18 @@ pub trait Host: Memory {
     /// [`Host::interrupted`]: then the vCPU goes on from what this returns, as after that, and else with what it was at.
     fn breathe(&mut self, _vcpu: &mut Vcpu) -> Option<Next> {
         None
+    }
+
+    /// Whether a vCPU whose context has [`Ctx::SINGLE_STEP`] is to do an instruction before [`Exception::Stepped`]. `None`: it has come to where
+    /// steps are off, by an exception or an instruction, and now the context says so.
+    fn to_step(&mut self, vcpu: &mut Vcpu) -> Option<bool> {
+        let _ = vcpu;
+        None
+    }
+
+    /// Such a vCPU has done the instruction.
+    fn has_stepped(&mut self, vcpu: &mut Vcpu) {
+        let _ = vcpu;
     }
 
     /// Whether [`Host::breathe`] would have something to return. It is asked in the middle of something long, which is given up for that

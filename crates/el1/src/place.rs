@@ -104,12 +104,26 @@ pub(crate) mod psr {
     pub(crate) const DAIF: u64 = D | A | I | F;
     pub(crate) const SSBS: u64 = 1 << 12;
     pub(crate) const IL: u64 = 1 << 20;
+    /// While steps are on where the vCPU is: the next instruction is to be done before the exception.
+    pub(crate) const SS: u64 = 1 << 21;
     pub(crate) const PAN: u64 = 1 << 22;
     pub(crate) const UAO: u64 = 1 << 23;
     pub(crate) const DIT: u64 = 1 << 24;
     pub(crate) const NZCV: u64 = 0xf << 28;
     /// Those that [`super::Place::Pstate`] takes from SPSR_EL1 at a return.
     pub(crate) const RETURNED: u64 = DAIF | SSBS | IL | UAO | DIT;
+    /// No bit of ARM's, which has nothing there, and in [`super::Place::Pstate`] alone: MDSCR_EL1.SS is set, and the OS lock is not. It is here for
+    /// `ERET`, which looks at this word anyway: no other needs to ask.
+    pub(crate) const STEPS: u64 = 1 << 27;
+}
+
+/// The bits of MDSCR_EL1 that something looks at.
+pub(crate) mod mdscr {
+    pub(crate) const SS: u64 = 1 << 0;
+    pub(crate) const TDCC: u64 = 1 << 12;
+    /// EL1 has exceptions for debuggers from itself too.
+    pub(crate) const KDE: u64 = 1 << 13;
+    pub(crate) const MDE: u64 = 1 << 15;
 }
 
 /// The bits of SCTLR_EL1 that something looks at.
@@ -147,7 +161,8 @@ pub(crate) fn at_el1(vcpu: &Vcpu) -> bool {
     vcpu.private.ctx.has(Ctx::EL1)
 }
 
-/// Makes `private.ctx` what the registers say, for `el1` or EL0. Bits that are not of here stay.
+/// Makes `private.ctx` what the registers say, for `el1` or EL0. Bits that are not of here stay, and [`Ctx::SINGLE_STEP`] is none: it costs
+/// those that have no debugger nothing, as [`renew_steps`] sees to it where it was or may be.
 pub(crate) fn set_context(vcpu: &mut Vcpu, el1: bool) {
     let fpen = Place::Cpacr.get(vcpu) >> 20 & 3;
     let fp_trapped = match fpen {
@@ -169,6 +184,39 @@ pub(crate) fn set_context(vcpu: &mut Vcpu, el1: bool) {
     ] {
         ctx.0 = if on { ctx.0 | bit.0 } else { ctx.0 & !bit.0 };
     }
+}
+
+/// Has the context say whether steps are on where the vCPU is now. If not, PSTATE.SS is clear.
+pub(crate) fn renew_steps(vcpu: &mut Vcpu) -> bool {
+    let pstate = Place::Pstate.get(vcpu);
+    let is_on = has_steps(vcpu, at_el1(vcpu), pstate);
+    let ctx = &mut vcpu.private.ctx;
+    if is_on {
+        *ctx = ctx.with(Ctx::SINGLE_STEP);
+    } else {
+        ctx.0 &= !Ctx::SINGLE_STEP.0;
+        Place::Pstate.set(vcpu, pstate & !psr::SS);
+    }
+    is_on
+}
+
+/// Whether steps are on at a level with this PSTATE.
+fn has_steps(vcpu: &Vcpu, el1: bool, pstate: u64) -> bool {
+    let is_masked = || Place::Mdscr.get(vcpu) & mdscr::KDE == 0 || pstate & psr::D != 0;
+    pstate & psr::STEPS != 0 && !(el1 && is_masked())
+}
+
+/// After a write to MDSCR_EL1 or the OS lock.
+pub(crate) fn follow_steps(vcpu: &mut Vcpu) {
+    let is_on = Place::Mdscr.get(vcpu) & mdscr::SS != 0 && Place::OsLock.get(vcpu) == 0;
+    let pstate = Place::Pstate.get(vcpu);
+    let pstate = if is_on {
+        pstate | psr::STEPS
+    } else {
+        pstate & !psr::STEPS
+    };
+    Place::Pstate.set(vcpu, pstate);
+    renew_steps(vcpu);
 }
 
 /// PSTATE as [`Place::Pstate`] has it, wherever its bits are.

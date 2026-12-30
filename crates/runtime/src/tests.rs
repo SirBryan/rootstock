@@ -597,6 +597,9 @@ struct Machine<'a> {
     stubs: Stubs,
     program: &'static [u32],
     expected: Vec<Seen>,
+    /// Of a context that steps: whether it is to do an instruction, and each state that it was found in behind one, with the word.
+    to_step: bool,
+    stepped: Vec<(Seen, Option<u32>)>,
     /// Set if the program is made to go wrong: whether it was seen in a state that it can't get to.
     wrong: Option<bool>,
     /// Addresses that can be read. Others fault once.
@@ -1050,7 +1053,9 @@ impl Host for Machine<'_> {
                 }
             }
         }
-        frame.eflags &= !Frame::TRAP;
+        let steps = vcpu.private.ctx.has(Ctx::SINGLE_STEP);
+        assert_eq!(frame.eflags & Frame::ALONE != 0, steps);
+        frame.eflags &= !(Frame::TRAP | Frame::ALONE);
         left
     }
 
@@ -1147,6 +1152,11 @@ impl Host for Machine<'_> {
                 Next::Resume
             }
             Exception::Svc(2) => Next::Leave,
+            Exception::Stepped(word) if !self.to_step => {
+                self.stepped.push((seen(&vcpu.cpu), word));
+                self.to_step = true;
+                Next::Resume
+            }
             Exception::Fetch(fault) if self.is_shut => {
                 assert_eq!(fault, NOT_ACCESSED);
                 self.is_shut = false;
@@ -1171,6 +1181,14 @@ impl Host for Machine<'_> {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn to_step(&mut self, _: &mut Vcpu) -> Option<bool> {
+        Some(self.to_step)
+    }
+
+    fn has_stepped(&mut self, _: &mut Vcpu) {
+        self.to_step = false;
     }
 
     fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault {
@@ -1543,6 +1561,8 @@ fn ready<T>(
         stubs,
         program,
         expected: Vec::new(),
+        to_step: true,
+        stepped: Vec::new(),
         wrong: None,
         mapped: BTreeSet::new(),
         faults: 0,
@@ -1972,6 +1992,22 @@ fn a_jump_takes_nothing_from_another_context_of_its_level() {
     });
 }
 
+/// A kernel's handler has gone back to a program that is stepped, by an `ERET` that the host did itself: in EL1 nothing was.
+#[test]
+fn a_jump_finds_nothing_where_the_vcpu_does_one_instruction() {
+    let setup = Setup {
+        limit: 1,
+        device: false,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        let of = (Ctx::SINGLE_STEP, SpaceId(1));
+        go_once((machine, vcpu), (runtime, translator), of);
+        runtime.steps = false;
+        assert_eq!(runtime.jump(vcpu, machine, PAGE + 9 * 4), None);
+    });
+}
+
 /// Another vCPU found no room for one of its own, and has it now.
 #[test]
 fn a_vcpu_leaves_a_lookup_table_that_was_given_to_another_context() {
@@ -2033,6 +2069,46 @@ fn a_program_runs_as_its_instructions_say_however_it_is_cut() {
     for limit in 1..=PROGRAM.len() {
         run(limit, 1 << 16, u64::MAX);
     }
+}
+
+/// Has the program do one instruction at a time, and returns how many host instructions that took.
+fn step(program: &'static [u32], interrupt_at: u64) -> u64 {
+    let setup = Setup {
+        program,
+        limit: 1,
+        code: 1 << 16,
+        interrupt_at,
+        device: false,
+        hands: false,
+        crowded: false,
+        large: false,
+        marking: true,
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        vcpu.private.ctx = Ctx::SINGLE_STEP;
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        let words = |&(pc, _): &Seen| Some(program[(pc - PAGE) as usize / 4]);
+        let expected = machine.expected.iter().skip(1).copied();
+        let expected: Vec<_> = expected.zip(machine.expected.iter().map(words)).collect();
+        assert_eq!(machine.stepped, expected, "interrupted at {interrupt_at}");
+        machine.steps
+    })
+}
+
+#[test]
+fn a_debugger_hears_of_each_instruction_once_and_before_the_next() {
+    for at in 0..step(&PROGRAM, u64::MAX) {
+        step(&PROGRAM, at);
+    }
+    // Round a loop, whose units are all there from the second time on, and to a branch that comes back to itself.
+    const ROUNDS: [u32; 5] = [
+        word(ADD, 5, 2),
+        word(ADD, 1, 1),
+        word(LOOP, 1, 2),
+        word(LOOP, 3, 1),
+        word(SVC, 2, 0),
+    ];
+    step(&ROUNDS, u64::MAX);
 }
 
 #[test]

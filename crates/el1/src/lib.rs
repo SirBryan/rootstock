@@ -59,8 +59,8 @@
 //!
 //! # Not done
 //!
-//! - Breakpoints, watchpoints and single steps: their registers keep what is written, and [`unmet`]
-//!   tells of what would turn them on.
+//! - Breakpoints and watchpoints: their registers keep what is written, and [`unmet`] tells of what would turn them on.
+//! - A step of EL1's own that is on or off by a change of PSTATE.D alone, without an exception, an `ERET` or a write to MDSCR_EL1 behind it.
 //! - The checks that only translated code could make: of a stack pointer that is not aligned
 //!   (SCTLR_EL1.SA, SA0) and of every access's alignment (SCTLR_EL1.A).
 //! - After an illegal `eret`, the exception for it comes before one for the fetch at the new address.
@@ -80,7 +80,9 @@ mod tests;
 pub mod timer;
 
 pub use access::{Access, Attributes, Fault, Leaf, Level, Reason, Registers};
-pub use exception::{Trap, allows, at, eret, pstate, raise, reset, returns, set_par, set_state};
+pub use exception::{
+    Trap, allows, at, eret, has_stepped, pstate, raise, reset, returns, set_par, set_state, to_step,
+};
 pub use identity::{Absent, Identity};
 pub use interrupt::{LOOK, due, interrupt, is_quick, masks_all, quick, wakes};
 pub use place::{Place, stack_pointers};

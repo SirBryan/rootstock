@@ -619,8 +619,8 @@ fn a_write_that_asks_for_what_nobody_does_is_told_of() {
     ] {
         assert_eq!(unmet(control, 0b111), 1, "{control}");
     }
-    // A single step; the debugger's own channel is nothing to tell of.
-    assert_eq!(unmet(SysReg::MDSCR_EL1, 1 << 13 | 1), 1);
+    // Neither steps nor the debugger's own channel are anything to tell of.
+    assert_eq!(unmet(SysReg::MDSCR_EL1, 1 << 13 | 1), 0);
     assert_eq!(unmet(SysReg::ACTLR_EL1, 2), 2);
     assert_eq!(unmet(SysReg::MDCCSR_EL0, 0), 0);
     assert_eq!(unmet(SysReg::DBGDTRTX_EL0, 65), 0);
@@ -839,6 +839,96 @@ fn a_system_call_comes_from_a_program_and_goes_back_behind_it() {
     assert_eq!(fixture.get(SysReg::SPSEL), 1);
     assert_eq!(fixture.eret(), 0x1004);
     assert_eq!(fixture.vcpu.cpu.sp, 0x6ff0);
+}
+
+/// Whether the vCPU steps where it is, and if so, whether it has an instruction to do first, as whoever runs it asks.
+fn steps(fixture: &mut Fixture) -> Option<bool> {
+    let vcpu = &mut fixture.vcpu;
+    let may = vcpu.private.ctx.has(Ctx::SINGLE_STEP);
+    let to_step = may.then(|| to_step(vcpu)).flatten();
+    assert_eq!(vcpu.private.ctx.has(Ctx::SINGLE_STEP), to_step.is_some());
+    to_step
+}
+
+#[test]
+fn a_return_begins_a_step_where_the_kernel_has_them_on() {
+    const SS: u64 = 1 << 21;
+    const EL1: u64 = 0b00101;
+    let kernel = |control: u64| control & 1 << 13 != 0;
+    for control in [0, 1, 1 << 13, 1 | 1 << 13] {
+        for (lock, spsr) in [0, 1].into_iter().flat_map(|lock| {
+            let all = [0, SS, EL1, EL1 | SS, EL1 | psr::D, EL1 | psr::D | SS];
+            all.map(|spsr| (lock, spsr))
+        }) {
+            let mut fixture = Fixture::new();
+            fixture.set(SysReg::OSLAR_EL1, lock);
+            fixture.set(SysReg::MDSCR_EL1, control);
+            assert_eq!(steps(&mut fixture), None, "PSTATE.D is set");
+            fixture.set(SysReg::SPSR_EL1, spsr);
+            assert_eq!(fixture.eret(), 0);
+            let is_there = spsr & EL1 == 0 || kernel(control) && spsr & psr::D == 0;
+            let on = lock == 0 && control & 1 != 0 && is_there;
+            let expected = on.then_some(spsr & SS != 0);
+            let what = format!("{control:#x}, {lock}, {spsr:#x}");
+            assert_eq!(steps(&mut fixture), expected, "{what}");
+            // Whatever comes first finds it as it was, and is not stepped itself.
+            fixture.raise(Trap::Brk(0));
+            let left = if on { spsr } else { spsr & !SS };
+            assert_eq!(fixture.get(SysReg::SPSR_EL1), left, "{what}");
+            assert_eq!(steps(&mut fixture), None);
+            assert_eq!(pstate(&fixture.vcpu) & SS, 0);
+        }
+    }
+}
+
+#[test]
+fn a_step_ends_in_its_own_exception_before_the_next_instruction() {
+    let mut fixture = Fixture::new();
+    fixture.set(SysReg::OSLAR_EL1, 0);
+    fixture.set(SysReg::MDSCR_EL1, 1 | 1 << 13);
+    fixture.drop_to_el0(0x1000, 1 << 21);
+    has_stepped(&mut fixture.vcpu);
+    assert_eq!(steps(&mut fixture), Some(false));
+    fixture.vcpu.cpu.pc = 0x1004;
+    // LDXR X0, [X1].
+    assert_eq!(
+        fixture.raise(Trap::Step(Some(0xc85f_7c20))),
+        VECTORS + 0x400
+    );
+    assert_eq!(fixture.syndrome(), (0x32, 1 << 24 | 1 << 6 | 0x22));
+    assert_eq!(fixture.get(SysReg::ELR_EL1), 0x1004);
+    assert_eq!(fixture.get(SysReg::SPSR_EL1), 0);
+    // In EL1, a NOP that nobody has seen.
+    fixture.set(SysReg::SPSR_EL1, 1 << 21 | 0b00101);
+    fixture.eret();
+    has_stepped(&mut fixture.vcpu);
+    assert_eq!(fixture.raise(Trap::Step(None)), VECTORS + 0x200);
+    assert_eq!(fixture.syndrome(), (0x33, 0x22));
+    // An `ERET` that is stepped itself leaves nothing to do where it leads.
+    fixture.set(SysReg::SPSR_EL1, 1 << 21 | 0b00101);
+    fixture.eret();
+    fixture.set(SysReg::SPSR_EL1, 1 << 21);
+    fixture.eret();
+    assert_eq!(steps(&mut fixture), Some(false));
+}
+
+#[test]
+fn a_kernel_that_masks_its_steps_takes_no_more_of_them() {
+    let mut fixture = Fixture::new();
+    fixture.set(SysReg::OSLAR_EL1, 0);
+    fixture.set(SysReg::MDSCR_EL1, 1 | 1 << 13);
+    fixture.set(SysReg::SPSR_EL1, 1 << 21 | 0b00101);
+    fixture.eret();
+    assert_eq!(steps(&mut fixture), Some(true));
+    let _ = fixture.immediate(DAIF_SET.0, DAIF_SET.1, 8).unwrap();
+    has_stepped(&mut fixture.vcpu);
+    assert_eq!(steps(&mut fixture), None);
+    fixture.drop_to_el0(0x1000, 1 << 21);
+    assert_eq!(steps(&mut fixture), Some(true));
+    fixture.raise(Trap::Brk(0));
+    fixture.set(SysReg::MDSCR_EL1, 0);
+    fixture.drop_to_el0(0x1000, 1 << 21);
+    assert_eq!(steps(&mut fixture), None);
 }
 
 #[test]
