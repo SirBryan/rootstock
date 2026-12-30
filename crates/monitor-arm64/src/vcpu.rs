@@ -562,7 +562,9 @@ impl Runner {
     /// A load or a store did not go through. `in_other_view`: it was one of a stub that goes through the other view.
     fn data(&mut self, esr: u64, far: u64, in_other_view: bool) {
         let Some(word) = instruction(&self.regime, &self.vcpu) else {
-            return;
+            // The system has taken the code away without a `TLBI` so far, as when it clears an access flag, and the CPU still has it. The
+            // system hears of that first. Without it, the same access would fault for ever.
+            return self.fetch();
         };
         let rights = Rights::of_word(&self.regime, &self.vcpu, word);
         // To the CPU, maintenance of a cache is a write.
@@ -673,8 +675,11 @@ impl Runner {
             Err(Undone::Fault(runtime::Access { va, write })) => {
                 let access = if write { Access::Write } else { Access::Read };
                 let at = self.regime.untag(va, false);
-                let fault = walk(&self.regime, at, access, rights).err();
-                self.refuse(word, va, write, fault);
+                match walk(&self.regime, at, access, rights) {
+                    // Another vCPU has mapped it since the access looked: the instruction runs again.
+                    Ok(leaf) if memory::answers(leaf.at(at)) => {}
+                    found => self.refuse(word, va, write, found.err()),
+                }
             }
             Err(Undone::Unaligned(runtime::Access { va, write })) => {
                 self.raise(Trap::Unaligned { va, write });

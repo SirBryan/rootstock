@@ -23,6 +23,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `order`, `order-first`, `order-last`, `order-all` | The [litmus tests](../litmus) of the order of memory at EL1, on up to 4 vCPUs, or twice at once on 8: by one mapping, or by two of which the first, the last or all of them use the other |
 | `order-el0` and its three | The same at EL0, by addresses without a tag and with one |
 | `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
+| `overtaken` | Entries that change without a TLBI: one that another vCPU takes away and gives back while a number behind it is added to, and code that loses its access flag as it runs |
 | `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
 | `hot` | Loops made at random with calls in them, on 2 vCPUs, each run for long enough to get better code than it had at first, while timers interrupt it and pages of its data and code go and come back. Each run has to end as the first one did |
@@ -46,7 +47,7 @@ there with a program's number in `x0`. The program writes lines to the serial po
 `BARE_ONLY=NAME cargo xtask vm bare_programs_see` runs one of them. `cargo xtask vm --checks bare_programs_see` has the monitor
 compare what vCPUs may enter with ARM's tables meanwhile: see the monitor's [`checks.rs`](../monitor/src/checks.rs).
 
-Those of `order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle`, `wakes`, `handoff`, `messages`, `keys` and `threads` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
+Those of `order`, `remap`, `overtaken`, `recode`, `regions`, `hot`, `endings`, `straddle`, `wakes`, `handoff`, `messages`, `keys` and `threads` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
 the tables. `BARE_CPUS=3` gives them 3, all but `order`, whose tests need 4, for a machine with 3 CPUs to spare: a race needs vCPUs that run at the same time.

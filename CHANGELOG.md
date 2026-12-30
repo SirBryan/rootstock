@@ -26,6 +26,10 @@ Monitor ABI 8, as before.
 - SB, which a kernel puts where the CPU must not run ahead, by a guess, into what a program may not see, did nothing, though the guest was told that it is there. Now it
   holds the CPU back. Linux has it in the programs that others give it to run in the kernel (BPF).
 - A loop that takes roots of negative numbers no longer stops the virtual processor for each of them. Compilers make such loops of `sqrt(d > 0 ? d : 0)`, as in a ray tracer.
+- On arm64 hosts a program or a kernel could be told that nothing answers at an address that was fine, if another virtual processor gave the page back in the
+  very moment of the access. It took an access that the monitor does by hand, such as
+  an atomic that is not aligned.
+- On arm64 hosts a virtual processor could stop at one access for good, if the system had cleared the access flag of the code that ran, as macOS does.
 
 ### Faster
 
