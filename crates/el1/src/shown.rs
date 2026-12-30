@@ -169,7 +169,6 @@ mod tests {
             lse2: false,
             cryptography: false,
             halves: false,
-            intel: false,
         },
         numbering: gic::Numbering::By16,
         before: None,

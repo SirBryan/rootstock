@@ -9,7 +9,6 @@ mod exclusives;
 mod floating;
 mod handoff;
 mod hot;
-mod intel;
 mod interrupts;
 mod keys;
 mod kicked;
@@ -89,7 +88,6 @@ pub(crate) fn run(number: usize, name: &str) {
         "threads" => threads::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),
-        "intel" => intel::run(),
         "allocator" => allocator::run(),
         "signed" => signed::run(),
         "tables" => tables::run(),

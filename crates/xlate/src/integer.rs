@@ -7,7 +7,7 @@ use a64::{
 
 use crate::asm::{Alu, Cc, Count, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Short, Wide, Width};
 use crate::branch::unread_modifier;
-use crate::emit::{Done, Emitter, Form, Test, Uncovered};
+use crate::emit::{Done, Emitter, Form, Test, Uncovered, saved};
 use crate::region::Kind;
 
 const fn width(sf: bool) -> Width {
@@ -572,11 +572,7 @@ impl Emitter<'_> {
             return self.write(rd, to);
         }
         self.copy_to(w, to, rn);
-        if !sub && self.has_intels_flags() {
-            // AF would be the inverse.
-            self.asm.alu_imm(w, Alu::Add, to, value);
-            self.set_flags(Form::Carry);
-        } else if sub || value != 0 {
+        if sub || value != 0 {
             // Adding is subtracting the negative, flag for flag, but for 0.
             let value = if sub { value } else { -value };
             self.asm.alu_imm(w, Alu::Sub, to, value);
@@ -603,11 +599,6 @@ impl Emitter<'_> {
     }
 
     fn compare_constant(&mut self, w: Width, sub: bool, rn: Reg, value: i32) {
-        if !sub && self.has_intels_flags() {
-            self.copy(w, RAX, rn);
-            self.asm.alu_imm(w, Alu::Add, RAX, value);
-            return self.set_flags(Form::Carry);
-        }
         let n = self.operand(rn, RAX);
         if sub || value != 0 {
             let value = if sub { value } else { -value };
@@ -654,7 +645,7 @@ impl Emitter<'_> {
         } else {
             w
         };
-        if s && rd == Reg::ZR && !self.has_intels_flags() {
+        if s && rd == Reg::ZR {
             let n = self.operand(rn, RAX);
             if let Some(value) = short(w, value) {
                 self.asm.test_imm(w, n, value);
@@ -691,7 +682,7 @@ impl Emitter<'_> {
             self.asm.alu(w, op, to, RCX);
         }
         if s {
-            self.set_logic_flags(w, to);
+            self.set_flags(Form::Logic);
         }
         self.write(rd, to);
     }
@@ -719,7 +710,7 @@ impl Emitter<'_> {
                 let n = self.operand(rn, RAX);
                 self.asm.andn(w, to, m, n);
             }
-            LogicOp::Ands if rd == Reg::ZR && !self.has_intels_flags() => {
+            LogicOp::Ands if rd == Reg::ZR => {
                 let n = self.read(rn, RAX);
                 self.asm.test(w, m, n);
             }
@@ -744,7 +735,7 @@ impl Emitter<'_> {
             }
         }
         if s {
-            self.set_logic_flags(w, to);
+            self.set_flags(Form::Logic);
         }
         self.write(rd, to);
     }
@@ -1476,7 +1467,6 @@ impl Emitter<'_> {
             Test::Always => return self.compare_as(step),
             test => self.skip_unless(test),
         };
-        let keeps = self.keeps_intels();
         self.compare_as(step);
         // Both ways end in one form.
         self.borrow_form();
@@ -1484,8 +1474,7 @@ impl Emitter<'_> {
         for not in not.into_iter().flatten() {
             self.asm.land(not);
         }
-        self.constant_to_ax(step.nzcv, keeps);
-        self.constant_with_intels(step.nzcv, keeps);
+        self.asm.mov_imm(RAX, saved(step.nzcv).into());
         self.asm.ax_to_flags();
         self.asm.land(done);
         self.set_flags(Form::Borrow);
@@ -1562,8 +1551,6 @@ impl Emitter<'_> {
             });
             let nzcv = rest.last().unwrap_or(step).nzcv;
             match compares {
-                // A way out can bring no flags but these.
-                None if live && self.has_intels_flags() => self.skip_with(test.not(), nzcv),
                 None if holds(cond, nzcv) => {
                     self.go_with(test.not(), to, live.then_some((nzcv, branch)));
                 }

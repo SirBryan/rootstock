@@ -438,8 +438,6 @@ pub(crate) struct After {
 
 /// All flags.
 pub(crate) const ALL: u8 = 15;
-/// Intel's flags in such a mask, both of them, where a program has them: [`Ctx::INTEL_FLAGS`].
-pub(crate) const INTEL: u8 = 1 << 4;
 
 /// What happens after `inst`, at `word`, with this flow. An instruction whose stub never comes back has no
 /// successor: the vCPU goes on through a lookup.
@@ -811,7 +809,6 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         pointers,
         rounds,
     } = reached;
-    let intels = ctx.has(Ctx::INTEL_FLAGS);
     for (_, targets) in &mut branches {
         // Some may have been too many for the limit.
         targets.retain(|&to| places.of(to.into()).is_some() && !(leaves && to == entry));
@@ -876,11 +873,8 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
             leader: leaders.has(word),
             live: ALL,
             needs: 0,
-            uses: with_intel(
-                inst.uses() | own,
-                intels && matches!(inst, Inst::Mrs { .. }),
-            ),
-            defs: with_intel(inst.defs() | own, intels && !keeps_intel(&inst)),
+            uses: inst.uses() | own,
+            defs: inst.defs() | own,
             next: after.next,
             kind,
             jump: match after.jump {
@@ -913,8 +907,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
     }
     let mut stretches = take(&mut buffers.stretches);
     stretches.find(&steps);
-    let every = if intels { ALL | INTEL } else { ALL };
-    flags(&mut steps, every, goes_back, &mut stretches);
+    flags(&mut steps, goes_back, &mut stretches);
     let place = |to: u32| places.of(to.into()).unwrap_or_default() as u32;
     let switches = branches.into_iter().map(|(_, mut targets)| {
         targets.iter_mut().for_each(|to| *to = place(*to));
@@ -1139,23 +1132,6 @@ fn leads_to_store(steps: &[Step], from: usize) -> bool {
     false
 }
 
-/// The mask with Intel's flags too, if it has all of ARM's and `has`.
-fn with_intel(mask: Mask, has: bool) -> Mask {
-    let intel = if has && mask.nzcv == ALL { INTEL } else { 0 };
-    Mask {
-        nzcv: mask.nzcv | intel,
-        ..mask
-    }
-}
-
-/// Whether an instruction that may set all of ARM's flags can leave Intel's as they are.
-fn keeps_intel(inst: &Inst) -> bool {
-    matches!(
-        inst,
-        Inst::CondCmpReg { .. } | Inst::CondCmpImm { .. } | Inst::Rmif { .. }
-    )
-}
-
 /// Steps that control goes through from the first to the last, and what they do with the flags.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Stretch {
@@ -1216,8 +1192,8 @@ impl Stretches {
     }
 }
 
-/// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read `every` flag.
-fn flags(steps: &mut [Step], every: u8, goes_back: bool, stretches: &mut Stretches) {
+/// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read every flag.
+fn flags(steps: &mut [Step], goes_back: bool, stretches: &mut Stretches) {
     let Stretches { all, number } = stretches;
     for stretch in &mut *all {
         let at = stretch.last as usize;
@@ -1228,7 +1204,7 @@ fn flags(steps: &mut [Step], every: u8, goes_back: bool, stretches: &mut Stretch
         let is_known = step.kind != Kind::Call && next == step.word + 1;
         let is_read =
             (step.next & !is_known) | (!step.next & !step.jumps()) | (step.jump == Jump::OUT);
-        stretch.always = every & all_if(is_read);
+        stretch.always = ALL & all_if(is_read);
         stretch.next = all_if(step.next);
         stretch.jumps = all_if(step.jump.0 < Jump::OUT.0);
         stretch.to = number[step.jump_or(at)];
@@ -1237,7 +1213,7 @@ fn flags(steps: &mut [Step], every: u8, goes_back: bool, stretches: &mut Stretch
     let mut changes = true;
     while changes {
         changes = false;
-        let mut behind = every;
+        let mut behind = ALL;
         for at in (0..all.len()).rev() {
             let its = all[at];
             behind = its.uses | its.keeps & its.live(behind, all);
@@ -1245,7 +1221,7 @@ fn flags(steps: &mut [Step], every: u8, goes_back: bool, stretches: &mut Stretch
             all[at].needs = behind;
         }
     }
-    let (mut behind, mut end) = (every, steps.len());
+    let (mut behind, mut end) = (ALL, steps.len());
     for (number, its) in all.iter().enumerate().rev() {
         let start = number
             .checked_sub(1)
@@ -1535,7 +1511,7 @@ mod tests {
         };
         const MRS: u32 = 0xd53b_4200; // mrs x0, nzcv
         let mut loops = 0;
-        for turn in 0..3_000 {
+        for _ in 0..3_000 {
             let word = |at: i32| {
                 let to = random(LEN as u32) as i32 - at;
                 [
@@ -1554,22 +1530,17 @@ mod tests {
                 ][random(12) as usize]
             };
             let code: Vec<u32> = (0..LEN).map(word).collect();
-            // Each second time with Intel's flags too, which only MRS reads and a branch doesn't.
-            let (ctx, every) = [
-                (Ctx::EL1, ALL),
-                (Ctx(Ctx::EL1.0 | Ctx::INTEL_FLAGS.0), ALL | INTEL),
-            ][turn % 2];
-            let steps = reach_in(&code, 0, 100, ctx);
+            let steps = reach_in(&code, 0, 100, Ctx::EL1);
             let mut needs = vec![0; steps.len()];
             let live = |needs: &[u8], at: usize| {
                 let step: &Step = &steps[at];
-                let next = straight_on(&steps, at).map_or(every, |next| needs[next]);
+                let next = straight_on(&steps, at).map_or(ALL, |next| needs[next]);
                 let next = if step.next { next } else { 0 };
                 match step.kind {
                     Kind::Next | Kind::Cond | Kind::Jump => {
                         next | step.to().map_or(0, |to| needs[to])
                     }
-                    _ => every,
+                    _ => ALL,
                 }
             };
             for _ in 0..=steps.len() {

@@ -243,7 +243,6 @@ dependencies = [
  "el1",
  "gic",
  "state",
- "unit",
 ]
 
 [[package]]

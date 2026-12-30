@@ -377,23 +377,12 @@ impl Emitter<'_> {
     }
 
     /// `eax` = NZCV as ARM has it, from the saved form in `ecx`: N and Z are in bits 15 and 14, the
-    /// inverse of C in bit 8, V in bit 0. Of Intel's flags PF is in bit 10, and goes along with N and Z, and AF in bit 12.
+    /// inverse of C in bit 8, V in bit 0.
     fn saved_to_arm(&mut self) {
         use Shift::Shl;
         self.asm.mov(Width::B32, RAX, RCX);
-        let highest = if self.has_intels_flags() {
-            0xc400
-        } else {
-            0xc000
-        };
-        self.asm.alu_imm(Width::B32, Alu::And, RAX, highest);
+        self.asm.alu_imm(Width::B32, Alu::And, RAX, 0xc000);
         self.asm.shift(Width::B32, Shl, RAX, 16);
-        if self.has_intels_flags() {
-            self.asm.mov(Width::B32, RDX, RCX);
-            self.asm.alu_imm(Width::B32, Alu::And, RDX, 1 << 12);
-            self.asm.shift(Width::B32, Shl, RDX, 15);
-            self.asm.alu(Width::B32, Alu::Or, RAX, RDX);
-        }
         self.asm.mov(Width::B32, RDX, RCX);
         self.asm.not(Width::B32, RDX);
         self.asm.alu_imm(Width::B32, Alu::And, RDX, 1 << 8);
@@ -409,18 +398,7 @@ impl Emitter<'_> {
         use Shift::Shr;
         self.asm.mov(Width::B32, RAX, RCX);
         self.asm.shift(Width::B32, Shr, RAX, 16);
-        let highest = if self.has_intels_flags() {
-            0xc400
-        } else {
-            0xc000
-        };
-        self.asm.alu_imm(Width::B32, Alu::And, RAX, highest);
-        if self.has_intels_flags() {
-            self.asm.mov(Width::B32, RDX, RCX);
-            self.asm.shift(Width::B32, Shr, RDX, 15);
-            self.asm.alu_imm(Width::B32, Alu::And, RDX, 1 << 12);
-            self.asm.alu(Width::B32, Alu::Or, RAX, RDX);
-        }
+        self.asm.alu_imm(Width::B32, Alu::And, RAX, 0xc000);
         self.asm.mov(Width::B32, RDX, RCX);
         self.asm.not(Width::B32, RDX);
         self.asm.shift(Width::B32, Shr, RDX, 21);

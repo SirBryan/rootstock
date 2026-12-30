@@ -24,14 +24,7 @@ pub(super) fn operate(cpu: &mut Cpu, tags: bool, inst: &Inst) -> bool {
         }
         _ => return false,
     };
-    // Those between ARM's comparisons and others clear Intel's flags, and the rest leave them.
-    let intel = match inst {
-        Inst::Flag {
-            op: FlagOp::Axflag | FlagOp::Xaflag,
-        } => 0,
-        _ => cpu.flags.intel(),
-    };
-    cpu.flags = Flags::from_arm(after << 28 | intel);
+    cpu.flags = Flags::from_arm(after << 28);
     true
 }
 
