@@ -55,6 +55,8 @@ Monitor ABI 8, as before.
   (`cargo xtask speed quantize`, best of seven).
 - A program that asks for memory ahead of its use gets it, where that was left out before. `zstd` compresses at level 9 with 37 MB/s in place of 24 on a Core i9 of
   the 13th generation, by its own bench.
+- Pictures and neural networks that are calculated in numbers of 16 bits take 17 to 19 % less time, in loops of our own on a Core i9-13900H. They still take several
+  times as long as in numbers of 32 bits, as x86 has no arithmetic on these.
 
 ### Added
 

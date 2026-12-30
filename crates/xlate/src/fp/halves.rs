@@ -12,7 +12,7 @@ use a64::{Inst, Lanes, Size, V, V2Op, V3Op};
 use unit::Ctx;
 
 use super::{AS_MXCSR, DOWN, QUIET, TO_EVEN, TO_ZERO, UP, power};
-use crate::asm::{Cc, Mem, Vop, Xmm};
+use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Vop, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
 use crate::vector::{SRAD, SRLD, SRLDQ, SRLQ, splat};
 use crate::vop::*;
@@ -279,20 +279,24 @@ impl Emitter<'_> {
         self.asm.vector(VADDPS.wide_if(wide), w, u, t);
         self.asm
             .vector_store(VMOVUPS_STORE.wide_if(wide), product, t);
-        // u: negative where the size is over zero and up to the least normal half. The sum may have been rounded up to that.
-        self.with_each(VPAND, lanes, u, w, DIGITS);
-        self.with_each(VPSUBD, lanes, t, u, power(Size::S, -14) + 1);
-        self.with_each(VPSUBD, lanes, u, u, 1);
-        self.asm.vector(VPANDN.wide_if(wide), u, u, t);
-        // t: that, or ones where it is halfway.
+        // RAX: the lanes whose size is over zero and up to the least normal half, which the sum may have been rounded up to. They are
+        // moved to be the greatest of all, as x86 compares with signs.
+        let moved = DIGITS - power(Size::S, -14);
+        self.with_each(VPAND, lanes, t, w, DIGITS);
+        self.with_each(VPADDD, lanes, t, t, moved);
+        self.with_each(VPCMPGTD, lanes, t, t, moved);
+        self.signs_of(wide, RAX, t);
+        // RCX: those and the ones that are halfway.
         self.with_each(VPAND, lanes, t, w, 0x1fff);
         self.with_each(VPCMPEQD, lanes, t, t, 0x1000);
-        self.asm.vector(VPOR.wide_if(wide), t, t, u);
-        self.with_each_flags(lanes, t, SIGN);
+        self.signs_of(wide, RCX, t);
+        self.asm.alu(Width::B32, Alu::Or, RCX, RAX);
         let ordinary = self.asm.skip_if(Cc::E);
-        self.widen_halves(u, vd, lanes);
-        self.make_odd(wide, product);
+        self.make_odd(wide, product, RCX);
+        self.asm.test(Width::B32, RAX, RAX);
+        let normal = self.asm.skip_if(Cc::E);
         self.tell_underflow(wide, t, w);
+        self.asm.land(normal);
         self.asm.land(ordinary);
         self.write_halves(vd, lanes, w);
     }
@@ -306,8 +310,9 @@ impl Emitter<'_> {
     ///
     /// Taking first the one term away from the sum and then the other says on which side of the exact sum it
     /// is. Neither order says the wrong side, as rounding keeps the order of numbers, and the one that begins
-    /// with the larger term is exact. If the sum is exact, both say zero.
-    fn make_odd(&mut self, wide: bool, product: Mem) {
+    /// with the larger term is exact. If the sum is exact, both say zero. Most are that lie halfway, in a picture that is blurred
+    /// nearly every one: so that is all if it holds for the lanes in `asked`.
+    fn make_odd(&mut self, wide: bool, product: Mem, asked: Gpr) {
         /// `VCMPPS`: other than, but not for a NaN, which does not trap either and stays as it is.
         const OTHER: u8 = 12;
         let [t, u, w] = self.vector_scratch();
@@ -318,21 +323,33 @@ impl Emitter<'_> {
         self.asm.vector(subtract, u, w, u);
         self.asm.vector(subtract, u, u, product);
         self.asm.vector(VADDPS.wide_if(wide), t, t, u);
-        // u: zeros where the exact sum is nearer to zero.
-        self.asm.vector(VPXOR.wide_if(wide), u, t, w);
-        self.vector_shift(SRAD.wide_if(wide), u, u, 31);
-        // t: ones where the sum is not exact.
         let zero = if wide {
             self.asm.constant_twice(0)
         } else {
             self.asm.constant(0)
         };
-        self.asm.vector_imm(VCMPPS.wide_if(wide), t, t, zero, OTHER);
+        let inexact = VCMPPS.wide_if(wide);
+        self.asm.vector_imm(inexact, u, t, zero, OTHER);
+        self.signs_of(wide, RDX, u);
+        self.asm.test(Width::B32, RDX, asked);
+        let exact = self.asm.skip_if(Cc::E);
+        // u: zeros where the exact sum is nearer to zero.
+        self.asm.vector(VPXOR.wide_if(wide), u, t, w);
+        self.vector_shift(SRAD.wide_if(wide), u, u, 31);
+        // t: ones where the sum is not exact.
+        self.asm.vector_imm(inexact, t, t, zero, OTHER);
         // Cut off towards zero, with the last bit set for what was lost.
         self.asm.vector(VPANDN.wide_if(wide), u, u, t);
         self.asm.vector(VPADDD.wide_if(wide), w, w, u);
         self.vector_shift(SRLD.wide_if(wide), t, t, 31);
         self.asm.vector(VPOR.wide_if(wide), w, w, t);
+        self.asm.land(exact);
+    }
+
+    /// `to` = a bit for each single that has ones.
+    fn signs_of(&mut self, wide: bool, to: Gpr, from: Xmm) {
+        self.asm
+            .general_from(VMOVMSKPS.wide_if(wide), Width::B32, to, from);
     }
 
     /// FMLAL, FMLSL and those of the upper half, with the second factor in the second scratch register.
