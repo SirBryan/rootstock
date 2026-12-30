@@ -627,9 +627,28 @@ fn noted(b: &mut Bench) {
     assert_eq!(El::of(vcpu.private.ctx), El::El1);
     // Nor does one run before the host has changed the page tables that a unit wrote of.
     vcpu.private.switched = 1;
-    assert!(!way::eret_leaves(&mut vcpu, &mut b.host, false));
+    assert!(!leaves_by_itself(b, &mut vcpu), "this took the long way");
     assert_eq!(vcpu.private.switched, 0);
     assert_eq!(El::of(vcpu.private.ctx), El::El0);
+}
+
+/// [`way::eret_leaves`], and once more each time that another vCPU wanted something just before: for that it goes the long way, as
+/// [`noted`] has it, before it looks at anything else.
+fn leaves_by_itself(b: &mut Bench, vcpu: &mut Vcpu) -> bool {
+    let way = &percpu::me().way;
+    let mut is_asked = false;
+    let leaves = loop {
+        let leaves = way::eret_leaves(vcpu, &mut b.host, false);
+        if !leaves || !way.take_noted() {
+            break leaves;
+        }
+        is_asked = true;
+    };
+    // The next program is told of it.
+    if is_asked {
+        way.note();
+    }
+    leaves
 }
 
 /// A kernel may change the page tables and go back to a program that is between its `ic ivau` and its `dsb`, with the program's vector
@@ -659,7 +678,7 @@ fn vectors(b: &mut Bench) {
     let its = core::array::from_fn(|n| [n as u128 + 1, !(n as u128)]);
     let before = x86::vectors();
     x86::set_vectors(&its);
-    let leaves = way::eret_leaves(&mut vcpu, &mut b.host, false);
+    let leaves = leaves_by_itself(b, &mut vcpu);
     let now = x86::vectors();
     x86::set_vectors(&before);
     assert!(!leaves, "this took the long way");
@@ -851,7 +870,8 @@ fn kept(b: &mut Bench) {
         // The cache leaves the lookup table as it is while another vCPU has the lock.
         let mut goes = (0..100).map(|_| way::goes_there(&mut faulted(b), pc, noted));
         assert_eq!(goes.any(|goes| goes), !noted);
-        assert_eq!(way::resumes(noted), !noted);
+        let mut goes = (0..100).map(|_| way::resumes(noted));
+        assert_eq!(goes.any(|goes| goes), !noted);
     }
     // The short way is not for a vCPU that an interrupt has come for on the way here, so that one tries again.
     let (vcpu, deeper) = loop {

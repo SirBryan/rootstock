@@ -1086,7 +1086,7 @@ pub(crate) fn goes_there(vcpu: &mut Vcpu, pc: u64, noted: bool) -> bool {
     matches!(short, Short::ToEl0)
 }
 
-/// Whether the vCPU goes on in a unit after a fault, with an interrupt `noted` meanwhile.
+/// Whether the vCPU goes on in a unit after a fault, with an interrupt `noted` meanwhile. One may come by itself too.
 #[cfg(feature = "selftest")]
 pub(crate) fn resumes(noted: bool) -> bool {
     let way = &percpu::me().way;
@@ -1098,8 +1098,9 @@ pub(crate) fn resumes(noted: bool) -> bool {
     way.noted.set(false);
     way.frame.set(core::ptr::null_mut());
     let told = way.left.take();
-    assert_eq!(told, noted.then_some(Left::Interrupted));
-    back == Back::El0
+    let goes = back == Back::El0;
+    assert_eq!(told, (!goes).then_some(Left::Interrupted));
+    goes
 }
 
 /// Has an interrupt that asks for a look at the interrupt controller come at `rip` in a unit of EL1's. Where the vCPU goes on
