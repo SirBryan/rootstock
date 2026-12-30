@@ -493,10 +493,15 @@ impl Memory {
         code
     }
 
-    /// Reads what an item says from the file. Whether all of it is there.
-    pub(crate) fn fill(&self, file: &File, item: &Item) -> bool {
+    /// Whether the memory that an item names is inside.
+    pub(crate) fn has(&self, item: &Item) -> bool {
         let end = item.at.checked_add(item.len);
-        if end.is_none_or(|end| end > self.len as u64) {
+        end.is_some_and(|end| end <= self.len as u64)
+    }
+
+    /// Reads what an item says from the file, with these flags of `preadv2`. Whether all of it is there.
+    pub(crate) fn fill(&self, file: &File, item: &Item, flags: libc::c_int) -> bool {
+        if !self.has(item) {
             return false;
         }
         let mut had = 0;
@@ -504,8 +509,12 @@ impl Memory {
             // SAFETY: inside the mapping, as checked above.
             let to = unsafe { self.host.add((item.at + had) as usize) };
             let (left, at) = ((item.len - had) as usize, (item.to + had) as i64);
+            let to = libc::iovec {
+                iov_base: to.as_ptr().cast(),
+                iov_len: left,
+            };
             // SAFETY: the kernel writes to the mapping alone, where the monitor looks at nothing until this is done.
-            let some = unsafe { libc::pread(file.as_raw_fd(), to.as_ptr().cast(), left, at) };
+            let some = unsafe { libc::preadv2(file.as_raw_fd(), &raw const to, 1, at, flags) };
             if some <= 0 {
                 return false;
             }
@@ -1498,6 +1507,9 @@ fn run_all(
             });
             for _ in 0..DISK_READS {
                 scope.spawn(move || stored.read_slowly());
+            }
+            if stored.has_to_watch() {
+                scope.spawn(move || stored.watch_ahead());
             }
         }
         let (mut threads, mut tasks) = (Vec::new(), Vec::new());

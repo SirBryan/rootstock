@@ -19,6 +19,8 @@ mod clock;
 mod exits;
 mod image;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod in_memory;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kvm;
 #[cfg_attr(
     not(all(target_os = "linux", target_arch = "x86_64")),

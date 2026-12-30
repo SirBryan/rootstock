@@ -3,9 +3,9 @@
 
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use abi::{Call, Do, ITEMS, Item};
 
 use crate::Error;
+use crate::in_memory::{Asks, InMemory};
 use crate::kvm::Fd;
 use crate::machine::Memory;
 
@@ -27,6 +28,8 @@ const MOST: usize = 128;
 const KEPT: u64 = 16 << 20;
 /// So often a thread that sleeps looks whether the machine has ended.
 const LOOK: i32 = 5;
+/// So often a thread looks whether what was read ahead has come.
+const COMES: Duration = Duration::from_millis(2);
 
 /// What KVM wakes a thread by.
 struct Bell(OwnedFd);
@@ -76,47 +79,17 @@ const DONE: u32 = 1;
 const FAILED: u32 = 2;
 const LATE: u32 = 3;
 
-/// The file as memory that nobody ever touches: only so Linux tells which of its pages it has.
-struct Map {
-    at: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: it is a number, and nobody reads or writes there.
-unsafe impl Send for Map {}
-// SAFETY: as above.
-unsafe impl Sync for Map {}
-
-impl Map {
-    fn of(file: &File, len: u64) -> Result<Map, Error> {
-        let len = len as usize;
-        let (null, fd) = (std::ptr::null_mut(), file.as_raw_fd());
-        // SAFETY: a new mapping at an address of the kernel's choice.
-        let at = unsafe { libc::mmap(null, len, libc::PROT_NONE, libc::MAP_SHARED, fd, 0) };
-        let at = (at != libc::MAP_FAILED).then(|| NonNull::new(at.cast()));
-        let at = at.flatten().ok_or_else(|| {
-            let error = io::Error::last_os_error();
-            Error::new(format!("mapping the translation file: {error}"))
-        })?;
-        Ok(Map { at, len })
-    }
-}
-
-impl Drop for Map {
-    fn drop(&mut self) {
-        // SAFETY: the mapping is ours, and nobody uses it any more.
-        unsafe { libc::munmap(self.at.as_ptr().cast(), self.len) };
-    }
-}
-
 pub(crate) struct Stored {
     file: File,
-    map: Map,
+    host: InMemory,
     pub(crate) len: u64,
     saves: Bell,
     /// What the host didn't have in memory, the first to be asked for first.
     disk: Mutex<Disk>,
     more: Condvar,
+    /// What was read ahead and may be on its way still.
+    ahead: Mutex<Ahead>,
+    is_ahead: Condvar,
     /// The microseconds of the longest read from the disk.
     longest: AtomicU64,
     pub(crate) late: Late,
@@ -161,6 +134,13 @@ impl Late {
             )
         })
     }
+}
+
+#[derive(Default)]
+struct Ahead {
+    ranges: Vec<Range<u64>>,
+    /// Nobody asks for any more.
+    is_over: bool,
 }
 
 #[derive(Default)]
@@ -245,13 +225,22 @@ impl Stored {
         // wait for the disk. The store itself says what is to be read ahead. If it fails the reads are as they were.
         // SAFETY: it touches no memory.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        // A read stores when it was, which waits for the file system's journal. Only the file's owner may leave that out.
+        // SAFETY: it touches no memory.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags >= 0 {
+            // SAFETY: as above.
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NOATIME) };
+        }
         Ok(Stored {
-            map: Map::of(&file, len)?,
+            host: InMemory::of(&file, len)?,
             file,
             len,
             saves: Bell::new()?,
             disk: Mutex::default(),
             more: Condvar::new(),
+            ahead: Mutex::default(),
+            is_ahead: Condvar::new(),
             longest: AtomicU64::new(0),
             late: Late::default(),
             takes,
@@ -321,18 +310,64 @@ impl Stored {
                 (done == 0).then_some(())
             }
             what if what == Do::ReadAhead as u32 => {
-                let how = libc::POSIX_FADV_WILLNEED;
-                let mut starts = (at..at + len).step_by(AHEAD as usize);
-                let done = starts.all(|from| {
-                    let some = (at + len - from).min(AHEAD as i64);
-                    // SAFETY: it touches no memory.
-                    let done =
-                        unsafe { libc::posix_fadvise(self.file.as_raw_fd(), from, some, how) };
-                    done == 0
-                });
+                let end = item.to + item.len;
+                let mut starts = (item.to..end).step_by(AHEAD as usize);
+                let done = starts.all(|from| self.read_ahead(&(from..end.min(from + AHEAD))));
                 done.then_some(())
             }
             _ => None,
+        }
+    }
+
+    /// Has the host bring these bytes into its memory, and doesn't wait until they are there.
+    fn read_ahead(&self, bytes: &Range<u64>) -> bool {
+        self.brings(bytes, || {
+            let (at, len) = (bytes.start as i64, (bytes.end - bytes.start) as i64);
+            let how = libc::POSIX_FADV_WILLNEED;
+            // SAFETY: it touches no memory.
+            unsafe { libc::posix_fadvise(self.file.as_raw_fd(), at, len, how) == 0 }
+        })
+    }
+
+    /// Does what has these bytes read from the disk, where the host doesn't have them, and sees to it that no vCPU reads them until they are there.
+    fn brings<T>(&self, bytes: &Range<u64>, read: impl FnOnce() -> T) -> T {
+        if !self.has_to_watch() || self.host.needs_no_disk(bytes) {
+            return read();
+        }
+        let (had, its) = self.host.brings(bytes, read);
+        lock(&self.ahead).ranges.push(its);
+        self.is_ahead.notify_one();
+        had
+    }
+
+    /// Whether [`Stored::watch_ahead`] has something to do here.
+    pub(crate) fn has_to_watch(&self) -> bool {
+        self.host.asks == Asks::Counts
+    }
+
+    /// Looks what of that has come, until [`Stored::end`].
+    pub(crate) fn watch_ahead(&self) {
+        let mut all = Vec::new();
+        loop {
+            let mut ahead = lock(&self.ahead);
+            while all.is_empty() && ahead.ranges.is_empty() && !ahead.is_over {
+                ahead = (self.is_ahead.wait(ahead)).unwrap_or_else(PoisonError::into_inner);
+            }
+            if ahead.is_over {
+                return;
+            }
+            all.append(&mut ahead.ranges);
+            drop(ahead);
+            all.retain(|bytes| {
+                let has_come = self.host.has_come(bytes);
+                if has_come {
+                    self.host.ends(bytes);
+                }
+                !has_come
+            });
+            if !all.is_empty() {
+                std::thread::sleep(COMES);
+            }
         }
     }
 
@@ -360,7 +395,7 @@ impl Stored {
     /// Copies what the host has in memory, and leaves the rest to a thread that may wait, for the disk or for a lock.
     fn copy(&self, low: &Memory, item: &Item) -> u32 {
         let (at, len) = (item.to, item.len);
-        if !self.has(item) || !(1..=LONGEST).contains(&len) {
+        if !self.has(item) || !low.has(item) || !(1..=LONGEST).contains(&len) {
             return FAILED;
         }
         let had = |had: bool| if had { DONE } else { FAILED };
@@ -383,9 +418,9 @@ impl Stored {
             drop(disk);
             return had(low.put(item.at, &bytes).is_ok());
         }
-        if self.is_in_memory(item) {
-            // Unless the host needs its page just now, which costs one read of the disk.
-            return had(low.fill(&self.file, item));
+        // If it fails a page has gone since, or can't be read. The thread that reads it from the disk finds out which.
+        if self.is_in_memory(item) && low.fill(&self.file, item, self.host.flags()) {
+            return DONE;
         }
         let Some(mut disk) = lock_now(&self.disk) else {
             return LATE;
@@ -399,21 +434,9 @@ impl Stored {
         LATE
     }
 
-    /// Whether the host has all of it in memory, and not on its way there: a read of that would wait. Some file systems, bcachefs and NFS among
-    /// them, don't know `RWF_NOWAIT`, and `cachestat` counts what is on its way.
+    /// Whether the host has all of it in memory, and not on its way there: a read of that would wait.
     fn is_in_memory(&self, item: &Item) -> bool {
-        if self.takes.is_some() {
-            return false;
-        }
-        let from = item.to / PAGE * PAGE;
-        let len = (item.to + item.len - from) as usize;
-        let mut has = [0_u8; (LONGEST / PAGE) as usize + 2];
-        // SAFETY: the item is inside the file, and so inside the mapping.
-        let at = unsafe { self.map.at.add(from as usize) };
-        // SAFETY: it touches nothing of the mapping, and writes a byte for each of its pages, for which there is room.
-        let had = unsafe { libc::mincore(at.as_ptr().cast(), len, has.as_mut_ptr()) };
-        let pages = &has[..len.div_ceil(PAGE as usize)];
-        had == 0 && pages.iter().all(|page| page & 1 != 0)
+        self.takes.is_none() && self.host.has(item.to..item.to + item.len)
     }
 
     /// Reads from the disk what vCPUs were told to come back for, until [`Stored::end`].
@@ -433,7 +456,13 @@ impl Stored {
             if let Some(takes) = self.takes {
                 std::thread::sleep(takes);
             }
-            let had = self.file.read_exact_at(&mut bytes, at).is_ok();
+            let its = at..at + len;
+            if self.has_to_watch() {
+                // What lies behind it is late only for as long as this takes, and not until the disk has answered.
+                self.read_ahead(&its);
+            }
+            let read = || self.file.read_exact_at(&mut bytes, at).is_ok();
+            let had = self.brings(&its, read);
             let took = since.elapsed().as_micros() as u64;
             self.longest.fetch_max(took, SeqCst);
             disk = lock(&self.disk);
@@ -457,6 +486,8 @@ impl Stored {
     pub(crate) fn end(&self) {
         lock(&self.disk).is_over = true;
         self.more.notify_all();
+        lock(&self.ahead).is_over = true;
+        self.is_ahead.notify_all();
     }
 }
 
@@ -523,6 +554,138 @@ mod tests {
         ] {
             assert_eq!(read(at, to, len), FAILED);
         }
+    }
+
+    /// Has the kernel refuse this thread all that takes the lock of the process's address space, for which it could wait behind others.
+    fn may_not_wait_for_the_map() {
+        let when = |code: u32, k: i64, [jt, jf]: [u8; 2]| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k: k as u32,
+        };
+        let refused = [
+            libc::SYS_mincore,
+            libc::SYS_madvise,
+            libc::SYS_mmap,
+            libc::SYS_mprotect,
+        ];
+        let end = |k| when(libc::BPF_RET | libc::BPF_K, k, [0, 0]);
+        // The number of the call is the first of what the filter is given.
+        let mut filter = vec![when(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, [0, 0])];
+        for (n, call) in refused.into_iter().enumerate() {
+            let to_the_last = (refused.len() - n) as u8;
+            let is = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+            filter.push(when(is, call, [to_the_last, 0]));
+        }
+        filter.push(end(i64::from(libc::SECCOMP_RET_ALLOW)));
+        filter.push(end(i64::from(
+            libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+        )));
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: it is for this thread alone, and touches no memory.
+        let done = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        assert_eq!(done, 0);
+        let (what, how) = (libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER);
+        // SAFETY: the kernel copies the program, which lives until then.
+        let done = unsafe { libc::prctl(what, how, &raw const program) };
+        assert_eq!(done, 0);
+    }
+
+    /// One that stands in line there waits for all that others do to the process's memory: 0.38 s after a resume on a slow disk.
+    #[test]
+    fn a_vcpu_reads_what_the_host_has_and_never_asks_for_the_lock_of_the_address_space() {
+        let on_a_disk = std::env::temp_dir().join(format!("rootstock-asks-{}", std::process::id()));
+        let options = &mut File::options();
+        let options = options.read(true).write(true).create_new(true);
+        let file = options.open(&on_a_disk).unwrap();
+        std::fs::remove_file(on_a_disk).unwrap();
+        for file in [file, tempfile()] {
+            file.write_all_at(&[1; LEN as usize], 0).unwrap();
+            let stored = Stored::new(file, LEN, None).unwrap();
+            if stored.host.asks == Asks::Looks {
+                // The kernel has no other way, or this container forbids it.
+                continue;
+            }
+            let low = Memory::new(LEN).unwrap();
+            let had = std::thread::scope(|scope| {
+                let vcpu = scope.spawn(|| {
+                    may_not_wait_for_the_map();
+                    let its = [(0, 100, 300), (PAGE, PAGE, LEN - PAGE)];
+                    its.map(|(at, to, len)| stored.copy(&low, &item(Do::Read, at, to, len)))
+                });
+                vcpu.join().unwrap()
+            });
+            assert_eq!(had, [DONE; 2], "{:?}", stored.host.asks);
+            assert_eq!(low.copy(0, 300).unwrap(), [1; 300]);
+        }
+    }
+
+    #[test]
+    fn what_is_on_its_way_from_the_disk_is_late_until_it_has_come() {
+        let (stored, low) = stored();
+        if !stored.has_to_watch() {
+            return;
+        }
+        let read = item(Do::Read, 0, 100, 300);
+        // The kernel says that it has the page, and that is all that can be asked without waiting.
+        let during = || stored.copy(&low, &read);
+        let (during, its) = stored.host.brings(&(0..PAGE), during);
+        assert_eq!(during, LATE);
+        // Until a thread has looked.
+        assert_eq!(stored.copy(&low, &item(Do::Read, 0, 100, 301)), LATE);
+        assert_eq!(its, 0..LEN, "a piece is no longer than the file");
+        assert!(stored.host.has_come(&its));
+        stored.host.ends(&its);
+        assert_eq!(stored.copy(&low, &item(Do::Read, 0, 100, 302)), DONE);
+    }
+
+    /// bcachefs reads whole extents, and a vCPU stood for 0.35 s at a page behind the end of what was asked for.
+    #[test]
+    fn what_a_file_system_may_bring_in_unasked_is_late_until_the_ask_is_over() {
+        const LONG: u64 = 4 << 20;
+        let file = tempfile();
+        file.write_all_at(&vec![1; LONG as usize], 0).unwrap();
+        let stored = Stored::new(file, LONG, None).unwrap();
+        let low = Memory::new(LEN).unwrap();
+        if !stored.has_to_watch() {
+            return;
+        }
+        let read = |to| stored.copy(&low, &item(Do::Read, 0, to, 300));
+        let ats = [0, 100 << 10, 1 << 20, 3 << 20];
+        let (during, its) = stored.host.brings(&(0..PAGE), || ats.map(read));
+        assert_eq!(during, [LATE, LATE, LATE, DONE]);
+        // Nothing of it is on its way in truth. So only the piece that was asked for is still to be looked at.
+        assert_eq!(its, 0..128 << 10);
+        let ats = ats.map(|at| at + 1);
+        assert_eq!(ats.map(read), [LATE, LATE, DONE, DONE]);
+    }
+
+    #[test]
+    fn what_was_read_ahead_is_soon_on_its_way_no_more_and_a_hole_too() {
+        let file = tempfile();
+        file.set_len(LEN).unwrap();
+        file.write_all_at(&[1; PAGE as usize], 0).unwrap();
+        let stored = Stored::new(file, LEN, None).unwrap();
+        let low = Memory::new(LEN).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| stored.watch_ahead());
+            let ahead = item(Do::ReadAhead, 0, 0, LEN);
+            assert_eq!(stored.act(&low, &ahead), Some(()));
+            let since = Instant::now();
+            // No thread reads what is late here, so it can only come from the host's memory.
+            while stored.copy(&low, &item(Do::Read, 0, 0, PAGE)) != DONE
+                && since.elapsed().as_secs() < 10
+            {
+                lock(&stored.disk).ranges.clear();
+                std::thread::yield_now();
+            }
+            stored.end();
+            assert!(since.elapsed().as_secs() < 10, "it is on its way for good");
+        });
     }
 
     #[test]

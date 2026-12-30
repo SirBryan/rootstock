@@ -16,6 +16,12 @@ QEMU, must have the same one.
   from, or loaded into, instead of loading it anew. Our program that handles text takes 5 % fewer cycles for it on a Zen 4, one that does Objective-C's calls 3 %, one that reads JSON
   2 %, others up to 1 %. To translate code takes 6 % more instructions than before.
 
+### Fixed
+
+- In `run-vm` a virtual processor that reads the translation file no longer waits while another thread of the process maps or unmaps memory, on Linux 6.5 and later. It asked the kernel with
+  `mincore` what of the file is in memory, which stands in line for that. In QEMU, whose accelerator asked in the same way on file systems such as bcachefs, all of them stood for up to
+  0.38 s at a time after a suspended macOS went on. The accelerator needs the same change of its own.
+
 ## 0.1.0-beta.7 - 2026-12-30
 
 Monitor ABI 8, as in 0.1.0-beta.6. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the
