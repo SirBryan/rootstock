@@ -35,6 +35,11 @@ QEMU, must have the same one.
   pages before the guest takes them all: `MONITOR_KERNELS_CODE` in the monitor's header. In 48 MiB of large pages macOS's kernel takes 9 % fewer cycles for the same work, which is 2 % of all
   that macOS's translated code takes, measured on a Zen 4 with windows dragged beside a browser. A program that doesn't look at it goes on as before.
 
+### Changed
+
+- Where the host has to read a kept translation from its disk, a virtual processor no longer waits for it, up to 0.3 ms each time. It translates what it needs by itself, and later finds the
+  rest in the file. With a disk that takes 0.1 ms for a read, the first visit to a page of a program's code takes 51 to 81 microseconds in our test, where it took 245.
+
 ## 0.1.0-beta.6 - 2026-12-30
 
 Monitor ABI 8, as in 0.1.0-beta.5.1. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the
