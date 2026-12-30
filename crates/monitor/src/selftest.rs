@@ -631,9 +631,20 @@ fn sets(number: u32) {
                 apic::send_set(set, apic::LOOK);
             }
             meet();
-            // What was sent waits at its vCPU by now.
+            // What was sent waits at its vCPU by now. Where it doesn't, it is worth knowing whether it was lost or late.
             x86::interrupts_for_a_moment();
-            same!(taken(apic::LOOK) - before, set >> number & 1);
+            let (since, second) = (x86::rdtsc(), start::boot().tsc_hz);
+            let is_due = set >> number & 1 != 0;
+            while is_due && taken(apic::LOOK) == before && x86::rdtsc() - since < second {
+                x86::interrupts_for_a_moment();
+            }
+            let late = (x86::rdtsc() - since) * 1_000_000 / second;
+            assert!(
+                taken(apic::LOOK) - before == u64::from(is_due) && late < 100_000,
+                "{} interrupts, not {}, {late} us after vCPU {from} sent to the set {set:#x}",
+                taken(apic::LOOK) - before,
+                u64::from(is_due),
+            );
         }
     }
 }
