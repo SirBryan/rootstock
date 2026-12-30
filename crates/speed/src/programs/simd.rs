@@ -87,6 +87,11 @@ pub(crate) fn run(room: &mut Room<'_>) -> u64 {
         blur(blurred, image);
         sum += u64::from(blend(screen, layer)) + u64::from(blurred[300]);
     }
-    c.iter()
-        .fold(sum, |sum, value| sum + (value * 1000.0) as u64)
+    let sum = c
+        .iter()
+        .fold(sum, |sum, value| sum + (value * 1000.0) as u64);
+    // All of the picture, once: in the loop above one byte does, for the time that it takes.
+    blurred.iter().fold(sum, |sum, &byte| {
+        sum.wrapping_mul(31).wrapping_add(u64::from(byte))
+    })
 }

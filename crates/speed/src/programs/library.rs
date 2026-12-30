@@ -302,5 +302,21 @@ pub(crate) fn run(room: &mut Room<'_>) -> u64 {
             to += length + 1;
         }
     }
-    result
+    // Spaces are all that is left of the copies above, so once more without them, and every byte counts.
+    let mut to = 0;
+    for piece in pieces.array_windows::<2>() {
+        let [start, end] = piece.map(|at| at as usize);
+        // SAFETY: a piece with its zero, or nothing, and no longer than the text, which has as much room there.
+        unsafe {
+            copy(
+                other[to..].as_mut_ptr(),
+                text[start..].as_ptr(),
+                end - start,
+            )
+        };
+        to += end - start;
+    }
+    other[..to].iter().fold(result, |result, &byte| {
+        result.rotate_left(5).wrapping_add(u64::from(byte))
+    })
 }

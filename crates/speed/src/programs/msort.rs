@@ -90,9 +90,16 @@ pub(crate) fn run(room: &mut Room<'_>) -> u64 {
     }
     let spare = room.take(COUNT);
     let orders = black_box([by_key as Compare, by_weight]);
-    (0..8).fold(0, |result: u64, round| {
-        sort(items, spare, orders[round % 2]);
-        let id = items[round * 991].map_or(0, |record| record.id);
+    let with = |result: u64, item: Item<'_>| {
+        let id = item.map_or(0, |record| record.id);
         result.wrapping_mul(1_000_003).wrapping_add(id.into())
-    })
+    };
+    let result = (0..8).fold(0, |result, round| {
+        sort(items, spare, orders[round % 2]);
+        with(result, items[round * 991])
+    });
+    // And the whole order that the last one left.
+    items
+        .iter()
+        .fold(result, |result, &item| with(result, item))
 }

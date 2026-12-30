@@ -159,6 +159,34 @@ impl Random {
         x ^= x >> 7;
         x ^= x << 17;
         self.0 = x;
+        #[cfg(test)]
+        let x = changed::or_not(x);
         x
+    }
+}
+
+/// Other numbers in the place of some that a program draws.
+#[cfg(test)]
+pub(crate) mod changed {
+    extern crate std;
+    use core::cell::Cell;
+    use core::ops::Range;
+
+    std::thread_local! {
+        static DRAWN: Cell<u64> = const { Cell::new(0) };
+        static WHICH: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn or_not(x: u64) -> u64 {
+        let drawn = DRAWN.replace(DRAWN.get() + 1);
+        let (from, to) = WHICH.get();
+        if (from..to).contains(&drawn) { !x } else { x }
+    }
+
+    /// What `run` returns with the numbers `which` changed, and how many it has drawn.
+    pub(crate) fn with<T>(which: Range<u64>, run: impl FnOnce() -> T) -> (T, u64) {
+        DRAWN.set(0);
+        WHICH.set((which.start, which.end));
+        (run(), DRAWN.get())
     }
 }
