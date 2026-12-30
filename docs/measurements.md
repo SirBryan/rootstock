@@ -408,25 +408,37 @@ So all of a page's lines are asked for (`PREFETCHT0`) before the first is used, 
 
 ### A build of many short processes
 
-**A small build runs at 95 % of native speed on a Zen 4 with one vCPU, and at 73 % with four compilers at a time.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at
-all of them again, and links them. Milliseconds on a CPU by `cargo xtask speed --whole`, the middle one of 5 turns with the least in brackets, on machines without other work; every output is the same as
-on the host. Zen 4 at 2363727b, 2026-12-27; its x86-64 guest and the Core at f1605c79, 2026-12-26:
+**A small build in a Linux guest runs at 71 % of the host's speed with one compiler at a time and at 55 % with four; beside an x86-64 guest that KVM runs, at 55 and 51 %.** `scripts/programs/src/build.sh` has the shell write 64
+small C files and start a compiler for each, looks at all of them again, and links them. Milliseconds on a CPU by `cargo xtask speed --whole` at b4082fdea, the middle one of 5 to 15 turns with the least in brackets, on the large cores of an i9-13900H
+that had nothing else to do (load 3), 2026-12-30; every output is the same as on the host:
 
-| | On the host | x86-64 guest | First start | Second start | Second, of the host's speed |
-|---|--:|--:|--:|--:|--:|
-| Zen 4, 1 vCPU | 103 (90) | 57 | 142 (140) | 107 (106) | 95 % |
-| Zen 4, 4 vCPUs, 4 compilers at a time | 112 (108) | 76 | 266 (247) | 160 (152) | 73 % |
-| 13th-generation Core, 1 vCPU | 110 | 84 | 411 | 295 | 38 % |
-| 13th-generation Core, 4 vCPUs | 148 | 104 | 922 | 547 | 27 % |
+| Compilers at a time, vCPUs | On the host | x86-64 guest | First start | Second start | Second, of the host's speed | Of the guest's |
+|---|--:|--:|--:|--:|--:|--:|
+| 1, 1 | 107 (106) | 84 (84) | 182 (177) | 152 (144) | 71 % | 55 % |
+| 2, 2 | 119 (110) | 103 (96) | 254 (222) | 201 (171) | 59 % | 52 % |
+| 4, 4 | 115 (113) | 109 (107) | 312 (289) | 208 (193) | 55 % | 51 % |
+| 1, 4 | 122 (117) | 124 (116) | 228 (224) | 193 (187) | 62 % | 64 % |
+| Go's compiler, 1 | 5170 (4850) | 5331 (4980) | 9725 (8886) | 9546 (8715) | 54 % | 56 % |
+| Go's compiler, 4 threads | 5517 (5047) | 5874 (5350) | 10635 (9967) | 10596 (9574) | 53 % | 56 % |
 
-The host's own times differ by 13 % from turn to turn on one vCPU, those of the VM by 2 %: by the least of each it is 85 %, and 71 % on four.
+The rows with more than one vCPU scatter: 41 to 69 % for four compilers. The x86-64 guest becomes dearer with four as well, by 30 %, and so of the 16 points that are lost against the host 4 are lost against the guest.
 
-This is a build of 65 processes that live for 1.5 ms each, with a compiler of 700 KB. It says what processes cost, and little of a compiler that works on one file for a second.
+What four at a time cost more than one, by `cargo xtask speed --where --whole`, the middle of eight second starts each, by turns, in milliseconds on all vCPUs together. The i9 as above, and a Ryzen 7 8745H with a load of 6 to 16 from other programs:
 
-What four at a time cost more than one, by `cargo xtask speed --where --whole` at 8dda9c57, the middle of four second starts on a Zen 4 with a load of 12 to 20 from other programs, 2026-12-27: all vCPUs together are awake
-for 460 ms instead of 195. Waiting is 114 of the 265 more: 45 where Linux waits for another CPU, in 35,700 `WFE`s; 33 in 250 ARM interrupts to a vCPU that is asleep; 31 for the other vCPUs that a `TLBI` asks, 450 times; and 6 for
-the monitor's locks. At 70 to 130 us for one of those interrupts or questions, most of that is a host that has given the CPU to somebody else. The kernel's code takes 48 more, and is entered 98,000 times instead of 38,000, for the most part behind those `WFE`s. The programs'
-code takes 21 more for as many entries. On one vCPU translated code is 81 % of the time: 52 % the programs' and 29 % the kernel's.
+| | i9, one | i9, four | Ryzen, one | Ryzen, four |
+|---|--:|--:|--:|--:|
+| Awake | 159 | 232 | 164 | 254 |
+| The kernel's code | 42.5 | 64.1 | 52.7 | 73.8 |
+| The programs' code | 80.3 | 98.5 | 72.8 | 87.2 |
+| Links, lookups and gates | 11.6 | 24.2 | 12.9 | 22.3 |
+| Units made or fetched | 6.5 | 13.1 | 8.0 | 14.2 |
+| `TLBI`s, and waits for other vCPUs | 6.3 | 11.0 | 6.5 | 10.2 |
+| Faults | 4.9 | 7.5 | 5.4 | 8.4 |
+| Waits for the monitor's locks | 0 | 2.4 | 0 | 3.6 |
+
+The programs do the same work in both, so the 14 to 18 ms more that their code takes are the CPU's, with four threads at work in place of one. Links and lookups are made twice as often: a vCPU that finds the cache's lock taken goes on without and is asked again, 3,500 to 4,200 times in a start with four compilers and never with one.
+
+This is a build of 65 processes that live for 1.5 ms each, with a compiler of 700 KB. It says what processes cost, and little of a compiler that works on one file for a second, as Go's does.
 
 ## Page tables
 

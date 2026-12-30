@@ -199,8 +199,8 @@ then calls and returns ([measurements](measurements.md#where-the-instructions-go
 **Real compilers and browsers are at about half.** Go's compiler on 71,000 lines: 51 % of the host's speed on a Zen 4 (e8bde32c, 27 December) and 59 % on a Core (3204dab1, 28 December). A JavaScript engine with its compiler on, in Linux: 51 to 63 % for objects, numbers,
 JSON, text patterns and closures, 34 to 38 % for code that makes new functions all the time (Zen 4, 28 December). These machines had other work.
 
-**A build of 65 short compiles** ran at 95 % of the host's speed with one compiler at a time and 73 % with four, on an empty Zen 4 (2363727b, 27 December). But the host's own kernel is slow at starting processes, by its CPU's mitigations. Beside an x86-64 guest with the same
-kernel it was 52 and 45 % (9e328dbf, 28 December, on a busy machine), and that is the number to improve.
+**A build of 65 short compiles** runs at 71 % of the host's speed with one compiler at a time and 55 % with four, and at 55 and 51 % of the speed of an x86-64 guest with the same kernel (b4082fdea, 30 December, an i9-13900H with nothing else to do).
+[Where the time goes](measurements.md#a-build-of-many-short-processes).
 
 ### On an arm64 host
 
