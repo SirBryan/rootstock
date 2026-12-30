@@ -1153,6 +1153,7 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
     as it was, or the state is refused. So nothing is dropped without a word, and no state can have what ARM code could not have made.
   - The first access to a page of the RAM may take milliseconds, also under a lock of the monitor's, if the VMM brings the memory in as it is asked for.
 - **The guest's identity registers are the monitor's own**, as only the translator knows what it can do. The VMM gives the address width.
+  Not telling a feature any more ends no saved session as long as the instructions are there; taking the instructions away does.
 
 **QEMU side.** A new accelerator for `qemu-system-aarch64` on x86-64 hosts, as HVF is one on Macs: the `vmapple` machine, its devices and the ARM CPU object stay; the accelerator's
 CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the memory slots, a GIC class that writes `level` and `raised`, and the copy of `Registers` into QEMU's ARM state.
