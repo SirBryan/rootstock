@@ -228,7 +228,7 @@ pub struct Machine<'a> {
     pub host_sleeps: Option<(Duration, i64)>,
     pub(crate) is_there: Option<IsThere<'a>>,
     pub(crate) linux: Option<Linux>,
-    pub(crate) monitor: Vec<u8>,
+    pub monitor: Vec<u8>,
     pub(crate) watcher: Watcher<'a>,
     pub(crate) listener: Watcher<'a>,
     pub(crate) terminal: Option<Terminal<'a>>,

@@ -1273,6 +1273,7 @@ mod tests {
 
     /// Runs what `machine` makes to its end, but suspends it `HOPS` times on the way, and has it go on in another monitor each time, with twice the memory and with as much as at first in turn. `ran` is how
     /// long it ran without that: the moments are spread over it, at random. Gives how often it was, which may be more or less. `look` sees each state.
+    /// `ROOTSTOCK_BEFORE` names an older monitor that it begins in. What is printed says which one the guest was in for each of its lines.
     fn hop(
         machine: impl Fn() -> Machine<'static>,
         ran: Duration,
@@ -1281,10 +1282,19 @@ mod tests {
     ) -> (Outcome, u32) {
         let most = number("HOPS", 6);
         let twice = 2 * ran.as_nanos() as u64 / u64::from(most.max(1));
+        let mut older = std::env::var_os("ROOTSTOCK_BEFORE")
+            .map(|path| flat(&std::fs::read(path).unwrap()).unwrap());
+        let mut lines = 0;
         let mut from: Option<Saved> = None;
         for hops in 0.. {
             let mut machine = machine();
             machine.from = from.take();
+            let by = if older.is_some() {
+                "the older one"
+            } else {
+                "this one"
+            };
+            machine.monitor = older.take().unwrap_or(machine.monitor);
             // No state says how much memory its monitor had, as the next may be on a host with more of it or less.
             if hops % 2 == 1 {
                 machine.heap *= 2;
@@ -1297,6 +1307,12 @@ mod tests {
             let mut outcome = run.unwrap_or_else(|why| {
                 panic!("start {hops}, to be suspended after {after} ns: {why}")
             });
+            let said = outcome.console.lines().count();
+            println!(
+                "start {hops}, in {by}: lines {lines} to {said}, {:?}",
+                outcome.end
+            );
+            lines = said;
             if outcome.end != End::Suspended {
                 return (outcome, hops);
             }
@@ -1323,7 +1339,17 @@ mod tests {
                 continue;
             }
             let machine = || of_program(&monitor, &programs, number, program);
-            let ran = machine().run().unwrap().ran;
+            let whole = machine().run().unwrap();
+            let ran = whole.ran;
+            // What is wrong without a suspend as well has nothing to do with one.
+            if let Some(why) = judge(program, &whole) {
+                println!(
+                    "{name} FAILED, not suspended:\n{why}\n{}\n{}",
+                    whole.console, whole.log
+                );
+                failed.push(name);
+                continue;
+            }
             let begun = Instant::now();
             let (outcome, hops) = hop(machine, ran, &mut state, |_| ());
             println!(

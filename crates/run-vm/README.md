@@ -98,6 +98,18 @@ time that the host had no CPU for its vCPUs. nextest ends a test after 10 minute
 `Outcome::saved` has of it, or with `Machine::looks_only` only tells whether it could; `Saved::send` types something meanwhile. `cargo xtask vm suspended` does that to the programs of `bare`, and to Linux, at random moments. `HOPS=100` says
 about how often for each, over its whole run, `HOPS_SEED` at which moments, `BARE_ONLY=order` for which program.
 
+Whether a machine that a released monitor has suspended goes on in this one: `ROOTSTOCK_BEFORE` names the monitor that each machine begins in.
+
+```sh
+git worktree add --detach ../before v0.1.0-beta.5.1 &&
+(cd ../before && cargo build --profile dist --locked -p monitor --target x86_64-unknown-none --features selftest) &&
+ROOTSTOCK_BEFORE=$PWD/../before/target/x86_64-unknown-none/dist/monitor cargo xtask vm suspended
+```
+
+It has to be built with `selftest`, as `cargo xtask vm` builds this one. The file of a release isn't: while the host has CPUs to spare, its waits for a lock's
+kick end early, which the program `kicked` calls wrong. Those of `suspended` that start Linux read the translation file too, and fail if the older monitor gave it
+another form, or knows less of a kernel's kind.
+
 With `Machine::store`, or `ROOTSTOCK_STORE=DIRECTORY` for the tests of a kernel, translated code is kept in a file, and
 the next start with it takes its code from there.
 
