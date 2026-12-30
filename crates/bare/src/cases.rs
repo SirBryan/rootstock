@@ -49,6 +49,7 @@ mod own_page;
 mod page;
 mod pairs;
 mod parts;
+mod products;
 mod queue;
 mod range;
 mod relay;
@@ -125,6 +126,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "page" => page::run(),
         "pairs" => pairs::run(),
         "parts" => parts::run(),
+        "products" => products::run(),
         "tiny" => tiny::run(),
         "prefetch" => ahead::run(),
         "turned" => turned::run(),

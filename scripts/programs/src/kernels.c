@@ -311,6 +311,75 @@ FEW static void network(void) {
 		}
 }
 
+/* rows-four, rows-six, rows-eight: the innermost loop of a product of matrices in single precision, as libraries for ARM have it: so many
+   rows of input by eight columns of weights, whose sums stay in registers. With what goes into them that makes 14, 20 and 26 vector
+   registers of 16 bytes. All numbers are small and whole, so the sums are the same whether a CPU rounds once for each product or twice. */
+enum { DEEP = 256 };
+typedef float eight[8];
+static float inputs[8][8 * DEEP] __attribute__((aligned(64)));
+static eight weights[8][DEEP] __attribute__((aligned(64))), rows[64][8] __attribute__((aligned(64)));
+
+static void rows_first(void) {
+	bytes_first();
+	const s8 *next = (const s8 *)from;
+	for (int i = 0; i < 8; i++)
+		for (int k = 0; k < 8 * DEEP; k++) inputs[i][k] = *next++;
+	for (int i = 0; i < 8; i++)
+		for (int k = 0; k < DEEP; k++)
+			for (int column = 0; column < 8; column++) weights[i][k][column] = *next++;
+	memset(rows, 0, sizeof rows);
+}
+
+#ifdef __aarch64__
+enum { AT_ONCE = 4 };
+#define SUMS(r) float32x4_t s##r = vdupq_n_f32(0), t##r = s##r;
+#define INPUT(r) float32x4_t x##r = vld1q_f32(x + r * DEEP + k);
+#define ADD_LANE(r, n) s##r = vfmaq_laneq_f32(s##r, w0, x##r, n), t##r = vfmaq_laneq_f32(t##r, w1, x##r, n);
+#define WEIGHTS(n) w0 = vld1q_f32(y[k + n]), w1 = vld1q_f32(y[k + n] + 4);
+#define STORE(r) vst1q_f32(into[r], s##r), vst1q_f32(into[r] + 4, t##r);
+#define ADD_0(r) ADD_LANE(r, 0)
+#define ADD_1(r) ADD_LANE(r, 1)
+#define ADD_2(r) ADD_LANE(r, 2)
+#define ADD_3(r) ADD_LANE(r, 3)
+#define TURN(EACH) float32x4_t w0, w1; EACH(INPUT) WEIGHTS(0) EACH(ADD_0) WEIGHTS(1) EACH(ADD_1) WEIGHTS(2) EACH(ADD_2) WEIGHTS(3) EACH(ADD_3)
+#else
+enum { AT_ONCE = 1 };
+typedef float floats __attribute__((vector_size(32)));
+#ifdef __FMA__
+#define ADD_ROW(r) s##r = _mm256_fmadd_ps(*w, _mm256_set1_ps(x[r * DEEP + k]), s##r);
+#else
+#define ADD_ROW(r) s##r += *w * x[r * DEEP + k];
+#endif
+#define SUMS(r) floats s##r = {0};
+#define STORE(r) memcpy(into[r], &s##r, sizeof s##r);
+#define TURN(EACH) const floats *w = (const floats *)y[k]; EACH(ADD_ROW)
+#endif
+#define ROWS(name, EACH) \
+	FEW static void name(const float *x, const eight *y, eight *into) { \
+		EACH(SUMS) \
+		for (int k = 0; k < DEEP; k += AT_ONCE) { TURN(EACH) } \
+		EACH(STORE) \
+	}
+#define FOUR(what) what(0) what(1) what(2) what(3)
+#define SIX(what) FOUR(what) what(4) what(5)
+#define EIGHT(what) SIX(what) what(6) what(7)
+ROWS(four_rows, FOUR)
+ROWS(six_rows, SIX)
+ROWS(eight_rows, EIGHT)
+static void rows_four(void) {
+	for (int round = 0; round < 16; round++)
+		for (int i = 0; i < 64; i++) four_rows(inputs[i / 8], weights[i % 8], rows[i]);
+}
+static void rows_six(void) {
+	for (int round = 0; round < 16; round++)
+		for (int i = 0; i < 64; i++) six_rows(inputs[i / 8], weights[i % 8], rows[i]);
+}
+static void rows_eight(void) {
+	for (int round = 0; round < 16; round++)
+		for (int i = 0; i < 64; i++) eight_rows(inputs[i / 8], weights[i % 8], rows[i]);
+}
+static u64 rows_say(void) { return sum(rows, sizeof rows); }
+
 /* matrix-bytes: the product of two matrices of bytes, 64 by 512 and 512 by 64, laid out in pieces of 2 by 8. */
 FEW static void product(void) {
 	for (int i = 0; i < 64; i += 2)
@@ -1005,6 +1074,9 @@ static const struct {
 	{"dot-unsigned", bytes_first, dot_unsigned, 15, sums_say, 0xceccad61d2fe58df},
 	{"dot-mixed", bytes_first, dot_mixed, 15, sums_say, 0x691615168d13a92e},
 	{"network", bytes_first, network, 15, sums_say, 0x69114aeb2c8c3fd8},
+	{"rows-four", rows_first, rows_four, 15, rows_say, 0x139655e80f6e4035},
+	{"rows-six", rows_first, rows_six, 15, rows_say, 0x65dbb99cfe3b1931},
+	{"rows-eight", rows_first, rows_eight, 15, rows_say, 0x37a46ddf2b8bca5b},
 	{"matrix-bytes", bytes_first, matrix_work, 8, matrix_says, 0x20fe5d9136ffec2e},
 	{"half", half_first, half_work, 100, half_says, SAME(0xf757844889b26f28, 0xdf7e9aa296f437e7)},
 	{"jpeg", jpeg_first, jpeg_work, 12, jpeg_says, 0x20151ddb0d1c21c2},
