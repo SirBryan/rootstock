@@ -625,6 +625,7 @@ struct Machine<'a> {
     lookups: Cell<u32>,
     /// How often it had the ARM tables walked for that, and how often the page copied.
     walks: u32,
+    most_walks: u32,
     copies: u32,
     /// So often the page is said to change right behind a copy. With [`EVER`] until the runtime is between two parts of something.
     changes: u32,
@@ -681,6 +682,12 @@ struct Machine<'a> {
     change: Option<(u32, &'static [u32], Change)>,
     /// At the next fault or [`MEM`] this program is on the page, and nobody has said so.
     rewrites: Option<&'static [u32]>,
+    /// Or the kernel has written this to its tables, and nobody has said so either: the vCPU may still run what it has.
+    /// The last of these comes first.
+    unsaid: Vec<Unsaid>,
+    /// The page's entry lets nobody fetch, until the kernel hears of it. And how often it has.
+    is_shut: bool,
+    fetches: u32,
     /// Whether it says which [word](Host::word) is on the page.
     tells: bool,
     /// The page's frame, and what was there before it had [`OTHER_FRAME`].
@@ -694,6 +701,17 @@ struct Machine<'a> {
     calls: Option<Sender<()>>,
 }
 
+/// What a kernel does to the entry of the program's page while the program runs.
+#[derive(Clone, Copy, Debug)]
+enum Unsaid {
+    /// It takes the access flag away, as each does that wants to know which pages are used.
+    Shut,
+    /// It leads to another page, with these words.
+    Moved(&'static [u32]),
+}
+
+/// The status of a fetch from a page whose access flag is not set.
+const NOT_ACCESSED: Fault = Fault(0b00_1011);
 const SENTINEL: u64 = 0x7000;
 const EVER: u32 = u32::MAX;
 
@@ -1017,6 +1035,22 @@ impl Host for Machine<'_> {
         {
             self.program = program;
         }
+        if let Left::Fault(_) | Left::Stub(Stub::Mem(_)) = left
+            && let Some(unsaid) = self.unsaid.pop()
+        {
+            self.most_walks = self.walks + 100;
+            match unsaid {
+                Unsaid::Shut => self.is_shut = true,
+                Unsaid::Moved(program) => {
+                    self.before = core::mem::replace(&mut self.program, program);
+                    self.frame = if self.frame == FRAME {
+                        OTHER_FRAME
+                    } else {
+                        FRAME
+                    };
+                }
+            }
+        }
         frame.eflags &= !Frame::TRAP;
         left
     }
@@ -1038,8 +1072,12 @@ impl Host for Machine<'_> {
         }
         self.moment();
         self.walks += 1;
+        assert!(self.walks < self.most_walks, "it walks for ever");
         if core::mem::take(&mut self.lost) {
             return Err(Fault(4));
+        }
+        if self.is_shut {
+            return Err(NOT_ACCESSED);
         }
         let page = CodePage {
             words: PAGE_WORDS,
@@ -1081,7 +1119,7 @@ impl Host for Machine<'_> {
 
     fn word(&mut self, vcpu: &Vcpu, frame: u64) -> Option<u32> {
         let is_there = frame == cache::frame(self.frame, PAGE_WORDS);
-        (self.tells && is_there).then(|| self.at(vcpu.cpu.pc))
+        (self.tells && is_there && !self.is_shut).then(|| self.at(vcpu.cpu.pc))
     }
 
     fn part<T>(&mut self, _: Part, run: impl FnOnce() -> T) -> T {
@@ -1110,6 +1148,12 @@ impl Host for Machine<'_> {
                 Next::Resume
             }
             Exception::Svc(2) => Next::Leave,
+            Exception::Fetch(fault) if self.is_shut => {
+                assert_eq!(fault, NOT_ACCESSED);
+                self.is_shut = false;
+                self.fetches += 1;
+                Next::Resume
+            }
             Exception::Unaligned(access) if self.unaligned.is_some() => {
                 self.unaligned = Some(access);
                 Next::Leave
@@ -1514,6 +1558,7 @@ fn ready<T>(
         failed: false,
         lookups: Cell::new(0),
         walks: 0,
+        most_walks: u32::MAX,
         copies: 0,
         changes: 0,
         loses: false,
@@ -1547,6 +1592,9 @@ fn ready<T>(
         ctx: Ctx(0),
         change: None,
         rewrites: None,
+        unsaid: Vec::new(),
+        is_shut: false,
+        fetches: 0,
         tells: true,
         frame: FRAME,
         before: &[],

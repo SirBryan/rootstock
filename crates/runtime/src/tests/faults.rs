@@ -269,3 +269,93 @@ fn what_a_program_has_written_over_a_load_by_hand_is_done_whole_or_not_at_all() 
         }
     }
 }
+
+/// The kernel has written to the entry of a page of code and not said so yet, so the vCPU still runs what it has. Then a load of that code
+/// faults whose word the unit doesn't have, and the page that has it isn't to be read, or is another by now. The second time the lookup table
+/// has the load's own address, and leads to such a unit.
+#[test]
+fn a_load_that_faults_in_code_whose_page_has_gone_unsaid_comes_to_an_end() {
+    const fn loads(from: u32) -> [u32; 12] {
+        let mut program = [word(ADD, 1, 19); 12];
+        program[0] = word(ADD, 8, 0);
+        program[1] = word(LOAD, from, 2);
+        program[11] = word(SVC, 2, 0);
+        program
+    }
+    const PROGRAM: [u32; 12] = loads(0);
+    const OTHER: [u32; 12] = loads(1);
+    let unsaid = [
+        // The last one comes first.
+        [Unsaid::Shut, Unsaid::Shut],
+        [Unsaid::Moved(&PROGRAM), Unsaid::Moved(&PROGRAM)],
+        [Unsaid::Moved(&PROGRAM), Unsaid::Moved(&OTHER)],
+        [Unsaid::Moved(&PROGRAM), Unsaid::Shut],
+        [Unsaid::Shut, Unsaid::Moved(&PROGRAM)],
+    ];
+    for unsaid in unsaid {
+        for (device, tells) in [(false, false), (false, true), (true, false), (true, true)] {
+            let setup = Setup {
+                program: &PROGRAM,
+                device,
+                ..DEVICE
+            };
+            ready(setup, None, |machine, vcpu, runtime, translator| {
+                (machine.tries, machine.tells) = (3, tells);
+                machine.unsaid = unsaid.to_vec();
+                let ends = [&PROGRAM, &OTHER].map(|program| {
+                    let new = expected(program, seen(&vcpu.cpu));
+                    let end = new.last().copied();
+                    machine.expected.extend(new);
+                    end
+                });
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                assert!(ends.contains(&Some(seen(&vcpu.cpu))), "{unsaid:?}");
+                assert!(machine.unsaid.is_empty(), "it has faulted twice");
+                let shut = unsaid.iter().filter(|its| matches!(its, Unsaid::Shut));
+                let told = machine.fetches as usize;
+                assert_eq!(told, shut.count(), "the kernel hears of each");
+            });
+        }
+    }
+}
+
+/// The same for a load that a stub does, in a unit that the translation file has made of three.
+#[test]
+fn a_load_by_hand_in_code_whose_page_has_gone_unsaid_comes_to_an_end() {
+    const PROGRAM: [u32; 12] = {
+        let mut program = long(word(MEM, 0, 4));
+        program[8] = word(ADD, 1, 19);
+        program
+    };
+    let disk = Disk::default();
+    let kept = || Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+    let setup = Setup {
+        program: &PROGRAM,
+        // The second one begins with it.
+        limit: 5,
+        ..DEVICE
+    };
+    let first = kept();
+    ready(setup, Some(&first), |machine, vcpu, runtime, translator| {
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        assert_eq!(translator.made, 3);
+    });
+    assert!(first.save());
+    for unsaid in [Unsaid::Shut, Unsaid::Moved(&PROGRAM)] {
+        for tells in [false, true] {
+            ready(
+                setup,
+                Some(&kept()),
+                |machine, vcpu, runtime, translator| {
+                    machine.tells = tells;
+                    machine.unsaid = vec![unsaid; 2];
+                    assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                    assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                    assert!(machine.unsaid.is_empty(), "it has left twice");
+                    let told = if matches!(unsaid, Unsaid::Shut) { 2 } else { 0 };
+                    assert_eq!(machine.fetches, told);
+                },
+            );
+        }
+    }
+}

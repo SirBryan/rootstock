@@ -20,10 +20,16 @@ const DATA: u64 = 0x10_0000_0000;
 const ADDS: u64 = 40_000;
 const ROUNDS: u64 = 32;
 const VALUE: u64 = 77;
-/// `svc #0xfff`, `ldr x2, [x0]`, `svc #0xfff`
-const WORDS: [u32; 3] = [0xd401_ffe1, 0xf940_0002, 0xd401_ffe1];
-/// The class of a fetch at EL0 that faulted.
+/// `ldr x2, [x0]`, sixteen `add x3, x3, #1`, `svc #0xfff`. A machine that makes code of its own may read a load again once it faults, and keep
+/// the words only of what is short.
+const WORDS: [u32; 18] = {
+    let mut words = [0x9100_0463; 18];
+    (words[0], words[17]) = (0xf940_0002, 0xd401_ffe1);
+    words
+};
+/// The classes of a fetch and of an access at EL0 that faulted.
 const FETCH_EL0: u64 = 0x20;
+const ACCESS_EL0: u64 = 0x24;
 /// The kinds of fault in ESR_EL1's status, without the level.
 const KIND: u64 = 0x3c;
 const NOT_MAPPED: u64 = 0x04;
@@ -46,7 +52,8 @@ extern "C" fn main() {
     let low = Tables::new(Granule::K16);
     use_low(low.root);
     an_entry_comes_and_goes();
-    let ended = (0..ROUNDS).filter(|&round| ends(&low, round)).count();
+    let ends = |&round: &u64| ends(&low, 2 * round, true) && ends(&low, 2 * round + 1, false);
+    let ended = (0..ROUNDS).filter(ends).count();
     say!(
         "code whose access flag is cleared, and that then loads: {ended} of {ROUNDS} came to the end"
     );
@@ -101,28 +108,39 @@ fn faulted(frame: &mut Frame) {
     step_over(frame);
 }
 
-/// EL0 code runs, and then its page loses the access flag, without a `TLBI`. The code goes on with a load of a page that is new. The CPU
-/// may still have the code's old entry, or fault for the new one: then it gets its flag back. Whether it came to its end.
-fn ends(low: &Tables, round: u64) -> bool {
+/// EL0 code runs, and then its page loses the access flag, without a `TLBI`. The code runs again and loads from a page that is new. The CPU
+/// may still have the code's old entry, or fault for the new one: then it gets its flag back. If the new page `is_there` only once the load has
+/// faulted, the CPU may tell of either first, but tells of both. Whether the code came to its end.
+fn ends(low: &Tables, round: u64, is_there: bool) -> bool {
     let (code, data) = (fresh(1), fresh(1));
     let (at, from) = (CODE + (round << 14), DATA + (round << 14));
     // SAFETY: pages of ours.
-    unsafe { reach::<[u32; 3]>(code).write_volatile(WORDS) };
+    unsafe { reach::<[u32; 18]>(code).write_volatile(WORDS) };
     // SAFETY: as above.
     unsafe { reach::<u64>(data).write_volatile(VALUE) };
     maintain!("dc cvau", reach::<u32>(code) as u64);
+    maintain!("dc cvau", reach::<u32>(code + 64) as u64);
     maintain!("ic ialluis");
     low.map(at, 3, code, MEMORY | USER);
-    low.map(from, 3, data, MEMORY | USER);
+    if is_there {
+        low.map(from, 3, data, MEMORY | USER);
+    }
+    // First it loads its own first words.
+    enter(&mut user(at, at, 0));
+    low.set(at, 3, (code | MEMORY | USER | TABLE) & !ACCESSED);
     let mut frame = user(at, from, 0);
     enter(&mut frame);
-    low.set(at, 3, (code | MEMORY | USER | TABLE) & !ACCESSED);
-    enter(&mut frame);
-    if frame.class() == FETCH_EL0 && frame.esr & KIND == NOT_ACCESSED {
-        low.map(at, 3, code, MEMORY | USER);
+    // Each of the two once at most.
+    for _ in 0..2 {
+        match (frame.class(), frame.esr & KIND) {
+            (FETCH_EL0, NOT_ACCESSED) => low.map(at, 3, code, MEMORY | USER),
+            (ACCESS_EL0, NOT_MAPPED) => low.map(from, 3, data, MEMORY | USER),
+            _ => break,
+        }
         enter(&mut frame);
     }
-    frame.class() == SVC && frame.esr & 0xffff == DONE && frame.x[2] == VALUE
+    let is_done = frame.class() == SVC && frame.esr & 0xffff == DONE;
+    is_done && [frame.x[2], frame.x[3]] == [VALUE, 16]
 }
 
 /// The other vCPU.

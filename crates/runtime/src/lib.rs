@@ -214,6 +214,9 @@ enum Asks {
     Code,
     /// The gate of the unit at that address, which was shut.
     Gate,
+    /// The runtime, for a unit whose page may be another by now, or none. The ARM system has changed its tables and not told yet, so the
+    /// lookup table still leads to that unit, and would for ever.
+    Page,
 }
 
 /// The code of an address, as units meet or in the middle of one.
@@ -358,7 +361,7 @@ impl<'a> Runtime<'a> {
             // no copy either. An exit is to be linked, which needs the unit. And behind a gate that was shut there is another.
             // What the table has may be another program's, which had the address last: then the vCPU goes past its gate to its own.
             if exit.is_none()
-                && asks != Asks::Gate
+                && !matches!(asks, Asks::Gate | Asks::Page)
                 && let Some(table) = self.table(ctx)
                 // SAFETY: the vCPU is not away, and goes there before it is quiet again.
                 && let Some(found) = unsafe { self.cache.follow_in(self.number, table, pc) }
@@ -1320,7 +1323,8 @@ impl<'a> Runtime<'a> {
     /// The word of the instruction that the vCPU is at, whose unit it left at `at`: the unit's, or if that has none, of a load or store the
     /// one that is there now. That is the unit's as well, unless the guest has written another one and not said so yet, and
     /// then the vCPU may do either, if it does it whole. But it has to be one that `explains` why the unit was left. If not, the
-    /// page is looked at as a whole: either the unit is still right, or it goes, and the vCPU goes on in another.
+    /// page is looked at as a whole: either the unit is still right, or the vCPU goes on by a new walk, never by the lookup table. That leads
+    /// to another unit, or to an abort if the address has no page to run by now. An ARM CPU as well may fetch again at any time.
     fn word(
         &mut self,
         vcpu: &Vcpu,
@@ -1339,6 +1343,7 @@ impl<'a> Runtime<'a> {
             return Ok(word);
         }
         let again = Way::To(origin.pc, None);
+        self.asks = Asks::Page;
         let n = (origin.pc - origin.key.va_page) as usize / 4;
         let page = match host.code_page(vcpu, origin.pc) {
             Ok(page) if cache::frame(page.frame, page.words) == frame => page,
@@ -1358,6 +1363,7 @@ impl<'a> Runtime<'a> {
         // Any other that the unit doesn't have is arithmetic or a branch, which reach no memory of the guest's.
         let word = words.get(n).copied().filter(|word| is_read_again(*word));
         at.word = word;
+        self.asks = Asks::Host;
         word.ok_or(Way::Stop(Stopped::Lost(self.frame.rip)))
     }
 
