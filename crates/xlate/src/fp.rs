@@ -39,7 +39,7 @@ use state::Flags;
 use unit::Ctx;
 
 use self::lanes::{ADD, DIV, Float, MUL, SUB, Shape};
-use crate::asm::{Alu, Cc, Count, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Vm, Vop, Width, Xmm};
+use crate::asm::{Alu, Cc, Count, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Short, Vm, Vop, Width, Xmm};
 use crate::emit::{Done, Emitter, Form, Test, Uncovered};
 use crate::integer::holds;
 use crate::vector::number_bits;
@@ -1135,14 +1135,17 @@ impl Emitter<'_> {
             self.look_at(size, n);
             (n, size)
         };
-        // What is larger is an integer already, or a NaN.
+        // What is larger is an integer already, or has nothing but a half behind the point, or is a NaN.
         let digits = self.asm.constant(sign(inner) - 1);
         let limit = power(inner, if inner == Size::D { 51 } else { 22 });
         let limit = self.asm.constant(limit.into());
         self.asm.vector(VANDPS, u, n, digits);
         self.asm.vector(VMOVAPS, w, Xmm(0), limit);
         self.asm.vector_flags(by(inner, VUCOMISS, VUCOMISD), w, u);
-        self.rare_if(Cc::Be);
+        if self.is_again() {
+            return self.round_large_away(inner, vd, n);
+        }
+        self.again_if(Cc::Be);
         self.break_ties(t, n);
         self.zero(w);
         let round = by(inner, VROUNDSS, VROUNDSD);
@@ -1152,6 +1155,28 @@ impl Emitter<'_> {
         }
         let to = self.vector_dest(vd, t);
         self.asm.vector_imm(round, to, w, t, TO_EVEN | QUIET);
+        self.vector_write_low(vd, size, to);
+    }
+
+    /// The same for a number with nothing but a half behind the point, if anything, whose magnitude is in `u`: twice that half is added to its
+    /// integer part, and all of it is exact. The runtime does an infinity and a NaN, and no half is as large.
+    fn round_large_away(&mut self, size: Size, vd: V, n: Xmm) {
+        let [t, u, w] = self.vector_scratch();
+        let infinity = self.asm.constant(nans::infinity(size).into());
+        self.asm
+            .vector_flags(by(size, VUCOMISS, VUCOMISD), u, infinity);
+        // A comparison with a NaN says so too.
+        self.rare_if(Cc::E);
+        self.zero(w);
+        self.asm
+            .vector_imm(by(size, VROUNDSS, VROUNDSD), w, w, n, TO_ZERO);
+        self.asm.vector(by(size, VSUBSS, VSUBSD), u, n, w);
+        self.asm.vector(by(size, VADDSS, VADDSD), u, u, u);
+        self.asm.vector(by(size, VADDSS, VADDSD), t, w, u);
+        let to = self.vector_dest(vd, t);
+        if to != t {
+            self.asm.vector_copy(to, t);
+        }
         self.vector_write_low(vd, size, to);
     }
 
@@ -1167,22 +1192,19 @@ impl Emitter<'_> {
         let limit = power_top(size, exponent) - u32::from(near);
         if self.is_again() {
             self.top_bits(size, n);
-            // The runtime tells the smallest integer from its neighbours.
-            let smallest = power_top(size, exponent) | 1 << 31;
-            self.asm
-                .alu_imm(Width::B32, Alu::Cmp, RAX, smallest.cast_signed());
-            self.rare_if(Cc::E);
-            if near {
-                self.asm.alu(Width::B32, Alu::Add, RAX, RAX);
-                self.asm
-                    .alu_imm(Width::B32, Alu::Cmp, RAX, (limit << 1).cast_signed());
-                self.rare_if(Cc::E);
-            }
-            self.tell_invalid();
-            let to = self.vector_dest(vd, t);
+            let limit = near.then_some(limit);
+            let to_limit = limit.map(|limit| self.round_to_limit(limit, rounding, n));
+            self.tell_invalid_but_for_smallest(size, exponent, [n, n]);
             let smallest = u128::from(power(size, exponent)) | sign(size);
             let smallest = self.asm.constant(smallest);
-            self.asm.vector(VMOVAPS, to, Xmm(0), smallest);
+            self.asm.vector(VMOVAPS, t, Xmm(0), smallest);
+            if let Some(to_limit) = to_limit {
+                self.asm.land(to_limit);
+            }
+            let to = self.vector_dest(vd, t);
+            if to != t {
+                self.asm.vector_copy(to, t);
+            }
             return self.vector_write_low(vd, size, to);
         }
         self.look_at(size, n);
@@ -1192,6 +1214,28 @@ impl Emitter<'_> {
         self.asm
             .vector_imm(by(size, VROUNDSS, VROUNDSD), to, w, n, rounding);
         self.vector_write_low(vd, size, to);
+    }
+
+    /// Of a double whose upper bits are those of the limit, to an integer of 32 bits: `t` = it rounded, and the jump that is taken then.
+    /// Not for another one, whose upper bits are in `eax`, and not if it is rounded beyond the largest integer. Overwrites `rcx`.
+    fn round_to_limit(&mut self, limit: u32, rounding: u8, n: Xmm) -> Short {
+        let [t, _, w] = self.vector_scratch();
+        self.asm.mov(Width::B32, RCX, RAX);
+        self.asm.alu(Width::B32, Alu::Add, RCX, RCX);
+        self.asm
+            .alu_imm(Width::B32, Alu::Cmp, RCX, (limit << 1).cast_signed());
+        let others = self.asm.skip_if(Cc::Ne);
+        self.zero(w);
+        self.asm.vector_imm(VROUNDSD, w, w, n, rounding | QUIET);
+        let beyond = self.asm.constant(power(Size::D, 31).into());
+        self.asm.vector_flags(VUCOMISD, w, beyond);
+        let too_large = self.asm.skip_if(Cc::E);
+        // Once more, to tell if it was no integer.
+        self.asm.vector_imm(VROUNDSD, t, w, n, rounding);
+        let done = self.asm.skip();
+        self.asm.land(others);
+        self.asm.land(too_large);
+        done
     }
 
     /// The number to convert to an integer, in a register, and its size: a half is made a single.
@@ -1235,23 +1279,53 @@ impl Emitter<'_> {
         self.asm.alu_imm(Width::B32, Alu::Or, fpsr, 1);
     }
 
+    /// The same, unless the number, whose [upper bits](Emitter::top_bits) are in `eax`, is the smallest integer, which is in reach though its
+    /// positive counterpart isn't. A program that keeps numbers within 32 bits has exactly this one for all that are less. The runtime
+    /// does what has only the upper bits of it. The number is `n`, or `itself` before it was rounded with nothing told of that. Overwrites
+    /// `rcx`.
+    fn tell_invalid_but_for_smallest(&mut self, size: Size, exponent: i32, [itself, n]: [Xmm; 2]) {
+        let smallest = power_top(size, exponent) | 1 << 31;
+        self.asm
+            .alu_imm(Width::B32, Alu::Cmp, RAX, smallest.cast_signed());
+        let smallest = if size == Size::D {
+            let another = self.asm.skip_if(Cc::Ne);
+            self.asm.general_from_reg(VMOVD_STORE, Width::B32, RCX, n);
+            self.asm.test(Width::B32, RCX, RCX);
+            self.rare_if(Cc::Ne);
+            if itself != n {
+                self.tell_inexact(size, itself);
+            }
+            let smallest = self.asm.skip();
+            self.asm.land(another);
+            smallest
+        } else {
+            self.asm.skip_if(Cc::E)
+        };
+        self.tell_invalid();
+        self.asm.land(smallest);
+    }
+
     /// `to` = the integer part of the number, or, when all this is done [again](Emitter::is_again) for one that is not
-    /// below 2 to the power of `exponent`, the nearest integer there is, and 0 for a NaN.
-    fn cut_or_saturate(&mut self, size: Size, wide: bool, exponent: i32, to: Gpr, n: Xmm) {
+    /// below 2 to the power of `exponent`, the nearest integer there is, and 0 for a NaN. `n` is the number `itself`, or that
+    /// rounded with nothing told of it. Singles so large are integers, so that is about doubles.
+    fn cut_or_saturate(
+        &mut self,
+        size: Size,
+        wide: bool,
+        exponent: i32,
+        to: Gpr,
+        [itself, n]: [Xmm; 2],
+    ) {
         if !self.is_again() {
             self.again_unless_below(size, n, exponent);
             return self.cut(size, width(wide), to, n);
         }
-        self.saturate(size, wide, exponent, to, n);
+        self.saturate(size, wide, exponent, to, [itself, n]);
     }
 
-    fn saturate(&mut self, size: Size, wide: bool, exponent: i32, to: Gpr, n: Xmm) {
+    fn saturate(&mut self, size: Size, wide: bool, exponent: i32, to: Gpr, [itself, n]: [Xmm; 2]) {
         self.top_bits(size, n);
-        // The smallest integer is in reach. The runtime tells it from its neighbours.
-        let smallest = power_top(size, exponent) | 1 << 31;
-        self.asm
-            .alu_imm(Width::B32, Alu::Cmp, RAX, smallest.cast_signed());
-        self.rare_if(Cc::E);
+        self.tell_invalid_but_for_smallest(size, exponent, [itself, n]);
         self.asm.shift(Width::B32, Shift::Sar, RAX, 31);
         if wide {
             self.asm.sign_extend(Width::B64, Width::B32, RAX, RAX);
@@ -1260,39 +1334,70 @@ impl Emitter<'_> {
         } else {
             self.asm.alu_imm(Width::B32, Alu::Xor, RAX, i32::MAX);
         }
-        self.end_out_of_reach(size, wide, to, n);
+        self.no_number_is_0(size, n);
+        self.asm.mov(width(wide), to, RAX);
     }
 
     /// The same for an integer without a sign, of a number that is negative, a NaN, or not below the limit that the main
-    /// way has. Of the integer are `fbits` bits behind the point.
-    fn saturate_unsigned(&mut self, size: Size, wide: bool, fbits: i32, to: Gpr, n: Xmm) {
+    /// way has. Of the integer are `fbits` bits behind the point. `n` is the number `itself`, or that rounded with nothing told of it.
+    fn saturate_unsigned(
+        &mut self,
+        size: Size,
+        wide: bool,
+        fbits: i32,
+        to: Gpr,
+        [itself, n]: [Xmm; 2],
+        round: Round,
+    ) {
         self.top_bits(size, n);
+        let mut beyond = None;
         if wide {
             // The main way ends earlier.
             let limit = power_top(size, 64 - fbits).cast_signed();
             self.asm.alu_imm(Width::B32, Alu::Cmp, RAX, limit);
-            self.rare_if(Cc::B);
+            if fbits != 0 || round == Round::A {
+                self.rare_if(Cc::B);
+            } else {
+                // From 2^63 on, where all are integers: the lower 63 bits, and the one above them.
+                let others = self.asm.skip_if(Cc::Ae);
+                let [_, _, w] = self.vector_scratch();
+                let top = self.asm.constant(power(size, 63).into());
+                self.asm.vector(by(size, VSUBSS, VSUBSD), w, n, top);
+                self.cut(size, Width::B64, RAX, w);
+                self.asm.mov_imm(RCX, 1 << 63);
+                self.asm.alu(Width::B64, Alu::Xor, RAX, RCX);
+                beyond = Some(self.asm.skip());
+                self.asm.land(others);
+            }
         }
         // What is above -1 is 0, and not out of reach.
         self.asm.mov(Width::B32, RCX, RAX);
         self.asm.alu_imm(Width::B32, Alu::Xor, RCX, i32::MIN);
         let one = power_top(size, -fbits).cast_signed();
         self.asm.alu_imm(Width::B32, Alu::Cmp, RCX, one);
-        self.rare_if(Cc::B);
-        // 0 for what is negative, and else ones.
+        let others = self.asm.skip_if(Cc::Ae);
+        self.tell_inexact(size, itself);
+        self.asm.mov_imm(RAX, 0);
+        let small = self.asm.skip();
+        self.asm.land(others);
+        // 0 for what is negative or a NaN, and else ones.
         self.asm.shift(Width::B32, Shift::Sar, RCX, 31);
         self.asm.sign_extend(Width::B64, Width::B32, RAX, RCX);
-        self.end_out_of_reach(size, wide, to, n);
+        self.tell_invalid();
+        self.no_number_is_0(size, n);
+        self.asm.land(small);
+        if let Some(beyond) = beyond {
+            self.asm.land(beyond);
+        }
+        self.asm.mov(width(wide), to, RAX);
     }
 
-    /// `to` = `rax`, but 0 if the number is a NaN.
-    fn end_out_of_reach(&mut self, size: Size, wide: bool, to: Gpr, n: Xmm) {
+    /// `rax` = 0 if the number is a NaN.
+    fn no_number_is_0(&mut self, size: Size, n: Xmm) {
         self.asm.vector_flags(by(size, VUCOMISS, VUCOMISD), n, n);
         let number = self.asm.skip_if(Cc::Np);
         self.asm.mov_imm(RAX, 0);
         self.asm.land(number);
-        self.tell_invalid();
-        self.asm.mov(width(wide), to, RAX);
     }
 
     /// `to` = `from` as a double.
@@ -1311,7 +1416,7 @@ impl Emitter<'_> {
         let nearest = by(inner, VROUNDSS, VROUNDSD);
         let rounding = match round {
             Round::Z => {
-                self.cut_or_saturate(inner, sf, exponent, to, n);
+                self.cut_or_saturate(inner, sf, exponent, to, [n, n]);
                 return self.write(rd, to);
             }
             Round::N => TO_EVEN,
@@ -1324,7 +1429,7 @@ impl Emitter<'_> {
                 }
                 if sf && size != Size::H {
                     if self.is_again() {
-                        self.saturate(inner, sf, exponent, to, n);
+                        self.saturate(inner, sf, exponent, to, [n, n]);
                         return self.write(rd, to);
                     }
                     self.again_unless_below(inner, n, exponent);
@@ -1345,7 +1450,7 @@ impl Emitter<'_> {
                 self.break_ties(t, n);
                 let nearest = by(inner, VROUNDSS, VROUNDSD);
                 self.asm.vector_imm(nearest, t, t, t, TO_EVEN | QUIET);
-                self.cut_or_saturate(inner, sf, exponent, to, t);
+                self.cut_or_saturate(inner, sf, exponent, to, [n, t]);
                 if !self.is_again() {
                     self.tell_inexact(inner, n);
                 }
@@ -1355,14 +1460,14 @@ impl Emitter<'_> {
         if inner == Size::D && !sf {
             // What is out of reach is invalid and nothing more, so the rounding must not tell.
             self.asm.vector_imm(nearest, t, n, n, rounding | QUIET);
-            self.cut_or_saturate(inner, sf, exponent, to, t);
+            self.cut_or_saturate(inner, sf, exponent, to, [n, t]);
             if !self.is_again() {
                 self.tell_inexact(inner, n);
             }
         } else {
             // Numbers so large are integers.
             self.asm.vector_imm(nearest, t, n, n, rounding);
-            self.cut_or_saturate(inner, sf, exponent, to, t);
+            self.cut_or_saturate(inner, sf, exponent, to, [t, t]);
         }
         self.write(rd, to);
     }
@@ -1389,8 +1494,8 @@ impl Emitter<'_> {
         let (inner, n) = self.convertible(size, vn);
         let to = self.dest(rd, RAX);
         if self.is_again() {
-            let (inner, _, rounded) = self.round_for_unsigned(round, size, inner, n);
-            self.saturate_unsigned(inner, sf, 0, to, rounded);
+            let (inner, n, rounded) = self.round_for_unsigned(round, size, inner, n);
+            self.saturate_unsigned(inner, sf, 0, to, [n, rounded], round);
         } else {
             self.unsigned_to_general(sf, round, size, (inner, n), to, Emitter::again_if);
         }
@@ -1461,9 +1566,9 @@ impl Emitter<'_> {
         if self.is_again() {
             let to = self.dest(rd, RAX);
             if signed {
-                self.saturate(inner, sf, whole, to, n);
+                self.saturate(inner, sf, whole, to, [n, n]);
             } else {
-                self.saturate_unsigned(inner, sf, fbits.into(), to, n);
+                self.saturate_unsigned(inner, sf, fbits.into(), to, [n, n], Round::Z);
             }
             return self.write(rd, to);
         }

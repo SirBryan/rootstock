@@ -41,6 +41,8 @@ macro_rules! part {
 }
 
 const TIME: f64 = 1_800_000_000_000.25;
+const LEAST: f64 = -2_147_483_648.0;
+const LARGE: f64 = -9_223_372_036_854_775_808.0;
 
 extern "C" fn main() {
     // Floating point for both levels.
@@ -48,13 +50,21 @@ extern "C" fn main() {
     part!("FCVTZS of 3.5", 3.5, "fcvtzs w4, d1");
     part!("FCVTZS of a time", TIME, "fcvtzs w4, d1");
     part!("FCVTZS of no number", f64::NAN, "fcvtzs w4, d1");
+    // What a program has that keeps numbers within 32 bits.
+    part!("FCVTZS of -2^31", LEAST, "fcvtzs w4, d1");
     part!("FCVTNS of a time", TIME, "fcvtns w4, d1");
+    part!("FCVTNS of -2^31", LEAST, "fcvtns w4, d1");
     part!("FCVTZU of a time", TIME, "fcvtzu w4, d1");
+    part!("FCVTZU of 2^63 to 64 bits", -LARGE, "fcvtzu x4, d1");
+    part!("FCVTZU of -0.25", -0.25, "fcvtzu w4, d1");
     // By their words, as an assembler wants to be told of a CPU that has them.
     part!("FRINT32Z of 3.5", 3.5, ".inst 0x1e684020");
     part!("FRINT32Z of a time", TIME, ".inst 0x1e684020");
     part!("FRINT32Z of no number", f64::NAN, ".inst 0x1e684020");
+    part!("FRINT32Z of -2^31", LEAST, ".inst 0x1e684020");
     part!("FRINT32X of a time", TIME, ".inst 0x1e68c020");
+    part!("FRINT32X of 2^31 - 1", -LEAST - 1.0, ".inst 0x1e68c020");
+    part!("FRINTA of -2^63", LARGE, "frinta d0, d1");
     part!("FRINT64Z of a time", TIME, ".inst 0x1e694020");
     part!("FRINT64Z of infinity", f64::INFINITY, ".inst 0x1e694020");
     part!("FRINT32Z of a time as a single", TIME, ".inst 0x1e284040");

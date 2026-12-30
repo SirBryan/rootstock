@@ -44,7 +44,9 @@ QEMU, must have the same one.
 - On CPUs without AVX-512 code that uses more vector registers than there is room for keeps in the CPU what it writes often, before what it only reads. The product of matrices with four rows
   by eight columns takes 29 % less time on a Core i9-13900H, with six rows 6 %, and a loop that sums something up while it uses 15 other registers 16 %.
 - Code that uses ARM's rarer instructions for flags (`RMIF`, `SETF8`, `SETF16`, `AXFLAG` and `XAFLAG`) no longer leaves for the slow way of the monitor at each. They
-  are for programs that act as another kind of CPU.
+  took some 175 ns each and now take 0.5 to 4.3 ns, measured on an EPYC 7763. Programs that act as another kind of CPU have them.
+- Programs that turn numbers into integers no longer stop the virtual processor at some common ones: at the least integer itself, which a program that keeps numbers within 32 bits
+  has for all that are below; from 2^63 on and between 0 and -1 for integers without a sign; at 2^31 - 1 where FPCR says how to round; and at large ones for `FRINTA`.
 - Programs that write code as they run, as Java and browsers do, wait less: the first of the two `DSB`s around each `IC IVAU` no longer stops the virtual processor.
 - Pictures with three or four bytes a pixel, as libjpeg-turbo and OpenCV read and write them, and other data by threes: an LD3 or ST3 takes 1.4 to 4 times less time on a Ryzen 7 8745H, and
   with 32 or 64 bits an element 1.4 to 3.6 times less on a Core i9-13900H. A program of ours that

@@ -512,7 +512,7 @@ impl Emitter<'_> {
             self.asm.vector_imm(VROUNDSD, t, n, n, rounding);
             n = t;
         }
-        self.cut_or_saturate(Size::D, true, 63, RAX, n);
+        self.cut_or_saturate(Size::D, true, 63, RAX, [n, n]);
         self.write_general_lanes(vd, None);
     }
 
@@ -536,7 +536,7 @@ impl Emitter<'_> {
     }
 }
 
-const fn infinity(size: Size) -> u64 {
+pub(super) const fn infinity(size: Size) -> u64 {
     power(size, if matches!(size, Size::D) { 1024 } else { 128 })
 }
 
