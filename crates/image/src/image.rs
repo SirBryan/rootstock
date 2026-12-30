@@ -241,7 +241,7 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
         (side, maps) = (&[], &[]);
     }
     let mut rows = side::Packer::new(side.len());
-    side.iter().for_each(|row| rows.add(*row));
+    rows.add_all(side);
     let maps: Vec<Homes> = maps.iter().map(Homes::of).collect();
     let relocs: Vec<_> = unit.relocs.iter().copied().map(reloc_code).collect();
     let entries = unit.entries.iter();
@@ -290,8 +290,9 @@ pub struct Parts<'a> {
 impl Parts<'_> {
     /// Adds the unit to `bytes`, with the words it was made from if `whole`.
     pub fn write(self, bytes: &mut Vec<u8>, whole: bool) {
-        bytes.reserve(self.code.len() * 2 + 13 * self.relocs.len() + 256);
         let start = bytes.len();
+        // Of most units, for all that isn't in lists.
+        bytes.reserve(256 + self.rows.bytes() + 16 * self.maps.len() + self.trail.len());
         bytes.extend([0; 8]);
         let entries = self.entries.iter().map(|entry| EntryPoint {
             word: number(entry, 0),
@@ -317,17 +318,27 @@ impl Parts<'_> {
         }
         fill(bytes, start + 4);
 
+        let its = |range: &Range<u32>| &self.words[range.start as usize..range.end as usize];
+        let count: usize = self
+            .used
+            .iter()
+            .filter(|_| whole)
+            .map(ExactSizeIterator::len)
+            .sum();
+        let lists = size_of_val(self.exits) + size_of_val(self.relocs) + 4 * count;
+        let rest = 3 * 4 + lists + self.code.len();
+        // One alone is to have no byte more, and one of many has others behind it.
+        if start == 0 {
+            bytes.reserve_exact(rest);
+        } else {
+            bytes.reserve(rest);
+        }
         list(bytes, self.exits.iter().copied());
         list(bytes, self.relocs.iter().copied());
-        let words = bytes.len();
-        bytes.extend([0; 4]);
-        for range in self.used.iter().filter(|_| whole) {
-            for word in &self.words[range.start as usize..range.end as usize] {
-                bytes.extend(word.to_le_bytes());
-            }
+        bytes.extend((count as u32).to_le_bytes());
+        for word in self.used.iter().filter(|_| whole).flat_map(its) {
+            bytes.extend(word.to_le_bytes());
         }
-        let count = (bytes.len() - words - 4) as u32 / 4;
-        bytes[words..words + 4].copy_from_slice(&count.to_le_bytes());
         bytes.extend(self.code);
         fill(bytes, start);
     }

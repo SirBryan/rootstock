@@ -54,6 +54,10 @@ impl Words {
         bits.is_some_and(|bits| bits >> (word % 64) & 1 != 0)
     }
 
+    fn is_empty(&self) -> bool {
+        self.0.iter().fold(0, |all, bits| all | bits) == 0
+    }
+
     /// As few ranges as have them all.
     pub fn ranges(&self) -> Vec<Range<u32>> {
         let mut ranges: Vec<Range<u32>> = Vec::new();
@@ -75,6 +79,32 @@ impl Words {
 
 /// Which words of a unit are kept.
 pub fn kept_of(unit: &Unit, words: &[u32]) -> Words {
+    let stubs = || {
+        let stubs = unit.relocs.iter().filter_map(|reloc| match *reloc {
+            Reloc::Stub {
+                id: Stub::Lookup | Stub::Link | Stub::Site,
+                ..
+            } => None,
+            Reloc::Stub { at, .. } => locate(&unit.side, at),
+            _ => None,
+        });
+        stubs.map(|row| row.word)
+    };
+    let its = |range: &Range<u32>| &words[range.start as usize..range.end as usize];
+    let any = |its: &[u32]| {
+        its.iter().fold(false, |any, &word| {
+            any | may_be_asked_for(word, unit.is_region)
+        })
+    };
+    // Most units have none at all.
+    if !unit
+        .used
+        .iter()
+        .fold(false, |all, range| all | any(its(range)))
+        && stubs().next().is_none()
+    {
+        return Words(Vec::new());
+    }
     let mut kept = Words::of_pages(words.len().div_ceil(PAGE as usize / 4));
     for row in &unit.side {
         // Whether one is kept is as good as random, so this is no branch.
@@ -83,14 +113,7 @@ pub fn kept_of(unit: &Unit, words: &[u32]) -> Words {
             *bits |= u64::from(may_be_asked_for(word, unit.is_region)) << (row.word % 64);
         }
     }
-    for reloc in &unit.relocs {
-        if let Reloc::Stub { at, id } = *reloc
-            && !matches!(id, Stub::Lookup | Stub::Link | Stub::Site)
-            && let Some(row) = locate(&unit.side, at)
-        {
-            kept.add(row.word);
-        }
-    }
+    stubs().for_each(|word| kept.add(word));
     kept
 }
 
@@ -112,6 +135,11 @@ pub fn pack(bytes: &mut Vec<u8>, used: &[Range<u32>], kept: &Words, words: &[u32
         return;
     }
     bytes.extend(digest(its));
+    // As most units.
+    if kept.is_empty() {
+        varint(bytes, 0);
+        return;
+    }
     let mut bits = vec![0; count.div_ceil(8)];
     let (mut n, mut there) = (0, 0);
     // One more than there can be, as each goes to the next place and stays there if it is kept.
@@ -308,24 +336,25 @@ pub const fn is_read_again(word: u32) -> bool {
 /// Whether the CPU may leave the code of an instruction where it stands, for a fault or a trap, and its word is kept for that: not that of
 /// integer arithmetic, nor of a branch. Where the translator had such a one done by hand, there is a stub.
 fn may_be_asked_for(word: u32, by_region: bool) -> bool {
-    /// By the highest 8 bits.
-    static MAY: [bool; 256] = {
+    /// By the highest 8 bits, which also say whether it is [read again](is_read_again). Not of a region first.
+    static MAY: [[bool; 256]; 2] = {
         /// Data processing with an immediate, and with registers.
         const IMMEDIATE: u8 = 0b100;
         const REGISTERS: u8 = 0b101;
-        let mut may = [true; 256];
+        let mut may = [[true; 256]; 2];
         let mut high = 0;
         while high < 256 {
             let byte = high as u8;
             let is_branch = byte >> 2 & 0x1f == 0b00101 // B, BL
                 || matches!(byte & 0x7e, 0b011_0100 | 0b011_0110) // CBZ, TBZ and their opposites
                 || byte == 0b0101_0100; // B.cond
-            may[high] = !(is_branch || byte >> 2 & 7 == IMMEDIATE || byte >> 1 & 7 == REGISTERS);
+            may[1][high] = !(is_branch || byte >> 2 & 7 == IMMEDIATE || byte >> 1 & 7 == REGISTERS);
+            may[0][high] = may[1][high] && !is_read_again((high as u32) << 24);
             high += 1;
         }
         may
     };
-    MAY[(word >> 24) as usize] && (by_region || !is_read_again(word))
+    MAY[usize::from(by_region)][(word >> 24) as usize]
 }
 
 #[cfg(test)]

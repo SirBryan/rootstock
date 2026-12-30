@@ -96,7 +96,7 @@ impl Start {
 }
 
 /// Packs rows one after the other, in the order of their host offsets. Every unit that is made goes through here, so it
-/// has no branch that the rows' contents decide, but for those that are rare.
+/// has one branch that the rows' contents decide, and those that are rare.
 pub struct Packer {
     first: u32,
     count: u32,
@@ -131,6 +131,25 @@ impl Packer {
             Some(last) => self.pack(&last, row.host - last.host),
             None => (self.first, self.now.host) = (row.host, row.host),
         }
+    }
+
+    /// About how many bytes [`Packer::finish`] adds.
+    pub const fn bytes(&self) -> usize {
+        self.len + self.index.len() * Start::LEN
+    }
+
+    /// [`Packer::add`] for each.
+    pub fn add_all(&mut self, rows: &[Row]) {
+        let [first, .., last] = rows else {
+            rows.iter().for_each(|row| self.add(*row));
+            return;
+        };
+        self.add(*first);
+        for rows in rows.array_windows() {
+            let [row, next] = rows;
+            self.pack(row, next.host - row.host);
+        }
+        self.last = Some(*last);
     }
 
     /// Adds the rows of a table whose code begins `further` behind. `maps` has the numbers that its maps have here. Most rows
@@ -174,7 +193,7 @@ impl Packer {
 
     /// Before each row: where it begins, if it is the first of a block.
     fn index_next(&mut self) {
-        if self.count > 0 && (self.count as usize).is_multiple_of(BLOCK) {
+        if (self.count as usize).is_multiple_of(BLOCK) && self.count > 0 {
             self.now.at = self.len as u32;
             self.index.push(self.now);
         }
@@ -182,56 +201,48 @@ impl Packer {
     }
 
     /// Adds a row whose code is `own` bytes.
+    #[inline(always)]
     fn pack(&mut self, row: &Row, own: u32) {
+        self.now.host = row.host;
         self.index_next();
-
-        let map = u32::from(row.map.0);
         let state = forms::state(row.flags);
-        let is_wide = own > 255
-            || row.commit >= NEVER.into() && row.commit != u16::MAX
-            || map > 255
-            || row.word > u16::MAX.into()
-            || state.is_none();
-        if is_wide {
-            self.put(wide(row, own), MOST);
+        // What has a byte for it, or 3 bits, and `u16::MAX` is `NEVER`. All at once, as nearly none of it is ever too much.
+        let largest = own
+            | u32::from(row.map.0)
+            | row.word >> 8
+            | u32::from(row.commit.wrapping_add(1))
+            | state << 5;
+        if largest > 255 {
+            let [first, second] = wide(row, own);
+            self.put(first, 8);
+            self.put(second, 8);
         } else {
-            let is_new = u32::from(map != self.now.map.into());
-            let is_other = is_new * u32::from(map != 0);
-            let map_is = is_new + is_other;
-            // The words that it is ahead, or 65,536 more.
-            let ahead = row.word.wrapping_sub(self.now.word.into());
-            let is_far = u32::from(ahead.wrapping_add(128) > 255);
-            let is_away = u32::from(ahead.wrapping_add(1) > 1);
-            let word_is = is_away + is_far + u32::from(ahead != 0);
-            let enters = forms::enters(row.commit, word_is == 1);
-            let is_odd = u32::from(row.enter != enters);
-            let code = own
-                | u32::from(row.commit as u8) << 8
-                | u32::from(row.len) << 16
-                | (state.unwrap_or(0) | map_is << 3 | word_is << 5 | is_odd << 7) << 24;
-            let (mut value, mut len) = match forms::number(code) {
-                Some(number) => (number.into(), 1),
-                None => (u64::from(RARE) | u64::from(code) << 8, 5),
-            };
-            value |= u64::from(map * is_other) << (8 * len);
-            len += is_other;
-            // Too many bytes of it do no harm: the next row goes over them.
-            value |= u64::from(if is_far == 0 { ahead & 255 } else { row.word }) << (8 * len);
-            len += is_away + is_far;
-            self.put(value.into(), len as usize);
+            let its =
+                own | u32::from(row.commit as u8) << 8 | u32::from(row.len) << 16 | state << 24;
+            let (bytes, len) = self.now.code(row, its);
+            self.put(bytes, len);
         }
         self.now.host = row.host + own;
         self.now.word = behind(row);
         self.now.map = row.map.0;
     }
 
-    /// Adds the first `len` bytes of `value`.
-    fn put(&mut self, value: u128, len: usize) {
-        if self.bytes.len() < self.len + MOST {
-            self.bytes.resize(2 * self.bytes.len(), 0);
+    /// Adds the first `len` bytes of `value`. What it writes behind them does no harm: the next one goes over it.
+    #[inline(always)]
+    fn put(&mut self, value: u64, len: usize) {
+        if let Some(to) = self.bytes.get_mut(self.len..self.len.wrapping_add(8)) {
+            to.copy_from_slice(&value.to_le_bytes());
+        } else {
+            self.grow(value);
         }
-        self.bytes[self.len..][..MOST].copy_from_slice(&value.to_le_bytes());
         self.len += len;
+    }
+
+    /// [`Packer::put`], where that has no room.
+    #[cold]
+    fn grow(&mut self, value: u64) {
+        self.bytes.resize(2 * self.len + MOST, 0);
+        self.bytes[self.len..][..8].copy_from_slice(&value.to_le_bytes());
     }
 
     /// Adds the table to `to`.
@@ -258,20 +269,62 @@ impl Packer {
     }
 }
 
+impl Start {
+    /// The bytes for a row that begins here, and how many. `its` is what its form has of the row alone.
+    #[inline(always)]
+    fn code(&self, row: &Row, its: u32) -> (u64, usize) {
+        let is_odd = |is_again| u32::from(row.enter != forms::enters(row.commit, is_again)) << 31;
+        // Two of three rows go on from the one before, and that takes less than half.
+        if row.word ^ u32::from(self.word) | u32::from(row.map.0 ^ self.map) == 0 {
+            let form = its | is_odd(false);
+            let number = forms::number(form);
+            return if number == RARE {
+                (u64::from(RARE) | u64::from(form) << 8, 5)
+            } else {
+                (number.into(), 1)
+            };
+        }
+        let map = u32::from(row.map.0);
+        let is_new = u32::from(map != self.map.into());
+        let is_other = is_new & u32::from(map != 0);
+        let map_is = is_new + is_other;
+        // The words that it is ahead, or 65,536 more.
+        let ahead = row.word.wrapping_sub(self.word.into());
+        let is_far = u32::from(ahead.wrapping_add(128) > 255);
+        let is_away = u32::from(ahead.wrapping_add(1) > 1);
+        let word_is = is_away + is_far + u32::from(ahead != 0);
+        let form = its | (map_is << 3 | word_is << 5) << 24 | is_odd(ahead == u32::MAX);
+        let number = forms::number(form);
+        // What follows the form: the map's number, and the word or how far ahead it is.
+        let word = if is_far == 0 { ahead & 255 } else { row.word };
+        let more = (map * is_other) | ((word * is_away) << (8 * is_other));
+        let len = (is_other + is_away + is_far) as usize;
+        if number == RARE {
+            (
+                u64::from(RARE) | u64::from(form) << 8 | u64::from(more) << 40,
+                5 + len,
+            )
+        } else {
+            (u64::from(number) | u64::from(more) << 8, 1 + len)
+        }
+    }
+}
+
 /// The word behind a row's own. No page has 65,536 of them.
 const fn behind(row: &Row) -> u16 {
     (row.word as u16).wrapping_add(row.len as u16)
 }
 
 /// All that is in a row, behind [`WIDE`].
-fn wide(row: &Row, own: u32) -> u128 {
+#[cold]
+fn wide(row: &Row, own: u32) -> [u64; 2] {
     let (tag, value) = forms::flags_code(row.flags);
     let tag = if row.enter { tag | ENTER } else { tag };
-    u128::from(u32::from_le_bytes([WIDE, row.len, tag, value]))
-        | u128::from(own) << 32
-        | u128::from(row.word) << 64
-        | u128::from(row.commit) << 96
-        | u128::from(row.map.0) << 112
+    let first = u32::from_le_bytes([WIDE, row.len, tag, value]);
+    [
+        u64::from(first) | u64::from(own) << 32,
+        u64::from(row.word) | u64::from(row.commit) << 32 | u64::from(row.map.0) << 48,
+    ]
 }
 
 impl<'a> Side<'a> {
@@ -561,10 +614,13 @@ mod tests {
     }
 
     fn packed(rows: &[Row]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut packer = Packer::new(rows.len());
-        rows.iter().for_each(|row| packer.add(*row));
+        let (mut bytes, mut one_by_one) = (Vec::new(), Vec::new());
+        let [mut packer, mut other] = [rows.len(), 0].map(Packer::new);
+        packer.add_all(rows);
         packer.finish(&mut bytes);
+        rows.iter().for_each(|row| other.add(*row));
+        other.finish(&mut one_by_one);
+        assert!(bytes == one_by_one, "{} rows at once", rows.len());
         bytes
     }
 

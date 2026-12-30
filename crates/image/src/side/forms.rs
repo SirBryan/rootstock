@@ -83,27 +83,41 @@ impl Form {
     }
 }
 
-/// Flags as 3 bits. `None`: these don't hold them.
-pub(super) const fn state(flags: FlagsAt) -> Option<u32> {
-    Some(match flags {
-        FlagsAt::Saved => 0,
-        FlagsAt::Borrow => 1,
-        FlagsAt::Carry => 2,
-        FlagsAt::Logic => 3,
-        FlagsAt::FpCompare { swapped: false } => 4,
-        FlagsAt::FpCompare { swapped: true } => 5,
-        FlagsAt::Of { .. } | FlagsAt::Chain { .. } | FlagsAt::Word => return None,
-        FlagsAt::SavedAnd(_) => return None,
-    })
+/// Flags as 3 bits, or [`OTHER`] if these don't hold them.
+pub(super) const fn state(flags: FlagsAt) -> u32 {
+    /// By [`FlagsAt::number`].
+    static STATES: [u8; 16] = {
+        let mut states = [OTHER as u8; 16];
+        let first = [
+            FlagsAt::Saved,
+            FlagsAt::Borrow,
+            FlagsAt::Carry,
+            FlagsAt::Logic,
+            FlagsAt::FpCompare { swapped: false },
+        ];
+        let mut state = 0;
+        while state < first.len() {
+            states[first[state].number() as usize] = state as u8;
+            state += 1;
+        }
+        states
+    };
+    let is_swapped = matches!(flags, FlagsAt::FpCompare { swapped: true });
+    STATES[(flags.number() % 16) as usize] as u32 + is_swapped as u32
 }
 
-/// The number of a form, by the bytes that [`Form::of`] reads, if it is one of the frequent ones.
-pub(super) fn number(code: u32) -> Option<u8> {
+pub(super) const OTHER: u32 = 8;
+
+/// The number of a form, by the bytes that [`Form::of`] reads, if it is one of the frequent ones, or [`super::RARE`].
+#[inline]
+pub(super) fn number(code: u32) -> u8 {
     let mut place = place(code);
     loop {
         let number = NUMBERS[place];
-        if CODES.get(usize::from(number))? == &code {
-            return Some(number);
+        let is_it = CODES[usize::from(number)] == code;
+        // Nearly every form that has a number is at its own place, and one that has none finds nothing there.
+        if is_it | (number == FREE) {
+            return if is_it { number } else { super::RARE };
         }
         place = (place + 1) % NUMBERS.len();
     }
@@ -162,9 +176,9 @@ pub(super) fn step(number: u8) -> Step {
 /// How many forms have a number.
 const COUNT: usize = FORMS.len();
 
-/// The forms with a number, by it.
-static CODES: [u32; COUNT] = {
-    let mut codes = [0; COUNT];
+/// The forms with a number, by it. The other numbers have one that means nothing.
+static CODES: [u32; 256] = {
+    let mut codes = [u32::MAX; 256];
     let mut n = 0;
     while n < COUNT {
         codes[n] = u32::from_le_bytes(FORMS[n]);

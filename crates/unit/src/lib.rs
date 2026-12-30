@@ -115,6 +115,7 @@ pub struct HostFlags(pub u8);
 
 /// Where NZCV is at some point of a unit. `state` turns it into ARM's form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum FlagsAt {
     /// In `Cpu.flags`.
     Saved,
@@ -140,6 +141,15 @@ pub enum FlagsAt {
     },
     /// Nowhere: their saved form is what [`RegisterMap::made`] has in place of the first operand.
     Word,
+}
+
+impl FlagsAt {
+    /// Which of these it is, counted from 0 in their order. No `match`: in the monitor one is a chain of branches.
+    #[must_use]
+    pub const fn number(&self) -> u8 {
+        // SAFETY: an enum of this representation begins with its number in a byte.
+        unsafe { *core::ptr::from_ref(self).cast::<u8>() }
+    }
 }
 
 /// A comparison but for its operands. `wide`: of all 64 bits.
@@ -486,20 +496,20 @@ impl Unit {
         let good = |entry: &EntryPoint| inside(entry.host, 1) && self.uses(entry.word);
         require(self.entries.iter().all(good), Malformed::Entries)?;
 
-        require(
-            self.side.is_sorted_by(|a, b| a.host < b.host),
-            Malformed::Side,
-        )?;
-        let map = |row: &Row| row.map.index().is_none_or(|index| index < self.maps.len());
         // Nearly every row's word is in the range of the one before.
         let mut range = 0..0;
-        let good = |row: &Row| {
+        // Where the next row may be.
+        let mut next = 0;
+        let mut are_good = true;
+        for row in &self.side {
             if !range.contains(&row.word) {
                 range = self.range_of(row.word).unwrap_or(0..0);
             }
-            inside(row.host, 1) && range.contains(&row.word) && map(row)
-        };
-        require(self.side.iter().all(good), Malformed::Side)?;
+            let has_map = row.map.index().is_none_or(|index| index < self.maps.len());
+            are_good &= (row.host >= next) & range.contains(&row.word) & has_map;
+            next = row.host.saturating_add(1);
+        }
+        require(are_good && next <= len, Malformed::Side)?;
         let good = |low: &Low| low.first <= low.last && low.last <= len && low.register < 32;
         let sorted = self.low.is_sorted_by_key(|low| low.first);
         require(sorted && self.low.iter().all(good), Malformed::Side)?;
