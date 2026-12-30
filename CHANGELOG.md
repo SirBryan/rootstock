@@ -19,6 +19,8 @@ QEMU, must have the same one.
   kernel's, and each was given a CPU only some 3 ms after it was woken. While wakes are that late, one that waits for a lock stays awake for a while first.
 - On arm64 hosts a program or a kernel could be told that its code is missing, at an address where it never was. That could happen when two virtual processors
   found at once that the room for the code that replaces single instructions was full. We found it by reading, and have seen it only with a pause made on purpose.
+- On arm64 hosts, as that room was full, a page of code made in that very moment could lead into replacing code that was gone. No run has shown a wrong result
+  from it. Found by [SirBryan](https://github.com/SirBryan) in [#2](https://github.com/steelbrain/rootstock/issues/2).
 
 ### Faster
 

@@ -507,13 +507,23 @@ pub(crate) fn before_write(pa: u64, len: u64) {
 /// Forgets all regions, and with them all copies, which branch to them. This vCPU has no lock.
 fn forget_all() {
     let closed = REGIONS.lock().close(|_| true);
-    copies::forget_all();
+    // A vCPU that found its region open just before makes a copy for it still. `left` waits for that, so the copies go after it.
     left(&closed);
-    let mut regions = REGIONS.lock();
-    regions.hopeless.clear();
-    let kept: Vec<u64> = regions.uses.iter().map(|one| one.at).collect();
-    regions.all.retain(|region| kept.contains(&region.at));
-    regions.pages = regions.all.iter().map(|region| region.pages.len()).sum();
+    let mut gone = Vec::new();
+    copies::forget_all_and(|| {
+        let mut regions = REGIONS.lock();
+        let regions = &mut *regions;
+        regions.hopeless.clear();
+        let is_unused = |region: &mut Region| regions.uses.iter().all(|one| one.at != region.at);
+        gone.extend(regions.all.extract_if(.., is_unused));
+        regions.pages = regions.all.iter().map(|region| region.pages.len()).sum();
+    });
+    drop(gone);
+    let is_there = |at: u64| REGIONS.lock().all.iter().any(|region| region.at == at);
+    assert!(
+        copies::all_lead_to(is_there),
+        "a copy is there still that branches into a region that is gone"
+    );
 }
 
 /// Writes `stub`, which `made` is, for the word at `pc` into the region at `at`, and gives the branch to it. `None`: it has no room,
