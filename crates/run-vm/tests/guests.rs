@@ -704,14 +704,21 @@ mod tests {
         assert!(makes_regions || written_twice(&path) == 0);
     }
 
-    /// Only what goes another way than in the starts before adds to what is known, so they come to an end. The rests are as short as they can
-    /// be: the pages get stops 2 seconds after the start or as the first rest begins, the code runs again behind it, and somebody looks 4 seconds
-    /// after the stops, in the second rest.
+    /// Only what goes another way than in the starts before adds to what is known, so they come to an end.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
     fn the_ways_that_branches_take_are_known_at_the_next_start() {
+        /// In seconds, as `noted::FIRST` in the monitor: so long after the start pages get stops, or as the first rest begins, and somebody
+        /// looks twice as long after the last of them.
+        const FIRST: u64 = 2;
+        /// In which all pages get theirs. It took 0.4.
+        const STOPS: u64 = 1;
+        /// The code runs again behind the first rest, and the look comes in the second one. With rests of 3 a quick host had switched the machine
+        /// off 0.2 seconds before it.
+        const REST: u64 = (FIRST + STOPS + 2 * FIRST + 1).div_ceil(2);
+        const _: () = assert!(REST > FIRST + STOPS);
         // The last start had next to nothing to add.
-        ways(3, |starts, all_new| starts > 1 && all_new < 64);
+        ways(REST, |starts, all_new| starts > 1 && all_new < 64);
     }
 
     /// Somebody looks some 4 and 12 seconds after the first time that there was time for it. With these rests that is once before the code runs again
