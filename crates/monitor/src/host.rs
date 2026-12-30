@@ -931,10 +931,15 @@ impl Monitor {
 
     /// The ARM system goes on at `pc`. If that is where an access was refused, it has most likely mapped
     /// the page meanwhile: this maps it here too, which spares the access a second fault.
+    #[inline(always)]
     fn try_again(&mut self, vcpu: &mut Vcpu, pc: u64) {
-        let Some(aborted) = self.aborted.take_if(|aborted| aborted.pc == pc) else {
-            return;
-        };
+        if let Some(aborted) = self.aborted.take_if(|aborted| aborted.pc == pc) {
+            self.map_again(vcpu, aborted);
+        }
+    }
+
+    #[inline(never)]
+    fn map_again(&mut self, vcpu: &mut Vcpu, aborted: Aborted) {
         let Aborted {
             va, access, user, ..
         } = aborted;
@@ -947,21 +952,28 @@ impl Monitor {
         self.tell_units(vcpu);
     }
 
+    /// The parts of a wide machine's addresses belong to others than units know, after so many `changes`.
+    #[cold]
+    #[inline(never)]
+    fn tell_of_parts(&self, vcpu: &mut Vcpu, changes: u64) {
+        vcpu.private.parts_change = changes;
+        vcpu.private.moved = layout().moved();
+        if let Some(va) = self.shadow.is_on_programs() {
+            is_on_programs(va);
+        }
+        for (index, part) in vcpu.private.parts.iter_mut().enumerate() {
+            let [users, kernels] = self.shadow.parts_of(index);
+            *part = if users { 0 } else { Private::NOT_USERS }
+                | if kernels { 0 } else { Private::NOT_KERNELS };
+        }
+    }
+
     /// Tells units what they may do by themselves with the page tables as they are.
     pub(crate) fn tell_units(&self, vcpu: &mut Vcpu) {
         vcpu.private.low_end = self.shadow.low_end();
         let changes = self.shadow.parts_changed();
         if vcpu.private.parts_change != changes {
-            vcpu.private.parts_change = changes;
-            vcpu.private.moved = layout().moved();
-            if let Some(va) = self.shadow.is_on_programs() {
-                is_on_programs(va);
-            }
-            for (index, part) in vcpu.private.parts.iter_mut().enumerate() {
-                let [users, kernels] = self.shadow.parts_of(index);
-                *part = if users { 0 } else { Private::NOT_USERS }
-                    | if kernels { 0 } else { Private::NOT_KERNELS };
-            }
+            self.tell_of_parts(vcpu, changes);
         }
         // EL1 with PAN set reaches nothing that is for this space alone, neither data nor code.
         let may_switch =
@@ -1037,12 +1049,19 @@ impl Monitor {
 
     /// Comes first when a unit has been left, before anybody asks for anything: all that follows is for the page tables
     /// that the registers name, which a unit may have written.
+    #[inline(always)]
     pub(crate) fn catch_up(&mut self, vcpu: &mut Vcpu) {
         if self.is_behind(vcpu) {
-            vcpu.private.switched = 0;
-            counts::part(What::Switch, || self.follow(vcpu));
-            self.tell_units(vcpu);
+            self.follow_units(vcpu);
         }
+    }
+
+    /// A unit has written the registers that name the page tables.
+    #[inline(never)]
+    fn follow_units(&mut self, vcpu: &mut Vcpu) {
+        vcpu.private.switched = 0;
+        counts::part(What::Switch, || self.follow(vcpu));
+        self.tell_units(vcpu);
     }
 
     /// What is read, if it is done. `None`: nothing has changed.

@@ -38,14 +38,60 @@ pub(crate) const LEVELS: usize = 4;
 /// So many pages lie side by side in what a fault fills at once, its own among them: see [`Noted::beside`].
 pub(crate) const TOGETHER: usize = 4;
 
-/// Those beside a page, each with its address and its physical one.
-pub(crate) type Beside = [Option<(u64, u64)>; TOGETHER - 1];
+/// Those beside a page.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Beside {
+    /// Which of the [`TOGETHER`] it is, a bit for each.
+    there: u32,
+    /// Where the entry of the first one lies, and its address.
+    at: u64,
+    va: u64,
+    /// The size of each, in address bits.
+    bits: u32,
+    /// What the entries of those that are there said.
+    words: [u64; TOGETHER],
+}
+
+impl Beside {
+    fn each(&self) -> impl Iterator<Item = (u64, u64)> {
+        let mut left = self.there;
+        core::iter::from_fn(move || {
+            let n = left.trailing_zeros();
+            let word = *self.words.get(n as usize)?;
+            left &= left - 1;
+            Some((n.into(), word))
+        })
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.there == 0
+    }
+
+    /// Each with its address and its physical one.
+    pub(crate) fn pages(&self) -> impl Iterator<Item = (u64, u64)> {
+        let address = ones(self.bits, 48);
+        self.each()
+            .map(move |(n, word)| (self.va + (n << self.bits), word & address))
+    }
+
+    /// Where the entry of each lies, and what it said.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (u64, u64)> {
+        self.each().map(|(n, word)| (self.at + n * 8, word))
+    }
+
+    /// Whether all that was read is still so.
+    pub(crate) fn is_same(&self, tables: &impl Tables) -> bool {
+        self.entries()
+            .all(|(at, word)| tables.read(at) == Some(word))
+    }
+}
 
 /// Tables that note what one [`walk`] reads of them. The same walk would read just that again, one word after the other, as
-/// long as each is the same: so if all are, it would end the same.
+/// long as each is the same: so if all are, it would end the same. It is made at each fault, so it has room for a walk and no more: that is cleared
+/// by a few stores, and twice as much by a call.
 pub(crate) struct Noted<'a, T> {
     tables: &'a T,
-    words: [Cell<(u64, Option<u64>)>; LEVELS + TOGETHER - 1],
+    words: [Cell<(u64, Option<u64>)>; LEVELS],
     count: Cell<usize>,
 }
 
@@ -53,7 +99,7 @@ impl<'a, T: Tables> Noted<'a, T> {
     pub(crate) fn new(tables: &'a T) -> Noted<'a, T> {
         Noted {
             tables,
-            words: [const { Cell::new((0, None)) }; LEVELS + TOGETHER - 1],
+            words: [const { Cell::new((0, None)) }; LEVELS],
             count: Cell::new(0),
         }
     }
@@ -84,9 +130,9 @@ impl<'a, T: Tables> Noted<'a, T> {
 
     /// Behind a walk that ended at `leaf`: the other pages of the [`TOGETHER`] around it, as far as their entries say of them just
     /// what its own says of it, but for the address. So each is there, has been accessed, and has the same rights, attributes and
-    /// ASID, by its own word. They lie beside the one just read, and are noted too: [`Noted::is_same`] is then for all of them.
+    /// ASID, by its own word. They lie beside the one just read, and are to be looked at again like that.
     pub(crate) fn beside(&self, leaf: &Leaf, pa_bits: u32) -> Beside {
-        let mut beside = [None; TOGETHER - 1];
+        let mut beside = Beside::default();
         let (at, word) = match self.words[self.count.get().saturating_sub(1)].get() {
             // Not one of a run: its address is that of the whole, and so is `leaf`. Nor a device's: what lies beside it may be no plain
             // memory, where this is.
@@ -96,18 +142,21 @@ impl<'a, T: Tables> Noted<'a, T> {
             _ => return beside,
         };
         let address = ones(leaf.bits, 48);
-        let mine = (at / 8) as usize % TOGETHER;
-        let others = (0..TOGETHER).filter(|&n| n != mine);
-        for (to, n) in beside.iter_mut().zip(others) {
-            let place = at - mine as u64 * 8 + n as u64 * 8;
-            let Some(other) = self.tables.read(place) else {
+        let mine = at / 8 % TOGETHER as u64;
+        beside.at = at - mine * 8;
+        beside.va = leaf.va - (mine << leaf.bits);
+        beside.bits = leaf.bits;
+        for (n, to) in (0..).zip(&mut beside.words) {
+            if n == mine {
+                continue;
+            }
+            let Some(other) = self.tables.read(beside.at + n * 8) else {
                 continue;
             };
-            let pa = other & address;
-            if (other ^ word) & LastTable::SAYS & !address == 0 && pa & !ones(0, pa_bits) == 0 {
-                self.note(place, Some(other));
-                let first = leaf.va - ((mine as u64) << leaf.bits);
-                *to = Some((first + ((n as u64) << leaf.bits), pa));
+            let is_like = (other ^ word) & LastTable::SAYS & !address == 0;
+            if is_like && other & address & !ones(0, pa_bits) == 0 {
+                *to = other;
+                beside.there |= 1 << n;
             }
         }
         beside
@@ -776,7 +825,9 @@ mod tests {
                 known = tables.known(&regime, va, user, leaf);
             }
             if let Ok(leaf) = expected {
-                for (va, pa) in tables.beside(&leaf, pa_bits).into_iter().flatten() {
+                let found = tables.beside(&leaf, pa_bits);
+                assert!(found.is_same(&memory));
+                for (va, pa) in found.pages() {
                     assert!(!leaf.allows.device);
                     assert_eq!(
                         walk(&memory, &regime, va, user),

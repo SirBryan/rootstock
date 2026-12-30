@@ -317,12 +317,30 @@ impl Watch {
         h.page(at).is_some_and(|page| is_set(h, self.large(page)))
     }
 
-    /// Whether this vCPU is to keep any of so many pages from physical `at` on, all in the same 2 MiB.
-    pub(super) fn is_among<H: Hardware>(&self, h: &H, at: u64, pages: usize) -> bool {
-        h.page(at).is_some_and(|page| {
-            is_set(h, self.large(page))
-                && self.which(h, (page, pages), Watch::wanted).next().is_some()
-        })
+    /// Which this vCPU is to keep of so many pages from physical `at` on, 64 at most and all in the same 2 MiB: a bit for each.
+    pub(super) fn among<H: Hardware>(&self, h: &H, at: u64, pages: usize) -> u64 {
+        match h.page(at) {
+            Some(page) if is_set(h, self.large(page)) => {
+                let wanted = self.which(h, (page, pages), Watch::wanted);
+                wanted.fold(0, |bits, n| bits | 1 << (n - page))
+            }
+            _ => 0,
+        }
+    }
+
+    /// The same of so many blocks of 2 MiB: which have such a page. Where that would take longer to find out than each is worth, all may.
+    pub(super) fn among_blocks<H: Hardware>(&self, h: &H, at: u64, blocks: usize) -> u64 {
+        let end = at + ((blocks as u64 - 1) << LARGE_BITS);
+        let (Some(first), Some(last)) = (h.page(at), h.page(end)) else {
+            return !0;
+        };
+        let (first, last) = (first / PAGES, last / PAGES);
+        if blocks > BITS || last.wrapping_sub(first) != blocks - 1 {
+            return !0;
+        }
+        let large = |watch: &Watch, piece| watch.large(piece * PAGES);
+        let near = self.which(h, (first, blocks), large);
+        near.fold(0, |bits, n| bits | 1 << (n - first))
     }
 
     /// Whether an entry is for a page that this vCPU is to keep. One of 2 MiB counts as a whole.

@@ -1714,63 +1714,84 @@ impl Shadow {
         );
         let since = regret::now();
         loop {
-            let tables = Noted::new(h);
-            let path = &mut self.paths[usize::from(is_high(va))];
-            let mut walker = Walker::along(&tables, regime, path.as_ref(), va);
-            let is_along = walker.is_along();
-            let allowed = |leaf: Leaf| leaf.check(access, user, pan).map(|()| leaf);
-            let leaf = walker.walk(va, user).and_then(allowed);
-            if !is_along && let Some(new) = walker.path(va) {
-                *path = Some(new);
-            }
-            let found = leaf
-                .map_err(Failed::from)
-                .and_then(|leaf| self.kind(h, regime, (va, user), leaf));
-            if let Ok(Found::Page(leaf)) = found {
-                let part = largest_part(leaf, va);
-                let beside = tables.beside(&part, regime.pa_bits);
-                self.map(h, &part, (va, access), walker.packed_last(), &beside)?;
-                h.fence();
-                // The page's entry and those of its neighbours: all of them stay, or none.
-                if tables.is_same() {
-                    if !is_high(va)
-                        && part.allows.global
-                        && let Some(table) = last_table(&part, walker.packed_last())
-                    {
-                        let all = tables.within(table, 1 << part.bits);
-                        all.for_each(|entry| self.origins.give(va, table, entry));
-                    }
-                    self.has_again((va, &part), since);
-                    return Ok(Filled::Mapped);
-                }
-                let len = if beside.iter().any(Option::is_some) {
-                    (TOGETHER as u64) << part.bits
-                } else {
-                    1 << part.bits
-                };
-                self.drop_range(h, self.whose(va), part.va & !(len - 1), len, true, true);
-                continue;
-            }
-            // Nobody waits for a walk, so a table may have been given up and used for something else
-            // under it. Whoever has read what is new in it also finds that nothing leads to it now.
-            if tables.is_same() {
-                return match found? {
-                    Found::ByHand(leaf) => {
-                        if leaf.allows.device {
-                            let new = tables.known(regime, va, user, leaf);
-                            let old = core::mem::replace(&mut self.devices[device_at(va)], new);
-                            let named = |pa| regret::hash(&[self.cpu as u64, pa]);
-                            if let Some(old) = old.filter(|old| old.leaf.pa != leaf.pa) {
-                                regret::thrown(Bound::Devices, named(old.leaf.pa));
-                            }
-                            regret::needed(Bound::Devices, named(leaf.pa)).took(since);
-                        }
-                        Ok(Filled::ByHand(leaf))
-                    }
-                    Found::Page(_) => continue,
-                };
+            if let Some(done) = self.try_fill(h, regime, (va, access), (user, pan), since)? {
+                return Ok(done);
             }
         }
+    }
+
+    /// The same, but gives up if ARM's tables change under it. By itself, as code in the loop has all that no turn changes calculated before the
+    /// first one: of a fault that is ARM's own that was a third.
+    #[inline(never)]
+    fn try_fill<H: Hardware>(
+        &mut self,
+        h: &H,
+        regime: &Regime,
+        (va, access): (u64, Access),
+        (user, pan): (bool, bool),
+        since: u64,
+    ) -> Result<Option<Filled>, Failed> {
+        let tables = Noted::new(h);
+        let path = &mut self.paths[usize::from(is_high(va))];
+        let mut walker = Walker::along(&tables, regime, path.as_ref(), va);
+        let is_along = walker.is_along();
+        let allowed = |leaf: Leaf| leaf.check(access, user, pan).map(|()| leaf);
+        let leaf = walker.walk(va, user).and_then(allowed);
+        if !is_along && let Some(new) = walker.path(va) {
+            *path = Some(new);
+        }
+        let found = leaf
+            .map_err(Failed::from)
+            .and_then(|leaf| self.kind(h, regime, (va, user), leaf));
+        if let Ok(Found::Page(leaf)) = found {
+            let part = largest_part(leaf, va);
+            let beside = tables.beside(&part, regime.pa_bits);
+            self.map(h, &part, (va, access), walker.packed_last(), &beside)?;
+            h.fence();
+            // The page's entry and those of its neighbours: all of them stay, or none.
+            if tables.is_same() && beside.is_same(h) {
+                if !is_high(va)
+                    && part.allows.global
+                    && let Some(table) = last_table(&part, walker.packed_last())
+                {
+                    for entry in tables.within(table, 1 << part.bits) {
+                        self.origins.give(va, table, entry);
+                    }
+                    for entry in beside.entries() {
+                        self.origins.give(va, table, entry);
+                    }
+                }
+                self.has_again((va, &part), since);
+                return Ok(Some(Filled::Mapped));
+            }
+            let len = if beside.is_empty() {
+                1 << part.bits
+            } else {
+                (TOGETHER as u64) << part.bits
+            };
+            self.drop_range(h, self.whose(va), part.va & !(len - 1), len, true, true);
+            return Ok(None);
+        }
+        // Nobody waits for a walk, so a table may have been given up and used for something else
+        // under it. Whoever has read what is new in it also finds that nothing leads to it now.
+        if tables.is_same() {
+            return Ok(match found? {
+                Found::ByHand(leaf) => {
+                    if leaf.allows.device {
+                        let new = tables.known(regime, va, user, leaf);
+                        let old = core::mem::replace(&mut self.devices[device_at(va)], new);
+                        let named = |pa| regret::hash(&[self.cpu as u64, pa]);
+                        if let Some(old) = old.filter(|old| old.leaf.pa != leaf.pa) {
+                            regret::thrown(Bound::Devices, named(old.leaf.pa));
+                        }
+                        regret::needed(Bound::Devices, named(leaf.pa)).took(since);
+                    }
+                    Some(Filled::ByHand(leaf))
+                }
+                Found::Page(_) => None,
+            });
+        }
+        Ok(None)
     }
 
     /// What a page that ARM allows at `va` is for these tables.
@@ -1782,16 +1803,7 @@ impl Shadow {
         leaf: Leaf,
     ) -> Result<Found, Failed> {
         if let Some(wide) = &self.wide {
-            // EL1 has the pages of programs closed all the time, which PAN may not have.
-            let is_closed = !user && leaf.allows.user;
-            let by_hand = is_device(h, &largest_part(leaf, va))
-                || is_closed
-                || !wide.has(self.reserved, va, user);
-            return Ok(if by_hand {
-                Found::ByHand(leaf)
-            } else {
-                Found::Page(leaf)
-            });
+            return Ok(self.kind_of_wide(h, wide, (va, user), leaf));
         }
         let closed = self.sets[self.now].closed;
         let kernel_only = closed && regime.on && !is_high(va) && !leaf.allows.user;
@@ -1805,6 +1817,27 @@ impl Shadow {
             return Err(Failed::Reserved);
         }
         Ok(Found::Page(leaf))
+    }
+
+    /// The same in a wide machine.
+    #[inline(never)]
+    fn kind_of_wide<H: Hardware>(
+        &self,
+        h: &H,
+        wide: &Wide,
+        (va, user): (u64, bool),
+        leaf: Leaf,
+    ) -> Found {
+        // EL1 has the pages of programs closed all the time, which PAN may not have.
+        let is_closed = !user && leaf.allows.user;
+        let by_hand = is_device(h, &largest_part(leaf, va))
+            || is_closed
+            || !wide.has(self.reserved, va, user);
+        if by_hand {
+            Found::ByHand(leaf)
+        } else {
+            Found::Page(leaf)
+        }
     }
 
     /// Runs `access`, which walks ARM's tables with [`walk`](crate::walk::walk) and then reads or writes ARM's memory at
@@ -1917,6 +1950,7 @@ impl Shadow {
     /// Writes the entries of one ARM mapping, or of the part of it that one x86 page covers where
     /// it is a run of entries, for an access to `va`. `of`: ARM's table of the last level that says so, as
     /// [`LastTable::packed`] gives it, or 0.
+    #[inline(never)]
     fn map<H: Hardware>(
         &mut self,
         h: &H,
@@ -1986,16 +2020,19 @@ impl Shadow {
         }
         // All that is mapped at once lies in the same 2 MiB, if it is less.
         let all = first..first + (1 << (leaf.bits - own));
-        let among = |pa| self.watch.is_among(h, h.guest_physical(pa), all.len());
-        let is_among = leaf.allows.write && (own == LARGE_BITS || among(leaf.pa));
+        let pa = h.guest_physical(leaf.pa);
+        let watched = match own {
+            _ if !leaf.allows.write => 0,
+            LARGE_BITS => self.watch.among_blocks(h, pa, all.len()),
+            _ => self.watch.among(h, pa, all.len()),
+        };
         // One mapping's entries differ in their addresses alone.
         let value = value(h, leaf, leaf.va, own);
-        let of_part = |n: usize| (n as u64) << own;
-        if !is_among && self.put_all(h, table, all.clone(), value) {
+        if watched == 0 && self.put_all(h, table, all.clone(), value) {
             // If nothing is at the pages beside it either, they are spared a fault of their own.
-            for &(va, pa) in beside.iter().flatten() {
+            for (va, pa) in beside.pages() {
                 let pa = h.guest_physical(pa);
-                if leaf.allows.write && self.watch.is_among(h, pa, all.len()) {
+                if leaf.allows.write && self.watch.among(h, pa, all.len()) != 0 {
                     continue;
                 }
                 let first = (va >> own & 511) as usize;
@@ -2007,29 +2044,34 @@ impl Shadow {
             }
             return Ok(());
         }
+        self.replace(h, leaf, (va, access), (table, all, own), (value, watched));
+        Ok(())
+    }
+
+    /// What [`Shadow::map`] does where something is there already, or a page is watched: writes the entries `all` of a table one by one, each of
+    /// `1 << own` bytes, `value` the first. `watched`: which may be
+    /// of pages that are, from the lowest bit on and from there again.
+    #[inline(never)]
+    fn replace<H: Hardware>(
+        &mut self,
+        h: &H,
+        leaf: &Leaf,
+        (va, access): (u64, Access),
+        (table, all, own): (usize, Range<usize>, u32),
+        (value, watched): (u64, u64),
+    ) {
+        let (high, first) = (is_high(leaf.va), all.start);
+        let of_part = |n: usize| (n as u64) << own;
         // `lost`: the tables that these entries take the place of, linked as the spare ones.
         let (mut replaced, mut lost) = (0, NONE);
         for n in 0..all.len() {
             let old = h.load(self.word(table, first + n));
             let at = leaf.va + of_part(n);
             let mut new = value + of_part(n);
-            let is_split = old & SPLIT != 0 && self.view(h).allowed(h, old) == new;
-            if is_split || is_among && self.watch.is_wanted(h, new) {
-                let touched = (va ^ at) >> own == 0;
-                if touched && access == Access::Write {
-                    new = self.open(h, (old, new), va);
-                } else if self.view(h).allowed(h, old) == new {
-                    // It may be one that writes, and is listed.
-                    new = old;
-                } else {
-                    new = watch::withheld(new);
-                }
-                if new == old {
-                    // It stays, with its table if it is split, and the page is as it is to be.
-                    if touched {
-                        h.forget(va);
-                    }
-                    continue;
+            if old & SPLIT != 0 || watched.rotate_right(n as u32) & 1 != 0 {
+                match self.in_place_of(h, (old, new), (at, own), (va, access)) {
+                    Some(held) => new = held,
+                    None => continue,
                 }
             }
             self.put(h, table, first + n, new);
@@ -2053,48 +2095,93 @@ impl Shadow {
         }
         // Not before: another block that was split above would have got one that the CPU still finds for these addresses.
         self.hand_over(h, self.whose(va), lost);
-        Ok(())
+    }
+
+    /// What takes the place of the entry `old`, that of a split page or one for a page that may be watched, where ARM's table says `new`. It is for `at`
+    /// and `1 << own` bytes, and the access is to `va`. `None`: what is there stays.
+    #[inline(never)]
+    fn in_place_of<H: Hardware>(
+        &mut self,
+        h: &H,
+        (old, new): (u64, u64),
+        (at, own): (u64, u32),
+        (va, access): (u64, Access),
+    ) -> Option<u64> {
+        let is_split = old & SPLIT != 0 && self.view(h).allowed(h, old) == new;
+        let is_watched = new & WRITE != 0 && self.watch.is_wanted(h, new);
+        if !is_split && !is_watched {
+            return Some(new);
+        }
+        let touched = (va ^ at) >> own == 0;
+        let held = if touched && access == Access::Write {
+            self.open(h, (old, new), va)
+        } else if is_split || self.view(h).allowed(h, old) == new {
+            // It may be one that writes, and is listed.
+            old
+        } else {
+            watch::withheld(new)
+        };
+        if held != old {
+            return Some(held);
+        }
+        // It stays, with its table if it is split, and the page is as it is to be.
+        if touched {
+            h.forget(va);
+        }
+        None
     }
 
     /// The table of `level` that covers `va` in the tables in use, made with those above it.
     fn table<H: Hardware>(&mut self, h: &H, va: u64, level: u32) -> Result<usize, NoFrame> {
-        let high = is_high(va);
+        let first = self.physical(h, 0);
         let mut table = self.root_of(va);
         for at in (level + 1..=TOP).rev() {
             let index = (va >> shift(at) & 511) as usize;
-            let word = self.word(table, index);
-            let entry = h.load(word);
-            if entry & PRESENT != 0 && entry & (LARGE | SPLIT) == 0 {
-                table = (((entry & ADDRESS) - self.physical(h, 0)) >> PAGE_BITS) as usize;
-                continue;
-            }
-            if entry & PRESENT != 0 {
-                // Smaller pages where a large one was: the ARM system has changed its tables and
-                // not told yet. The large one goes, with all it was a part of.
-                let page = va & !((1 << LARGE_BITS) - 1);
-                self.drop_range(h, self.whose(va), page, 1 << LARGE_BITS, true, true);
-            }
-            let new = self.take_for(h, high)?;
-            if at == 2 {
-                if high {
-                    self.places.add_table(va);
-                } else {
-                    self.parts[self.now].add_table(va);
-                }
-            }
-            let value = self.physical(h, new) | PRESENT | WRITE | USER | USED;
-            self.put(h, table, index, value);
-            if at == TOP && self.wide.is_some() {
-                self.put_top(h, va, value);
-            } else if high && at == TOP {
-                // The root in use has the high half's entries copied.
-                self.put(h, self.sets[self.now].root, index, value);
-                self.high_time += 1;
-                self.sets[self.now].high = self.high_time;
-            }
-            table = new;
+            let entry = h.load(self.word(table, index));
+            table = if entry & PRESENT != 0 && entry & (LARGE | SPLIT) == 0 {
+                (((entry & ADDRESS) - first) >> PAGE_BITS) as usize
+            } else {
+                self.make_table(h, va, (table, index, at), entry)?
+            };
         }
         Ok(table)
+    }
+
+    /// Makes the table that the entry `index` of `table` is to lead to for `va`. That one is of the level `at`, and its entry says `entry` now.
+    #[inline(never)]
+    fn make_table<H: Hardware>(
+        &mut self,
+        h: &H,
+        va: u64,
+        (table, index, at): (usize, usize, u32),
+        entry: u64,
+    ) -> Result<usize, NoFrame> {
+        let high = is_high(va);
+        if entry & PRESENT != 0 {
+            // Smaller pages where a large one was: the ARM system has changed its tables and
+            // not told yet. The large one goes, with all it was a part of.
+            let page = va & !((1 << LARGE_BITS) - 1);
+            self.drop_range(h, self.whose(va), page, 1 << LARGE_BITS, true, true);
+        }
+        let new = self.take_for(h, high)?;
+        if at == 2 {
+            if high {
+                self.places.add_table(va);
+            } else {
+                self.parts[self.now].add_table(va);
+            }
+        }
+        let value = self.physical(h, new) | PRESENT | WRITE | USER | USED;
+        self.put(h, table, index, value);
+        if at == TOP && self.wide.is_some() {
+            self.put_top(h, va, value);
+        } else if high && at == TOP {
+            // The root in use has the high half's entries copied.
+            self.put(h, self.sets[self.now].root, index, value);
+            self.high_time += 1;
+            self.sets[self.now].high = self.high_time;
+        }
+        Ok(new)
     }
 }
 
