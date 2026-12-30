@@ -72,9 +72,13 @@ known() {
   esac
 }
 
+is_version() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+(\.[1-9][0-9]*)?)?$ ]]
+}
+
 # changes VERSION: what CHANGELOG.md has below that version's own line, `## VERSION`, with or without a date behind it.
 changes() {
-  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$ ]] || die "\"$1\" is no version such as 0.1.0-beta.1"
+  is_version "$1" || die "\"$1\" is no version such as 0.1.0-beta.1, or 0.1.0-beta.1.1 for a mend of it"
   awk -v version="$1" '
     /^## / { name = $2; gsub(/[][v]/, "", name); ours = name == version; next }
     ours { print; if (NF) some = 1 }
@@ -430,6 +434,19 @@ workflow_dispatch master weekly no
 workflow_dispatch public/beta4 nightly no
 push public/release-rehearsal rehearsal yes
 push master rehearsal no
+EOF
+  while read -r version want; do
+    got=no
+    ! is_version "$version" || got=yes
+    same "whether $version is a version" "$got" "$want"
+  done <<'EOF'
+0.1.0 yes
+0.1.0-beta.5 yes
+0.1.0-beta.5.1 yes
+0.1.0-beta.5.0 no
+0.1.0-beta.5.1.1 no
+0.1.0.1 no
+2026-12-29.1234567 no
 EOF
   while read -r at version of; do
     same "what $version mends on $at" "$(GITHUB_REF=refs/heads/$at mended "$version")" "${of:-}"
