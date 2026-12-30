@@ -515,7 +515,7 @@ so times say nothing, and ratios say something from about three on.
    | From KVM | On Windows |
    |---|---|
    | How long a vCPU had no CPU (stolen time) | A vCPU reads how long it has run itself, in 100 ns (`HV_X64_MSR_VP_RUNTIME`). What is missing to the clock, less its own sleeps, is the same. For another vCPU: nothing found |
-   | The mark that a vCPU has no CPU now, by which a waiter naps, and a `dsb` doesn't wait for one that runs nothing | Nothing found. A waiter may tell the hypervisor that it has waited for long (`HvCallNotifyLongSpinWait`), which "allows the hypervisor to make better scheduling decisions" |
+   | The mark that a vCPU has no CPU now, by which a waiter naps, and a `dsb` doesn't wait for one that runs nothing | Nothing found. How late a vCPU goes on that was kicked for a lock, the monitor measures by itself ([`kicks.rs`](../crates/monitor/src/kicks.rs)). A waiter may tell the hypervisor that it has waited for long (`HvCallNotifyLongSpinWait`), which "allows the hypervisor to make better scheduling decisions" |
    | A vCPU that wakes another one, which has no CPU, hands its own CPU to it (`KVM_HC_SCHED_YIELD`). On a full host that is what a user feels most | Nothing found: none of the 28 calls in the specification's list names a vCPU to run. `HvCallNotifyLongSpinWait` takes only how long the caller has waited |
    | The host's watching before a sleep, switched off as the monitor watches itself | Nothing found, and by item 2 there is nothing to switch off |
    | The end of an interrupt told in memory, without an exit | The same: a bit in the page that a vCPU shares with the hypervisor ("EOI assist"), taken out by the same `btr`. The write that it saves takes 0.4 us here |

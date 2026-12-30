@@ -15,6 +15,8 @@ QEMU, must have the same one.
 - On a host that is a virtual machine itself, a program could stand for good at a lock or a list that it takes something from with a pair of exclusives. It has to be alone for
   that for a moment, and gave the other virtual processors 50 us to stop, at each try. Where they always take longer, the next try now waits for twice as long. It was seen on one of GitHub's
   machines (EPYC 9V45), in a test.
+- Under Windows macOS could stand still for minutes while other programs used all of the PC's CPUs: its virtual processors slept in a row for one lock of the
+  kernel's, and each was given a CPU only some 3 ms after it was woken. While wakes are that late, one that waits for a lock stays awake for a while first.
 
 ### Faster
 

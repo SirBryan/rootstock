@@ -53,10 +53,10 @@ enum Do {
     Call(usize),
     /// Gives a lock on to this vCPU, and kicks it.
     Give(usize),
-    /// Waits for a lock until it is given on to this vCPU, as a kernel does.
-    Await,
-    /// The same for a lock that nobody gives on, so the wait ends by itself so long from now.
-    Vain(u64),
+    /// Waits for a lock until it is given on to this vCPU, as a kernel does. Each wait for the kick watches for so long at least.
+    Await(u64),
+    /// The same for a lock that nobody gives on, so the wait ends by itself so long from now, the second number.
+    Vain(u64, u64),
     /// Switches this vCPU on, which is off or about to be.
     On(usize),
     /// Is off until it is switched on.
@@ -112,8 +112,12 @@ struct Vcpu<'a> {
     number: usize,
     /// It is to look at the interrupt controller.
     pending: Cell<bool>,
+    /// It watches for longer than its last waits make likely.
+    is_long: Cell<bool>,
     /// When its wait is to end by itself, or 0.
     limit: Cell<u64>,
+    /// How often it has watched since its last look though it was to have looked again.
+    past: Cell<u64>,
     timer: Cell<u64>,
     taken: Cell<(u64, u64)>,
     marks: Cell<u32>,
@@ -345,7 +349,7 @@ impl Vcpu<'_> {
                         Err(self.arm.get())
                     }
                 };
-                rest(self, &self.own().word, look, || {
+                rest(self, (&self.own().word, 0), look, || {
                     let mut worked = false;
                     without_need(&self.own().asleep, || worked = self.spares());
                     worked
@@ -375,7 +379,7 @@ impl Vcpu<'_> {
                 let seen = &self.all.seen[whom];
                 step();
                 let given = seen.given.fetch_add(1, SeqCst) + 1;
-                if seen.kick.kick() {
+                if seen.kick.kick(0) {
                     self.calls(whom);
                 }
                 step();
@@ -403,7 +407,7 @@ impl Vcpu<'_> {
                     step();
                     power.orders().ok_or(self.arm.get())
                 };
-                rest(self, &self.own().word, look, || false);
+                rest(self, (&self.own().word, 0), look, || false);
             }
             Raise(n) => {
                 step();
@@ -425,7 +429,7 @@ impl Vcpu<'_> {
                     }
                     Err(self.arm.get())
                 };
-                rest(self, &self.own().word, look, || false);
+                rest(self, (&self.own().word, 0), look, || false);
                 step();
                 let id = gic.acknowledge(self.number, 1);
                 assert_eq!(id % 2, self.number as u64, "interrupt {id}");
@@ -434,7 +438,7 @@ impl Vcpu<'_> {
                 step();
                 self.kicks(gic.end(self.number, 1, id));
             }
-            Await => loop {
+            Await(least) => loop {
                 step();
                 let given = self.own().given.load(SeqCst);
                 if given > self.did.get() {
@@ -445,6 +449,7 @@ impl Vcpu<'_> {
                 let kick = &self.own().kick;
                 if kick.begins() {
                     let look = || {
+                        self.past.set(0);
                         self.attend();
                         self.update();
                         if kick.is_there() {
@@ -453,16 +458,19 @@ impl Vcpu<'_> {
                             Err(self.arm.get())
                         }
                     };
-                    rest(self, &self.own().word, look, || false);
+                    self.is_long.set(least != 0);
+                    rest(self, (&self.own().word, least), look, || false);
+                    self.is_long.set(false);
                 }
                 kick.ends();
             },
-            Vain(after) => {
+            Vain(least, after) => {
                 let kick = &self.own().kick;
                 assert!(kick.begins(), "nobody kicks it");
                 let limit = self.now() + after;
                 self.limit.set(limit);
                 let look = || {
+                    self.past.set(0);
                     self.attend();
                     self.update();
                     let arm = self.arm.get();
@@ -472,11 +480,12 @@ impl Vcpu<'_> {
                         Err(if arm == 0 { limit } else { arm.min(limit) })
                     }
                 };
-                rest(self, &self.own().word, look, || false);
+                self.is_long.set(least != 0);
+                rest(self, (&self.own().word, least), look, || false);
+                self.is_long.set(false);
                 self.limit.set(0);
                 self.tell_units();
-                assert!(!kick.is_there(), "nobody kicks it");
-                kick.ends();
+                assert_eq!(kick.ends(), None);
             }
             Spare(pieces) => self.spare.set(pieces),
             Nap => self.naps(),
@@ -522,12 +531,29 @@ impl Cpu for Vcpu<'_> {
         self.noted.replace(false)
     }
     fn wait(&self, word: &AtomicU32, value: u32, end: u64) {
+        let arm = self.arm.get();
+        assert!(
+            arm == 0 || !self.is_long.get() || end <= arm,
+            "vCPU {} watches until {end}, and its timer is to come at {arm}",
+            self.number
+        );
         assert!(
             self.all.crowded != 1,
             "vCPU {} watches though others want its CPU",
             self.number
         );
         WATCHED.set(WATCHED.get() + 1);
+        let due = [arm, self.limit.get()];
+        let due = due.into_iter().filter(|&at| at != 0).min().unwrap_or(FAR);
+        if self.is_long.get() && self.all.clock.load(SeqCst) >= due {
+            // Once, if others went on since it looked at the clock.
+            self.past.set(self.past.get() + 1);
+            assert!(
+                self.past.get() < 2,
+                "vCPU {} watches on, and was to look again at {due}",
+                self.number
+            );
+        }
         let waits = || self.waits(end, || word.load(SeqCst) == value);
         without_need(&self.own().asleep, waits);
     }
@@ -633,7 +659,9 @@ fn went(does: &[&[Do]], crowded: u64, choice: Choice) -> Ran {
                 all,
                 number,
                 pending: Cell::new(false),
+                is_long: Cell::new(false),
                 limit: Cell::new(0),
+                past: Cell::new(0),
                 timer: Cell::new(0),
                 taken: Cell::new((0, 0)),
                 marks: Cell::new(0),
@@ -678,37 +706,58 @@ fn a_call_ends_a_wait_whenever_it_comes() {
 /// vCPU watches or as it is about to sleep.
 #[test]
 fn a_kick_ends_a_wait_whenever_it_comes() {
-    let first = [Give(1), Await, Give(1), Await, Give(1), Await];
-    let second = [Await, Give(0), Await, Give(0), Await, Give(0)];
-    all_orders(2, &[&first, &second]);
+    for (one, other) in [(0, 0), (0, 500), (500, 0), (500, 500), (9, 9)] {
+        let first = [
+            Give(1),
+            Await(one),
+            Give(1),
+            Await(one),
+            Give(1),
+            Await(one),
+        ];
+        let second = [
+            Await(other),
+            Give(0),
+            Await(other),
+            Give(0),
+            Await(other),
+            Give(0),
+        ];
+        all_orders(2, &[&first, &second]);
+    }
 }
 
 /// The waiter's timer comes meanwhile, which is masked, and somebody else calls it.
 #[test]
 fn a_kick_ends_a_wait_beside_a_timer_and_a_call() {
-    for timer in [3, 30, 300] {
-        let waits = [Timer(timer), Await, Await];
-        let gives = [Run(20), Give(0), Run(9), Give(0)];
-        all_orders(1, &[&waits, &gives, &[Run(15), Call(0)]]);
+    for least in [0, 40, 500] {
+        for timer in [3, 30, 300] {
+            let waits = [Timer(timer), Await(least), Await(least)];
+            let gives = [Run(20), Give(0), Run(9), Give(0)];
+            all_orders(1, &[&waits, &gives, &[Run(15), Call(0)]]);
+        }
     }
 }
 
 /// Behind such a wait a vCPU is called like any other, whether it runs or waits again.
 #[test]
 fn a_call_behind_a_wait_for_a_kick_is_heard() {
-    // The second wait watches.
-    let waits = [Await, Give(1), Await, Give(1), Rest, Run(9)];
-    let calls = [Give(0), Await, Give(0), Await, Tell(1)];
-    all_orders(2, &[&waits, &calls]);
+    for least in [0, 40, 500] {
+        let waits = [Await(least), Give(1), Rest, Run(9)];
+        let calls = [Give(0), Await(least), Tell(1)];
+        all_orders(2, &[&waits, &calls]);
+    }
 }
 
 /// The wait ends by itself when it is to, whether the vCPU's timer comes before that, is set for later or not at all.
 #[test]
 fn a_wait_for_a_kick_that_never_comes_ends_in_time() {
-    for limit in [3, 90, 700] {
-        for timer in [&[][..], &[Timer(20)], &[Timer(2000)]] {
-            let waits = [timer, &[Vain(limit), Vain(limit), Run(3)]].concat();
-            all_orders(1, &[&waits, &[Run(15), Call(0), Run(60), Call(0)]]);
+    for least in [0, 40, 500] {
+        for limit in [3, 90, 700] {
+            for timer in [&[][..], &[Timer(20)], &[Timer(2000)]] {
+                let waits = [timer, &[Vain(least, limit), Vain(least, limit), Run(3)]].concat();
+                all_orders(1, &[&waits, &[Run(15), Call(0), Run(60), Call(0)]]);
+            }
         }
     }
 }

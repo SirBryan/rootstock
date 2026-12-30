@@ -117,6 +117,7 @@ mod on {
     use regret::locks::{Longest, Place, Waited};
 
     use super::{APART, Stretch, Utc, Waiter};
+    use crate::kicks::Sum;
     use crate::percpu::me;
     use crate::{alone, hearing, host, log, own, patience, start, x86};
 
@@ -253,6 +254,18 @@ mod on {
         );
         if let Some(cache) = host::cache_if_there() {
             tell_of_room(cache, us, now);
+        }
+        let [watched, slept] = host::HANDED.each_ref().map(Sum::take);
+        if watched[0] + slept[0] != 0 {
+            log::log!(
+                "monitor: in the same time: a lock of the ARM system's was given on to {} vCPUs that watched for it, {} us from the kick on average and {} at the longest; and to {} that slept, {} us and {}",
+                watched[0],
+                us(watched[1]),
+                us(watched[2]),
+                slept[0],
+                us(slept[1]),
+                us(slept[2])
+            );
         }
         // Programs hardly have what this is for. One that had it at every turn made a whole machine five times as slow, and no line said so.
         let [times, kept, longest] = alone::taken();
