@@ -380,6 +380,49 @@ static void rows_eight(void) {
 }
 static u64 rows_say(void) { return sum(rows, sizeof rows); }
 
+/* layer: `network` again with ARM's I8MM, where one instruction multiplies two rows by two columns, eight bytes of each: four rows of input,
+   two in a register, by eight columns of weights. */
+FEW static void layer_without(void) {
+	enum { LONG = 256, TILES = 128 };
+	for (int round = 0; round < 24; round++)
+		for (int tile = 0; tile < TILES; tile++) {
+			const s8 *x = (const s8 *)from + (tile * 7 + round) % 64 * 1024, *y = (const s8 *)from + (1 << 19) + tile * 2048;
+			s32 *into = sums + tile % 8 * 32;
+			for (int row = 0; row < 4; row++)
+				for (int column = 0; column < 8; column++) {
+					s32 sum = 0;
+					for (int k = 0; k < LONG; k += 8)
+						for (int n = 0; n < 8; n++) sum += x[4 * k + 8 * row + n] * y[8 * k + 8 * column + n];
+					into[row / 2 * 16 + column / 2 * 4 + row % 2 * 2 + column % 2] += sum;
+				}
+		}
+}
+#ifdef __aarch64__
+FEW WITH_I8MM static void layer_with(void) {
+	enum { LONG = 256, TILES = 128 };
+	for (int round = 0; round < 24; round++)
+		for (int tile = 0; tile < TILES; tile++) {
+			const s8 *x = (const s8 *)from + (tile * 7 + round) % 64 * 1024, *y = (const s8 *)from + (1 << 19) + tile * 2048;
+			s32 *into = sums + tile % 8 * 32;
+			int32x4_t c[8];
+			for (int i = 0; i < 8; i++) c[i] = vld1q_s32(into + 4 * i);
+			for (int k = 0; k < LONG; k += 8, x += 32, y += 64) {
+				int8x16_t rows[2], columns[4];
+				for (int i = 0; i < 2; i++) rows[i] = vld1q_s8(x + 16 * i);
+				for (int i = 0; i < 4; i++) columns[i] = vld1q_s8(y + 16 * i);
+				for (int i = 0; i < 8; i++) c[i] = vmmlaq_s32(c[i], rows[i / 4], columns[i % 4]);
+			}
+			for (int i = 0; i < 8; i++) vst1q_s32(into + 4 * i, c[i]);
+		}
+}
+#else
+#define layer_with layer_without
+#endif
+static void layer(void) {
+	memset(sums, 0, sizeof sums);
+	(HAS_I8MM ? layer_with : layer_without)();
+}
+
 /* matrix-bytes: the product of two matrices of bytes, 64 by 512 and 512 by 64, laid out in pieces of 2 by 8. */
 FEW static void product(void) {
 	for (int i = 0; i < 64; i += 2)
@@ -1077,6 +1120,7 @@ static const struct {
 	{"rows-four", rows_first, rows_four, 15, rows_say, 0x139655e80f6e4035},
 	{"rows-six", rows_first, rows_six, 15, rows_say, 0x65dbb99cfe3b1931},
 	{"rows-eight", rows_first, rows_eight, 15, rows_say, 0x37a46ddf2b8bca5b},
+	{"layer", bytes_first, layer, 15, sums_say, 0xad20f832405b6067},
 	{"matrix-bytes", bytes_first, matrix_work, 8, matrix_says, 0x20fe5d9136ffec2e},
 	{"half", half_first, half_work, 100, half_says, SAME(0xf757844889b26f28, 0xdf7e9aa296f437e7)},
 	{"jpeg", jpeg_first, jpeg_work, 12, jpeg_says, 0x20151ddb0d1c21c2},

@@ -400,6 +400,37 @@ fn dots(random: &mut Random) -> Vec<u32> {
     program
 }
 
+/// Products of matrices of bytes into several registers, as a layer of a neural network has them.
+fn matrices(random: &mut Random) -> Vec<u32> {
+    // SMMLA, USMMLA and UMMLA.
+    let first = [0x4e80_a400, 0x4e80_ac00, 0x4e80_a400, 0x6e80_a400][random.below(4) as usize];
+    let (inputs, weights) = (1 + random.below(4), 1 + random.below(5));
+    let is_turned = random.below(2) == 0;
+    let mut program = Vec::new();
+    for sum in 0..2 + random.below(12) {
+        let mut register = |usual: u32| match random.below(48) {
+            0 => random.register(),
+            _ => usual,
+        };
+        let sums = [16, 17, 18, 19, 8, 9, 28, 31, 7, 20];
+        let d = register(sums[sum as usize % sums.len()]);
+        let input = register([0, 1, 12, 29][(sum % inputs) as usize]);
+        let weight = register([4, 5, 6, 10, 30][(sum / inputs % weights) as usize]);
+        let [n, m] = if is_turned {
+            [weight, input]
+        } else {
+            [input, weight]
+        };
+        let op = if random.below(24) == 0 {
+            0x4e80_a400
+        } else {
+            first
+        };
+        program.push(op | m << 16 | n << 5 | d);
+    }
+    program
+}
+
 /// Instructions of SHA-1 and SHA-256 between loads and stores of two registers each. On an x86 CPU those are of
 /// 256 bits, and what clears the upper halves for the CPU's own instructions comes between.
 fn hashes_between_pairs(random: &mut Random) -> Vec<u32> {
@@ -834,6 +865,19 @@ fn sums_of_four_products_do_together_what_they_do_alone() {
         Features::default()
     };
     let taken_in = compare_many(dots, 3_000, least).unwrap();
+    // Without that each is done alone.
+    assert!(!has || taken_in > 3_000, "{taken_in}");
+}
+
+#[test]
+fn products_of_matrices_do_together_what_they_do_alone() {
+    let has = is_x86_feature_detected!("avxvnni");
+    let least = if has {
+        Features::VNNI
+    } else {
+        Features::default()
+    };
+    let taken_in = compare_many(matrices, 3_000, least).unwrap();
     // Without that each is done alone.
     assert!(!has || taken_in > 3_000, "{taken_in}");
 }

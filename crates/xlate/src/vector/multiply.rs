@@ -28,7 +28,7 @@ impl Emitter<'_> {
         let [_, _, t2] = self.vector_scratch();
         if !self.plan.features.has(state::Features::DOT)
             && let Some(add) = self.unsigned_by_signed()
-            && self.dots(add, inst)
+            && (self.dots(add, inst) || self.matrices(add, inst))
         {
             return Ok(());
         }

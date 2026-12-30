@@ -9,6 +9,7 @@ mod arithmetic;
 mod dots;
 mod hash;
 mod lanes;
+mod matrices;
 mod memory;
 mod multiply;
 mod pairs;
