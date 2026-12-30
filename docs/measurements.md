@@ -63,7 +63,24 @@ Such a second version of hot code was built all the same ([interfaces.md](interf
 
 **Vector code:**
 
-- **Pairs of NEON operations are not joined into operations of 256 bits.** A loop that does nothing but vector arithmetic stays near half of a native build that uses 256 bits: 49 % for the bench's `simd`, 27 % for its `matrix`, on Zen 4. Joining needs ARM registers that live in upper halves, and frames and maps that know of them. The estimate, not measured, is 85 % and 60 %. The real programs measured spend at most 0.1 % of their time in vector arithmetic, and copies already go by 32 bytes. What would change it: a profile of macOS with much time in such loops.
+- **Pairs of NEON operations are not joined into operations of 256 bits.** It was built for loops of one block, on 30 December 2026: two V registers in the two halves of a `ymm`, and two instructions side by side done as one, for sums, products, FMLA, the least and the
+  greatest, comparisons of floating-point numbers and logic, with LDP and STP. A weighted sum of five rows, as clang makes it, took 1.97 times fewer cycles on a Zen 4 and 1.70 times on a 13th-generation Core. It was left out, as programs hardly have such loops:
+  - **By time**, in one start of macOS 27 with a page and a film in Chrome, a page in Safari, a folder of pictures in Finder, and pictures opened, scaled and made into thumbnails (Zen 4, 3.3 million samples of 14 minutes): of 46,785 samples in vector instructions one was in a pair. All
+    instructions of those kinds, joined or not, had 3.3 %, and those in loops of one block 0.8 %. **Loops with any vector instruction had 1.9 % of the CPU time**, loads and counters included, and 3.2 % in the part with most. So no other form of joining is worth much there either.
+  - **By places**, of the 2.7 million vector instructions in loops of 40 libraries for Linux (OpenCV, OpenBLAS, SciPy, Skia, ONNX Runtime, LiteRT, and video and picture codecs), each counted once however often it runs, and each row with those above it:
+
+    | Joined if | at most |
+    |---|--:|
+    | as built | 0.1 % |
+    | all of floating point, in one block, the partner right beside it | 3 % |
+    | integers, widening and permutations too | 13 % |
+    | loads by single LDRs too | 14 % |
+    | the partner further on in the same run of code | 24 % |
+    | loops of several blocks, outer ones among them, and long ones | 72 % |
+
+  - **What it cost all others**: 3.1 % more instructions to make any unit, and 3 to 4 % more time for a fault that goes to the ARM kernel. Neither was mended.
+
+  A loop that does nothing but vector arithmetic stays near half of a native build that uses 256 bits: 49 % for the bench's `simd`, 27 % for its `matrix`, on Zen 4. What would change it: programs with much time in such loops. Then it takes the partner further on, loops of several blocks, and integers.
 - **FMLA has a comparison for NaNs in front**, one for each two of them, as x86 takes another operand's NaN than ARM does. On a Core Ultra 9 it runs on the two units that multiply, so the loop of `matrix` takes 6.4 cycles a turn, and 4.5 without (4.6 for a native one that
   does twice as much a turn, 29 December 2026); on a Zen 4 6.9 and 6.3. Additions and integer ORs would cost nothing there, but an addition sets flags of its own (inexact), and an OR doesn't tell a NaN. Two pairs joined into one comparison of 256 bits take 5.5 cycles
   on the Core, with three instructions for two. Comparing the factors and not the sums would take one comparison more here.
