@@ -54,7 +54,7 @@
 //! | MMFR1.PAN | 2 | 3 | SCTLR_EL1.EPAN: x86 lets the kernel read pages that a program may only run |
 //! | MMFR2.CnP, MMFR2.TTL | 0 | 1 | Hints to a TLB, of no use here |
 //!
-//! **MIDR_EL1** is the machine's to choose; [`MIDR`] is what it is without a wish. Its implementer 0 is
+//! **MIDR_EL1** is the machine's to choose (`Boot::midr`); [`MIDR`] is what it is without a wish. Its implementer 0 is
 //! the number Arm keeps for software. macOS 26 starts to its desktop on such a CPU. Linux names it by
 //! its numbers, and applies none of the workarounds that it has for faults of particular chips.
 

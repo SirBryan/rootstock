@@ -86,11 +86,14 @@ fn the_header_has_the_same_numbers() {
     assert_eq!(number("MONITOR_FINDS_KVM"), abi::FINDS_KVM.into());
     assert_eq!(number("MONITOR_LOOKS"), abi::LOOKS.into());
     assert_eq!(number("MONITOR_NUMBERS_CPUS"), abi::NUMBERS_CPUS.into());
+    assert_eq!(number("MONITOR_NAMES_CPU"), abi::NAMES_CPU.into());
     assert_eq!(number("MONITOR_CPUS_BY_16"), abi::CPUS_BY_16.into());
     assert_eq!(number("MONITOR_CPUS_IN_A_ROW"), abi::CPUS_IN_A_ROW.into());
     assert_eq!(number("MONITOR_COUNTS"), abi::COUNTS.into());
     assert_eq!(number("MONITOR_KERNELS_CODE"), abi::KERNELS_CODE.into());
     assert_eq!(number("MONITOR_STATE_LEN"), abi::STATE_LEN);
+    let size = format!("sizeof(MonitorBoot) == {},", size_of::<abi::Boot>());
+    assert!(C.contains(&size), "{size}");
     assert!(C.contains("#define MONITOR_LOG_LEN (16384 - 496)") && abi::LOG_LEN == 16384 - 496);
     for (name, call) in [
         ("MONITOR_CALL_OFF", abi::Call::Off),

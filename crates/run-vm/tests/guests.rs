@@ -1822,6 +1822,60 @@ mod tests {
         }
     }
 
+    /// It read whose CPU it has before it was suspended, and chose its ways by that. The machine that goes on names another one, as a newer VMM does.
+    /// `ROOTSTOCK_BEFORE` names an older monitor that it begins in.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: its `virt` names no other CPU"]
+    fn a_suspended_machine_keeps_the_cpu_that_it_was_shown() {
+        let program = [
+            0xd538_0001_u32, // mrs x1, midr_el1
+            0xd53b_e042,     // mrs x2, cntvct_el0
+            0xd2a0_0483,     // mov x3, #0x240000: 98 ms
+            0x8b03_0042,     // add x2, x2, x3
+            0xd53b_e043,     // 1: mrs x3, cntvct_el0
+            0xeb02_007f,     // cmp x3, x2
+            0x54ff_ffc3,     // b.lo 1b
+            0xd538_0004,     // mrs x4, midr_el1
+            0xcb01_0084,     // sub x4, x4, x1
+            0xb500_0004,     // cbnz x4, . : for ever if it is another
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
+            0xd400_0002,     // hvc #0
+        ];
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let older = std::env::var_os("ROOTSTOCK_BEFORE")
+            .map(|path| flat(&std::fs::read(path).unwrap()).unwrap());
+        for [named, then] in [[0, 0x610f_0000], [0x610f_0000, 0]] {
+            let machine = |midr| {
+                let mut machine = Machine::new(monitor.clone());
+                machine.midr = midr;
+                machine.limit = Duration::from_secs(20);
+                machine.arm_entry = machine.ram.at + 0x8000;
+                let bytes = program.iter().flat_map(|word| word.to_le_bytes()).collect();
+                machine.load.push((machine.arm_entry, bytes));
+                machine
+            };
+            let is_there = |vcpus: &[Registers], entry: u64| {
+                (entry + 4 * 4..entry + 4 * 7).contains(&vcpus[0].pc)
+            };
+            // Where the host looks too late, the program has ended.
+            let mut tries = (0..20).map(|_| {
+                let mut machine = machine(named);
+                machine.monitor = older.clone().unwrap_or(machine.monitor);
+                let entry = machine.arm_entry;
+                let machine = machine.suspend_where(|vcpus| is_there(vcpus, entry));
+                machine.run().unwrap()
+            });
+            let first = tries.find(|first| first.end != End::Off);
+            let first = first.expect("it was never found there");
+            assert_eq!(first.end, End::Suspended, "{}\n{}", first.log, first.cpus);
+            let mut second = machine(then);
+            second.from = first.saved;
+            let second = second.run().unwrap();
+            assert_eq!(second.end, End::Off, "{}\n{}", second.log, second.cpus);
+        }
+    }
+
     /// What it stored 32 GiB on is there for the next monitor, which has a table of all pages to make for that size too.
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it shows no registers"]
@@ -2097,6 +2151,31 @@ mod tests {
         let bytes = program.iter().flat_map(|word| word.to_le_bytes()).collect();
         machine.load.push((machine.arm_entry, bytes));
         machine.run().unwrap()
+    }
+
+    /// macOS judges by it whether it is an Apple CPU, and Linux which chip's faults to work around.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: its `virt` names no other CPU"]
+    fn a_guest_reads_whose_cpu_the_machine_says_that_it_has() {
+        let program = [
+            0xd538_0001_u32, // mrs x1, midr_el1
+            0xeb00_003f,     // cmp x1, x0
+            0x5400_0081,     // b.ne 1f
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8
+            0xd400_0002,     // hvc #0
+            0xd2b0_8000,     // 1: mov x0, #0x84000000
+            0x9100_2400,     // add x0, x0, #9
+            0xd400_0002,     // hvc #0
+        ];
+        for (named, reads) in [(0, 0xf_0000_u64), (0x610f_0000, 0x610f_0000)] {
+            let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+            (machine.midr, machine.arm_x0) = (named, reads);
+            let bytes = program.iter().flat_map(|word| word.to_le_bytes()).collect();
+            machine.load.push((machine.arm_entry, bytes));
+            let outcome = machine.run().unwrap();
+            assert_eq!(outcome.end, End::Off, "{named:#x}: {}", outcome.log);
+        }
     }
 
     /// macOS numbers up to 32 vCPUs in a row, and other systems by 16. With 64 it passes on four kinds of server CPU, but a host that is a

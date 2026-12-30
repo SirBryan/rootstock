@@ -29,6 +29,8 @@ pub struct Machine<'a> {
     pub cpus: u32,
     /// How the ARM system numbers them, as `Boot` has it.
     pub cpu_numbers: u32,
+    /// What `MIDR_EL1` reads, or 0 for the monitor's own number.
+    pub midr: u32,
     /// The monitor gets a vCPU of its own beside those, of which the ARM machine isn't told, if this process may use a hardware thread
     /// more than they are.
     pub own_cpu: bool,
@@ -404,6 +406,7 @@ impl<'a> Machine<'a> {
         Machine {
             cpus: 1,
             cpu_numbers: abi::CPUS_BY_16,
+            midr: 0,
             own_cpu: true,
             heap: 64 * MIB,
             cache: 64 * MIB,
@@ -466,6 +469,7 @@ impl<'a> Machine<'a> {
         let boot = Boot {
             cpus: self.cpus,
             cpu_numbers: self.cpu_numbers,
+            midr: self.midr,
             heap: of(self.heap),
             cache: of(self.cache),
             ram: self.ram,

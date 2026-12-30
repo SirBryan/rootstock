@@ -65,7 +65,10 @@ pub(crate) fn own_identity() -> Identity {
         pa_bits: boot.pa_bits,
         wide: boot.is_wide(),
         counter_hz: boot.counter_hz,
-        midr: identity::MIDR,
+        midr: match boot.midr {
+            0 => identity::MIDR,
+            named => named.into(),
+        },
         code_line: 64,
         absent: identity::Absent::of_slow_halves(is_for_macos(boot)),
         numbering: numbering(),

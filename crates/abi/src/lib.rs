@@ -64,6 +64,8 @@ pub const LOOKS: u32 = 1 << 9;
 /// In [`ImageHeader::own_cpus`]: the monitor knows [`Boot::cpu_numbers`]. One without this numbers all by 16 and says nothing. So a VMM that wants
 /// another numbering for more than 16 vCPUs asks for this bit first.
 pub const NUMBERS_CPUS: u32 = 1 << 10;
+/// In [`ImageHeader::own_cpus`]: the monitor knows [`Boot::midr`]. One without this shows its own number, which a VMM may say in its log.
+pub const NAMES_CPU: u32 = 1 << 12;
 
 /// [`Boot::cpu_numbers`]: affinity 0 has 16 values, and affinity 1 goes on from there. vCPU 16 is 0x100.
 pub const CPUS_BY_16: u32 = 0;
@@ -147,7 +149,7 @@ pub struct ImageHeader {
     pub magic: u64,
     pub version: u32,
     /// How many vCPUs of its own it has work for, 0 or 1. A monitor from before there were any says 0. And [`FINDS_KVM`],
-    /// [`LOOKS`], [`NUMBERS_CPUS`], [`COUNTS`], and a number from bit [`KERNELS_CODE`] on.
+    /// [`LOOKS`], [`NUMBERS_CPUS`], [`COUNTS`], [`NAMES_CPU`], and a number from bit [`KERNELS_CODE`] on.
     pub own_cpus: u32,
     /// Bytes of memory the image takes, its zeroed data included: a multiple of 4096.
     pub memory: u64,
@@ -264,8 +266,10 @@ pub struct Boot {
     /// it is for kernels that do. [`WIDE_SECOND`]: so too, for a kernel that lies badly for the first. [`MAY_WIDEN`]: it isn't so yet, and the VMM knows [`Call::Wider`]. 0: neither. A VMM from before there were any
     /// writes nothing here.
     pub wide: u32,
-    /// 0.
-    pub free_396: u32,
+    /// What `MIDR_EL1` reads: whose CPU the ARM system takes this for, and which. 0: the monitor's own number, whose maker is nobody. It is a name alone, and
+    /// what the CPU can do is in the registers for that, whatever stands here. A machine that goes on from `state` keeps the number that it has shown.
+    /// A monitor that knows this field has [`NAMES_CPU`]. One from before shows its own number, and a VMM from before leaves 0 here.
+    pub midr: u32,
     /// The rate at which the timer of the vCPUs' APICs counts, undivided. The monitor goes by it where its CPU has no TSC deadline timer, and
     /// doesn't read it elsewhere. 0 from a VMM that says nothing of it: then the CPU has to have that timer.
     pub apic_hz: u64,
@@ -539,7 +543,7 @@ const _: () = {
     assert!(offset_of!(Boot, engine) == 192 && offset_of!(Engine, key) == 16);
     assert!(offset_of!(Boot, state) == 368 && offset_of!(Boot, own_cpus) == 384);
     assert!(offset_of!(Boot, mwait_leaves) == 388 && offset_of!(Boot, wide) == 392);
-    assert!(offset_of!(Boot, apic_hz) == 400);
+    assert!(offset_of!(Boot, midr) == 396 && offset_of!(Boot, apic_hz) == 400);
     assert!(size_of::<EngineKey>() == 40 && offset_of!(EngineKey, key) == 8);
     assert!(
         offset_of!(Shared, raised) == 128

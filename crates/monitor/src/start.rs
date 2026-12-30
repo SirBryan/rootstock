@@ -101,6 +101,7 @@ global_asm!(
         | abi::LOOKS
         | abi::NUMBERS_CPUS
         | abi::COUNTS
+        | abi::NAMES_CPU
         | code::FROM_END << abi::KERNELS_CODE,
     stack_size = const STACK_SIZE,
     first = sym first,

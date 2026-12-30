@@ -40,6 +40,10 @@ QEMU, must have the same one.
 - Where the host has to read a kept translation from its disk, a virtual processor no longer waits for it, up to 0.3 ms each time. It translates what it needs by itself, and later finds the
   rest in the file. With a disk that takes 0.1 ms for a read, the first visit to a page of a program's code takes 51 to 81 microseconds in our test, where it took 245.
 
+### Added
+
+- The boot block says what `MIDR_EL1` reads: `midr`, behind the fields that were there. 0 is the monitor's own number, as before. For macOS machines it is to be that of Apple's own virtual machines, `0x610f0000`. A machine that was suspended keeps the number that it knows until it starts again.
+
 ## 0.1.0-beta.6 - 2026-12-30
 
 Monitor ABI 8, as in 0.1.0-beta.5.1. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the

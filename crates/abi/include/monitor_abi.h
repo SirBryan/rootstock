@@ -29,6 +29,8 @@
 #define MONITOR_LOOKS 0x200
 /* There as well: it knows cpu_numbers of the boot's. One without this numbers by 16, whatever stands there, and says nothing. */
 #define MONITOR_NUMBERS_CPUS 0x400
+/* There as well: it knows midr of the boot's. One without this shows its own number, whatever stands there. */
+#define MONITOR_NAMES_CPU 0x1000
 /* What cpu_numbers may be: vCPU 16 is 0x100 in MPIDR_EL1, or 0x10. */
 #define MONITOR_CPUS_BY_16 0
 #define MONITOR_CPUS_IN_A_ROW 1
@@ -70,8 +72,8 @@ typedef struct MonitorImageHeader {
     uint8_t jump[8];
     uint64_t magic;
     uint32_t version;
-    /* How many vCPUs of its own it has work for, 0 or 1, and MONITOR_FINDS_KVM, MONITOR_LOOKS, MONITOR_NUMBERS_CPUS and
-     * MONITOR_COUNTS, and a number from bit MONITOR_KERNELS_CODE on. */
+    /* How many vCPUs of its own it has work for, 0 or 1, and MONITOR_FINDS_KVM, MONITOR_LOOKS, MONITOR_NUMBERS_CPUS,
+     * MONITOR_COUNTS and MONITOR_NAMES_CPU, and a number from bit MONITOR_KERNELS_CODE on. */
     uint32_t own_cpus;
     uint64_t memory;
 } MonitorImageHeader;
@@ -126,7 +128,8 @@ typedef struct MonitorBoot {
     uint32_t mwait_leaves;
     /* MONITOR_WIDE, MONITOR_WIDE_SECOND, MONITOR_MAY_WIDEN, or 0. */
     uint32_t wide;
-    uint32_t free_396;
+    /* What MIDR_EL1 reads, or 0 for the monitor's own number. A machine that goes on from `state` keeps the one that it has shown. */
+    uint32_t midr;
     /* The rate at which the timer of the vCPUs' APICs counts, undivided: for a CPU without a TSC deadline timer. 0: not told. */
     uint64_t apic_hz;
 } MonitorBoot;
@@ -233,6 +236,7 @@ static_assert(offsetof(MonitorBoot, own_cpus) == 384, "own_cpus");
 static_assert(offsetof(MonitorBoot, mwait_leaves) == 388, "mwait_leaves");
 static_assert(offsetof(MonitorBoot, wide) == 392, "wide");
 static_assert(offsetof(MonitorBoot, apic_hz) == 400, "apic_hz");
+static_assert(offsetof(MonitorBoot, midr) == 396, "midr");
 static_assert(sizeof(MonitorEngineKey) == 40, "MonitorEngineKey");
 static_assert(offsetof(MonitorEngine, key) == 16, "key");
 static_assert(sizeof(MonitorShared) == 16384, "MonitorShared");
