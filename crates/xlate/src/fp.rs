@@ -26,7 +26,6 @@
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
 
-mod alternate;
 mod estimates;
 mod halves;
 mod lanes;
@@ -935,7 +934,7 @@ impl Emitter<'_> {
     }
 
     fn compare_float(&mut self, signal: bool, size: Size, vn: V, vm: Option<V>) {
-        if !signal && !self.is_alternate() && self.compare_and_choose(size, vn, vm) {
+        if !signal && self.compare_and_choose(size, vn, vm) {
             return;
         }
         let swapped = is_swapped(self.next_conditions());

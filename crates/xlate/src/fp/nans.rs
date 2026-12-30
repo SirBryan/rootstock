@@ -38,7 +38,7 @@ pub(super) struct Factor {
 impl Emitter<'_> {
     /// Whether this instruction gets the code here.
     pub(super) fn meets_nans(&self) -> bool {
-        self.has_met(self.word()) && !self.is_alternate()
+        self.has_met(self.word())
     }
 
     /// The NaN that ARM makes itself, in each lane.
