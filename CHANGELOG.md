@@ -36,6 +36,8 @@ QEMU, must have the same one.
   A first start, with no such file, gives translated code 6 % more than before where the monitor has 3.4 GiB, as that is what ran full in all 14 starts of macOS that we looked at.
 - Code that calculates what has no answer again and again, such as zero times infinity or zero by zero, no longer stops the virtual processor for each, which took
   0.6 to 0.8 us. After 100 at one place the translated code does it by itself. Ray tracers do so where they look whether a ray that runs along an axis meets a box.
+- Such places learn that however many there are by turns. With over sixteen of them none ever did. macOS draws a dragged window with products of matrices that have a NaN, some 200
+  times a picture, which was 0.15 ms of the 8.3 that a picture at 120 Hz may take. The monitor's line a minute says how often an instruction raised such an exception.
 - The monitor's file says where the translated code of the guest's kernel will be, so that a program that starts it can have that code, which runs more than any other, in the host's large
   pages before the guest takes them all: `MONITOR_KERNELS_CODE` in the monitor's header. In 48 MiB of large pages macOS's kernel takes 9 % fewer cycles for the same work, which is 2 % of all
   that macOS's translated code takes, measured on a Zen 4 with windows dragged beside a browser. A program that doesn't look at it goes on as before.
