@@ -97,6 +97,12 @@ jobs:
           fi
           exit $fell
 
+      # Eight vCPUs want room for code at once. It fails by what it counts: one that works for long without an ear for interrupts, or one
+      # request that takes too much. Its times say little on so few CPUs.
+      - name: Many who want room at once
+        if: ${{ !cancelled() }}
+        run: cargo xtask case --counts rush
+
       # What it costs where the host has only small pages for the translated code, as one has whose memory is in pieces. It fails if large
       # ones gain nothing, for that is how it looks if the monitor leads to its own code by small ones.
       - name: Large code in small pages and in large ones
