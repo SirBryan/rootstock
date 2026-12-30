@@ -87,6 +87,11 @@ const ZEROS: Slips = Slips {
             "number_bits(Lanes::One, size)));\n        self.write_float(vd, size, to, clean);\n        self.numbers_from_one(known == [true; 2],",
         ),
         (
+            "a product that may be of zero and infinity is taken for a number",
+            "vn, vm);\n        self.write_float(vd, size, to, clean);\n        self.numbers_from_one(known == [true; 2] && !learnt,",
+            "vn, vm);\n        self.write_float(vd, size, to, clean);\n        self.numbers_from_one(known == [true; 2],",
+        ),
+        (
             "half a large integer forgets its last bit",
             "Alu::And, RCX, 1)",
             "Alu::And, RCX, 0)",
