@@ -305,6 +305,20 @@ the Zen 4 at 6565ff4a for 5 691 at f1605c79). Since 12e32dc4 there is no such co
 does the first `LDTR` or `STTR` after a switch by hand, once, 1 to 2 us. The test kernels have CONFIG_ARM64_TLB_RANGE, as distributions do and macOS has its like: one TLBI does for all pages of an
 unmapping. Without it a page read for the first time took 2 109 ns for 1 461, and 1 MiB mapped, touched and unmapped 174 us for 129 (Zen 4, before faults had their short way).
 
+### A program at another address
+
+When a program begins at another address than before, the units of its pages move there (interfaces.md, section 7). A page that is awake is put to sleep first, for whoever comes next. Moving units straight from a page that is awake, but that
+nobody is in, is not in, as no form of it was faster everywhere. Time against that of today, `cargo xtask case slide begins`, and a case of its own with 1,000 pages of a library at other addresses, for one vCPU / four at once (two Zen 4 with other work beside it,
+`dist`, 29 December 2026):
+
+| Units that move | `slide`: one page | `begins`: small programs | 1,000 pages |
+|---|--:|--:|--:|
+| The one asked for, and up to seven that are linked to it | 0.83 / 1.57 | 5.1 / 9.9 | 1.11 / 1.13 |
+| As many as have moved already | 1.14 / 1.40 | 2.6 / 5.8 | 1.57 / 1.25 |
+| All of the page | 1.14 / 1.43 | 1.13 / 0.95 | 0.63 / 0.79 |
+
+There is little to win: a page takes some 5 us, and a start of macOS with a login and some programs moved 55,000, or 0.3 s of all vCPUs together. macOS's libraries, which are such pages by the thousand, stay at one address until it restarts.
+
 ### A build of many short processes
 
 **A small build runs at 95 % of native speed on a Zen 4 with one vCPU, and at 73 % with four compilers at a time.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at
