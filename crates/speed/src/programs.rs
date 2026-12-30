@@ -18,10 +18,12 @@ mod sha256;
 mod simd;
 mod sort;
 mod strmem;
+mod text;
 mod tree;
 mod wide;
 
 use crate::Program;
+use text::{text_markup, text_patterns};
 
 macro_rules! all {
     ($($name:ident)*) => {
@@ -29,4 +31,4 @@ macro_rules! all {
     };
 }
 
-pub(crate) const ALL: &[Program] = all![deep hash interp json library lz matrix msort nbody objc picture quantize scanner script sha256 simd sort strmem tree wide];
+pub(crate) const ALL: &[Program] = all![deep hash interp json library lz matrix msort nbody objc picture quantize scanner script sha256 simd sort strmem text text_markup text_patterns tree wide];

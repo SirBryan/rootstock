@@ -89,6 +89,7 @@ for one CPU helps it.
 | `simd` | Loops that a compiler makes vectors of |
 | `sort` | A quicksort |
 | `strmem` | Loops over text, byte by byte |
+| `text` | Markup made into other markup, and a search for patterns by nodes that call each other through pointers: short functions that test a byte and return. `text_markup` and `text_patterns` are its halves alone |
 | `tree` | Recursion, over numbers and over a tree |
 | `wide` | An application: hundreds of small methods found by name, calls between libraries, counts of references. It misses the caches of code as often as programs of macOS do, so judge by it what changes how many bytes code has, or where it lies |
 
