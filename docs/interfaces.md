@@ -409,6 +409,9 @@ pub trait Host: Memory {
     /// Copies the words of the page that `code_page` has just found with volatile reads, by its frame: other vCPUs may be writing it, and all that is
     /// made of it, or compared with it, comes from the one copy. Asked only when the cache has no unit there: in a start of Linux, after a third of the walks.
     fn copy_code(&mut self, vcpu: &Vcpu, page: &CodePage, to: &mut [u32; 4096]) -> Result<(), Fault>;
+    /// The word at `pc`, if a fetch would find it in the page at `frame` now: for a load or store that its unit has left, as units don't keep their words.
+    /// `None`: it would not, or the host doesn't say. Then the page is copied and compared with the unit.
+    fn word(&mut self, vcpu: &Vcpu, frame: u64) -> Option<u32>;
     fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool;                    // RAM as the context may read it, for `Peek`; never a device, never a fault
     fn is_shared(&mut self, vcpu: &Vcpu, va: u64) -> bool;                              // whether all programs have the code there: its mapping is global
     fn target(&self, vcpu: &Vcpu, pc: u64) -> u64;                                      // the PC after a jump to `pc`: without a tag
@@ -725,8 +728,14 @@ the page stay. It is still asleep then, and `find` asks of it what it asks of ea
 | A program that comes back to the old address | It finds nothing, as after making room, or another page of the frame. It has the page whole or not at all, as a page moves under the lock |
 | Marks of a frame: changed bytes, digests, words that met tags; `Kept`'s | They go by frame and digest, and are the same for all |
 
-**Of the words that a unit was made from, the cache keeps their SHA-256 digest** and compares that; of up to 8, the words themselves. `Origin.instruction` is there only for what the CPU or a stub may leave the unit for: loads, stores, system and
-floating-point instructions, and any with a `Reloc::Stub` in its row; `None` for other arithmetic and branches. A host that shows code reads the memory for those.
+**Of the words that a unit was made from, the cache keeps their SHA-256 digest** and compares that; of up to 8, the words themselves. `Origin.instruction` is there only for what the CPU or a stub may leave the unit for: system and
+floating-point instructions, any with a `Reloc::Stub` in its row, and the loads and stores of a region; `None` for other arithmetic and branches. A host that shows code reads the memory for those.
+
+**The word of any other load or store is read again at the fault** (`Host::word`), as few of them ever fault and all of them were a tenth of what the cache kept. It
+is the one that a fetch would find then, in the frame that the unit is from. That is the unit's word unless the guest has written another one and not said so yet, and then ARM lets
+the vCPU do either. So all that is done for the fault goes by the word that was read, but it has to be a load or store that reaches the address and goes in the direction that the CPU was refused, or the guest would be
+told of a fault that neither instruction has, again and again. If it isn't, the page is copied and compared with the unit's digest: the unit is right, and with it the copy's word, or it goes and
+the vCPU goes on in another at the same address.
 
 **Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's
 code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
