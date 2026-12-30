@@ -1,57 +1,57 @@
 # this machine has the call: true
+#   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
+#   the longest took 273 us
 #   the vCPU sleeps in the call: true
 one pair, a kick: right
 #   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 348 us
+#   the longest took 1 us
 one pair, a kick from before: right
 #   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 1 us
+#   the longest took 275 us
 one pair, a kick, with the timer due and masked: right
 #   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 537 us
+#   the longest took 277 us
 one pair, a kick behind the timer, which is masked: right
 #   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 564 us
+#   the longest took 347 us
 one pair, a kick, with an SGI that waits and is masked: right
 #   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 364 us
+#   the longest took 165 us
 one pair, a kick as the timer comes, which is masked: right
 #   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 133 us
+#   the longest took 28 us
 one pair, an SGI that is let in: right
-#   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 31 us
+#   of 200 rounds 1 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
+#   the longest took 8026 us
 one pair, a kick after 8 ms, with the timer due and masked: right
-#   of 200 rounds 1 waits ended too soon, 0 interrupts were missed, 1 waits ended late and 0 by a second kick
-#   the longest took 8827 us
-one pair, wfi, with the timer or an SGI masked: right
 #   of 200 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
 #   the longest took 0 us
+one pair, wfi, with the timer or an SGI masked: right
+#   of 400 rounds 1 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
+#   the longest took 316 us
 #   the vCPU sleeps in the call: true
 all pairs, a kick: right
-#   of 400 rounds 1 waits ended too soon, 0 interrupts were missed, 1 waits ended late and 0 by a second kick
-#   the longest took 671 us
+#   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
+#   the longest took 1 us
 all pairs, a kick from before: right
 #   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 2 us
+#   the longest took 283 us
 all pairs, a kick, with the timer due and masked: right
-#   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 605 us
+#   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 2 waits ended late and 0 by a second kick
+#   the longest took 5195 us
 all pairs, a kick behind the timer, which is masked: right
-#   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 1 waits ended late and 0 by a second kick
-#   the longest took 641 us
+#   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
+#   the longest took 275 us
 all pairs, a kick, with an SGI that waits and is masked: right
 #   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 441 us
+#   the longest took 130 us
 all pairs, a kick as the timer comes, which is masked: right
 #   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 800 us
+#   the longest took 22 us
 all pairs, an SGI that is let in: right
-#   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
-#   the longest took 318 us
+#   of 400 rounds 2 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
+#   the longest took 11270 us
 all pairs, a kick after 8 ms, with the timer due and masked: right
-#   of 400 rounds 2 waits ended too soon, 0 interrupts were missed, 1 waits ended late and 0 by a second kick
-#   the longest took 8418 us
-all pairs, wfi, with the timer or an SGI masked: right
 #   of 400 rounds 0 waits ended too soon, 0 interrupts were missed, 0 waits ended late and 0 by a second kick
 #   the longest took 0 us
+all pairs, wfi, with the timer or an SGI masked: right

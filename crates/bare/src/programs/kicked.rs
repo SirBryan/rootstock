@@ -38,8 +38,9 @@ const MEANWHILE_US: u64 = 100;
 const LEAST_US: u64 = 500;
 /// How long the lock is held at the longest. Rootstock's wait ends by itself after 5 ms, and then the vCPU asks again: so this is over that.
 const LONG_US: u64 = 8_000;
-/// How long a wait goes on behind its kick, at most, where the vCPU has a CPU.
-const LATE_US: u64 = 400;
+/// How long a wait goes on behind its kick, at most, where the vCPU has a CPU soon. A virtual machine with fewer CPUs than vCPUs, itself a guest,
+/// took up to 3.3 ms to wake one. Rootstock's wait ends by itself after 5 ms, and a kick that is lost comes in the first one of these: so this is under that.
+const LATE_US: u64 = 4_000;
 /// An interrupt that was masked comes at once when it is let in, and one that hasn't come behind so long never will.
 const MISSED_US: u64 = 100_000;
 /// A host with more to do than it has CPUs has most waits end late for a moment, and a machine that loses kicks has it each time. So a step
@@ -183,15 +184,13 @@ extern "C" fn main() {
                 for pair in &PAIRS[..pairs] {
                     (last - rounds..=last).for_each(|round| until(&pair.over, round, what));
                 }
-                let [short, missed, late, lost] =
+                let longest = LONGEST.0.swap(0, SeqCst) / us(1);
+                let counts @ [short, missed, late, lost] =
                     [&SHORT, &MISSED, &LATE, &LOST].map(|n| n.0.swap(0, SeqCst));
                 say!(
                     "#   of {all} rounds {short} waits ended too soon, {missed} interrupts were missed, {late} waits ended late and {lost} by a second kick"
                 );
-                say!(
-                    "#   the longest took {} us",
-                    LONGEST.0.swap(0, SeqCst) / us(1)
-                );
+                say!("#   the longest took {longest} us");
                 // The call may end at any time.
                 if step == Step::Alone {
                     sleeps = short <= all / 2;
@@ -200,23 +199,23 @@ extern "C" fn main() {
                 // An SGI may come right between the waiter's last look and its call, and then only the second kick ends that.
                 let is_right = (short <= all / 10 || !sleeps) && missed == 0 && lost <= all / 50;
                 // A machine that is late has late waits, but not most of them.
-                (is_right, late <= all / 2)
+                ((is_right, late <= all / 2), (all, counts, longest))
             };
             let mut seen = go();
             for _ in 1..TRIES {
-                if seen != (true, false) {
+                if seen.0 != (true, false) {
                     break;
                 }
                 seen = go();
             }
-            say!(
-                "{name}, {what}: {}",
-                if seen == (true, true) {
-                    "right"
-                } else {
-                    "WRONG"
-                }
-            );
+            let (verdict, (all, [short, missed, late, lost], longest)) = seen;
+            if verdict == (true, true) {
+                say!("{name}, {what}: right");
+            } else {
+                say!(
+                    "{name}, {what}: WRONG: of {all} rounds {short} waits ended too soon, {missed} interrupts were missed, {late} waits ended late and {lost} by a second kick, and the longest took {longest} us"
+                );
+            }
         }
     }
     OVER.set(1);
