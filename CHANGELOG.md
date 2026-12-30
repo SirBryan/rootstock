@@ -19,7 +19,7 @@ QEMU, must have the same one.
 ## 0.1.0-beta.7 - 2026-12-30
 
 Monitor ABI 8, as in 0.1.0-beta.6. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the
-monitor that saved it. There what is new below begins once macOS has been shut down and started again. The first start after the update translates everything anew. Tried on an AMD CPU,
+monitor that saved it. There what is new below begins once macOS has been shut down and started again. The first start after the update translates everything anew. Tried on an AMD and an Intel CPU,
 with macOS 27.3: a machine that was suspended under beta.6 goes on.
 
 ### Fixed
