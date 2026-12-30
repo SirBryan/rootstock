@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 
 use a64::{Inst, Lanes, Size, V, V3Op};
 
-use crate::region::{Jump, Kind, Region, Step};
+use crate::region::{Kind, Region, Step};
 
 /// Registers whose bits are zero from 32 on, and from 64 on.
 pub(crate) type Lows = [u32; 2];
@@ -172,8 +172,8 @@ pub(crate) fn lows(region: &Region) -> Vec<Lows> {
             if (step.next || step.kind == Kind::Call) && next.is_some() {
                 leads(at + 1);
             }
-            if let Jump::To(to) = step.jump {
-                leads(to as usize);
+            if let Some(to) = step.to() {
+                leads(to);
             }
             if let Some(switch) = step.switch {
                 region.switches[usize::from(switch)]

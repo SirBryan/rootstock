@@ -258,7 +258,7 @@ impl Emitter<'_> {
             from_64,
             met,
             ..
-        } = self.zeros;
+        } = *self.zeros;
         let (known, met, from) = match size {
             Size::S => (from_32, met[0], 0),
             Size::D => (from_64, met[1], 1),

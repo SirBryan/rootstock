@@ -12,6 +12,7 @@
 #[cfg(feature = "better")]
 mod alone;
 mod search;
+mod undo;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -36,9 +37,7 @@ use crate::vector::Zeros;
 use crate::vector::rounds::Rounds;
 #[cfg(feature = "better")]
 pub(crate) use alone::{Alone, Made};
-
-/// A loop of so many ARM instructions may be one whose code is to lie in one cache line.
-const FEW: usize = 6;
+use undo::Undo;
 
 /// [`Row::commit`] of an instruction that may always be started again.
 pub(crate) const NEVER: u16 = u16::MAX;
@@ -138,19 +137,19 @@ struct Cleared {
     last: [Cell<Option<u32>>; 2],
 }
 
-/// Everything to take back when an instruction is emitted again.
-#[derive(Clone, Copy)]
+/// Everything to take back when an instruction is emitted again, beside [`Emitter::zeros`] and [`Emitter::tested`], which know it themselves.
 struct Before {
     asm: Mark,
     flags: Flags,
-    zeros: Zeros,
-    tested: Tested,
     now: Held,
     gains: Set,
     relocs: usize,
     exits: usize,
     cold: usize,
     rows: usize,
+    /// To compare with what those two know.
+    #[cfg(debug_assertions)]
+    known: (Zeros, Tested),
 }
 
 /// A branch to one of several places in the unit.
@@ -276,7 +275,7 @@ pub(crate) struct Emitter<'a> {
     /// Whether the pages of programs are open to EL1, whatever PAN says.
     open: bool,
     /// What is known of the vector registers.
-    pub(crate) zeros: Zeros,
+    pub(crate) zeros: Undo<Zeros>,
     /// For each step, or none, what the ways to it say of them.
     lows: Vec<Lows>,
     /// [`Unit::low`].
@@ -294,7 +293,7 @@ pub(crate) struct Emitter<'a> {
     /// The branch that the instruction before it has done, unless that was done by hand.
     passed_by: Option<u32>,
     /// What is known of addresses in this stretch, while the pages of programs are open.
-    pub(crate) tested: Tested,
+    pub(crate) tested: Undo<Tested>,
     /// What the instruction overwrote of the flags before it set its own.
     lost: Option<u32>,
     /// The code being written is an [`Away::Again`].
@@ -424,7 +423,7 @@ impl<'a> Emitter<'a> {
             gains: 0,
             flags: Flags::SAVED,
             open: false,
-            zeros: Zeros::default(),
+            zeros: Undo::default(),
             // With FPCR.NEP a result keeps what is above it.
             lows: if ctx.is_alternate() {
                 Vec::new()
@@ -437,7 +436,7 @@ impl<'a> Emitter<'a> {
             tagged: &[],
             tagged_bases: 0,
             passed_by: None,
-            tested: Tested::default(),
+            tested: Undo::default(),
             lost: None,
             made_flags: false,
             wants_saved: false,
@@ -477,7 +476,7 @@ impl<'a> Emitter<'a> {
     /// through, the others mostly are too. In any context, the branches there ask for no other unit with another pointer.
     pub(crate) fn know_tagged(&mut self, words: &'a [u16]) {
         self.tagged = words;
-        if !self.ctx.has(Ctx::TBI) {
+        if words.is_empty() || !self.ctx.has(Ctx::TBI) {
             return;
         }
         for step in self.steps {
@@ -533,8 +532,8 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             if step.leader {
-                self.zeros = Zeros::where_ways_meet(self.lows.get(self.at));
-                self.tested = Tested::default();
+                *self.zeros.for_good() = Zeros::where_ways_meet(self.lows.get(self.at));
+                *self.tested.for_good() = Tested::default();
                 self.flags = Flags::SAVED;
                 if self.at == entry && !comes {
                     self.now = self.maps.plan();
@@ -550,12 +549,12 @@ impl<'a> Emitter<'a> {
             self.open = step.open;
             if !self.open {
                 // Whatever ended the stretch may have been another address space.
-                self.tested.shut();
+                self.tested.for_good().shut();
             }
             self.instruction(step, emit);
             if self.open || self.plan.wide {
                 for step in &steps[self.at..][..usize::from(self.fused)] {
-                    self.tested.pass(&step.inst, step.defs.x);
+                    self.tested.for_good().pass(&step.inst, step.defs.x);
                 }
             }
             let last = &steps[self.at + usize::from(self.fused) - 1];
@@ -609,8 +608,7 @@ impl<'a> Emitter<'a> {
 
     /// Whether other units may enter where the code of this step is: it is as every entry expects it.
     fn is_door(&self, step: usize) -> bool {
-        let (plan, there) = (self.maps.plan(), self.leads_to(step));
-        self.maps.way(&plan, &there).is_none() && !self.steps[step].open
+        self.maps.is_plan(&self.leads_to(step)) && !self.steps[step].open
     }
 
     /// Where the registers are to be on the way to a step that has several.
@@ -706,27 +704,28 @@ impl<'a> Emitter<'a> {
         if step.kind == Kind::Cond {
             self.lean(step);
         }
-        let few = self.loop_here();
-        let before = self.start();
-        if let Some(few) = few {
+        // Only if nothing stands in front of it that each turn does.
+        let is_first = self.places[self.at] == Some(self.asm.position());
+        let mut before = self.start();
+        if step.turns != 0 && is_first {
             // The jump back has two bytes more than the others.
-            self.asm.head(few * 6 + 2);
+            self.asm.head(u32::from(step.turns) * 6 + 2);
             // Whoever goes round comes in behind that.
             self.places[self.at] = Some(self.asm.position());
             self.headed = Some((before.asm, self.asm.position()));
         }
-        let mut result = self.emit_or_leave(&step.inst, emit, before);
+        let mut result = self.emit_or_leave(&step.inst, emit, &before);
         let lost = self.lost.or(self.asm.flags_lost()).is_some();
         let spoiled = kept != 0 && lost && self.row_flags != FlagsAt::Saved;
         if result.is_ok() && (spoiled || self.wants_saved) {
-            self.rewind(before);
+            self.rewind(&before);
             self.save(step.word, 1);
-            let before = self.start();
-            result = self.emit_or_leave(&step.inst, emit, before);
+            before = self.start();
+            result = self.emit_or_leave(&step.inst, emit, &before);
             debug_assert!(!self.wants_saved, "it has what it asked for: {step:?}");
         }
         if result.is_err() {
-            self.rewind(before);
+            self.rewind(&before);
             self.start();
             // The runtime reads the flags where the row says they are.
             self.stub(Stub::Undefined);
@@ -734,19 +733,9 @@ impl<'a> Emitter<'a> {
         self.end(step.word);
     }
 
-    /// How many instructions the loop has that begins here, if they are few and nothing stands in front of them that each turn does.
-    fn loop_here(&self) -> Option<u32> {
-        if !self.steps[self.at].leader || self.places[self.at] != Some(self.asm.position()) {
-            return None;
-        }
-        let mut few = self.steps[self.at..].iter().take(FEW);
-        let back = |step: &Step| step.to() == Some(self.at);
-        few.rposition(back).map(|last| last as u32 + 1)
-    }
-
     /// Emits the instruction. One of a wide machine whose code accesses what it hasn't asked about is done by hand
     /// (docs/interfaces.md, section 8).
-    fn emit_or_leave(&mut self, inst: &Inst, emit: Emit, before: Before) -> Done {
+    fn emit_or_leave(&mut self, inst: &Inst, emit: Emit, before: &Before) -> Done {
         self.asm.has_asked();
         let done = emit(self, inst);
         if done.is_ok() && self.asm.has_unasked() {
@@ -921,7 +910,7 @@ impl<'a> Emitter<'a> {
 
     /// Starts the row of an instruction with all of its code to come, on the main way.
     fn start(&mut self) -> Before {
-        let before = self.begin();
+        let before = self.begin_anew();
         // With the pages of programs open, what is known of addresses counts, and nobody finds them so.
         self.row_enters = !self.open;
         self.known_since = if self.zeros.is_any() || self.flags.saved && self.flags.host.is_some() {
@@ -982,8 +971,26 @@ impl<'a> Emitter<'a> {
         self.row_enters = false;
     }
 
+    /// Starts a row, up to which [`Emitter::rewind`] can take everything back.
+    fn begin_anew(&mut self) -> Before {
+        self.zeros.mark();
+        self.tested.mark();
+        Before {
+            asm: self.begin(),
+            flags: self.flags,
+            now: self.now,
+            gains: self.gains,
+            relocs: self.out.relocs.len(),
+            exits: self.out.exits.len(),
+            cold: self.cold.len(),
+            rows: self.out.side.len(),
+            #[cfg(debug_assertions)]
+            known: (*self.zeros, *self.tested),
+        }
+    }
+
     /// Starts a row.
-    fn begin(&mut self) -> Before {
+    fn begin(&mut self) -> Mark {
         (self.fused, self.done, self.rowed) = (1, 0, 0);
         self.row_enters = false;
         self.counted_on.set(false);
@@ -993,27 +1000,21 @@ impl<'a> Emitter<'a> {
         self.row_flags = self.flags.at();
         self.row_cold = self.cold.len();
         (self.row_map, self.row_named) = (self.now, None);
-        Before {
-            asm: self.asm.begin(),
-            flags: self.flags,
-            zeros: self.zeros,
-            tested: self.tested,
-            now: self.now,
-            gains: self.gains,
-            relocs: self.out.relocs.len(),
-            exits: self.out.exits.len(),
-            cold: self.cold.len(),
-            rows: self.out.side.len(),
-        }
+        self.asm.begin()
     }
 
-    /// Takes back all since `before`. [`Emitter::begin`] comes next, or a row of another kind.
-    fn rewind(&mut self, before: Before) {
+    /// Takes back all since `before`, which is the last [`Emitter::begin_anew`]. A row comes next.
+    fn rewind(&mut self, before: &Before) {
         self.asm.rewind(before.asm);
         self.headed = None;
         self.flags = before.flags;
-        self.zeros = before.zeros;
-        self.tested = before.tested;
+        self.zeros.take_back();
+        self.tested.take_back();
+        #[cfg(debug_assertions)]
+        assert!(
+            (*self.zeros, *self.tested) == before.known,
+            "a row was begun anew in between"
+        );
         (self.now, self.gains) = (before.now, before.gains);
         (self.displaced, self.turned) = (None, None);
         self.out.relocs.truncate(before.relocs);
@@ -1340,7 +1341,7 @@ impl<'a> Emitter<'a> {
                     self.push_row(start, word, at, commit);
                 }
                 Away::Again(step, back) => {
-                    (self.at, self.flags, self.zeros) = (step, Flags::SAVED, Zeros::default());
+                    (self.at, self.flags, *self.zeros) = (step, Flags::SAVED, Zeros::default());
                     let again = self.steps[step];
                     let before = self.maps.before(&self.now, step, again.uses, again.defs);
                     self.gains = before.map_or(0, |(_, gains)| gains);
@@ -2328,7 +2329,7 @@ impl<'a> Emitter<'a> {
     /// return stack for the stub to take off.
     fn go_to_stub(&mut self, id: Stub) -> Option<u32> {
         // It may change any register.
-        self.zeros = Zeros::default();
+        *self.zeros = Zeros::default();
         let (to, behind) = if id.is_called() {
             (self.asm.call(), None)
         } else {
@@ -2527,6 +2528,58 @@ mod tests {
         for swapped in [false, true] {
             let form = Form::Compare { swapped };
             check(form, &[0, CF, ZF, ZF | PF | CF], |_| true);
+        }
+    }
+    /// Has an emitter know something of each kind, change it, and take that back.
+    #[test]
+    fn all_that_an_instruction_changed_is_taken_back() {
+        use crate::vector::Spread;
+        type Change = fn(&mut Emitter<'_>);
+        const KNOWN: [Change; 9] = [
+            |e| e.vector_is_now(V(1), Size::S),
+            |e| e.vector_is_now(V(2), Size::D),
+            |e| *e.zeros = Zeros::where_ways_meet(Some(&[1 << 3, 1 << 4])),
+            |e| e.vector_is_copy(V(5), V(6)),
+            |e| e.vector_rounds_are([V(7), V(8)]),
+            |e| e.vector_spread_is(Spread::Backwards(V(9))),
+            |e| e.vector_numbers_are(V(10), 0x3f),
+            |e| e.vector_halves_are_clear(),
+            |e| e.tested.know(Reg(11)),
+        ];
+        const CHANGES: [Change; 7] = [
+            // Whatever is known of a register.
+            |e| (1..=10).for_each(|v| e.vector_is_now(V(v), Size::Q)),
+            |e| e.vector_scratch_is_gone(),
+            |e| e.vector_halves_may_be_written(),
+            |e| e.vector_is_copy(V(12), V(10)),
+            |e| e.tested.know(Reg(13)),
+            |e| e.tested.shut(),
+            |e| e.stub(Stub::Undefined),
+        ];
+        // NOP
+        let words = [0xd503_201f];
+        let plan = Plan::new(state::Features::default());
+        let from = crate::region::Start::new(&words, 0, Ctx::default(), &|_| false);
+        let ends = [&unit::Words::NONE; 2];
+        let mut regions = crate::region::Buffers::default();
+        let region = crate::region::region_from(from, 1, ends, &mut unit::NoPeek, &mut regions);
+        for known in KNOWN {
+            for change in CHANGES {
+                let (mut out, mut buffers) = (Unit::default(), Buffers::default());
+                let mut emitter =
+                    Emitter::new(&plan, Ctx::default(), &region, &mut out, &mut buffers);
+                known(&mut emitter);
+                let was = (*emitter.zeros, *emitter.tested);
+                assert_ne!(was, (Zeros::default(), Tested::default()));
+                let before = emitter.start();
+                change(&mut emitter);
+                // Rows in the middle of the instruction, with changes on both sides.
+                emitter.end(0);
+                emitter.begin();
+                CHANGES.iter().for_each(|change| change(&mut emitter));
+                emitter.rewind(&before);
+                assert_eq!((*emitter.zeros, *emitter.tested), was);
+            }
         }
     }
 }

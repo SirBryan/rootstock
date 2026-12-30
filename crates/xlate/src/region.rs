@@ -5,16 +5,17 @@ mod some;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::hint::select_unpredictable;
 use core::mem::take;
 
 use a64::{ExcOp, Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
 use unit::{Ctx, Peek, Words};
 
-use crate::emptied;
 use crate::maps::members;
 use crate::switch::{pointer, targets};
 use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
 use crate::vector::rounds::{self, Rounds};
+use crate::{emptied, empty};
 
 /// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
 /// target to its last.
@@ -132,8 +133,13 @@ pub(crate) struct Step {
     /// It is a [leader](Step::leader) only as it stands aside: whoever comes from elsewhere may have other registers there than
     /// the step before it leaves, and some of what is emitted counts on those.
     pub(crate) follows: bool,
+    /// How many instructions the loop has that begins here, if they are at most [`SHORT`], and else 0.
+    pub(crate) turns: u8,
     pub(crate) pair: Pair,
 }
+
+/// A loop of so many instructions may be one whose code is to lie in one cache line.
+const SHORT: usize = 6;
 
 // Many of them are written and read for each unit, and a larger one is copied by a call.
 const _: () = assert!(size_of::<Step>() == 64);
@@ -146,15 +152,17 @@ impl Step {
 
     /// Whether it may jump somewhere, which the region need not have.
     pub(crate) fn jumps(&self) -> bool {
-        self.jump != Jump::Never
+        self.jump != Jump::NEVER
     }
 
     /// The place in the region of what it jumps to, if that is one of the region's.
     pub(crate) fn to(&self) -> Option<usize> {
-        match self.jump {
-            Jump::To(place) => Some(place as usize),
-            Jump::Never | Jump::Out => None,
-        }
+        (self.jump.0 < Jump::OUT.0).then_some(self.jump.0 as usize)
+    }
+
+    /// The same, or else `other`: without a branch, which the CPU would often guess wrong.
+    pub(crate) fn jump_or(&self, other: usize) -> usize {
+        select_unpredictable(self.jump.0 < Jump::OUT.0, self.jump.0 as usize, other)
     }
 }
 
@@ -208,15 +216,16 @@ pub(crate) enum Pair {
     ComesBetween,
 }
 
-/// Where a branch goes whose target is known.
+/// Where a branch goes whose target is known: to the step at this place in the region, or one of the two below. It is one number, so
+/// that asking for the place takes no branch: every third step has another answer than the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Jump {
+pub(crate) struct Jump(u32);
+
+impl Jump {
     /// It is no such branch.
-    Never,
+    pub(crate) const NEVER: Jump = Jump(u32::MAX);
     /// Out of the region.
-    Out,
-    /// To the step at this place in the region.
-    To(u32),
+    pub(crate) const OUT: Jump = Jump(u32::MAX - 1);
 }
 
 /// Everything reached from an entry.
@@ -567,6 +576,7 @@ pub(crate) struct Buffers {
     steps: Vec<Step>,
     /// Words to go on from.
     open: Vec<u32>,
+    stretches: Stretches,
     /// Two sets without a word: to clear one of all pages' words takes longer than most units' way through them.
     places: Option<Box<Places>>,
     leaders: Option<Box<Few>>,
@@ -817,6 +827,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
     let mut steps = take(&mut buffers.steps);
     steps.clear();
     steps.reserve(places.count.into());
+    let mut goes_back = false;
     let mut is_sure = true;
     let mut has_pairs = false;
     for word in places.words.iter() {
@@ -865,19 +876,26 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
             next: after.next,
             kind,
             jump: match after.jump {
-                Some(to) if leaves && to == i64::from(entry) => Jump::Out,
-                Some(to) => places
-                    .of(to)
-                    .map_or(Jump::Out, |place| Jump::To(place as u32)),
-                None => Jump::Never,
+                Some(to) if leaves && to == i64::from(entry) => Jump::OUT,
+                Some(to) => places.of(to).map_or(Jump::OUT, |place| Jump(place as u32)),
+                None => Jump::NEVER,
             },
             switch,
             open: false,
             aside: false,
             went: 0,
             follows: false,
+            turns: 0,
             pair: Pair::No,
         });
+        let at = steps.len() - 1;
+        let to = steps[at].jump.0 as usize;
+        if to <= at {
+            goes_back = true;
+            if at - to < SHORT {
+                steps[to].turns = (at - to) as u8 + 1;
+            }
+        }
     }
     buffers.take_back_leaders(leaders);
     if !is_sure {
@@ -885,7 +903,8 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         buffers.take_back_places(places);
         return None;
     }
-    let goes_back = flags(&mut steps, if intels { ALL | INTEL } else { ALL });
+    let every = if intels { ALL | INTEL } else { ALL };
+    flags(&mut steps, every, goes_back, &mut buffers.stretches);
     let place = |to: u32| places.of(to.into()).unwrap_or_default() as u32;
     let switches = branches.into_iter().map(|(_, mut targets)| {
         targets.iter_mut().for_each(|to| *to = place(*to));
@@ -1126,48 +1145,106 @@ fn keeps_intel(inst: &Inst) -> bool {
     )
 }
 
-/// Fills in [`Step::live`] and [`Step::needs`], and says whether a branch goes back. Whoever comes after the region may read `all` flags.
-fn flags(steps: &mut [Step], all: u8) -> bool {
-    let mut end = steps.len();
-    let mut loops = false;
-    while end != 0 {
-        for at in (0..end).rev() {
-            let step = &steps[at];
-            let next = match step.kind {
-                // What a called function does with them is not known.
-                Kind::Call => all,
-                _ if step.next => match steps.get(at + 1) {
-                    Some(next) if next.word == step.word + 1 => next.needs,
-                    _ => all,
-                },
-                _ if !step.jumps() => all,
-                _ => 0,
-            };
-            let jump = match step.jump {
-                Jump::To(to) => {
-                    loops |= to as usize <= at;
-                    steps[to as usize].needs
-                }
-                Jump::Out => all,
-                Jump::Never => 0,
-            };
-            let live = next | jump;
-            steps[at].needs = step.uses.nzcv | live & !step.defs.nzcv;
-            steps[at].live = live;
-        }
-        // The end of a loop came before its start, so once more from the last that needs more than was known then.
-        let behind = |step: &Step| {
-            step.to()
-                .is_some_and(|to| steps[to].needs & !step.live != 0)
-        };
-        let last = if loops {
-            steps.iter().rposition(behind)
-        } else {
-            None
-        };
-        end = last.map_or(0, |last| last + 1);
+/// Steps that control goes through from the first to the last, and what they do with the flags.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stretch {
+    /// The place of the last.
+    last: u32,
+    /// The stretch that a branch at the end leads to, or any if none does.
+    to: u16,
+    /// Those that are read in it before they are written, and those that aren't written.
+    uses: u8,
+    keeps: u8,
+    /// Those that are read behind it for all that is known, whatever is in the region.
+    always: u8,
+    /// All, if control goes on to the next stretch, and if a branch leads to `to`.
+    next: u8,
+    jumps: u8,
+    /// Those that are read before they are written from its first step on.
+    needs: u8,
+}
+
+/// What [`flags`] works with.
+#[derive(Clone, Debug, Default)]
+struct Stretches {
+    all: Vec<Stretch>,
+    /// The number of each step's.
+    number: Vec<u16>,
+}
+
+/// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read `every` flag.
+///
+/// Where control goes decides nothing here by a branch: the CPU would guess it wrong at the end of nearly every stretch.
+fn flags(steps: &mut [Step], every: u8, goes_back: bool, stretches: &mut Stretches) {
+    let all_if = |is: bool| every * u8::from(is);
+    let Stretches { all, number } = stretches;
+    all.clear();
+    all.resize(steps.len(), Stretch::default());
+    number.clear();
+    // How many there are so far, and the word that would go on with the last, or one that no step has.
+    let (mut count, mut goes_on) = (0, u32::MAX);
+    let (mut uses, mut keeps) = (0, every);
+    number.extend(steps.iter().enumerate().map(|(at, step)| {
+        let begins = step.leader | (step.word != goes_on);
+        let ends = !step.next | step.jumps() | (step.kind == Kind::Call);
+        goes_on = select_unpredictable(ends, u32::MAX, step.word + 1);
+        (uses, keeps) = (uses & all_if(!begins), keeps | all_if(begins));
+        uses |= step.uses.nzcv & keeps;
+        keeps &= !step.defs.nzcv;
+        count += usize::from(begins);
+        let its = &mut all[count - 1];
+        // The next step of the same one writes them again.
+        (its.last, its.uses, its.keeps) = (at as u32, uses, keeps);
+        count as u16 - 1
+    }));
+    all.truncate(count);
+    for stretch in &mut *all {
+        let at = stretch.last as usize;
+        let step = &steps[at];
+        let next = steps.get(at + 1).map_or(u32::MAX, |next| next.word);
+        // What a called function does with them is not known, nor what comes behind a step that goes nowhere.
+        let is_known = step.kind != Kind::Call && next == step.word + 1;
+        stretch.always = all_if(step.next & !is_known)
+            | all_if(!step.next & !step.jumps())
+            | all_if(step.jump == Jump::OUT);
+        stretch.next = all_if(step.next);
+        stretch.jumps = all_if(step.jump.0 < Jump::OUT.0);
+        stretch.to = number[step.jump_or(at)];
     }
-    loops
+    // The end of a loop comes before its start, so again until nothing changes.
+    let mut changes = true;
+    while changes {
+        changes = false;
+        let mut behind = every;
+        for at in (0..all.len()).rev() {
+            let its = all[at];
+            behind = its.uses | its.keeps & its.live(behind, all);
+            changes |= goes_back & (behind != its.needs);
+            all[at].needs = behind;
+        }
+    }
+    let (mut behind, mut end) = (every, steps.len());
+    for (number, its) in all.iter().enumerate().rev() {
+        let start = number
+            .checked_sub(1)
+            .map_or(0, |before| all[before].last as usize + 1);
+        let mut live = its.live(behind, all);
+        for step in steps[start..end].iter_mut().rev() {
+            step.live = live;
+            live = step.uses.nzcv | live & !step.defs.nzcv;
+            step.needs = live;
+        }
+        (behind, end) = (live, start);
+    }
+    empty(all);
+    empty(number);
+}
+
+impl Stretch {
+    /// The flags that are read behind it before they are written, if `behind` are those that the next one needs.
+    fn live(&self, behind: u8, all: &[Stretch]) -> u8 {
+        self.always | self.next & behind | self.jumps & all[usize::from(self.to)].needs
+    }
 }
 
 #[cfg(test)]
@@ -1178,11 +1255,15 @@ mod tests {
     use super::*;
 
     fn reach(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
+        reach_in(words, entry, limit, Ctx::EL1)
+    }
+
+    fn reach_in(words: &[u32], entry: u32, limit: u32, ctx: Ctx) -> Vec<Step> {
         region(
             words,
             entry,
             limit,
-            Ctx::EL1,
+            ctx,
             [&Words::NONE; 2],
             &mut NoPeek,
             &mut Buffers::default(),
@@ -1331,13 +1412,13 @@ mod tests {
             let jumps = region.steps.iter().map(|step| step.jump);
             (words(&region.steps), jumps.collect::<Vec<_>>())
         };
-        let (never, out) = (Jump::Never, Jump::Out);
+        let (never, out) = (Jump::NEVER, Jump::OUT);
         // Its first word is there, whoever else begins at it.
-        let all = vec![never, Jump::To(4), never, Jump::To(1), never, never];
+        let all = vec![never, Jump(4), never, Jump(1), never, never];
         assert_eq!(reach(0, 0), (vec![0, 1, 2, 3, 4, 5], all));
         assert_eq!(
             reach(0, 4),
-            (vec![0, 1, 2, 3], vec![never, out, never, Jump::To(1)])
+            (vec![0, 1, 2, 3], vec![never, out, never, Jump(1)])
         );
         assert_eq!(reach(2, 1), (vec![2, 3], vec![never, out]));
     }
@@ -1363,7 +1444,7 @@ mod tests {
             )
             .steps;
             let words: Vec<u32> = steps.iter().map(|step| step.word).collect();
-            let out = steps.iter().filter(|step| step.jump == Jump::Out).count();
+            let out = steps.iter().filter(|step| step.jump == Jump::OUT).count();
             (words, leaders(&steps), out)
         };
         let reach = |entry, ends| {
@@ -1419,6 +1500,79 @@ mod tests {
             .map(|step| step.live)
             .collect::<Vec<_>>();
         assert_eq!(live, [Mask::Z, 0, Mask::Z, Mask::Z, Mask::Z, ALL, ALL]);
+    }
+
+    /// Loops in each other, beside each other and entered in their middle, against the plain way to find it: again and again over all steps.
+    #[test]
+    fn flags_are_live_where_some_way_on_reads_them() {
+        const CSEL: u32 = 0x9a82_0020; // csel x0, x1, x2, eq
+        const ADC: u32 = 0x9a02_0020; // adc x0, x1, x2
+        const LEN: i32 = 24;
+        let mut raw = 1u32;
+        let mut random = |below: u32| {
+            raw = raw.wrapping_mul(0x9e37_79b1).wrapping_add(0x7f4a_7c15);
+            (raw >> 16) % below
+        };
+        const MRS: u32 = 0xd53b_4200; // mrs x0, nzcv
+        let mut loops = 0;
+        for turn in 0..3_000 {
+            let word = |at: i32| {
+                let to = random(LEN as u32) as i32 - at;
+                [
+                    NOP,
+                    NOP,
+                    CMP,
+                    CSEL,
+                    ADC,
+                    MRS,
+                    b(to),
+                    b_eq(to),
+                    b_eq(to),
+                    b_eq(to),
+                    bl(100),
+                    RET,
+                ][random(12) as usize]
+            };
+            let code: Vec<u32> = (0..LEN).map(word).collect();
+            // Each second time with Intel's flags too, which only MRS reads and a branch doesn't.
+            let (ctx, every) = [
+                (Ctx::EL1, ALL),
+                (Ctx(Ctx::EL1.0 | Ctx::INTEL_FLAGS.0), ALL | INTEL),
+            ][turn % 2];
+            let steps = reach_in(&code, 0, 100, ctx);
+            let mut needs = vec![0; steps.len()];
+            let live = |needs: &[u8], at: usize| {
+                let step: &Step = &steps[at];
+                let next = straight_on(&steps, at).map_or(every, |next| needs[next]);
+                let next = if step.next { next } else { 0 };
+                match step.kind {
+                    Kind::Next | Kind::Cond | Kind::Jump => {
+                        next | step.to().map_or(0, |to| needs[to])
+                    }
+                    _ => every,
+                }
+            };
+            for _ in 0..=steps.len() {
+                for at in 0..steps.len() {
+                    needs[at] = steps[at].uses.nzcv | live(&needs, at) & !steps[at].defs.nzcv;
+                }
+            }
+            for (at, step) in steps.iter().enumerate() {
+                assert_eq!(
+                    (step.live, step.needs),
+                    (live(&needs, at), needs[at]),
+                    "{at} of {code:x?}"
+                );
+                let back = |from: &usize| steps[*from].to() == Some(at);
+                let last = (at..steps.len().min(at + SHORT)).rev().find(back);
+                assert_eq!(
+                    usize::from(step.turns),
+                    last.map_or(0, |last| last - at + 1)
+                );
+                loops += u32::from(last.is_some());
+            }
+        }
+        assert!(loops > 1_000, "{loops}");
     }
 
     #[test]

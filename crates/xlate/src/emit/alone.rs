@@ -43,7 +43,7 @@ impl Alone<'_> {
         let region = Region::of_some(self.word, self.some, self.live);
         let (mut out, mut buffers) = (Unit::default(), Buffers::default());
         let mut emitter = Emitter::new(self.plan, self.ctx, &region, &mut out, &mut buffers);
-        (emitter.asm, emitter.zeros) = (asm, zeros);
+        (emitter.asm, *emitter.zeros.for_good()) = (asm, zeros);
         emitter.start();
         let done = self.some.first().ok_or(Uncovered);
         let done = done.and_then(|inst| emit(&mut emitter, inst));
@@ -65,7 +65,7 @@ impl Alone<'_> {
             out: emitter.cold.iter().map(|cold| cold.from).collect(),
             relocs: take(&mut emitter.out.relocs),
             count: usize::from(emitter.fused),
-            zeros: emitter.zeros,
+            zeros: *emitter.zeros,
         });
         // Nor may it count from the first of its words where it is: the word may be another page's, wherever that is.
         let is_ours = |reloc: &Reloc| !matches!(reloc, Reloc::Stub { .. } | Reloc::GuestPc { .. });

@@ -62,13 +62,14 @@ impl Emitter<'_> {
                 return true;
             }
             let at = self.at;
-            let before = self.begin();
+            // Nothing is known here that wasn't at the start of the instruction, which may be taken back later.
+            let before = self.begin_anew();
             let done = self.search_in_loop(&search, &round);
             self.at = at;
             if done {
                 return true;
             }
-            self.rewind(before);
+            self.rewind(&before);
             self.begin();
         }
         for _ in 1..search.length {
@@ -261,7 +262,7 @@ impl Emitter<'_> {
         good &= round.count.is_none() || flags.at() == FlagsAt::Borrow;
 
         // What was known on the way here need not hold the next time.
-        (self.zeros, self.tested) = (Zeros::default(), Tested::default());
+        (*self.zeros, *self.tested) = (Zeros::default(), Tested::default());
         let start = self.asm.position();
         good &= self.loads_without(search, round);
 
@@ -314,7 +315,7 @@ impl Emitter<'_> {
         self.land(over);
         self.begin();
         (self.fused, self.flags) = (length, flags);
-        (self.zeros, self.tested) = (Zeros::default(), Tested::default());
+        (*self.zeros, *self.tested) = (Zeros::default(), Tested::default());
         good
     }
 

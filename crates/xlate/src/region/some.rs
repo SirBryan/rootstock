@@ -23,12 +23,13 @@ impl Region {
                 defs: inst.defs(),
                 next: at != word + some.len() as u32 - 1,
                 kind: Kind::Next,
-                jump: Jump::Never,
+                jump: Jump::NEVER,
                 switch: None,
                 open: false,
                 aside: false,
                 went: 0,
                 follows: false,
+                turns: 0,
                 pair: Pair::No,
             }
         });

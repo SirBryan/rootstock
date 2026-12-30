@@ -86,6 +86,13 @@ impl Tested {
         self.bases = [None; 2];
     }
 
+    #[cfg(test)]
+    pub(crate) fn know(&mut self, rn: Reg) {
+        self.ask(rn);
+        self.bases = [Some((rn, 8)); 2];
+        self.moved += 1;
+    }
+
     fn add(&mut self, user: bool, addr: Addr) {
         if let Some(tested) = Self::split(addr) {
             self.bases[usize::from(user)] = Some(tested);

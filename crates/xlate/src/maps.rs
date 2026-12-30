@@ -24,6 +24,7 @@
 
 use alloc::vec::Vec;
 use core::cmp::Reverse;
+use core::hint::select_unpredictable;
 use core::mem::take;
 use core::ops::Range;
 
@@ -59,6 +60,18 @@ const VECTORS: Set = !0 << 32;
 
 const fn set(mask: Mask) -> Set {
     mask.x as Set | (mask.v as Set) << 32
+}
+
+/// Every register, or none: what is chosen by it is chosen without a branch, which the CPU would guess wrong in every third block of a program.
+fn all_if(is: bool) -> Set {
+    select_unpredictable(is, !0, 0)
+}
+
+/// Adds it or not, without a branch as well.
+fn push_if<T: Copy>(all: &mut Vec<T>, it: T, is: bool) {
+    let len = all.len();
+    all.push(it);
+    all.truncate(len + usize::from(is));
 }
 
 /// The members of a set.
@@ -173,8 +186,10 @@ pub(crate) struct Maps {
     /// [`IDS`] of them, each at a place that [`Held`] says. One that has lost its place gets another number. Not in here, as this is moved
     /// several times while an emitter is made.
     ids: Vec<(Held, MapId)>,
-    /// What [`Maps::id`] named last, and its place in `named`.
+    /// What [`Maps::id`] made last, and its place in `named`.
     last: Option<(Held, usize)>,
+    /// What it was asked for last, and its answer.
+    asked: (Held, MapId),
 }
 
 /// The number of the plan's homes, and of its state.
@@ -228,6 +243,7 @@ impl Maps {
             named: Vec::new(),
             ids: take(&mut buffers.ids),
             last: None,
+            asked: (held, MapId::PLAN),
         };
         maps.ids.resize(IDS, (held, MapId::PLAN));
         maps.homes.push(homes);
@@ -370,6 +386,11 @@ impl Maps {
         self.way(&before, &there).is_none().then_some(before)
     }
 
+    /// Whether every register is where the plan has it, as whoever comes from another unit has them.
+    pub(crate) fn is_plan(&self, held: &Held) -> bool {
+        held.own == 0 && held.plan == self.plan().plan
+    }
+
     /// What is to be done between two places.
     pub(crate) fn way(&self, from: &Held, to: &Held) -> Way {
         let mut same = from.plan & to.plan;
@@ -393,8 +414,18 @@ impl Maps {
         }
     }
 
-    /// The number by which a row says where the registers are.
+    /// The number by which a row says where the registers are: most often where the row before it has them.
     pub(crate) fn id(&mut self, held: &Held) -> MapId {
+        let (known, id) = &self.asked;
+        if known.plan == held.plan && known.own == held.own && known.part == held.part {
+            return *id;
+        }
+        let id = self.other_id(held);
+        self.asked = (*held, id);
+        id
+    }
+
+    fn other_id(&mut self, held: &Held) -> MapId {
         let of = |held: &Held| (held.plan, held.own, held.part);
         // Most differ from others in one register of the unit's own, or in one of the plan's.
         let hash = (held.own ^ held.plan.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -403,20 +434,25 @@ impl Maps {
         if of(&known) == of(held) {
             return id;
         }
-        let id = if held.own == 0 && held.plan == self.plan().plan {
+        let id = if self.is_plan(held) {
             MapId::PLAN
         } else {
-            // It differs in few registers from the one before.
+            // It differs in few registers from the one before. It is made where it stays, as a map is large.
+            let at = self.named.len();
             let last = self.last.filter(|(last, _)| last.part == held.part);
-            let near = last.and_then(|(last, at)| Some((last, self.named.get(at)?)));
-            let (mut map, others) = near.map_or((NOWHERE, held.all()), |(last, map)| {
-                let (x, v) = (map.x, map.v);
-                let made = Vec::new();
-                (RegisterMap { x, v, made }, last.all() ^ held.all())
-            });
-            put(held, others, &self.homes, &mut map);
-            self.last = Some((*held, self.named.len()));
-            self.name(map)
+            let others = match last.filter(|&(_, last)| last < at) {
+                Some((last, place)) => {
+                    self.named.extend_from_within(place..=place);
+                    last.all() ^ held.all()
+                }
+                None => {
+                    self.named.push(NOWHERE);
+                    held.all()
+                }
+            };
+            put(held, others, &self.homes, &mut self.named[at]);
+            self.last = Some((*held, at));
+            MapId(at as u16 + 1)
         };
         self.ids[place] = (*held, id);
         id
@@ -461,11 +497,11 @@ struct Part {
     head: usize,
     /// The one around it, which comes before it.
     parent: usize,
-    /// How often each register is read or written, in the order of [`Set`].
-    uses: [u32; 64],
-    /// How often it is loaded or stored, if it has a home in the part that the plan doesn't give it.
-    moves: [u32; 64],
-    /// How often it is stored or loaded on the ways into the part and out of it, if it has a home on one side only.
+    /// For each register, in the order of [`Set`], how often it is read or written, and in the upper half how often it is loaded or
+    /// stored if it has a home in the part. The second is not counted for one that the plan has a home for.
+    counts: [u64; 64],
+    /// How often it is stored or loaded on the ways into the part and out of it, if it has a home on one side only. Not counted for one
+    /// that the plan has a home for.
     crosses: [u32; 64],
     /// Those that are read or written at all.
     used: Set,
@@ -489,8 +525,7 @@ impl Part {
             end,
             head,
             parent,
-            uses: [0; 64],
-            moves: [0; 64],
+            counts: [0; 64],
             crosses: [0; 64],
             used: 0,
             ways: 0,
@@ -508,12 +543,18 @@ impl Part {
         (self.start..self.end).contains(&step)
     }
 
+    fn uses(&self, register: usize) -> u32 {
+        self.counts[register] as u32
+    }
+
+    fn moves(&self, register: usize) -> u32 {
+        (self.counts[register] >> 32) as u32
+    }
+
     /// These are loaded or stored so often more.
-    fn moves(&mut self, registers: Set, often: u32) {
-        if often != 0 {
-            for at in members(registers) {
-                self.moves[at] += often;
-            }
+    fn add_moves(&mut self, registers: Set, often: u32) {
+        for at in members(registers) {
+            self.counts[at] += u64::from(often) << 32;
         }
     }
 
@@ -523,10 +564,10 @@ impl Part {
         let used = ones | twos | fours | eights;
         self.used |= used;
         for at in members(used | loads | stores) {
-            let bit = |set: Set| (set >> at & 1) as u32;
+            let bit = |set: Set| set >> at & 1;
             let uses = bit(ones) + 2 * bit(twos) + 4 * bit(fours) + 8 * bit(eights);
-            self.uses[at] += often * uses;
-            self.moves[at] += often * (bit(loads) + bit(stores));
+            let moves = bit(loads) + bit(stores);
+            self.counts[at] += u64::from(often) * (uses | moves << 32);
         }
     }
 }
@@ -604,7 +645,7 @@ struct Block {
     from_main: Set,
     from_some: Set,
     from_changed: Set,
-    /// If a loop is entered here, where it begins and ends and what is written in it.
+    /// If a loop is entered here, where it begins and ends and what is written in it. Else that is all.
     loop_start: usize,
     loop_end: usize,
     loop_writes: Set,
@@ -623,21 +664,13 @@ enum Seen {
 
 impl Block {
     /// Those in hand at its end.
-    const fn has(&self) -> Set {
-        if self.border {
-            0
-        } else {
-            self.used | self.comes
-        }
+    fn has(&self) -> Set {
+        (self.used | self.comes) & all_if(!self.border)
     }
 
     /// Of these, the ones that may have changed.
-    const fn changes(&self) -> Set {
-        if self.border {
-            0
-        } else {
-            self.defs | self.changed
-        }
+    fn changes(&self) -> Set {
+        (self.defs | self.changed) & all_if(!self.border)
     }
 }
 
@@ -652,8 +685,10 @@ struct Blocks {
     /// The ways that some have beside these, and how often each is taken.
     ways: Vec<u16>,
     shares: Vec<u32>,
-    /// The number of the block of each step.
+    /// The number of the block of each step, and behind them that of the block that isn't there.
     number: Vec<u16>,
+    /// Where each block begins, and one more: what comes behind the last.
+    starts: Vec<usize>,
     /// Whether [`Block::fails`] says so of some.
     has_checks: bool,
 }
@@ -667,12 +702,6 @@ impl Blocks {
     fn more(&self, block: usize) -> &[u16] {
         let Range { start, end } = self.all[block].more;
         &self.ways[start as usize..end as usize]
-    }
-
-    /// The numbers of all that one leads to.
-    fn to(&self, block: usize) -> impl Iterator<Item = usize> {
-        let to = self.all[block].to.iter().chain(self.more(block));
-        to.map(|&to| usize::from(to))
     }
 }
 
@@ -713,12 +742,14 @@ impl Buffers {
             ways,
             shares,
             number,
+            starts,
             has_checks: _,
         } = &mut self.blocks;
         empty(all);
         empty(ways);
         empty(shares);
         empty(number);
+        empty(starts);
         empty(&mut self.order);
         empty(&mut self.back);
         empty(&mut self.way);
@@ -759,13 +790,13 @@ pub(crate) fn choose(
     frequencies(blocks, order, first, parts);
     scan(blocks, parts, steps);
     flow(blocks, order, parts, back);
-    count(blocks, parts);
+    count(blocks, parts, maps.homes[usize::from(PLAN)].plan);
     for at in 0..parts.len() {
         let around = parts[parts[at].parent].homes;
         parts[at].homes = own(&parts[at], around, kept, &mut maps.homes, gains);
     }
     if maps.homes.len() != 1 {
-        fix(&mut maps, steps, blocks, parts);
+        fix(&mut maps, blocks, parts);
     }
     buffers.empty();
     maps
@@ -790,23 +821,21 @@ pub(crate) fn is_system(inst: &Inst) -> bool {
 fn scan(blocks: &mut Blocks, parts: &mut [Part], steps: &[Step]) {
     for block in &mut blocks.all {
         let own = &steps[block.start..block.end];
-        let mut rest = own.len();
-        for few in own.chunks(Sums::PAIRS) {
-            let mut sums = Sums::default();
-            for step in few {
-                let (uses, defs) = (set(step.uses), set(step.defs));
-                sums.add(uses, defs);
-                block.reads |= (uses | defs & VECTORS) & !block.used;
-                block.used |= uses | defs;
-                block.defs |= defs;
+        let mut sums = Sums::default();
+        let mut room = Sums::PAIRS;
+        for step in own {
+            if room == 0 {
+                parts[block.part].add(take(&mut sums), [0; 2], block.often);
+                room = Sums::PAIRS;
             }
-            rest -= few.len();
-            if rest == 0 {
-                block.sums = sums;
-            } else {
-                parts[block.part].add(sums, [0; 2], block.often);
-            }
+            room -= 1;
+            let (uses, defs) = (set(step.uses), set(step.defs));
+            sums.add(uses, defs);
+            block.reads |= (uses | defs & VECTORS) & !block.used;
+            block.used |= uses | defs;
+            block.defs |= defs;
         }
+        block.sums = sums;
         debug_assert!(own.iter().rev().skip(1).all(|step| !is_border(step)));
     }
 }
@@ -850,14 +879,19 @@ fn flow(blocks: &mut Blocks, order: &[u16], parts: &mut [Part], back: &[(u16, u1
 fn backwards(blocks: &mut Blocks, order: &[u16]) {
     for &at in order.iter().rev() {
         let at = usize::from(at);
-        let (mut wanted, mut replaced) = (0, 0);
-        for to in blocks.to(at) {
-            wanted |= blocks.all[to].wanted;
-            replaced |= blocks.all[to].replaced;
+        let of = |to: u16| {
+            let to = &blocks.all[usize::from(to)];
+            (to.wanted, to.replaced)
+        };
+        let [(a, b), (c, d)] = blocks.all[at].to.map(of);
+        let (mut wanted, mut replaced) = (a | c, b | d);
+        for &to in blocks.more(at) {
+            let (a, b) = of(to);
+            (wanted, replaced) = (wanted | a, replaced | b);
         }
         let block = &mut blocks.all[at];
         // Behind a border nothing is in hand, so nothing goes through.
-        let through = if block.border { 0 } else { !block.used };
+        let through = !block.used & all_if(!block.border);
         block.wanted = block.reads | wanted & through;
         block.replaced = block.defs & !block.reads | replaced & through;
     }
@@ -876,16 +910,11 @@ fn forwards(blocks: &mut Blocks, order: &[u16]) {
         let mut leave = |to: u16| {
             let to = &mut blocks.all[usize::from(to)];
             to.from_some |= has;
-            if to.main == at {
-                to.from_main = has;
-            }
+            let is_main = all_if(to.main == at);
+            to.from_main = to.from_main & !is_main | has & is_main;
             // What a loop doesn't write is stored on the way in, not at each border in it.
-            let is_way_in = to.loop_end != 0 && !(to.loop_start..to.loop_end).contains(&start);
-            to.from_changed |= if is_way_in {
-                changed & to.loop_writes
-            } else {
-                changed
-            };
+            let is_inside = (to.loop_start <= start) & (start < to.loop_end);
+            to.from_changed |= changed & (to.loop_writes | all_if(is_inside));
         };
         two.into_iter().for_each(&mut leave);
         for way in more {
@@ -895,29 +924,32 @@ fn forwards(blocks: &mut Blocks, order: &[u16]) {
 }
 
 /// Says for each step that needs it where the registers are.
-fn fix(maps: &mut Maps, steps: &[Step], blocks: &Blocks, parts: &[Part]) {
+fn fix(maps: &mut Maps, blocks: &Blocks, parts: &[Part]) {
+    // Those inside others come behind them.
+    for part in parts {
+        maps.part[part.start..part.end].fill(part.homes);
+    }
     let mut before = PLAN;
     for block in blocks.real() {
         let part = parts[block.part].homes;
-        maps.part[block.start..block.end].fill(part);
-        let last = block.end - 1;
-        let dies = |to: usize| blocks.all[usize::from(blocks.number[to])].dies;
-        if steps[last].kind == Kind::Cond && !steps[last].to().is_some_and(dies) {
-            maps.leans.push((last as u32, parts[block.part].writes));
-        }
-        if steps[block.start].leader || part != before {
-            let homes = &maps.homes[usize::from(part)];
-            let own = block.comes & homes.own;
-            let held = Held {
-                part,
-                plan: homes.plan,
-                own,
-                changed: block.changed & own,
-            };
-            // Looking for one that is the same would take longer than they save.
-            maps.states.push(held);
-            maps.fixed[block.start] = maps.states.len() as u16 - 1;
-        }
+        let to = block.to[1];
+        let dies = (usize::from(to) != blocks.real().len()) & blocks.all[usize::from(to)].dies;
+        let lean = (block.end as u32 - 1, parts[block.part].writes);
+        push_if(&mut maps.leans, lean, block.cond & !dies);
+
+        let homes = &maps.homes[usize::from(part)];
+        let own = block.comes & homes.own;
+        let held = Held {
+            part,
+            plan: homes.plan,
+            own,
+            changed: block.changed & own,
+        };
+        let fixed = &mut maps.fixed[block.start];
+        let is_fixed = (*fixed != FREE) | (part != before);
+        *fixed = select_unpredictable(is_fixed, maps.states.len() as u16, FREE);
+        // Looking for one that is the same would take longer than they save.
+        push_if(&mut maps.states, held, is_fixed);
         before = part;
     }
 }
@@ -926,31 +958,34 @@ fn fix(maps: &mut Maps, steps: &[Step], blocks: &Blocks, parts: &[Part]) {
 fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
     let steps = &region.steps[..];
     let Blocks {
-        all, ways, number, ..
+        all,
+        ways,
+        number,
+        starts,
+        ..
     } = blocks;
     all.clear();
     ways.clear();
     number.clear();
-    // The word that would go on with the block.
-    let mut goes_on = None;
-    for (at, step) in steps.iter().enumerate() {
-        if step.leader || goes_on != Some(step.word) {
-            if let Some(last) = all.last_mut() {
-                last.end = at;
-            }
-            all.push(Block {
-                start: at,
-                main: NOBODY,
-                ..Block::default()
-            });
-        }
-        number.push(all.len() as u16 - 1);
-        goes_on = (step.next && !step.jumps()).then_some(step.word + 1);
-    }
-    if let Some(last) = all.last_mut() {
-        last.end = steps.len();
-    }
-    let none = all.len() as u16;
+    starts.clear();
+    // The word that would go on with the block, or one that no step has.
+    let mut goes_on = u32::MAX;
+    number.extend(steps.iter().enumerate().map(|(at, step)| {
+        push_if(starts, at, step.leader | (goes_on != step.word));
+        let is_open = step.next & !step.jumps();
+        goes_on = select_unpredictable(is_open, step.word + 1, u32::MAX);
+        starts.len() as u16 - 1
+    }));
+    let none = starts.len() as u16;
+    starts.push(steps.len());
+    all.extend(starts.windows(2).map(|ends| Block {
+        start: ends[0],
+        end: ends[1],
+        main: NOBODY,
+        loop_writes: !0,
+        ..Block::default()
+    }));
+    number.push(none);
     // Whether the last one was a short call, and whether two such came one after the other: few units have that.
     let (mut is_short, mut has_rows) = (false, false);
     for (at, block) in all.iter_mut().enumerate() {
@@ -962,7 +997,7 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
         } else {
             none
         };
-        let jump = last.to().map_or(none, |to| number[to]);
+        let jump = number[last.jump_or(steps.len())];
         block.to = [next, jump];
         let first = ways.len() as u32;
         if let Some(switch) = last.switch {
@@ -1129,8 +1164,9 @@ fn between_borders(len: usize, buffers: &mut Buffers) {
         ..
     } = buffers;
     cuts.clear();
-    let borders = blocks.real().iter().filter(|block| block.border);
-    cuts.extend(borders.map(|block| block.end));
+    for block in blocks.real() {
+        push_if(cuts, block.end, block.border);
+    }
     let borders = cuts.len();
     ranges.clear();
     for part in &parts[1..] {
@@ -1206,104 +1242,115 @@ fn frequencies(blocks: &mut Blocks, order: &[u16], first: usize, parts: &mut [Pa
     }
     for &at in order.iter().rev() {
         let at = usize::from(at);
-        let Block { out, dies, .. } = blocks.all[at];
-        blocks.all[at].dies = dies || out == 0 && blocks.to(at).all(|to| blocks.all[to].dies);
+        let Block {
+            out, dies, to: two, ..
+        } = blocks.all[at];
+        let die = |to: u16| blocks.all[usize::from(to)].dies;
+        let all_die = die(two[0]) & die(two[1]) && blocks.more(at).iter().all(|&to| die(to));
+        blocks.all[at].dies = dies | (out == 0) & all_die;
     }
-    (blocks.all[first].often, blocks.all[first].most) = (ONCE, ONCE);
-    parts[blocks.all[first].part].plan = ONCE;
+    let Blocks {
+        all,
+        ways,
+        shares,
+        has_checks,
+        ..
+    } = blocks;
+    let all = &mut all[..];
+    let none = all.len() - 1;
+    (all[first].often, all[first].most) = (ONCE, ONCE);
+    parts[all[first].part].plan = ONCE;
     for &number in order {
-        let at = usize::from(number);
+        let block = &mut all[usize::from(number)];
         // From here on, that it is done.
-        blocks.all[at].seen = Seen::No;
+        block.seen = Seen::No;
+        let turns = [1, TURNS][usize::from(block.goes_round)];
+        block.often = (block.often * turns).clamp(1, MOST);
         let Block {
             start,
-            out,
-            part,
             to: two,
+            out,
+            cond,
+            went,
+            often,
+            part,
+            border,
             ..
-        } = blocks.all[at];
-        let turns = if blocks.all[at].goes_round { TURNS } else { 1 };
-        let often = (blocks.all[at].often * turns).clamp(1, MOST);
-        blocks.all[at].often = often;
+        } = *block;
+        let more = block.more.start as usize..block.more.end as usize;
         // Of the ways that it has, one that was seen to be taken when the other was not is the only one.
-        let Block { cond, went, .. } = blocks.all[at];
         let only = matches!(went, 1 | 2).then_some(usize::from(went == 2));
-        let none = blocks.all.len() - 1;
-        let out = match only {
-            Some(way) if out != 0 => u32::from(usize::from(two[way]) == none),
-            _ => out,
-        };
-        let lives = match only {
-            None => blocks.to(at).filter(|&to| !blocks.all[to].dies).count() as u32,
+        let lives = |to: u16| u32::from(!all[usize::from(to)].dies);
+        let (out, lives) = match only {
+            None => {
+                let more = ways[more.clone()].iter().map(|&to| lives(to));
+                (out, lives(two[0]) + lives(two[1]) + more.sum::<u32>())
+            }
             Some(way) => {
-                let to = blocks.all.get(usize::from(two[way]));
-                u32::from(to.is_some_and(|to| !to.dies))
+                let is_out = out != 0 && usize::from(two[way]) == none;
+                (is_out.into(), lives(two[way]))
             }
         };
         // One of its two ways is a check that fails.
-        let is_check = blocks.has_checks && cond && went == 0 && out + lives == 2 && {
-            let fails = |to: &usize| !blocks.all[*to].dies && blocks.all[*to].fails;
-            blocks.to(at).filter(fails).count() == 1
+        let is_check = *has_checks && cond && went == 0 && out + lives == 2 && {
+            let fails = |to: u16| {
+                let to = &all[usize::from(to)];
+                usize::from(!to.dies && to.fails)
+            };
+            let more = ways[more.clone()].iter().map(|&to| fails(to));
+            fails(two[0]) + fails(two[1]) + more.sum::<usize>() == 1
         };
-        let [each, rare] = if is_check {
-            [often - often / RARE, often / RARE]
-        } else {
-            [often / (out + lives).max(1); 2]
+        let [each, rare] = match out + lives {
+            _ if is_check => [often - often / RARE, often / RARE],
+            0 | 1 => [often; 2],
+            2 => [often / 2; 2],
+            all => [often / all; 2],
         };
         parts[part].plan += out * each;
-        blocks.all[at].leaves = out * each;
-        let more = blocks.all[at].more.clone();
+        all[usize::from(number)].leaves = out * each;
         // Behind a border everything is as the plan has it, whatever part comes.
-        let moves = !blocks.all[at].border;
+        let moves = u32::from(!border);
         let mut take = |to: u16| {
-            let to = &mut blocks.all[usize::from(to)];
+            let to = &mut all[usize::from(to)];
             // Each time round takes one of the ways, but a way out only the last.
-            let mut share = match (to.dies, to.fails) {
-                (true, _) => 0,
-                (_, true) => rare,
-                (_, false) => each,
-            };
+            let mut share = [each, rare, 0, 0][usize::from(to.fails) | usize::from(to.dies) << 1];
             if to.part != part && share != 0 {
                 let mut inner = part;
                 while !parts[inner].has(to.start) {
                     if parts[inner].is_loop() {
                         share = (often / TURNS).min(share);
                     }
-                    parts[inner].ways += if moves { share } else { 0 };
+                    parts[inner].ways += share * moves;
                     inner = parts[inner].parent;
                 }
                 let mut into = to.part;
                 while into != inner && !parts[into].has(start) {
-                    parts[into].ways += if moves { share } else { 0 };
+                    parts[into].ways += share * moves;
                     into = parts[into].parent;
                 }
             }
             // A loop's way back rather than the way in: a loop that matters goes round more often than it is taken to here.
             let weight = share << u32::from(to.seen == Seen::No);
-            if weight >= to.most {
-                (to.main, to.most) = (number, weight);
-            }
-            if to.seen != Seen::No {
-                to.often += share;
-            }
+            to.main = select_unpredictable(weight >= to.most, number, to.main);
+            to.most = to.most.max(weight);
+            to.often += share * u32::from(to.seen != Seen::No);
             share
         };
-        let shares = match only {
+        let taken = match only {
             None => two.map(&mut take),
             Some(0) => [take(two[0]), 0],
             Some(_) => [0, take(two[1])],
         };
         for way in more {
-            let way = way as usize;
-            blocks.shares[way] = take(blocks.ways[way]);
+            shares[way] = take(ways[way]);
         }
-        blocks.all[at].shares = shares;
+        all[usize::from(number)].shares = taken;
     }
 }
 
-/// Counts for the parts that this way leaves what has to be stored, and for those that it enters what has to be loaded.
-fn cross(parts: &mut [Part], from: &Block, to: &Block, share: u32) {
-    let (stores, loads) = (from.changes() & to.changed, to.comes & from.has());
+/// Counts for the parts that this way leaves what of these registers has to be stored, and for those that it enters what has to be loaded.
+fn cross(parts: &mut [Part], from: &Block, to: &Block, of: Set, share: u32) {
+    let (stores, loads) = (from.changes() & to.changed & of, to.comes & from.has() & of);
     let mut add = |part: usize, registers: Set| {
         for at in members(registers) {
             parts[part].crosses[at] += share;
@@ -1321,29 +1368,24 @@ fn cross(parts: &mut [Part], from: &Block, to: &Block, share: u32) {
     }
 }
 
-/// Counts what depends on the ways to each block, and adds to each part what the ones inside it have.
-fn count(blocks: &Blocks, parts: &mut [Part]) {
+/// Counts what depends on the ways to each block, and adds to each part what the ones inside it have. What is moved counts for those
+/// registers alone that aren't in `plan`: [`exchange`] asks for no others.
+fn count(blocks: &Blocks, parts: &mut [Part], plan: Set) {
     for block in blocks.real() {
         let (has, changed) = (block.has(), block.changes());
         // At a border it goes to the vCPU, wherever it was written.
-        let stores = if block.border {
-            block.defs | block.changed
-        } else {
-            0
-        };
+        let stores = (block.defs | block.changed) & all_if(block.border);
         let loads = block.reads & !block.comes;
         let part = &mut parts[block.part];
-        part.add(block.sums, [loads, stores], block.often);
-        part.moves(changed, block.leaves);
+        part.add(block.sums, [loads & !plan, stores & !plan], block.often);
+        part.add_moves(changed & !plan & all_if(block.leaves != 0), block.leaves);
         let mut lead = |to: u16, share: u32| {
-            if share == 0 {
-                return;
-            }
             let to = &blocks.all[usize::from(to)];
+            let of = !plan & all_if(share != 0);
             let moves = to.comes & !has | changed & !to.changed;
-            parts[block.part].moves(moves, share);
+            parts[block.part].add_moves(moves & of, share);
             if to.part != block.part && !block.border {
-                cross(parts, block, to, share);
+                cross(parts, block, to, of, share);
             }
         };
         lead(block.to[0], block.shares[0]);
@@ -1362,11 +1404,8 @@ fn count(blocks: &Blocks, parts: &mut [Part]) {
     for at in (1..parts.len()).rev() {
         let (before, rest) = parts.split_at_mut(at);
         let (part, around) = (&rest[0], &mut before[rest[0].parent]);
-        for (all, uses) in around.uses.iter_mut().zip(part.uses) {
-            *all += uses;
-        }
-        for (all, moves) in around.moves.iter_mut().zip(part.moves) {
-            *all += moves;
+        for (all, counts) in around.counts.iter_mut().zip(part.counts) {
+            *all += counts;
         }
         around.used |= part.used;
         around.plan += part.plan;
@@ -1423,14 +1462,14 @@ fn exchange(
     kept: u32,
     gains: &mut Vec<u64>,
 ) -> bool {
-    let gain = |at: usize| part.uses[at].saturating_sub(part.moves[at]);
+    let gain = |at: usize| part.uses(at).saturating_sub(part.moves(at));
     // One that has none around the part comes in and goes out besides.
     let gain_alone = |at: usize| gain(at).saturating_sub(part.crosses[at]);
     // What one that has a home loses without it: its uses, and the moves out and in at each border, or at
     // the ways in and out of the part.
     let loss = |at: usize, in_plan: bool| {
         if in_plan {
-            part.uses[at]
+            part.uses(at)
                 .saturating_add(part.ways)
                 .saturating_add(part.plan)
         } else {
@@ -1442,7 +1481,7 @@ fn exchange(
     gains.clear();
     for at in members(part.used & !held & class) {
         let gain = if plan.host(at).is_some() {
-            part.uses[at]
+            part.uses(at)
         } else {
             gain_alone(at)
         };
