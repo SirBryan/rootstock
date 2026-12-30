@@ -132,8 +132,22 @@ impl Registers {
                 Field::LowVector(at) => words.push(load(random, area, word >> at & 15)),
             }
         }
-        words.push(word);
+        // What it says itself, and no other one said before.
+        if random.below(4) == 0 {
+            words.push(CLEAR_FPSR);
+            words.push(word);
+            tell(words);
+        } else {
+            words.push(word);
+        }
     }
+}
+
+/// Adds what FPSR says to the sum of that.
+fn tell(words: &mut Vec<u32>) {
+    words.push(READ_FPSR);
+    words.push(0x8a00_0000 | TOLD_BY << 16 | TELLS << 5 | TELLS);
+    words.push(0x8b00_0000 | TELLS << 16 | TOLD << 5 | TOLD);
 }
 
 /// LDR X or LDR W of an integer.
@@ -224,6 +238,17 @@ fn quotient(random: &mut Random, registers: &Registers, words: &mut Vec<u32>) {
     words.push(0x1f00_0000 | form | double | n << 16 | d << 10 | factor << 5 | to);
 }
 
+/// FMLA or FMLS of two or four lanes, half a register: what is above them gets zero, whatever a mode of rounding makes of zero less zero.
+fn halves(random: &mut Random, registers: &Registers, words: &mut Vec<u32>) {
+    let (form, area) = [(0x0e40_0c00, 0), (0x0e20_cc00, 1)][random.below(2) as usize];
+    let [n, m, d] = [(); 3].map(|()| registers.vector(random));
+    words.push(set_fpcr([MODES, OTHER_MODES][random.below(2) as usize]));
+    let new = [n, m, d][random.below(3) as usize];
+    words.push(load(random, area, new));
+    let less = (random.below(2) as u32) << 23;
+    words.push(form | less | m << 16 | n << 5 | d);
+}
+
 /// The words of a loop.
 fn body(random: &mut Random, likely: &[&Vec<u32>], all: &[&Vec<u32>]) -> Vec<u32> {
     let mut others = (0..19).collect::<Vec<u32>>();
@@ -240,9 +265,10 @@ fn body(random: &mut Random, likely: &[&Vec<u32>], all: &[&Vec<u32>]) -> Vec<u32
         let form = forms[random.below(forms.len() as u64) as usize];
         let form = form[random.below(form.len() as u64) as usize];
         let start = words.len();
-        match random.below(12) {
+        match random.below(13) {
             0 => counts(random, &registers, &mut words),
             1 => quotient(random, &registers, &mut words),
+            2 => halves(random, &registers, &mut words),
             _ => registers.floats(random, form, &mut words),
         }
         match random.below(16) {
@@ -250,11 +276,7 @@ fn body(random: &mut Random, likely: &[&Vec<u32>], all: &[&Vec<u32>]) -> Vec<u32
                 let register = registers.vector(random);
                 words.push(0x4ee0_8400 | register << 16 | SUMS << 5 | SUMS);
             }
-            6 | 7 => {
-                words.push(READ_FPSR);
-                words.push(0x8a00_0000 | TOLD_BY << 16 | TELLS << 5 | TELLS);
-                words.push(0x8b00_0000 | TELLS << 16 | TOLD << 5 | TOLD);
-            }
+            6 | 7 => tell(&mut words),
             8 | 9 => words.push(CLEAR_FPSR),
             10 => words.push(set_fpcr([MODES, OTHER_MODES][random.below(2) as usize])),
             11 | 12 => {
@@ -296,7 +318,8 @@ fn number(random: &mut Random, size: Size, special: u64) -> u64 {
     if random.below(8) >= special {
         return plain(random, size);
     }
-    match random.below(4) {
+    match random.below(5) {
+        4 => without_end(random, size),
         3 => between_integers(random, size),
         0 => {
             let fbits = [0, 0, 1, 16, 31][random.below(5) as usize];
@@ -306,6 +329,19 @@ fn number(random: &mut Random, size: Size, special: u64) -> u64 {
         1 => a64_tests::values::tiny(random, size),
         _ => float(random, size),
     }
+}
+
+/// A quiet NaN, or an infinity or zero, whose product is one.
+fn without_end(random: &mut Random, size: Size) -> u64 {
+    let (sign, fraction) = match size {
+        Size::H => (15, 10),
+        Size::S => (31, 23),
+        _ => (63, 52),
+    };
+    let infinity = (1 << sign) - (1 << fraction);
+    let payload = random.bits() & 0xff;
+    let quiet = infinity | 1 << (fraction - 1) | payload;
+    random.below(2) << sign | [quiet, infinity, 0][random.below(3) as usize]
 }
 
 /// A number that is rounded to one of two integers, some of them the last that others hold.

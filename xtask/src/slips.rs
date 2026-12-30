@@ -15,7 +15,7 @@ struct Slips {
     all: &'static [(&'static str, &'static str, &'static str)],
 }
 
-const SLIPS: [Slips; 4] = [PAIRS, ZEROS, LANES, SHORT];
+const SLIPS: [Slips; 5] = [PAIRS, ZEROS, LANES, SHORT, NANS];
 
 /// Which store-exclusives go by the value.
 const PAIRS: Slips = Slips {
@@ -157,6 +157,55 @@ const SHORT: Slips = Slips {
         "fpsr, 1 << INEXACT)",
         "fpsr, 1)",
     )],
+};
+
+/// And for NaNs that come often.
+const NANS: Slips = Slips {
+    file: "crates/xlate/src/fp/nans.rs",
+    test: LEARNT,
+    many: ("LEARNT", "6000"),
+    all: &[
+        (
+            "zeros above two lanes are left as they come",
+            "Lanes::Low => !turned[1],",
+            "Lanes::Low => true,",
+        ),
+        (
+            "the factor's NaN goes before the addend's",
+            "[(vn, turned[1]), (va, turned[0])]",
+            "[(va, turned[0]), (vn, turned[1])]",
+        ),
+        (
+            "zero times infinity is nothing beside a NaN",
+            "Alu::Or, RCX, RDX)",
+            "Alu::Or, RCX, RCX)",
+        ),
+        (
+            "of two NaNs the second counts",
+            "for from in [vm, vn] {",
+            "for from in [vn, vm] {",
+        ),
+        (
+            "a quiet NaN goes before a number",
+            "            (n, m) = (t, u);\n",
+            "",
+        ),
+        (
+            "a comparison with a NaN is told to nobody",
+            "let numbers = self.asm.skip_if(Cc::Np);\n        self.tell_invalid();",
+            "let numbers = self.asm.skip_if(Cc::Np);",
+        ),
+        (
+            "a number out of reach is told to nobody",
+            "let in_reach = self.asm.skip_if(Cc::E);\n        self.tell_invalid();",
+            "let in_reach = self.asm.skip_if(Cc::E);",
+        ),
+        (
+            "the least integer is out of reach",
+            "self.asm.vector(VPANDN, w, u, w);\n        self.lanes_to_general(packed, RAX, w);",
+            "self.lanes_to_general(packed, RAX, w);",
+        ),
+    ],
 };
 
 pub(crate) fn run(root: &Path) -> ExitCode {
