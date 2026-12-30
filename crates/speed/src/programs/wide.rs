@@ -73,7 +73,8 @@ struct World<'a> {
     free: AtomicU64,
 }
 
-const ADDRESS: u64 = 0x7fff_ffff_fff8;
+/// Of 48 bits: programs of Linux on arm64 have as many, half of them above those of x86-64.
+const ADDRESS: u64 = 0xffff_ffff_fff8;
 
 /// Names of methods are addresses, some bytes apart.
 const fn selector(number: usize) -> u64 {

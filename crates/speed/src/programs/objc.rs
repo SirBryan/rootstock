@@ -43,7 +43,8 @@ unsafe impl Zero for Object {}
 // SAFETY: as above.
 unsafe impl Zero for Class {}
 
-const ADDRESS: u64 = 0x7fff_ffff_fff8;
+/// Of 48 bits: programs of Linux on arm64 have as many, half of them above those of x86-64.
+const ADDRESS: u64 = 0xffff_ffff_fff8;
 
 fn place(selector: Selector) -> u64 {
     (selector >> 3 ^ selector) & 15
