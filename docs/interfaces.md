@@ -1050,6 +1050,8 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
 - **Where the kernel's translated code begins stands in the image's header**: `ImageHeader.own_cpus` has from bit 16 (`KERNELS_CODE`) on how many MiB before the end of `Boot.cache` that is, as the VMM gave it, rounded down to
   2 MiB. The code fills some 40 MiB from there up. No other code runs as much, so where a host has few large pages a VMM takes some for it before the guest has its memory. It is a hint that nothing else rests on: a wrong one
   costs these pages. It doesn't hold where the memory for code is less than eight times as long, as the kernel's part is smaller then, and a VMM leaves it. 0: the monitor is older and doesn't say.
+- **Where the heap ends and translated code begins, the monitor decides** as it starts, if the VMM put one right behind the other. It writes `Boot.heap` and `Boot.cache` anew then, `cache.at` last, so a VMM
+  can tell the memory of translated code from the rest while the machine runs. The VMM's own two lengths count for their sum alone, and a VMM that doesn't look there loses nothing.
 - **ARM physical addresses below 4 GiB are placed elsewhere** (`Boot::guest_physical`), since the x86 APIC pages would fall into the ARM machine's PCI window.
 - **Device access: the monitor does one plain `mov` of 1 to 8 bytes at the device's guest-physical address**, which leaves the VM as an ordinary MMIO exit. Doorbells with an `ioeventfd` then work
   as they do for x86-64 guests. What the guest maps as ARM device memory always goes this way; what it maps as normal memory is mapped, whatever is behind it.
