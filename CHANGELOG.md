@@ -12,6 +12,7 @@ Monitor ABI 8, as before.
 
 ### Fixed
 
+- Guests with more than 32 GiB of memory start on x86-64. In all betas before this one they ended at once with "the heap has no room for page tables". They may have up to 192 GiB, as before, and whoever gives more, or too little to the monitor for that many vCPUs, reads so in a sentence.
 - In all betas before this one, up to 900 KB of what was translated last before a machine shut down could be missing from the translation file, once the
   monitor's memory was in small pieces. The next start translated it again. Now it is written, and the monitor's log says so if anything on its way to the
   file is not in it.

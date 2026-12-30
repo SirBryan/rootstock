@@ -56,7 +56,15 @@ pub(crate) fn make(cpus: usize) {
     } else {
         0
     };
-    let order = shares::page_tables(heap::left(), cpus as u64);
+    let (left, memory) = (heap::left(), ram.len);
+    let too_little = || -> ! {
+        log::crash(format_args!(
+            "the monitor has {} MiB for its tables, too little for a guest with {} GiB of memory and {cpus} vCPUs: it needs more, or the guest less of either",
+            left * FRAME / (1 << 20),
+            memory / layout::GIB
+        ))
+    };
+    let order = shares::page_tables(left, cpus as u64);
     // Each vCPU has a power of two of frames, of which the first few hold words about the others and the RAM.
     let all = 1usize << order;
     let shape = |frames| Shape {
@@ -69,7 +77,11 @@ pub(crate) fn make(cpus: usize) {
         slice: SLICE,
     };
     let fits = |frames: &usize| shape(*frames).cpu_words() <= all * 512;
-    let shape = shape((1..all).rev().find(fits).unwrap_or_default());
+    // `Shadow::new` takes no fewer than 16.
+    let Some(frames) = (16..all).rev().find(fits) else {
+        too_little()
+    };
+    let shape = shape(frames);
     let shared = (shape.shared_words() / 512).next_power_of_two().ilog2();
     let (Some(shared), Some(cpus), Some(of_pages)) = (
         zeroed(shared as usize),
@@ -79,7 +91,7 @@ pub(crate) fn make(cpus: usize) {
         // 8 bytes for each 4 KiB of the RAM: 128 MiB for 64 GiB.
         zeroed_row(pages.div_ceil(512).max(1) as u64),
     ) else {
-        log::crash(format_args!("the heap has no room for page tables"))
+        too_little()
     };
     MEMORY.set(Memory {
         shape,

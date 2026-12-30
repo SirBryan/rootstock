@@ -2115,6 +2115,64 @@ mod tests {
         assert_eq!(outcome.end, End::Off, "{}\n{}", outcome.log, outcome.cpus);
     }
 
+    /// A program at the end of the memory, for sizes around and far above 32 GiB, from which on the monitor's table of all pages is larger than any
+    /// block of its heap. The host gives only what is touched.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it asks the host for all of the memory at once"]
+    fn a_machine_may_have_more_than_32_gib_of_memory() {
+        const CODE: [u32; 9] = [
+            0x1000_8001, // adr x1, 0x1000 further on
+            0xd282_4682, // mov x2, #0x1234
+            0xf900_0022, // str x2, [x1]
+            0xf940_0023, // ldr x3, [x1]
+            0xcb02_0063, // sub x3, x3, x2
+            0xb500_0003, // cbnz x3, . : for ever if it is another
+            0xd2b0_8000, // mov x0, #0x84000000
+            0x9100_2000, // add x0, x0, #8: SYSTEM_OFF
+            0xd400_0002, // hvc #0
+        ];
+        for gib in [31, 32, 33, 70, 191] {
+            let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+            of_size(&mut machine, gib);
+            machine.arm_entry = machine.ram.at + machine.ram.len - (2 << 20);
+            let bytes = CODE.iter().flat_map(|word| word.to_le_bytes()).collect();
+            machine.load.push((machine.arm_entry, bytes));
+            let outcome = machine.run().unwrap();
+            let told = format!("{gib} GiB\n{}\n{}", outcome.log, outcome.cpus);
+            assert_eq!(outcome.end, End::Off, "{told}");
+        }
+    }
+
+    /// What it can't have it says in a sentence, before the guest does anything.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it asks the host for all of the memory at once"]
+    fn a_machine_that_is_too_large_says_what_is_too_much() {
+        // GiB, vCPUs, the monitor's heap in MiB.
+        for (gib, cpus, heap, says) in [
+            (192, 1, 1024, "192 GiB of memory: 191 GiB is the most"),
+            (
+                70,
+                32,
+                256,
+                "too little for a guest with 70 GiB of memory and 32 vCPUs",
+            ),
+        ] {
+            let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+            of_size(&mut machine, gib);
+            (machine.cpus, machine.heap) = (cpus, heap << 20);
+            machine.own_cpu = false;
+            let outcome = machine.run().unwrap();
+            assert_eq!(outcome.end, End::Crash, "{}", outcome.log);
+            assert!(outcome.log.contains(says), "{}", outcome.log);
+        }
+    }
+
+    /// Has a machine with so much memory, and its monitor with what it needs for that: 8 bytes for each 4 KiB, as long as half of it is for the code.
+    fn of_size(machine: &mut Machine<'_>, gib: u64) {
+        machine.ram.len = gib << 30;
+        machine.heap = (256 << 20) + (machine.ram.len / 256).next_multiple_of(2 << 20);
+    }
+
     /// Each vCPU enters a line of instructions at every one of them. That is a unit for each, most with 512 instructions, and all
     /// together need more than the monitor has for them. The second start finds more of them in the file than it may have at hand.
     ///
@@ -2572,6 +2630,20 @@ mod tests {
         }
         assert!(failed.is_empty(), "{failed:?}");
         ran_in_regions(3);
+    }
+
+    /// Linux takes what it needs from the end of its memory, and has 64 bytes for each page of it.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; not in QEMU: it asks the host for all of the memory at once"]
+    fn linux_uses_more_than_32_gib_of_memory() {
+        let (kernels, initramfs) = linux();
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let mut machine = start(&monitor, &(kernels[0].clone(), 4), &initramfs, "");
+        of_size(&mut machine, 33);
+        let outcome = machine.listen(|line, _| println!("{line}")).run().unwrap();
+        let is_done = outcome.console.contains("guest: all is well");
+        let log = format!("{}\n{}", outcome.log, outcome.cpus);
+        assert!(is_well(&outcome) && is_done, "{log}");
     }
 
     /// A program is moved to each vCPU in turn, for which the one before has to interrupt it.

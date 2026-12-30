@@ -262,8 +262,20 @@ fn check(b: &Boot) {
             log::crash(format_args!("a span of ours is {low:x?}"));
         }
     }
-    if b.ram.len == 0 || !(b.ram.at | b.ram.len).is_multiple_of(LARGE) || end(b.ram) > RAM_END {
-        log::crash(format_args!("RAM is {:x?}", b.ram));
+    let memory = b.ram.len;
+    if memory == 0 || !(b.ram.at | memory).is_multiple_of(LARGE) {
+        log::crash(format_args!(
+            "the guest is to have {} KiB of memory, at {:#x}: it takes whole pieces of 2 MiB",
+            memory / 1024,
+            b.ram.at
+        ));
+    }
+    if end(b.ram) > RAM_END {
+        log::crash(format_args!(
+            "the guest is to have {} GiB of memory: {} GiB is the most on this machine",
+            memory.div_ceil(GIB),
+            RAM_END.saturating_sub(b.ram.at) / GIB
+        ));
     }
     const ARM_PAGE: u64 = 64 << 10;
     let more = b.firmware;
