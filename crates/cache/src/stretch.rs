@@ -2,7 +2,7 @@
 //!
 //! The units of a page were made at different times, so they lie all over the area, and dropping the oldest pages leaves short pieces
 //! everywhere: a long one comes about when nearly everything is gone. So whoever needs one has those units go that lie next to each
-//! other, whatever their pages, in the next stretch of the area that is long enough. It begins where the last one ended, so that it's not
+//! other, whatever their pages, in the next stretch of the area that is long enough. It begins behind the piece that the last one was for, so that it's not
 //! always the same ones that go. Until its maker comes for it, it is held for it, or others would take a piece out of it, and whoever
 //! comes back late would find it too short each time: see [`Extents::hold`](crate::extents::Extents::hold). Of many stretches to take the one with the fewest units, or with those that sleep, saves nothing: they
 //! are all alike.
@@ -236,7 +236,7 @@ impl Inner {
         true
     }
 
-    /// At least `len` bytes in one piece, all of them units' or free and held for nobody, behind the last ones that this returned. It `passes`
+    /// At least `len` bytes in one piece, all of them units' or free and held for nobody, behind the last such piece. It `passes`
     /// by the shelves on which the blocks of units lie, as a whole unit goes for each block.
     fn next_stretch(&mut self, level: usize, len: u32, passes: bool) -> Option<Range<u32>> {
         let end = self.code[level].area.len() / GRAIN * GRAIN;
@@ -262,7 +262,8 @@ impl Inner {
                     (start, at) = (end, end);
                     continue;
                 }
-                self.swept[level] = at;
+                // What its last unit leaves behind that is the first part of the next one, or it would stay free and too short.
+                self.swept[level] = start + len.next_multiple_of(GRAIN);
                 return Some(start..at);
             }
         }
