@@ -142,6 +142,26 @@ hold, at 17 instructions each.
 
 The model has 6 instructions a cycle, 320 in flight, two caches of data and guessed branches, but nothing that limits fetching code, and it saw windows of 25,000 instructions with a predictor that had learnt nothing before them.
 
+### Beside another translator
+
+Another translator from ARM to x86-64 ran 31 programs beside ours (232f42130) on a Zen 4 on 30 December 2026: 20 of `crates/speed` and 11 real ones, the same files for both. Compared are the x86-64 instructions that the translated code executes, without the translators' own work, in one run each,
+as such a count hardly changes. **Cycles were not compared, so this says nothing of time.** Ours executes fewer in all 11 real programs, by 1 % (the C compiler) to 58 % (SHA-512 by the CPU's instructions), and in 11 of the small ones, by 2 to 77 %. (Of `awk` the count for ours is from a run with as few environment variables as theirs had: awk itself does a fifth more work then, and ours is 16 % below theirs.) It executes more in these nine:
+
+| | interp | objc | scanner | deep | tree | wide | hash | msort | script |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Ours beside theirs | +25 % | +14 % | +12 % | +9 % | +6 % | +6 % | +5 % | +4 % | +4 % |
+| The same, if theirs keeps the flags over calls and returns | +20 % | +15 % | +9 % | +9 % | -1 % | +3 % | -5 % | -8 % | -1 % |
+| Ours with macOS's homes, and one for X29 in the place of X9's | -1.6 % | -6.1 % | -1.3 % | -12.9 % | -6.0 % | -2.2 % | -5.3 % | -5.1 % | -4.8 % |
+| Ours with a shorter lookup at BR and BLR, a trial that wasn't safe | -11.5 % | -6.7 % | 0 | 0 | 0 | -2.6 % | 0 | -7.0 % | 0 |
+
+The last two lines are what ours would lose by a change of ours. These three things are most of it, and none is in:
+
+- **Theirs takes the flags for undefined behind a call and a return.** ARM's architecture doesn't say so, and some code reads them there ([below](#flags)). With a setting it keeps them, as ours does, and then runs 3 to 13 % more in seven of the nine.
+- **X29 has no home**, neither in Linux's nor in macOS's plan. These small programs are LLVM's, with a frame pointer in each function. Real programs run more instructions if X2 gives its home to X29: `sort` 4.2 %, SQLite 2.0, Lua 1.7, awk 1.3, gzip 1.1, Python 0.2, and only the C compiler 0.4 % fewer. The units of an opening of
+  Preview, made again with macOS's homes, have 0.3 % fewer at best, with X29 for X9.
+- **A lookup by a table of each thread's own**, which compares and jumps through memory, takes 4.6 % of the instructions from Lua, 3.6 from Python, 2.8 from SQLite, 2.7 from `sort`, 0.8 from the C compiler and nothing from gzip. The same with a table that has a place for every address took 1.2 % off the cycles of Python and 3.2 off
+  Lua's, on a machine with other work. With several vCPUs or programs somebody has to empty it, which these trials didn't do.
+
 ### Flags
 
 **What is left of the flags.** A save is three instructions, there because something overwrites EFLAGS before the next comparison, or because a call or a return leaves the unit, and hardly anybody reads
