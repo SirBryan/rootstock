@@ -1210,6 +1210,9 @@ impl<'a> Machine<'a> {
                 "run-vm: one read of the translation file took {longest:?}"
             );
         }
+        if let Some(late) = common.store.as_ref().and_then(|stored| stored.late.told()) {
+            let _ = writeln!(log, "run-vm: {late}");
+        }
         let outcome = Outcome {
             timeline: timeline(&log)
                 .and_then(|(at, len)| common.low.copy(at, len))

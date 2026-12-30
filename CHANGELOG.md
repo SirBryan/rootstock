@@ -28,6 +28,7 @@ Monitor ABI 8, as before.
 - A loop that takes roots of negative numbers no longer stops the virtual processor for each of them. Compilers make such loops of `sqrt(d > 0 ? d : 0)`, as in a ray tracer.
 - If the monitor had no memory left just as it was to write code to the translation file, that code was left out of it. Now it goes there once there is some, or a
   little at a time as the machine shuts down.
+- On a host that keeps nothing of the translation file in memory, `bin/linux` could ask for a part of it again and again and never have it whole. It then translated that code anew.
 
 ### Faster
 

@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use abi::{Call, Do, ITEMS, Item};
@@ -21,8 +21,10 @@ const PAGE: u64 = 4096;
 const AHEAD: u64 = 128 << 10;
 /// A read has so many bytes at most.
 const LONGEST: u64 = 1 << 20;
-/// So many ranges are read from the disk or kept at once.
+/// So many ranges are asked of the disk at once.
 const MOST: usize = 128;
+/// So many bytes of what it gave are kept, a page at least for each range.
+const KEPT: u64 = 16 << 20;
 /// So often a thread that sleeps looks whether the machine has ended.
 const LOOK: i32 = 5;
 
@@ -117,8 +119,48 @@ pub(crate) struct Stored {
     more: Condvar,
     /// The microseconds of the longest read from the disk.
     longest: AtomicU64,
+    pub(crate) late: Late,
     /// The host has nothing in memory, and a read from the disk takes so much longer.
     takes: Option<Duration>,
+}
+
+/// The calls to read of which something was late.
+#[derive(Default)]
+pub(crate) struct Late {
+    all: AtomicU64,
+    /// Of those, so many had items that follow one another in the file, as those of one part do whose memory lies in several places.
+    in_pieces: AtomicU64,
+    /// And of so many of these some were there and others not.
+    in_part: AtomicU64,
+}
+
+impl Late {
+    fn note(&self, its: &[Item]) {
+        let is_late = |item: &Item| item.done.load(SeqCst) == LATE;
+        if !its.iter().any(is_late) {
+            return;
+        }
+        self.all.fetch_add(1, SeqCst);
+        let pieces = its
+            .windows(2)
+            .filter(|two| two[0].to.checked_add(two[0].len) == Some(two[1].to));
+        let mut are_late = pieces.map(|two| [is_late(&two[0]), is_late(&two[1])]);
+        let is_in_part = are_late.clone().any(|[one, other]| one != other);
+        self.in_pieces
+            .fetch_add(u64::from(are_late.next().is_some()), SeqCst);
+        self.in_part.fetch_add(u64::from(is_in_part), SeqCst);
+    }
+
+    /// What the log says of them. `None`: there were none.
+    pub(crate) fn told(&self) -> Option<String> {
+        let [all, in_pieces, in_part] =
+            [&self.all, &self.in_pieces, &self.in_part].map(|count| count.load(SeqCst));
+        (all != 0).then(|| {
+            format!(
+                "of the calls to read the translation file {all} found something late, {in_pieces} of them with pieces of one part, of which {in_part} had some and not all"
+            )
+        })
+    }
 }
 
 #[derive(Default)]
@@ -128,8 +170,9 @@ struct Disk {
     is_over: bool,
 }
 
-/// A range of the file that comes from the disk, or has come and is kept until it is asked for again. So whoever asks gets on even where the
-/// host has no memory to keep the file's pages, or doesn't tell what it has.
+/// A range of the file that comes from the disk, or has come and is kept for whoever asks again. So they get on even where the host has no memory
+/// to keep the file's pages, or doesn't tell what it has. It stays when they have had it, unless the host has it by then: they may need it with
+/// others, for which they ask again with all of them.
 struct Brought {
     at: u64,
     len: u64,
@@ -141,11 +184,40 @@ enum How {
     Read,
     /// The same, and a list has written there meanwhile.
     Void,
-    Here(Vec<u8>),
+    Here(Arc<Vec<u8>>),
+    /// The same, and somebody has had it.
+    Had(Arc<Vec<u8>>),
     Failed,
 }
 
+impl Brought {
+    fn is_on_its_way(&self) -> bool {
+        matches!(self.how, How::Asked | How::Read | How::Void)
+    }
+}
+
 impl Disk {
+    /// Whether the disk may be asked for one more.
+    fn has_room(&self) -> bool {
+        self.ranges.iter().filter(|its| its.is_on_its_way()).count() < MOST
+    }
+
+    /// Lets go of what is more than [`KEPT`]: first of what somebody has had, and then of what came first.
+    fn keeps_few(&mut self) {
+        let size = |its: &Brought| its.len.max(PAGE);
+        let kept = self.ranges.iter().filter(|its| !its.is_on_its_way());
+        let mut kept: u64 = kept.map(size).sum();
+        while kept > KEPT {
+            let had = |its: &Brought| matches!(its.how, How::Had(_));
+            let had = self.ranges.iter().position(had);
+            let Some(n) = had.or_else(|| self.ranges.iter().position(|its| !its.is_on_its_way()))
+            else {
+                return;
+            };
+            kept -= size(&self.ranges.remove(n));
+        }
+    }
+
     fn find(&self, at: u64, len: u64) -> Option<usize> {
         let mut ranges = self.ranges.iter();
         ranges.position(|its| (its.at, its.len) == (at, len))
@@ -159,7 +231,7 @@ impl Disk {
             }
             match its.how {
                 How::Read => its.how = How::Void,
-                How::Here(_) => return false,
+                How::Here(_) | How::Had(_) => return false,
                 How::Asked | How::Void | How::Failed => {}
             }
             true
@@ -181,6 +253,7 @@ impl Stored {
             disk: Mutex::default(),
             more: Condvar::new(),
             longest: AtomicU64::new(0),
+            late: Late::default(),
             takes,
         })
     }
@@ -272,13 +345,15 @@ impl Stored {
             .get(place as usize..)
             .and_then(|places| places.get(..count as usize));
         its.is_some_and(|its| {
-            its.iter().all(|item| {
+            let are_read = its.iter().all(|item| {
                 let is_read = item.what == Do::Read as u32;
                 if is_read {
                     item.done.store(self.copy(low, item), SeqCst);
                 }
                 is_read
-            })
+            });
+            self.late.note(its);
+            are_read
         })
     }
 
@@ -292,14 +367,20 @@ impl Stored {
         if let Some(mut disk) = lock_now(&self.disk)
             && let Some(n) = disk.find(at, len)
         {
-            if let How::Asked | How::Read | How::Void = disk.ranges[n].how {
-                return LATE;
-            }
-            let its = disk.ranges.remove(n);
-            drop(disk);
-            let How::Here(bytes) = its.how else {
-                return FAILED;
+            let bytes = match &disk.ranges[n].how {
+                How::Asked | How::Read | How::Void => return LATE,
+                How::Here(bytes) | How::Had(bytes) => Arc::clone(bytes),
+                How::Failed => {
+                    disk.ranges.remove(n);
+                    return FAILED;
+                }
             };
+            if self.is_in_memory(item) {
+                disk.ranges.remove(n);
+            } else {
+                disk.ranges[n].how = How::Had(Arc::clone(&bytes));
+            }
+            drop(disk);
             return had(low.put(item.at, &bytes).is_ok());
         }
         if self.is_in_memory(item) {
@@ -309,15 +390,8 @@ impl Stored {
         let Some(mut disk) = lock_now(&self.disk) else {
             return LATE;
         };
-        if disk.ranges.len() == MOST {
-            let is_done = |its: &Brought| matches!(its.how, How::Here(_) | How::Failed);
-            let Some(n) = disk.ranges.iter().position(is_done) else {
-                return LATE;
-            };
-            disk.ranges.remove(n);
-        }
         // Another vCPU may have asked for it since.
-        if disk.find(at, len).is_none() {
+        if disk.has_room() && disk.find(at, len).is_none() {
             let how = How::Asked;
             disk.ranges.push(Brought { at, len, how });
             self.more.notify_one();
@@ -366,9 +440,10 @@ impl Stored {
             if let Some(n) = disk.find(at, len) {
                 match (&disk.ranges[n].how, had) {
                     (How::Void, _) => _ = disk.ranges.remove(n),
-                    (_, true) => disk.ranges[n].how = How::Here(bytes),
+                    (_, true) => disk.ranges[n].how = How::Here(Arc::new(bytes)),
                     (_, false) => disk.ranges[n].how = How::Failed,
                 }
+                disk.keeps_few();
             }
         }
     }
@@ -475,6 +550,85 @@ mod tests {
             }
             stored.end();
         });
+    }
+
+    /// The monitor's memory for one part may lie in several places, which makes several items of it, and it asks for all of them until all are
+    /// there at once.
+    #[test]
+    fn items_of_one_part_that_the_disk_gave_one_after_the_other_are_all_there_in_the_end() {
+        let (_, low) = stored();
+        let file = tempfile();
+        // Nothing was ever written there, so no memory has it, however often it is read.
+        file.set_len(LEN).unwrap();
+        let stored = Stored::new(file, LEN, None).unwrap();
+        let its = [0, PAGE].map(|at| item(Do::Read, at, at, PAGE));
+        std::thread::scope(|scope| {
+            scope.spawn(|| stored.read_slowly());
+            let is_read = |at| {
+                let disk = lock(&stored.disk);
+                let n = disk.find(at, PAGE);
+                n.is_none_or(|n| !disk.ranges[n].is_on_its_way())
+            };
+            let since = Instant::now();
+            let waits = || {
+                while ![0, PAGE].into_iter().all(is_read) && since.elapsed().as_secs() < 10 {
+                    std::thread::yield_now();
+                }
+            };
+            // The first one is through before anybody asks for the second.
+            assert_eq!(stored.copy(&low, &its[0]), LATE);
+            waits();
+            let asked = (1..=100).find(|_| {
+                let had = its.each_ref().map(|item| stored.copy(&low, item));
+                waits();
+                had == [DONE; 2]
+            });
+            stored.end();
+            assert!(asked.is_some(), "one of them was late each time");
+        });
+    }
+
+    #[test]
+    fn the_log_says_how_many_calls_found_a_part_in_pieces_and_not_whole() {
+        let late = Late::default();
+        assert_eq!(late.told(), None);
+        for (tos, dones) in [
+            ([0, PAGE], [DONE, DONE]),
+            ([0, 2 * PAGE], [DONE, LATE]),
+            ([0, PAGE], [LATE, LATE]),
+            ([0, PAGE], [DONE, LATE]),
+        ] {
+            let its = [0, 1].map(|n| item(Do::Read, 0, tos[n], PAGE));
+            (its.iter().zip(dones)).for_each(|(item, done)| item.done.store(done, SeqCst));
+            late.note(&its);
+        }
+        let told = late.told().unwrap();
+        assert!(
+            told.contains(" 3 found something late, 2 of them ") && told.contains(" 1 had some"),
+            "{told}"
+        );
+    }
+
+    #[test]
+    fn what_was_had_and_then_what_came_first_makes_room_for_what_comes() {
+        let mut disk = Disk::default();
+        let most = KEPT / PAGE;
+        for at in 0..most + 2 {
+            let how = match at {
+                0 => How::Asked,
+                3 => How::Had(Arc::default()),
+                _ => How::Here(Arc::default()),
+            };
+            disk.ranges.push(Brought { at, len: 1, how });
+        }
+        disk.keeps_few();
+        let is_there = |disk: &Disk| [0, 1, 2, 3].map(|at| disk.find(at, 1).is_some());
+        assert_eq!(is_there(&disk), [true, true, true, false]);
+        let (at, how) = (most + 2, How::Here(Arc::default()));
+        disk.ranges.push(Brought { at, len: 1, how });
+        disk.keeps_few();
+        assert_eq!(is_there(&disk), [true, false, true, false]);
+        assert_eq!(disk.ranges.len() as u64, most + 1);
     }
 
     #[test]
