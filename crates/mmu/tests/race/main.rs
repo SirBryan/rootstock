@@ -681,12 +681,17 @@ mod tests {
             let now: Vec<_> = entries.into_iter().map(|at| (at, on.read(at))).collect();
             let then = mmu::unwritten(&on, &shape, at);
             let mut w = on.step();
-            if let Some((_, noted)) = w.noted.get(&page).filter(|(word, _)| then == Some(*word)) {
-                let is_same = |(at, entry): &(u64, _)| noted.get(at).is_none_or(|was| was == entry);
-                let same = now.iter().all(is_same);
+            // What he read himself is as old as the first look at the word: others may have written, and all kept the page again, before the second.
+            let is_known = |word| first == Some(word) && then == Some(word);
+            if let Some((_, noted)) = w.noted.get(&page).filter(|(word, _)| is_known(*word)) {
+                let was = |(at, entry): &(u64, _)| noted.get(at).filter(|was| *was != entry);
+                let other = now.iter().find_map(|it| Some((it.0, *was(it)?, it.1)));
                 w.guest.counts.by_word += 1;
-                if !same {
-                    w.fail("a table was written, and its page's word is the same");
+                if let Some((at, was, is)) = other {
+                    let what = format!(
+                        "a table was written, and its page's word is the same: {then:x?}, at {at:#x} was {was:x?} and is {is:x?}"
+                    );
+                    w.fail(&what);
                 }
             }
             if let Some(word) = first {
