@@ -37,6 +37,7 @@ Monitor ABI 8, as before.
   [#1](https://github.com/steelbrain/rootstock/pull/1).
 - On arm64 hosts a virtual processor could stop at one access for good, if the system had cleared the access flag of the code that ran, as macOS does.
   Also found and mended by [SirBryan](https://github.com/SirBryan) in [#1](https://github.com/steelbrain/rootstock/pull/1).
+- A program in `run-user` that asks which groups it is in is told that it is in none but its own. In all betas before this one Busybox's shell said of a file that belongs to somebody else that it can't be read.
 
 ### Faster
 
