@@ -281,18 +281,21 @@ mod on {
     /// The same of the store for translated code. If it is full a vCPU has to make room before it can go on.
     fn tell_of_room(cache: &Cache, us: impl Fn(u64) -> u64, now: Option<(u64, u64)>) {
         static GONE: AtomicU64 = AtomicU64::new(0);
+        static BACK: AtomicU64 = AtomicU64::new(0);
         let room = cache.room();
         host::note_ends(&room);
         let RoomLeft {
             code: [programs, kernel],
             notes,
             gone,
+            back,
         } = room;
         let gone = gone[0] + gone[1];
         let went = gone - GONE.swap(gone, Relaxed);
+        let back = back - BACK.swap(back, Relaxed);
         let [(code, at), (room, until)] = [Took::Code, Took::Room].map(|what| cache.longest(what));
         log::log!(
-            "monitor: in the same time: {went} units went to make room; the room for programs' code is {programs} % full, that for the kernel's {kernel} % and that for notes {notes} %; the longest that a vCPU heard nothing as it got new code was {} us, until {}, and as it made room for some {} us, until {}",
+            "monitor: in the same time: {went} units went to make room; the room for programs' code is {programs} % full, that for the kernel's {kernel} % and that for notes {notes} %; {back} units came back that had gone so; the longest that a vCPU heard nothing as it got new code was {} us, until {}, and as it made room for some {} us, until {}",
             us(code),
             When { at, now },
             us(room),
