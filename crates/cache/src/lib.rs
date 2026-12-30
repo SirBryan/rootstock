@@ -1467,9 +1467,13 @@ impl Cache {
                         // The mark is for the pages that the run has now. What was found before may have been cut since, and its jumps
                         // stay as they were then: one may go straight to a page that has left the run, which this vCPU has not found.
                         // What is there now goes only to where whoever has the mark may go, and stands until this vCPU is quiet.
+                        //
+                        // If it still has the mark behind that look, it had it all the time, as nobody else gives it one. Otherwise the page may
+                        // have left the run and come back meanwhile, for a vCPU whose tables still lead there, and nobody has asked this one's.
                         Asking::In => {
                             if let Some((now, found)) = look((number, life), code)
                                 && now == run
+                                && self.may(cpu)(run)
                             {
                                 return found;
                             }

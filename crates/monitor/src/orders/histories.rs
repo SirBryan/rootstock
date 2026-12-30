@@ -5399,6 +5399,64 @@ in_parts! { a_global_page_goes_in_every_program_with_each_tlbi_that_is_for_it of
     a_global_page_goes_in_every_program_with_each_tlbi_that_is_for_it_2_of_2 2
 }
 
+/// A vCPU has walked its tables, and then the page that it found goes from them and from its run. It gets the mark of the run, which
+/// is for the pages that are left there. Before it looks whether its own is one of them, another program's vCPU has that page still, and
+/// brings it back to the run.
+#[test]
+fn a_page_that_comes_back_to_its_run_is_not_for_who_got_the_mark_before() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL);
+    words.extend((0..2).map(|n| (last(1) + n * 8, page(frame(n), GLOBAL))));
+    let runs = [Run(0), Run(PAGE)];
+    let change = [
+        Start,
+        Write(last(0), page(frame(9), GLOBAL)),
+        Dsb,
+        all_at(0, EVERYWHERE),
+        Dsb,
+    ];
+    let others = [&[Await(1)], &runs[..]].concat();
+    let history = History {
+        words,
+        cpus: vec![
+            (A, [&runs[..], &change, &runs].concat()),
+            (B, others.clone()),
+            (A, others),
+        ],
+        units: 32,
+    };
+    hold_stops(&history, &[(2, 1, 150), (0, 0, 0), (2, 1, 200)], &[1, 2, 0]);
+    hold_some(&history);
+}
+
+/// The order in which CI met that first: ORDERS_FIRST=280, 2227.
+#[test]
+fn a_page_that_came_back_to_its_run_in_one_random_order_is_not_found_by_its_mark() {
+    let runs = [0, PAGE, FAR, 0].map(Branch);
+    let turn = |to| [&[Do::Switch(to)][..], &runs].concat();
+    let change = [
+        Write(last(0), page(frame(9), GLOBAL)),
+        Dsb,
+        Tlbi(page_of(0, None, true), EVERYWHERE),
+        Dsb,
+    ];
+    let mut words = mostly_global(GLOBAL, false);
+    words.insert(root(2), to(Some(0)));
+    let history = History {
+        words,
+        cpus: vec![
+            (
+                A,
+                [&runs[..], &turn(B), &change, &runs, &turn(A), &turn(C)].concat(),
+            ),
+            (A, [&runs[..], &turn(C), &turn(B), &turn(A)].concat()),
+            (C, [&runs[..], &turn(A), &runs].concat()),
+        ],
+        units: 48,
+    };
+    let number = (280 << 32) + 2227;
+    assert_eq!(search(&history, number..number + 1), None);
+}
+
 /// EL0 and EL1 run code at one address, of one program after the other.
 #[test]
 fn an_entry_of_one_level_is_not_the_other_levels() {

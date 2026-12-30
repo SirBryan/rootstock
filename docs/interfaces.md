@@ -1303,7 +1303,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     | How much still waits to be freed, when units make room | Nobody's. It is counted for all, so two that make room at once make it once |
     | A space is to be left, and its number free again | A ticket. The last drop that was announced has it, and a vCPU that comes to the space takes it away |
     | Which of a run's pages a vCPU has still to look at | How far the run's log went, and how often the vCPU was made to forget, both read before the walk and again before the mark |
-    | A page's unit that a vCPU found before it asked for the run's mark | Nobody's. It is looked up again with the mark. If the unit was cut meanwhile its jumps are as they were, and one may go straight to a page that has left the run since, which the mark says nothing of |
+    | A page's unit that a vCPU found before it asked for the run's mark | Nobody's. It is looked up again with the mark. If the unit was cut meanwhile its jumps are as they were, and one may go straight to a page that has left the run since, which the mark says nothing of. And behind that look the vCPU has to have the mark still: the page may have left the run and come back to it, for a vCPU whose tables still lead there, which took the mark |
 
 11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu` and the lookup tables among them. So those have two addresses, one for each ring, and `rbp` and
     `lookup` change with the level. Translated code does not notice.

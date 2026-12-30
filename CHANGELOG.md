@@ -17,7 +17,9 @@ Monitor ABI 8, as before.
   monitor's memory was in small pieces. The next start translated it again. Now it is written, and the monitor's log says so if anything on its way to the
   file is not in it.
 - In all betas before 0.1.0-beta.5.1 a program could run another program's code. That version closed one way in which it could happen. The second and rarer one, which its
-  section below names, is closed now too.
+  section below names, is closed now too. So is a third one, which 0.1.0-beta.5.1 has as well: a page of code was taken from one program while another still had it at the
+  same address, and a virtual processor of the first had looked for that page right before. It then ran the page's old code. A test that tries
+  random orders of such steps found it.
 - Once the room for translated code was full, as it is after some minutes with many programs or an iOS simulator, a virtual processor that made room for more finished that
   before it took an interrupt. Now an interrupt can stop it between two pieces of that work, and it goes on afterwards. Where eight wanted room at once, one of them heard nothing
   for up to 2.6 ms in our test, on a Zen 4 with nothing else to do, most of it while it waited for the others.
