@@ -55,9 +55,10 @@ const PIECE: usize = 48;
 /// In a loop of at most so many instructions a turn may be shorter than the way of 16 bytes to memory and back, which takes 5 to 9 cycles.
 const TIGHT: usize = 64;
 /// There a register that each turn has from the one before counts as so many others, as in memory that way is on the chain of all turns.
+const CARRIED: u32 = 8;
 /// With all of them at home the rest may be used so many times as often as one of them, outside: on Zen 4 each read and write of a sum in memory
 /// made a turn 6.5 cycles longer, and each access to another register 0.8.
-const CARRIED: u32 = 8;
+const OTHERS: u32 = 6;
 /// So many registers are stored or loaded before a branch, and more on the way to its target.
 const LEAN: u32 = 2;
 
@@ -583,7 +584,7 @@ impl Part {
         others.sort_unstable_by(|a, b| b.cmp(a));
         let outside: u32 = others[homes - count..].iter().sum();
         let least = members(carried).map(|at| self.uses(at)).min();
-        let is_worth = least.is_some_and(|least| outside <= least.saturating_mul(CARRIED));
+        let is_worth = least.is_some_and(|least| outside <= least.saturating_mul(OTHERS));
         all_if(is_worth) & carried
     }
 
@@ -616,6 +617,8 @@ struct Sums([Set; 4]);
 impl Sums {
     /// So many times two sets fit.
     const PAIRS: usize = 7;
+    /// And so many times three.
+    const THREES: usize = 5;
 
     fn add(&mut self, a: Set, b: Set) {
         let [ones, twos, fours, eights] = &mut self.0;
@@ -824,7 +827,9 @@ pub(crate) fn choose(
         return maps;
     }
     let has_few = maps.homes[usize::from(PLAN)].plan & VECTORS;
-    let cuts = lacks_homes(region, has_few);
+    let lacks = lacks_homes(region, has_few);
+    // SHA-512's rounds count on each instruction of a stretch.
+    let cuts = lacks && steps.len() >= 2 * PIECE && region.rounds.is_none();
     let first = blocks(region, entry, cuts, &mut buffers.blocks);
     order(first, buffers);
     parts(steps.len(), buffers);
@@ -837,7 +842,7 @@ pub(crate) fn choose(
         ..
     } = buffers;
     frequencies(blocks, order, first, parts);
-    scan(blocks, parts, steps);
+    scan(blocks, parts, steps, all_if(lacks) & VECTORS);
     flow(blocks, order, parts, back);
     count(blocks, parts, maps.homes[usize::from(PLAN)].plan);
     for at in 0..parts.len() {
@@ -884,19 +889,25 @@ pub(crate) fn is_system(inst: &Inst) -> bool {
 }
 
 /// Goes through each block once, and notes what doesn't depend on the ways to it.
-fn scan(blocks: &mut Blocks, parts: &mut [Part], steps: &[Step]) {
+/// Of the registers in `dear` a write counts as two uses. In the vCPU it is a store, of which a CPU does fewer in a cycle than loads, and what is
+/// read behind it waits for it, where a read alone is a load that is part of the instruction.
+fn scan(blocks: &mut Blocks, parts: &mut [Part], steps: &[Step], dear: Set) {
+    let most = if dear == 0 { Sums::PAIRS } else { Sums::THREES };
     for block in &mut blocks.all {
         let own = &steps[block.start..block.end];
         let mut sums = Sums::default();
-        let mut room = Sums::PAIRS;
+        let mut room = most;
         for step in own {
             if room == 0 {
                 parts[block.part].add(take(&mut sums), [0; 2], block.often);
-                room = Sums::PAIRS;
+                room = most;
             }
             room -= 1;
             let (uses, defs) = (set(step.uses), set(step.defs));
             sums.add(uses, defs);
+            if dear != 0 {
+                sums.add(defs & dear, 0);
+            }
             block.reads |= uses & !block.used;
             block.used |= uses | defs;
             block.defs |= defs;
@@ -1020,11 +1031,10 @@ fn fix(maps: &mut Maps, blocks: &Blocks, parts: &[Part]) {
     }
 }
 
-/// Whether vector registers are to change places inside long stretches, as there are more in the region than the plan has homes for.
-/// SHA-512's rounds count on each instruction of a stretch.
+/// Whether there are more vector registers in the region than the plan has homes for.
 fn lacks_homes(region: &Region, homes: Set) -> bool {
     let steps = &region.steps[..];
-    if homes == VECTORS || steps.len() < 2 * PIECE || region.rounds.is_some() {
+    if homes == VECTORS {
         return false;
     }
     let used = steps
@@ -1930,7 +1940,7 @@ mod tests {
     /// So many rows of input by eight columns of weights: 2 sums for each row, 1 register of input, which is read by lanes, and 2 of weights.
     fn matrices(rows: u32) -> Vec<u32> {
         let sum = |at: u32| if at < 8 { at } else { at + 8 };
-        let input = |row: u32| 28 - row;
+        let input = |row: u32| if row < 5 { 28 - row } else { row + 3 };
         let mut code: Vec<u32> = (0..rows)
             .map(|row| 0x3dc0_0000 | row << 10 | input(row))
             .collect();
@@ -1964,6 +1974,19 @@ mod tests {
         let (out, weights) = away(6);
         assert!(out > 0);
         assert_eq!(weights, [true; 2]);
+    }
+
+    /// Of 16 sums, each read and written four times a turn, and 8 rows of input, each read eight times and written once: as many accesses, but
+    /// the input's are nearly all loads.
+    #[test]
+    fn what_is_written_often_is_at_home_before_what_is_read_as_often() {
+        let code = matrices(8);
+        assert!(code.len() > TIGHT);
+        let plan = Plan::new(Features::default()).map;
+        let home = at_home(&choose(&reach(&code), 0, &plan, 0, &mut Buffers::default())) >> 32;
+        // V8 to V10 and V24 to V28 have the input.
+        assert_eq!(home & 0x1f00_0700, 0, "input: {home:#x}");
+        assert_eq!((home & 0xff_00ff).count_ones(), 11, "sums: {home:#x}");
     }
 
     #[test]
