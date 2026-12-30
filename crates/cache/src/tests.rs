@@ -17,6 +17,7 @@ use super::*;
 use crate::area::load_16;
 use crate::runs::{Parting, split};
 
+mod between;
 #[cfg(target_os = "linux")]
 mod growth;
 mod lines;
@@ -27,13 +28,18 @@ mod users;
 
 /// Memory for an area, written and read at the same address.
 pub(crate) fn area(len: usize) -> Area {
+    let write = memory(len);
+    // SAFETY: it lives for ever, and nothing else has it.
+    unsafe { Area::new(write, write.as_ptr() as u64, len) }.unwrap()
+}
+
+/// So many bytes, all of them 0, that live for ever.
+fn memory(len: usize) -> NonNull<u8> {
     #[repr(C, align(64))]
     #[derive(Clone)]
     struct Line([u8; 64]);
     let memory = Vec::leak(vec![Line([0; 64]); len / 64]);
-    let write = NonNull::from(&mut *memory).cast::<u8>();
-    // SAFETY: leaked, so it lives for ever, and nothing else has it.
-    unsafe { Area::new(write, write.as_ptr() as u64, len) }.unwrap()
+    NonNull::from(&mut *memory).cast::<u8>()
 }
 
 /// Every stub and function at one address in reach of the areas.
