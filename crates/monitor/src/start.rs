@@ -96,7 +96,12 @@ global_asm!(
     crash = const abi::Call::Crash as u32,
     stack = sym STACK,
     version = const abi::VERSION,
-    own = const own::WANTED | abi::FINDS_KVM | abi::LOOKS | abi::NUMBERS_CPUS | abi::COUNTS,
+    own = const own::WANTED
+        | abi::FINDS_KVM
+        | abi::LOOKS
+        | abi::NUMBERS_CPUS
+        | abi::COUNTS
+        | code::FROM_END << abi::KERNELS_CODE,
     stack_size = const STACK_SIZE,
     first = sym first,
     tables = sym TABLES,

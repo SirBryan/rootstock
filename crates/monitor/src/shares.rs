@@ -177,7 +177,7 @@ const MOST_PART: u64 = 1200;
 /// The code is mapped with pages of so many bytes.
 const LARGE: u64 = 2 * MIB;
 /// The most that the kernel's code has with its lookup tables.
-const KERNELS: u64 = 96 * MIB;
+pub(crate) const KERNELS: u64 = 96 * MIB;
 /// `xlate::MOST_BYTES`, or more.
 const UNIT: u64 = 5 << 19;
 /// Second versions, with all that is known for them.

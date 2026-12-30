@@ -22,6 +22,9 @@ QEMU, must have the same one.
   which either ran full, on a machine of the same size. In three cases of ours that need more room than there is, a fifth less code had to go in the fifth such start.
 - Code that calculates what has no answer again and again, such as zero times infinity or zero by zero, no longer stops the virtual processor for each, which took
   0.6 to 0.8 us. After 100 at one place the translated code does it by itself. Ray tracers do so where they look whether a ray that runs along an axis meets a box.
+- The monitor's file says where the translated code of the guest's kernel will be, so that a program that starts it can have that code, which runs more than any other, in the host's large
+  pages before the guest takes them all: `MONITOR_KERNELS_CODE` in the monitor's header. In 48 MiB of large pages macOS's kernel takes 9 % fewer cycles for the same work, which is 2 % of all
+  that macOS's translated code takes, measured on a Zen 4 with windows dragged beside a browser. A program that doesn't look at it goes on as before.
 
 ## 0.1.0-beta.6 - 2026-12-30
 
