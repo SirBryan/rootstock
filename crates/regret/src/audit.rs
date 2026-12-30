@@ -97,6 +97,7 @@ const NOT_YET: &[&str] = &[
     "monitor/hot.rs ROOM",
     "monitor/spaces.rs MOST",
     // Who has how much of the monitor's memory. What goes for want of each is counted, but not what another division would have cost.
+    "monitor/shares.rs KERNELS",
     "monitor/shares.rs code",
     "monitor/shares.rs kept",
     "monitor/shares.rs least",

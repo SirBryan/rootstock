@@ -4,10 +4,10 @@
 //! code's room, so that both run full at about the same time. macOS 27.3 had 0.69 to 0.72 bytes of notes for one of programs' code
 //! after some ten minutes with many programs and a full translation file, and 0.83 in a start that had made all of it: there the notes
 //! are full first, with as much code as fits where both have the same room. With 4 GiB and eight vCPUs that is
-//! some 46 % for code. Of the memory for code the kernel's has an eighth, three times what
-//! its code took after ten minutes of use. If that runs full all the same, the kernel's pages go that nobody has used for longest, and
-//! come back from the translation file: a program's go only for programs. Up to 64 MiB, half of all is for code, and a
-//! quarter of that the kernel's. In EL0's part 32 MiB are for
+//! some 45 % for code. Of the memory for code the kernel's has an eighth, and at most [`KERNELS`]: with its tables that is what the largest
+//! of some hundred starts took and half as much again, 46 to 49 MiB of code nearly always and 55 once. If that runs full all the same, the
+//! kernel's pages go that nobody has used for longest, and come back from the translation file: a program's go only for programs. Up to
+//! 64 MiB, half of all is for code, and a quarter of that the kernel's. In EL0's part 32 MiB are for
 //! lookup tables and in the kernel's 16, or a quarter if that is less. Each context has one of 1 MiB, and one of EL0's another behind it,
 //! of up to 4 MiB. macOS uses four contexts at EL0 and 16 at EL1.
 //!
@@ -86,7 +86,7 @@ pub(crate) fn page_tables(frames: u64, cpus: u64) -> u32 {
 
 /// How much of the memory for translated code is the kernel's.
 pub(crate) fn kernel(code: u64) -> u64 {
-    (code / 8).max((code / 4).min(16 * MIB))
+    (code / 8).min(KERNELS).max((code / 4).min(16 * MIB))
 }
 
 /// How much of one level's part of that is for its lookup tables.
@@ -125,6 +125,8 @@ const fn lost(rest: u64) -> u64 {
 const MIB: u64 = 1 << 20;
 /// The code is mapped with pages of so many bytes.
 const LARGE: u64 = 2 * MIB;
+/// The most that the kernel's code has with its lookup tables.
+const KERNELS: u64 = 96 * MIB;
 /// `xlate::MOST_BYTES`, or more.
 const UNIT: u64 = 5 << 19;
 /// Second versions, with all that is known for them.
@@ -217,8 +219,9 @@ mod tests {
     #[test]
     fn macos_has_nearly_half_for_code() {
         let code = 4096 * MIB - divide(7 * MIB, 4096 * MIB, 8);
-        assert!(code.abs_diff(1904 * MIB) < 32 * MIB, "{} MiB", code / MIB);
+        assert!(code.abs_diff(1834 * MIB) < 32 * MIB, "{} MiB", code / MIB);
         let kernel = kernel(code);
+        assert_eq!(kernel, KERNELS);
         let tables = [lookups(kernel), lookups_of_programs(code - kernel)];
         assert_eq!(tables, [16, 32].map(|mib| mib * MIB));
         assert_eq!(second_entries(tables[1]), 1 << 18);
