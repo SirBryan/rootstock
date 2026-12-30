@@ -161,7 +161,7 @@ impl Frames {
         Some(self.base + index * FRAME)
     }
 
-    /// The same for so many frames in a row, for good. Where that is more than the largest block has, they are such blocks that nobody has had yet.
+    /// The same for so many frames in a row, for good. Where that is more than the largest block has, they are of such blocks that nobody has had yet.
     pub(crate) fn take_row(&mut self, frames: u64, reach: Reach) -> Option<u64> {
         let order = frames.next_power_of_two().ilog2() as usize;
         if order < ORDERS {
@@ -169,9 +169,17 @@ impl Frames {
         }
         let blocks = frames.div_ceil(1 << (ORDERS - 1));
         self.ahead = self.ahead.checked_sub(blocks)?;
-        self.left -= blocks << (ORDERS - 1);
+        let first = self.ahead << (ORDERS - 1);
+        // What the last of them has more is free, each piece aligned to its size.
+        let (mut at, end) = (first + frames, first + (blocks << (ORDERS - 1)));
+        while at < end {
+            let order = at.trailing_zeros().min((end - at).ilog2()) as usize;
+            self.push(at, order, reach);
+            at += 1 << order;
+        }
+        self.left -= frames;
         self.least = self.least.min(self.left);
-        Some(self.base + (self.ahead << (ORDERS - 1)) * FRAME)
+        Some(self.base + first * FRAME)
     }
 
     /// Takes back what `take` gave with the same order, or a part of that.
@@ -275,15 +283,26 @@ mod tests {
         let all = f.left();
         let one = f.take(ORDERS - 1, reach).unwrap();
         let row = f.take_row(BLOCK + 1, reach).unwrap();
-        assert_eq!(f.left(), all - 3 * BLOCK);
+        assert_eq!(f.left(), all - 2 * BLOCK - 1);
         assert_eq!(row + 2 * BLOCK * FRAME, one);
+        // What is behind it can be had, down to its last frame.
+        let behind = f.take(ORDERS - 2, reach).unwrap();
+        assert_eq!(behind, row + (BLOCK + BLOCK / 2) * FRAME);
+        f.give(behind, ORDERS - 2, reach);
+        let more = all - 3 * BLOCK - 1;
+        let rest: Vec<u64> = (0..more).filter_map(|_| f.take(0, reach)).collect();
+        assert_eq!(rest.len() as u64, more);
+        assert!(rest.iter().all(|&at| at < row || at > row + BLOCK * FRAME));
+        for at in rest {
+            f.give(at, 0, reach);
+        }
         assert_eq!(f.take_row(BLOCK + 1, reach), None);
         // The rest is as it was.
         let last = f.take_row(BLOCK, reach).unwrap();
         assert_eq!(last + BLOCK * FRAME, row);
         f.give(one, ORDERS - 1, reach);
         f.give(last, ORDERS - 1, reach);
-        assert_eq!(f.left(), all - 2 * BLOCK);
+        assert_eq!(f.left(), all - BLOCK - 1);
     }
 
     /// Large pieces of all sizes and runs of small ones come and go, and fill half of the memory or more. With the frames behind the last one that
