@@ -19,8 +19,8 @@ Monitor ABI 8, as before.
 - In all betas before 0.1.0-beta.5.1 a program could run another program's code. That version closed one way in which it could happen. The second and rarer one, which its
   section below names, is closed now too.
 - Once the room for translated code was full, as it is after some minutes with many programs or an iOS simulator, a virtual processor that made room for more finished that
-  before it took an interrupt. Now an interrupt can stop it between two pieces of that work, and it goes on afterwards. Where eight wanted room at once, one of them still heard nothing for
-  up to 6.8 ms in our test, on a Zen 4 with nothing else to do.
+  before it took an interrupt. Now an interrupt can stop it between two pieces of that work, and it goes on afterwards. Where eight wanted room at once, one of them heard nothing
+  for up to 2.6 ms in our test, on a Zen 4 with nothing else to do, most of it while it waited for the others.
 - Under Windows the monitor starts on AMD's CPUs too, where it ended with "the CPU has no the TSC deadline timer". The program that starts it passes on how fast the other timer counts, `apic_hz`, and `MONITOR_COUNTS` in the
   monitor's header says that it can go by that. What has run there so far is in [windows.md](docs/windows.md#amds-cpus). The accelerator for QEMU isn't public yet.
 - SB, which a kernel puts where the CPU must not run ahead, by a guess, into what a program may not see, did nothing, though the guest was told that it is there. Now it

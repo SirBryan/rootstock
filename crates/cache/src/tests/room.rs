@@ -61,13 +61,17 @@ struct Full {
 impl Full {
     /// Full for so long that as many units have gone as there is room for. A vCPU without work makes room ahead, as there mostly is one.
     fn new() -> Full {
+        Full::waiting(Waits::SPINNING)
+    }
+
+    fn waiting(waits: Waits) -> Full {
         let [user, kernel] = [(); 2].map(|()| Level {
             code: area(AREA),
             tables: area(4096),
         });
         let at = At(user.code.run(0));
         let marks = (0..CPUS).map(|_| marks()).collect();
-        let cache = Cache::new(user, kernel, CPUS, 16).marking(marks);
+        let cache = Cache::new_for(user, kernel, CPUS, 16, waits).marking(marks);
         let full = Full {
             b: Bench { cache, at },
             pages: AtomicU64::new(1),
@@ -233,6 +237,32 @@ fn room_is_made_for_several_units_while_somebody_waits_for_some_and_else_for_one
     std::println!("{alone} bytes for a unit, and {beside} while it waits");
     assert!((LEN..16 << 10).contains(&alone));
     assert!(beside >= 32 << 10);
+}
+
+/// Where all want room, each step of one waits for a step of every other.
+#[test]
+#[cfg(all(target_arch = "x86_64", not(feature = "orders")))]
+fn a_vcpu_that_waits_long_for_each_page_that_goes_may_stop_after_a_few() {
+    std::thread_local!(static OTHERS_TAKE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    let full = Full::waiting(Waits {
+        waited: |_| {
+            let since = locks::clock();
+            while locks::clock() - since < OTHERS_TAKE.get() {
+                std::hint::spin_loop();
+            }
+        },
+        ..Waits::SPINNING
+    });
+    let cache = &full.b.cache;
+    let before = cache.tally().pages;
+    OTHERS_TAKE.set(LONG / 2);
+    cache.make_room(&page(1 << 20), 0, 3, &mut || true);
+    OTHERS_TAKE.set(0);
+    let went = before - cache.tally().pages;
+    assert!(
+        (1..=STEPS_ENOUGH as u64).contains(&went),
+        "{went} pages went"
+    );
 }
 
 /// With 4 GiB a 64th is thousands of pages, and the vCPU takes no interrupt before it is done.

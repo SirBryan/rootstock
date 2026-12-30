@@ -13,7 +13,7 @@ use core::ops::Range;
 use crate::lock::Guard;
 use crate::pages::Number;
 use crate::x86::Guesses;
-use crate::{BITE, Block, Cache, GRAIN, Inner, Key, LINKS_AT_ONCE, Moment, PAGES_AT_LEAST, Why};
+use crate::{BITE, Block, Cache, GRAIN, Inner, Key, LINKS_AT_ONCE, Moment, Steps, Why};
 
 /// So many units and free pieces are looked at for a stretch: some hundred microseconds, and enough for the smallest units in 256 KiB.
 const LOOKED: usize = 1 << 12;
@@ -63,7 +63,7 @@ impl Cache {
         let mut units = inner.units_in(level, start..end);
         units.sort_unstable();
         units.dedup_by_key(|unit| unit.slot);
-        let (mut slots, mut went, mut steps) = (Vec::new(), 0, 0);
+        let (mut slots, mut went, mut steps) = (Vec::new(), 0, Steps::begin());
         for its in units.chunk_by(|a, b| a.page == b.page) {
             loop {
                 // Others had the lock in between, and the unit may have gone, and another one be in its slot.
@@ -76,9 +76,9 @@ impl Cache {
                 if !inner.thin_some(&key, &slots, LINKS_AT_ONCE, false) {
                     break;
                 }
-                steps += 1;
+                steps.done += 1;
                 let stops;
-                (inner, stops) = inner.give_way_and(|| steps >= PAGES_AT_LEAST && is_called());
+                (inner, stops) = inner.give_way_and(|| steps.are_enough() && is_called());
                 if stops {
                     return Ok(self.all_free(&inner));
                 }

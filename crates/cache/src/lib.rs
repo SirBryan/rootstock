@@ -1011,6 +1011,29 @@ const BITE: u32 = 6;
 const LARGEST_BITE: u32 = 3;
 /// So many pages go at least each time that somebody makes room, though its vCPU is called meanwhile: some 0.1 ms, for more than a unit takes.
 const PAGES_AT_LEAST: usize = 16;
+/// The same once it has taken over [`LONG`] cycles, some 0.1 ms. For each step it may wait for one of every other vCPU, if all want room.
+const STEPS_ENOUGH: usize = 4;
+const LONG: u64 = 300_000;
+
+/// What a vCPU has done of some work that it may leave in the middle.
+struct Steps {
+    since: u64,
+    done: usize,
+}
+
+impl Steps {
+    fn begin() -> Steps {
+        let since = locks::clock();
+        Steps { since, done: 0 }
+    }
+
+    /// Whether it may leave the rest for later. Not by time where the model of the vCPUs has each run come out the same again.
+    fn are_enough(&self) -> bool {
+        let is_long =
+            || !cfg!(feature = "orders") && locks::clock().saturating_sub(self.since) > LONG;
+        self.done >= PAGES_AT_LEAST || self.done >= STEPS_ENOUGH && is_long()
+    }
+}
 
 /// So many times room in one piece is made for the same unit, as others may have taken from it, before the oldest pages go.
 const STRETCHES: u32 = 8;
@@ -1035,7 +1058,7 @@ const MET: usize = 1 << 10;
 /// At how many pages of one frame somebody looks who wants to take one over.
 const LOOKED_AT: usize = 32;
 
-/// So many links of a page that is about to sleep, or to leave its run, are cut before others may have the cache's lock: some 20 us.
+/// So many links of a page that is about to sleep, to go or to leave its run are cut before others may have the cache's lock: some 20 us.
 /// The order model has small pages.
 const LINKS_AT_ONCE: usize = if cfg!(feature = "orders") { 1 } else { 32 };
 
@@ -2529,39 +2552,39 @@ impl Cache {
             runs.is_some_and(|runs| !runs.is_unused(number, &self.moments))
         };
         let (mut passed_by, mut went, mut notes) = (0, 0, 0);
-        let (mut pages, mut stops) = (0, false);
+        let (mut steps, mut stops) = (Steps::begin(), false);
+        let mut begun: Option<Key> = None;
         while !stops && lacks(&inner, went) {
             let awake: usize = inner.by_age[0][levels.clone()]
                 .iter()
                 .map(BTreeMap::len)
                 .sum();
             let has_more = passed_by < awake;
-            let next = if has_more {
-                inner.oldest(levels.clone(), LOOKS, is_run)
-            } else {
-                inner.oldest(levels.clone(), usize::MAX, |_| false)
+            let begun_with = begun.take().filter(|key| inner.pages.contains_key(key));
+            let next = match begun_with {
+                None if has_more => inner.oldest(levels.clone(), LOOKS, is_run),
+                None => inner.oldest(levels.clone(), usize::MAX, |_| false),
+                goes_on => goes_on,
             };
             match next {
+                // Thousands may lead to one, and all others wait for the lock while those are cut.
+                Some(key) if inner.thin(&key, LINKS_AT_ONCE, false) => {
+                    begun = Some(key);
+                    steps.done += 1;
+                }
                 Some(key) => {
-                    while inner.thin(&key, LINKS_AT_ONCE, false) {
-                        inner = inner.give_way();
-                    }
-                    // Others had the lock meanwhile.
-                    if !inner.pages.contains_key(&key) {
-                        continue;
-                    }
                     inner.remember(&key);
                     let (before, noted) = (inner.unfreed, inner.unfreed_notes);
                     self.cut(&mut inner, key, None, why);
                     let level = level(key.ctx);
                     went += u64::from(inner.unfreed[level] - before[level]);
                     notes += inner.unfreed_notes - noted;
-                    pages += 1;
+                    steps.done += 1;
                 }
                 None if has_more => passed_by += LOOKS,
                 None => break,
             }
-            (inner, stops) = inner.give_way_and(|| pages >= PAGES_AT_LEAST && is_called());
+            (inner, stops) = inner.give_way_and(|| steps.are_enough() && is_called());
         }
         if matches!(why, Why::Code) {
             inner.note_go(0, went);

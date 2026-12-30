@@ -45,6 +45,8 @@ const NOT_YET: &[&str] = &[
     // How much goes at once for room, and from when on. What comes back of it is in the cache's tally, but not what another share would cost.
     "cache/lib.rs BITE",
     "cache/lib.rs PAGES_AT_LEAST",
+    "cache/lib.rs STEPS_ENOUGH",
+    "cache/lib.rs LONG",
     "cache/lib.rs STRETCHES",
     "cache/stretch.rs LOOKED",
     "cache/stretch.rs TAKEN",

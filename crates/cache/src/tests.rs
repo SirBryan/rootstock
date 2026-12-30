@@ -4120,21 +4120,23 @@ fn linked_to(b: &Bench, to: Found) -> usize {
 
 #[test]
 fn others_have_their_turn_while_a_page_that_thousands_lead_to_goes() {
-    // It lies in the way of more bytes in one piece than are free.
-    let (b, to) = one_that_all_call();
-    let (mut before, mut turns) = (None, 0);
-    let is_called = &mut || {
-        // It is gone behind the last.
-        if b.cache.inner.lock().pages.contains_key(&key(1, A)) {
-            let now = linked_to(&b, to);
-            assert!(before.is_none_or(|before| now + LINKS_AT_ONCE >= before));
-            (before, turns) = (Some(now), turns + 1);
-        }
-        false
-    };
-    b.cache.make_room(&key(0, A), 100 << 10, 0, is_called);
-    assert_eq!(b.find(&key(1, A), 0), None);
-    assert!(turns > 50, "{turns} turns");
+    // As the oldest, and as it lies in the way of more bytes in one piece than are free.
+    for len in [0, 100 << 10] {
+        let (b, to) = one_that_all_call();
+        let (mut before, mut turns) = (None, 0);
+        let is_called = &mut || {
+            // It is gone behind the last.
+            if b.cache.inner.lock().pages.contains_key(&key(1, A)) {
+                let now = linked_to(&b, to);
+                assert!(before.is_none_or(|before| now + LINKS_AT_ONCE >= before));
+                (before, turns) = (Some(now), turns + 1);
+            }
+            false
+        };
+        b.cache.make_room(&key(0, A), len, 0, is_called);
+        assert_eq!(b.find(&key(1, A), 0), None);
+        assert!(turns > 50, "{turns} turns for {len} bytes");
+    }
 }
 
 #[test]
