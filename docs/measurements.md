@@ -338,18 +338,6 @@ as many lines as ARM's, 26,700 against 18,000 in all and 200 against 140 in a qu
 An ARM instruction takes 8.7 bytes, by how often each runs. To pack what runs without gaps, if one knew it, would save 40 % of the lines of a whole start, 17 % of the hottest half and none within a second. Smaller code
 helps everywhere, so it comes first. Units at multiples of 16 and not 64 change the lines by 3 % at most.
 
-**A vCPU that waits for the disk loses, whatever the disk** (30 December 2026, a Ryzen 7 8745H, monitors that differ in nothing but how long a look at the translation file waits; `cargo xtask case --file sparse`, with other times for the disk). Each program visits 200 pages of 16 KiB for
-the first time, with their units in the file, and the host takes a fixed time for each read. Microseconds a page, the middle of five starts by turns, each with 8 such visits:
-
-| functions wanted of a page | file in memory | 60 us: no wait, up to 300 us | 100 us: no wait, up to 300 us | 250 us: no wait, up to 300 us |
-|---|---|---|---|---|
-| 1 | 31 to 40 | 60, 177 | 51, 245 | 73, 88 |
-| 2 | 32 to 49 | 82, 184 | 81, 248 | 106, 119 |
-| 8 | 39 to 67 | 163, 232 | 141, 257 | 188, 284 |
-
-With 60 and 100 us 98 % of the waits brought what was wanted, after 158 and 218 us with the thread that reads it and the questions 60 us apart. With 250 us none did, and after eight such waits in a row the old rule gave up most of them by itself. A wait of up to 60 us was as good as none, as no disk answers in that time. macOS wanted 1.45 units of a page at Chrome's second
-launch. On a real disk beside other machines' work the scatter was larger than the difference.
-
 ## What programs pay in the kernel
 
 **Older than most of what has been done for it:** the table is from before 12e32dc4, by which code belongs to its page and not to a program, so the monitor's columns are likely too high now. The columns of the ordinary machines hold.
@@ -568,6 +556,26 @@ so times say nothing, and ratios say something from about three on.
    | A vCPU that wakes another one, which has no CPU, hands its own CPU to it (`KVM_HC_SCHED_YIELD`). On a full host that is what a user feels most | Nothing found: none of the 28 calls in the specification's list names a vCPU to run. `HvCallNotifyLongSpinWait` takes only how long the caller has waited |
    | The host's watching before a sleep, switched off as the monitor watches itself | Nothing found, and by item 2 there is nothing to switch off |
    | The end of an interrupt told in memory, without an exit | The same: a bit in the page that a vCPU shares with the hypervisor ("EOI assist"), taken out by the same `btr`. The write that it saves takes 0.4 us here |
+
+**A vCPU that never waits for the translation file's disk gains macOS nothing** (30 December 2026). A look at the file that needs the disk waits for up to 300 microseconds and then goes on without its units. A trial went on at once. The small case gains much: each program visits
+200 pages of 16 KiB for the first time, with their units in the file, and the host takes a fixed time for each read (`cargo xtask case --file sparse` with other times for the disk, a Ryzen 7 8745H). Microseconds a page, the middle of five starts by turns:
+
+| functions wanted of a page | file in memory | 60 us: at once, waiting | 100 us: at once, waiting | 250 us: at once, waiting |
+|---|---|---|---|---|
+| 1 | 31 to 40 | 60, 177 | 51, 245 | 73, 88 |
+| 2 | 32 to 49 | 82, 184 | 81, 248 | 106, 119 |
+| 8 | 39 to 67 | 163, 232 | 141, 257 | 188, 284 |
+
+macOS 27.3 doesn't. 8 vCPUs, 6 GiB, a Core i9-13900H with nothing else on it, `dist` monitors that differ in nothing else, by turns, each start by itself; seconds since the start, and vCPU seconds for the same work:
+
+| start | desktop: at once, waiting | Chrome opens in: at once, waiting | vCPU seconds: at once, waiting |
+|---|---|---|---|
+| the first, from an empty file | 24.4 26.3, 24.6 23.8 | 21.6 21.1, 21.0 21.2 | 817 825, 804 824 |
+| a filled file and the disk out of the host's memory | 15.4 23.4 22.6 21.9 23.7, 21.6 24.3 21.8 23.1 | 20.2 19.8 19.9 19.3 19.7, 19.2 20.7 20.2 19.1 | 381 374 396 384 388, 375 395 381 384 |
+| the first, beside 20 busy threads and a disk that others read and write at 120 MB/s | 80.1 78.9, 80.2 74.7 | 65.9 69.1, 67.0 65.4 | 1,528 1,493, 1,541 1,638 |
+| the filled file of that one, as busy, out of the host's memory | 72.3 72.9, 74.5 67.7 | 3.6 6.2, 2.1 3.8 | 366 393, 367 331 |
+
+The waits cost 1.1 to 4.2 vCPU seconds a start, about 1 % at most, and going on at once costs as much elsewhere. Two starts of one kind differ by more than the two kinds do. So the trial was left out, and nothing between the two was built.
 
 **vCPUs that only try the lock of the threads that read the translation file gain a user nothing** (30 December 2026, macOS with 12 vCPUs on a CPU with 12 threads, Windows, a filled file). In our QEMU for Windows all vCPUs and the
 eight threads that read share one lock. A trial had a vCPU that finds it taken go on at once and ask again later, as on Linux. The two QEMUs differed in nothing else, and a simulated slow disk took 6 ms longer for each first read, with 16 MB/s for all:

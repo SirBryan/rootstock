@@ -46,11 +46,6 @@ QEMU, must have the same one.
   with 32 or 64 bits an element 1.4 to 3.6 times less on a Core i9-13900H. A program of ours that
   changes the order of a picture's colours and lays it over another takes 19 % less on the Ryzen.
 
-### Changed
-
-- Where the host has to read a kept translation from its disk, a virtual processor no longer waits for it, up to 0.3 ms each time. It translates what it needs by itself, and later finds the
-  rest in the file. With a disk that takes 0.1 ms for a read, the first visit to a page of a program's code takes 51 to 81 microseconds in our test, where it took 245.
-
 ### Added
 
 - The boot block says what `MIDR_EL1` reads: `midr`, behind the fields that were there. 0 is the monitor's own number, as before. For macOS machines it is to be that of Apple's own virtual machines, `0x610f0000`. A machine that was suspended keeps the number that it knows until it starts again.
