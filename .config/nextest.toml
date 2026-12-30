@@ -34,7 +34,7 @@ priority = 100
 
 # Those of `order` wait for nothing but what four vCPUs do at the same time, and on two threads that took it three times as long.
 [[profile.default.overrides]]
-filter = "package(run-vm) and test(/^tests::(a_program_that_is_suspended|bare_programs).*_[1-8]_of_17/)"
+filter = "package(run-vm) and test(/^tests::(a_program_that_is_suspended|bare_programs).*_[1-8]_of_18/)"
 threads-required = 4
 
 # From 32 to 64 vCPUs. Beside others some hosts have too many at once: see the first of them.

@@ -893,7 +893,7 @@ mod tests {
 
     /// The programs that take longest, in parts. A test runs one part, and the last one all other programs, or a whole run waits for
     /// a single test at its end.
-    const LONGEST: [&[&str]; 16] = [
+    const LONGEST: [&[&str]; 17] = [
         &["order"],
         &["order-first"],
         &["order-last"],
@@ -908,8 +908,9 @@ mod tests {
         &["straddle-4k", "pointers"],
         &["regions"],
         &["endings"],
-        &["exclusives", "handoff", "allocator", "kicked"],
+        &["exclusives", "handoff", "allocator"],
         &["again", "hot", "interrupts-smp"],
+        &["kicked"],
     ];
 
     /// The programs of a part, from 1 on, with their places in the list; of `BARE_ONLY` alone, if that is set.
@@ -1021,23 +1022,24 @@ mod tests {
     }
 
     in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too" as_on_a_real_chip:
-        bare_programs_see_what_they_see_on_a_real_chip_1_of_17 1
-        bare_programs_see_what_they_see_on_a_real_chip_2_of_17 2
-        bare_programs_see_what_they_see_on_a_real_chip_3_of_17 3
-        bare_programs_see_what_they_see_on_a_real_chip_4_of_17 4
-        bare_programs_see_what_they_see_on_a_real_chip_5_of_17 5
-        bare_programs_see_what_they_see_on_a_real_chip_6_of_17 6
-        bare_programs_see_what_they_see_on_a_real_chip_7_of_17 7
-        bare_programs_see_what_they_see_on_a_real_chip_8_of_17 8
-        bare_programs_see_what_they_see_on_a_real_chip_9_of_17 9
-        bare_programs_see_what_they_see_on_a_real_chip_10_of_17 10
-        bare_programs_see_what_they_see_on_a_real_chip_11_of_17 11
-        bare_programs_see_what_they_see_on_a_real_chip_12_of_17 12
-        bare_programs_see_what_they_see_on_a_real_chip_13_of_17 13
-        bare_programs_see_what_they_see_on_a_real_chip_14_of_17 14
-        bare_programs_see_what_they_see_on_a_real_chip_15_of_17 15
-        bare_programs_see_what_they_see_on_a_real_chip_16_of_17 16
-        bare_programs_see_what_they_see_on_a_real_chip_17_of_17 17
+        bare_programs_see_what_they_see_on_a_real_chip_1_of_18 1
+        bare_programs_see_what_they_see_on_a_real_chip_2_of_18 2
+        bare_programs_see_what_they_see_on_a_real_chip_3_of_18 3
+        bare_programs_see_what_they_see_on_a_real_chip_4_of_18 4
+        bare_programs_see_what_they_see_on_a_real_chip_5_of_18 5
+        bare_programs_see_what_they_see_on_a_real_chip_6_of_18 6
+        bare_programs_see_what_they_see_on_a_real_chip_7_of_18 7
+        bare_programs_see_what_they_see_on_a_real_chip_8_of_18 8
+        bare_programs_see_what_they_see_on_a_real_chip_9_of_18 9
+        bare_programs_see_what_they_see_on_a_real_chip_10_of_18 10
+        bare_programs_see_what_they_see_on_a_real_chip_11_of_18 11
+        bare_programs_see_what_they_see_on_a_real_chip_12_of_18 12
+        bare_programs_see_what_they_see_on_a_real_chip_13_of_18 13
+        bare_programs_see_what_they_see_on_a_real_chip_14_of_18 14
+        bare_programs_see_what_they_see_on_a_real_chip_15_of_18 15
+        bare_programs_see_what_they_see_on_a_real_chip_16_of_18 16
+        bare_programs_see_what_they_see_on_a_real_chip_17_of_18 17
+        bare_programs_see_what_they_see_on_a_real_chip_18_of_18 18
     }
 
     /// `which`: a bit that the monitor's `plant.rs` has, and what the checks say then.
@@ -1369,23 +1371,24 @@ mod tests {
     }
 
     in_parts! { "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too" suspended:
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_17 1
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_17 2
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_17 3
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_4_of_17 4
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_5_of_17 5
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_6_of_17 6
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_7_of_17 7
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_8_of_17 8
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_9_of_17 9
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_10_of_17 10
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_11_of_17 11
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_12_of_17 12
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_13_of_17 13
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_14_of_17 14
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_15_of_17 15
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_16_of_17 16
-        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_17_of_17 17
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_1_of_18 1
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_2_of_18 2
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_3_of_18 3
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_4_of_18 4
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_5_of_18 5
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_6_of_18 6
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_7_of_18 7
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_8_of_18 8
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_9_of_18 9
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_10_of_18 10
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_11_of_18 11
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_12_of_18 12
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_13_of_18 13
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_14_of_18 14
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_15_of_18 15
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_16_of_18 16
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_17_of_18 17
+        a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been_18_of_18 18
     }
 
     /// A `dsb` waits for every vCPU that may still be in dropped code. One that stopped as if it were would never answer, and the one at the
