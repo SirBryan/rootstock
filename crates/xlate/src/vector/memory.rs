@@ -269,7 +269,7 @@ impl Emitter<'_> {
         let last = nth(vt, 3);
         // One more than there are scratch registers. The accesses keep their order, so that the lowest
         // address is the one that faults; so it is the first that waits, in memory.
-        let waits = regs == 4 && self.vector_home(last).is_none();
+        let waits = regs == 4 && self.new_vector_home(last).is_none();
         let mut targets = scratch;
         for (n, target) in (0..regs.min(3)).zip(&mut targets) {
             if n + 1 == regs {

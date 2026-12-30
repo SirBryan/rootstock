@@ -50,6 +50,8 @@ const SMALL: usize = 6;
 /// Fewer instructions between two borders are left in the homes around them. With 6 here Go's code gets 0.6 % shorter, others' no
 /// shorter, and a unit takes 2 % longer to make.
 const FEW: usize = 16;
+/// A long stretch that uses more vector registers than have a home is cut into parts of so many instructions, each with homes of its own.
+const PIECE: usize = 48;
 /// So many registers are stored or loaded before a branch, and more on the way to its target.
 const LEAN: u32 = 2;
 
@@ -317,8 +319,7 @@ impl Maps {
         if out == 0 {
             return None;
         }
-        // Vector registers don't come home by being written.
-        let come = out & (set(uses) | VECTORS);
+        let come = out & set(uses);
         let gains = out & !come;
         debug_assert!(now.own == 0 || now.part == part, "from another part");
         let out = self.in_the_way(part, come | gains);
@@ -334,7 +335,7 @@ impl Maps {
     /// Those of `registers` that a step's part has a home for which nothing is in.
     pub(crate) fn free_homes(&self, now: &Held, step: usize, registers: Mask) -> Set {
         let part = self.part[step];
-        let own = set(registers) & !VECTORS & self.homes[usize::from(part)].own & !now.own;
+        let own = set(registers) & self.homes[usize::from(part)].own & !now.own;
         let taken = |&at: &usize| self.in_the_way(part, 1 << at) & now.plan == 0;
         members(own).filter(taken).fold(0, |all, at| all | 1 << at)
     }
@@ -517,6 +518,8 @@ struct Part {
 
 /// In [`Part::head`]: this is none.
 const NO_LOOP: usize = usize::MAX;
+/// The same of a [`PIECE`].
+const OF_STRETCH: usize = NO_LOOP - 1;
 
 impl Part {
     fn new(start: usize, end: usize, head: usize, parent: usize) -> Part {
@@ -536,7 +539,12 @@ impl Part {
     }
 
     const fn is_loop(&self) -> bool {
-        self.head != NO_LOOP
+        self.head < OF_STRETCH
+    }
+
+    /// It is a [`PIECE`] of a stretch.
+    const fn is_piece(&self) -> bool {
+        self.head == OF_STRETCH
     }
 
     fn has(&self, step: usize) -> bool {
@@ -634,6 +642,8 @@ struct Block {
     reads: Set,
     /// It ends in a border.
     border: bool,
+    /// It is a [`PIECE`] of a stretch.
+    piece: bool,
     /// Of what comes in: those that are read before they are written or a border comes, on one of the ways
     /// on from here, and those that are written before they are read.
     wanted: Set,
@@ -685,8 +695,23 @@ struct Blocks {
     /// The ways that some have beside these, and how often each is taken.
     ways: Vec<u16>,
     shares: Vec<u32>,
+    /// If some stretches are cut, the number of the first block of each, and behind them that of none.
+    firsts: Vec<u16>,
     /// Whether [`Block::fails`] says so of some.
     has_checks: bool,
+}
+
+impl Block {
+    fn new(start: usize, end: usize, piece: bool) -> Block {
+        Block {
+            start,
+            end,
+            piece,
+            main: NOBODY,
+            loop_writes: !0,
+            ..Block::default()
+        }
+    }
 }
 
 impl Blocks {
@@ -737,8 +762,10 @@ impl Buffers {
             all,
             ways,
             shares,
+            firsts,
             has_checks: _,
         } = &mut self.blocks;
+        empty(firsts);
         empty(all);
         empty(ways);
         empty(shares);
@@ -768,7 +795,9 @@ pub(crate) fn choose(
     if steps.len() < SMALL && !steps.iter().enumerate().any(branches_back) {
         return maps;
     }
-    let first = blocks(region, entry, &mut buffers.blocks);
+    let has_few = maps.homes[usize::from(PLAN)].plan & VECTORS;
+    let cuts = lacks_homes(region, has_few);
+    let first = blocks(region, entry, cuts, &mut buffers.blocks);
     order(first, buffers);
     parts(steps.len(), buffers);
     let Buffers {
@@ -784,7 +813,13 @@ pub(crate) fn choose(
     flow(blocks, order, parts, back);
     count(blocks, parts, maps.homes[usize::from(PLAN)].plan);
     for at in 0..parts.len() {
-        let around = parts[parts[at].parent].homes;
+        // A piece of a stretch goes on with the homes of the one before, but not with a loop's behind that.
+        let before = at.checked_sub(1).filter(|&before| {
+            let [before, part] = [before, at].map(|at| &parts[at]);
+            let is_same = before.end == part.start && before.parent == part.parent;
+            before.is_piece() && part.is_piece() && is_same
+        });
+        let around = parts[before.unwrap_or(parts[at].parent)].homes;
         parts[at].homes = own(&parts[at], around, kept, &mut maps.homes, gains);
     }
     if maps.homes.len() != 1 {
@@ -823,7 +858,7 @@ fn scan(blocks: &mut Blocks, parts: &mut [Part], steps: &[Step]) {
             room -= 1;
             let (uses, defs) = (set(step.uses), set(step.defs));
             sums.add(uses, defs);
-            block.reads |= (uses | defs & VECTORS) & !block.used;
+            block.reads |= uses & !block.used;
             block.used |= uses | defs;
             block.defs |= defs;
         }
@@ -946,25 +981,50 @@ fn fix(maps: &mut Maps, blocks: &Blocks, parts: &[Part]) {
     }
 }
 
-/// Finds the blocks, and gives the number of the one that begins at `entry`.
-fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
+/// Whether vector registers are to change places inside long stretches, as there are more in the region than the plan has homes for.
+/// SHA-512's rounds count on each instruction of a stretch.
+fn lacks_homes(region: &Region, homes: Set) -> bool {
     let steps = &region.steps[..];
-    let Blocks { all, ways, .. } = blocks;
+    if homes == VECTORS || steps.len() < 2 * PIECE || region.rounds.is_some() {
+        return false;
+    }
+    let used = steps
+        .iter()
+        .fold(0u32, |all, step| all | step.uses.v | step.defs.v);
+    used.count_ones() > homes.count_ones()
+}
+
+/// Finds the blocks, and gives the number of the one that begins at `entry`.
+fn blocks(region: &Region, entry: usize, cuts: bool, blocks: &mut Blocks) -> usize {
+    let steps = &region.steps[..];
+    let Blocks {
+        all, ways, firsts, ..
+    } = blocks;
     all.clear();
     ways.clear();
+    firsts.clear();
     let number = &region.stretches.number[..];
     let mut start = 0;
-    all.extend(region.stretches.all.iter().map(|stretch| {
+    for stretch in &region.stretches.all {
         let end = stretch.last as usize + 1;
-        Block {
-            start: replace(&mut start, end),
-            end,
-            main: NOBODY,
-            loop_writes: !0,
-            ..Block::default()
+        push_if(firsts, all.len() as u16, cuts);
+        while cuts && end - start >= 2 * PIECE {
+            let next = start + PIECE;
+            all.push(Block::new(replace(&mut start, next), next, true));
         }
-    }));
+        let is_last = firsts
+            .last()
+            .is_some_and(|&at| usize::from(at) != all.len());
+        all.push(Block::new(replace(&mut start, end), end, is_last));
+    }
     let none = all.len() as u16;
+    push_if(firsts, none, cuts);
+    // The first block of a stretch.
+    let number = |step: usize| {
+        let stretch = number[step];
+        firsts.get(usize::from(stretch)).copied().unwrap_or(stretch)
+    };
+    let first = number(entry);
     // Whether the last one was a short call, and whether two such came one after the other: few units have that.
     let (mut is_short, mut has_rows) = (false, false);
     for (at, block) in all.iter_mut().enumerate() {
@@ -976,12 +1036,12 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
         } else {
             none
         };
-        let jump = number[last.jump_or(steps.len())];
+        let jump = number(last.jump_or(steps.len()));
         block.to = [next, jump];
         let first = ways.len() as u32;
         if let Some(switch) = last.switch {
             let targets = region.switches[usize::from(switch)].iter();
-            ways.extend(targets.map(|&to| number[to as usize]));
+            ways.extend(targets.map(|&to| number(to as usize)));
         }
         block.more = first..ways.len() as u32;
         // What goes to a register's address, returns or raises an exception leaves in one way too.
@@ -1012,7 +1072,7 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
     });
     blocks.shares.clear();
     blocks.shares.resize(blocks.ways.len(), 0);
-    usize::from(number[entry])
+    usize::from(first)
 }
 
 /// Finds the calls that [checks](Block::fails) lead to, and says if there are some.
@@ -1171,6 +1231,9 @@ fn between_borders(len: usize, buffers: &mut Buffers) {
         if own.1 - own.0 >= FEW && !is_known {
             ranges.push((own.0, own.1, NO_LOOP));
         }
+    }
+    for block in blocks.real() {
+        push_if(ranges, (block.start, block.end, OF_STRETCH), block.piece);
     }
     if ranges.len() == loops {
         return;
@@ -1400,7 +1463,8 @@ fn own(part: &Part, around: u16, kept: u32, homes: &mut Vec<Homes>, gains: &mut 
     let mut own = from.clone();
     let plan = &homes[usize::from(PLAN)];
     let mut any = false;
-    for class in [!VECTORS, VECTORS] {
+    let classes = [!VECTORS, VECTORS];
+    for &class in &classes[usize::from(part.is_piece())..] {
         any |= exchange(part, &mut own, plan, class, kept, gains);
     }
     if !any {
@@ -1527,6 +1591,8 @@ fn exchange(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use state::{Features, Plan};
     use unit::{Ctx, NoPeek};
 
@@ -1549,7 +1615,7 @@ mod tests {
         region(
             code,
             0,
-            100,
+            400,
             Ctx(0),
             [&unit::Words::NONE; 2],
             &mut NoPeek,
@@ -1564,7 +1630,7 @@ mod tests {
 
     fn parted_region(region: &Region) -> (Blocks, Vec<Part>) {
         let mut buffers = Buffers::default();
-        let first = blocks(region, 0, &mut buffers.blocks);
+        let first = blocks(region, 0, false, &mut buffers.blocks);
         order(first, &mut buffers);
         parts(region.steps.len(), &mut buffers);
         let Buffers {
@@ -1763,6 +1829,51 @@ mod tests {
         // Nothing is moved from one to the next: a call finds all where the plan has it.
         for from in [16, 32] {
             assert_eq!(maps.fixed(from).unwrap().own, 0);
+        }
+    }
+
+    /// `add v.4s` of 13 vector registers from `first` on, each written from the two behind it.
+    fn vectors(first: u32, count: usize) -> Vec<u32> {
+        let of = |at: u32| first + at % 13;
+        let word = |at: u32| 0x4ea0_8400 | of(at + 2) << 16 | of(at + 1) << 5 | of(at);
+        (0..count as u32).map(word).collect()
+    }
+
+    #[test]
+    fn a_long_stretch_gives_homes_to_the_vectors_that_each_piece_uses() {
+        let few = PIECE as u32;
+        let code = [vectors(0, PIECE), vectors(19, 2 * PIECE), vec![RET]].concat();
+        let region = reach(&code);
+        let choose = |features| {
+            let plan = Plan::new(features).map;
+            choose(&region, 0, &plan, 0, &mut Buffers::default())
+        };
+        let maps = choose(Features::default());
+        for (from, first) in [(0, 0), (few, 19), (2 * few, 19)] {
+            let at_home = |at: &usize| maps.own_host(from as usize, 32 + at).is_some();
+            assert_eq!((first..first + 13).filter(at_home).count(), 13, "{from}");
+        }
+        // There are more homes than it uses.
+        let homes = choose(Features::AVX512).homes[usize::from(PLAN)].plan & VECTORS;
+        assert!(!lacks_homes(&region, homes));
+    }
+
+    #[test]
+    fn a_long_stretch_behind_a_loop_does_not_have_the_loops_homes() {
+        // The loop uses other general registers than what is around it, and those there more often.
+        let mut code = vec![ADD; 2];
+        code.push(OTHER);
+        code.extend(vectors(19, 2 * PIECE));
+        code.push(cbnz(-(2 * PIECE as i32 + 1)));
+        let behind = code.len();
+        code.extend([&[ADD; 60][..], &vectors(19, 2 * PIECE), &[RET]].concat());
+        let plan = Plan::new(Features::default()).map;
+        let maps = choose(&reach(&code), 0, &plan, 0, &mut Buffers::default());
+        let general =
+            |from| -> Vec<Option<u8>> { (0..32).map(|at| maps.own_host(from, at)).collect() };
+        assert_ne!(general(behind - 1), general(0));
+        for from in behind..code.len() {
+            assert_eq!(general(from), general(0), "{from}");
         }
     }
 

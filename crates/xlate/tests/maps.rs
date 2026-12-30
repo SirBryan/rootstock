@@ -3,6 +3,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use a64_tests::case::Case;
@@ -157,6 +158,49 @@ impl Program {
         if any >= COUNTERS[0] { any + 3 } else { any }
     }
 
+    /// An instruction on vector registers, all 32 of which it may have.
+    fn vectors(&mut self) {
+        let [d, n, m] = [0; 3].map(|_| self.random.below(32));
+        let small = self.random.below(16);
+        let x = self.register();
+        let [three, two] = [m << 16 | n << 5 | d, n << 5 | d];
+        self.words.push(match self.random.below(14) {
+            0 => 0x4ea0_8400 | three,                                  // add v.4s
+            1 => 0x4ea0_9400 | three, // mla v.4s, which reads what it writes
+            2 => 0x6e60_1c00 | three, // bsl
+            3 => 0x4e80_3800 | three, // zip1 v.4s
+            4 => 0x6e00_0000 | small << 11 | three, // ext
+            5 => 0x4e61_2800 | two,   // xtn2 v.8h, which keeps the lower half
+            6 => 0x0f10_a400 | two,   // sshll v.4s
+            7 => 0x4e08_3c00 | n << 5 | x, // umov x, v.d[0]
+            8 => 0x4e08_1c00 | x << 5 | d, // ins v.d[0], x
+            9 => 0x3dc0_0000 | small << 10 | BASE << 5 | d, // ldr q
+            10 => 0x3d80_0000 | small << 10 | BASE << 5 | d, // str q
+            11 => 0xad00_0000 | small << 15 | m << 10 | BASE << 5 | d, // stp q
+            12 => 0x1e20_2800 | three, // fadd s, which many of the numbers trap in
+            _ => 0x6ea0_1c00 | three, // bit
+        });
+    }
+
+    /// A loop of one stretch, longer than two parts with vector registers in other places need.
+    fn long(seed: u64) -> Program {
+        let mut this = Program::empty(seed);
+        this.words.push(0xd280_0000 | 2 << 5 | COUNTERS[0]);
+        let start = this.words.len() as i32;
+        for _ in 0..100 + this.random.below(100) {
+            if this.random.below(6) == 0 {
+                this.plain();
+            } else {
+                this.vectors();
+            }
+        }
+        this.words
+            .push(0xd100_0400 | COUNTERS[0] << 5 | COUNTERS[0]); // sub
+        let back = (start - this.words.len() as i32) as u32 & 0x7_ffff;
+        this.words.push(0xb500_0000 | back << 5 | COUNTERS[0]); // cbnz
+        this
+    }
+
     /// One or two instructions of a kind that goes on behind them.
     fn plain(&mut self) {
         let [d, n, m, a] = [0; 4].map(|_| self.register());
@@ -297,14 +341,18 @@ impl Program {
         };
     }
 
-    fn random(seed: u64) -> Program {
-        let mut this = Program {
+    fn empty(seed: u64) -> Program {
+        Program {
             words: Vec::new(),
             calls: Vec::new(),
             tables: Vec::new(),
             cases: Vec::new(),
             random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
-        };
+        }
+    }
+
+    fn random(seed: u64) -> Program {
+        let mut this = Program::empty(seed);
         this.block(0);
         let end = this.words.len();
         this.words.push(0);
@@ -449,15 +497,25 @@ fn registers_kept_elsewhere_are_the_same_registers() {
 /// What an interrupt or a fault finds is what the instructions one at a time have between two of them, so
 /// also what has just come to a host register, or goes back from one.
 #[test]
-fn whoever_stops_a_program_finds_its_registers() {
+fn whoever_stops_a_program_finds_its_registers() -> Result<(), String> {
+    stop_everywhere(1000..1060, Program::random)
+}
+
+/// The same where vector registers change places inside a stretch.
+#[test]
+fn whoever_stops_a_long_stretch_finds_its_registers() -> Result<(), String> {
+    stop_everywhere(1..17, Program::long)
+}
+
+fn stop_everywhere(seeds: Range<u64>, program: fn(u64) -> Program) -> Result<(), String> {
     for plan in plans() {
         let either = Either {
             translator: Translator::new(plan.clone()),
             plan: plan.clone(),
         };
-        let mut tester = Tester::new(either, plan).unwrap();
-        for seed in 1000..1060 {
-            let Program { words, tables, .. } = Program::random(seed);
+        let mut tester = Tester::new(either, plan).map_err(|error| format!("{error:?}"))?;
+        for seed in seeds.clone() {
+            let Program { words, tables, .. } = program(seed);
             let (state, mut memory) = start(seed);
             memory[..tables.len()].copy_from_slice(&tables);
             TABLES.set(tables);
@@ -467,10 +525,11 @@ fn whoever_stops_a_program_finds_its_registers() {
                 memory,
             };
             if let Some(wrong) = compare_program(&mut tester, &program) {
-                panic!("seed {seed}: {wrong}\n{:#010x?}", program.words);
+                return Err(format!("seed {seed}: {wrong}\n{:#010x?}", program.words));
             }
         }
     }
+    Ok(())
 }
 
 /// A loop with a map of its own around a switch, whose last case is `apart` words behind the others.

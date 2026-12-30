@@ -370,7 +370,7 @@ impl Emitter<'_> {
 
     /// Where to put a new value: the register's home, or `scratch`. [`Emitter::vector_write`] ends it.
     pub(crate) fn vector_dest(&self, register: V, scratch: Xmm) -> Xmm {
-        self.vector_home(register).unwrap_or(scratch)
+        self.new_vector_home(register).unwrap_or(scratch)
     }
 
     /// The register = all 128 bits of `from`.
@@ -380,7 +380,9 @@ impl Emitter<'_> {
 
     /// The same where the bits of `from` are zero from `size` on.
     pub(crate) fn vector_write_low(&mut self, register: V, size: Size, from: Xmm) {
-        match self.vector_home(register) {
+        let home = self.new_vector_home(register);
+        self.comes_home(32 + usize::from(register.0));
+        match home {
             Some(home) => self.asm.vector_copy(home, from),
             None => self.asm.vector_store_all(Self::vector_slot(register), from),
         }

@@ -1689,14 +1689,18 @@ impl<'a> Emitter<'a> {
             return;
         }
         let home = self.new_home(register);
-        let at = usize::from(register.0);
-        if self.gains >> at & 1 != 0 {
-            self.gains &= !(1 << at);
-            self.maps.came_home(&mut self.now, self.at, at);
-        }
+        self.comes_home(usize::from(register.0));
         match home {
             Some(home) => self.asm.mov(Width::B64, home, from),
             None => self.asm.store(Width::B64, Self::slot(register), from),
+        }
+    }
+
+    /// If this register, by its place in [`Set`], was to come home by being written, that is now.
+    pub(crate) fn comes_home(&mut self, at: usize) {
+        if self.gains >> at & 1 != 0 {
+            self.gains &= !(1 << at);
+            self.maps.came_home(&mut self.now, self.at, at);
         }
     }
 
@@ -1709,6 +1713,15 @@ impl<'a> Emitter<'a> {
     pub(crate) fn vector_home(&self, register: V) -> Option<Xmm> {
         let at = 32 + usize::from(register.0);
         self.maps.host(&self.now, at).map(Xmm)
+    }
+
+    /// Where the register's new value goes: to its home, also if that is still empty.
+    pub(crate) fn new_vector_home(&self, register: V) -> Option<Xmm> {
+        let at = 32 + usize::from(register.0);
+        if self.gains >> at & 1 != 0 {
+            return self.maps.own_host(self.at, at).map(Xmm);
+        }
+        self.vector_home(register)
     }
 
     // ------------------------------------------------------------------ flags
