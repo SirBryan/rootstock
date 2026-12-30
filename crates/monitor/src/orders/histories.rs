@@ -5428,6 +5428,144 @@ fn a_page_that_comes_back_to_its_run_is_not_for_who_got_the_mark_before() {
     hold_some(&history);
 }
 
+/// A `TLBI` has seen which run a page is in, and doesn't have that run's lock yet. Before it does, a vCPU that finds another page there
+/// has this one leave, and a program that has it still brings it back. So the run is the same, with the same pages, and says nothing of
+/// that. Who was in the page all the time lost its mark as the page came back, and is waited for all the same.
+#[test]
+fn a_tlbi_waits_for_who_is_in_a_page_that_left_its_run_and_came_back_before_it_looked() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL);
+    words.extend((0..3).map(|n| (last(1) + n * 8, page(frame(n), GLOBAL))));
+    // One that was named sleeps when it leaves a run, and goes to the run of whoever finds it next.
+    let runs = [Run(PAGE), Run(2 * PAGE), Run(0)];
+    let named = [all_at(0, EVERYWHERE), Dsb, Start];
+    let change = [
+        Write(last(0), page(frame(9), GLOBAL)),
+        Dsb,
+        all_at(0, EVERYWHERE),
+        Dsb,
+    ];
+    let history = History {
+        words,
+        cpus: vec![
+            (A, [&runs[..], &named, &change].concat()),
+            (A, [&[Await(1)], &runs[..], &[Run(4), Run(8)]].concat()),
+            (A, vec![Await(1), Run(PAGE)]),
+            (B, vec![Await(1), Run(0)]),
+        ],
+        units: 32,
+    };
+    let order = [(1, 6, 300), (0, 1, 70), (2, 0, 0), (3, 0, 0)];
+    hold_stops(&history, &order, &[0, 1]);
+    hold_some(&history);
+}
+
+/// Pages leave a run together, as another program has others there. The first of them has its new run already, and whoever had the old
+/// one's mark has both. Now the second one follows, and for a moment it is of both runs. A `TLBI` for it that finds it in the old one then
+/// has to look for it again, or the vCPU would keep the new one's mark.
+#[test]
+fn a_tlbi_finds_a_page_that_is_on_its_way_to_the_run_of_another() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL);
+    words.extend((2..4).map(|n| (last(1) + n * 8, page(frame(n), GLOBAL))));
+    let runs = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    // The last of those that leave goes first, so this is the second.
+    let change = [
+        Await(1),
+        Start,
+        Write(last(0), page(frame(9), GLOBAL)),
+        Dsb,
+        all_at(0, EVERYWHERE),
+        Dsb,
+        Tell,
+    ];
+    let history = History {
+        words,
+        cpus: vec![
+            (A, [&runs[..], &[Tell, Sleep(3)], &runs].concat()),
+            (C, change.to_vec()),
+            (B, vec![Await(2), Run(2 * PAGE)]),
+        ],
+        units: 32,
+    };
+    hold_stops(&history, &[(1, 3, 70), (2, 1, 300), (1, 0, 0)], &[2, 1, 0]);
+    hold_some(&history);
+}
+
+/// The kernel took all entries of a table away, and they come back one by one. A vCPU has found one of the pages, which has a run of its
+/// own by now, and brings the next one there. Meanwhile one of the two becomes another page. If that is the first one, the `TLBI`
+/// takes the mark that the vCPU was about to have for both. If it is the next one, the vCPU walks to it only once the `TLBI` can't miss
+/// it: whether it finds the page in the old run or in the new one depends on who has the cache's lock first.
+#[test]
+fn who_brings_a_page_to_its_run_misses_no_tlbi_for_either() {
+    let at = |n: u64| last(0) + n * 8;
+    let words = tables(&[&[Some(0)], &[None], &[None]], GLOBAL);
+    let all = Drop::Pages {
+        va: 0,
+        count: PAGES,
+        asid: None,
+    };
+    let runs = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    for n in [1, 2] {
+        let changes = [
+            &[Await(1)][..],
+            &[0, 1, 2, 3].map(|n| Write(at(n), 0)),
+            &[Dsb, Tlbi(all, EVERYWHERE), Dsb],
+            &[Write(at(2), page(frame(2), GLOBAL)), Dsb, Tell, Await(3)],
+            &[Write(at(1), page(frame(1), GLOBAL)), Dsb, Start],
+            &[Write(at(n), page(frame(9), GLOBAL)), Dsb],
+            &[all_at(n * PAGE, EVERYWHERE), Dsb, Tell],
+        ];
+        let first = [&runs[..], &[Tell, Sleep(2), Run(2 * PAGE), Tell]].concat();
+        let then = [Await(4), Run(PAGE), Sleep(5), Run(2 * PAGE), Run(PAGE)];
+        let history = History {
+            words: words.clone(),
+            cpus: vec![(A, [&first[..], &then].concat()), (C, changes.concat())],
+            units: 32,
+        };
+        hold_stops(&history, &[(1, 5, 120), (0, 1, 150), (1, 0, 0)], &[0, 1, 0]);
+        hold_some(&history);
+    }
+}
+
+/// The same for a page that sleeps, and comes to the run of who finds it: it walks there with the cache's lock, as the `TLBI` finds the page
+/// in no run until then.
+#[test]
+fn who_wakes_a_page_misses_no_tlbi_for_it() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL);
+    words.extend((1..3).map(|n| (last(1) + n * 8, page(frame(n), GLOBAL))));
+    let first = [
+        Run(0),
+        Run(PAGE),
+        Run(2 * PAGE),
+        all_at(0, EVERYWHERE),
+        Dsb,
+        Tell,
+    ];
+    let change = [
+        Await(2),
+        Start,
+        Write(last(0), page(frame(9), GLOBAL)),
+        Dsb,
+        all_at(0, EVERYWHERE),
+        Dsb,
+        Tell,
+    ];
+    let history = History {
+        words,
+        cpus: vec![
+            (
+                A,
+                [&first[..], &[Await(3), Run(0), Sleep(4), Run(0)]].concat(),
+            ),
+            (C, change.to_vec()),
+            // It has another page there, so that one leaves the run, and as it was named it sleeps.
+            (B, vec![Await(1), Run(PAGE), Tell]),
+        ],
+        units: 32,
+    };
+    hold_stops(&history, &[(0, 1, 300)], &[1, 0, 1, 0]);
+    hold_some(&history);
+}
+
 /// The order in which CI met that first: ORDERS_FIRST=280, 2227.
 #[test]
 fn a_page_that_came_back_to_its_run_in_one_random_order_is_not_found_by_its_mark() {
