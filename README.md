@@ -71,6 +71,8 @@ that CPU. Programs that mostly make system calls or start others run at 30 % to 
   19 % at most. Many distributions build their standard arm64 kernel so. `run-vm` starts them ([which ones](crates/run-vm/README.md#linux-from-a-distribution));
   reims-vgpu's QEMU still refuses them, as it doesn't know the call yet that this needs.
 - When other programs keep the PC busy, the guest waits noticeably for its turn.
+- On Windows, while other programs use every core of the PC, macOS can stand still. It goes on once they leave a core free. We have seen this only while macOS
+  starts. Giving the machine fewer virtual processors helps, about a third of the PC's threads.
 - In a virtual machine that is itself a guest, as at cloud providers, the system may stall for moments and could, rarely, run wrong: on one such host, interrupts
   that go to several virtual processors at once seemed to arrive late or not at all.
 - With a program such as Chrome open, dragging and scrolling in macOS can stutter, more so with more virtual processors than the CPU has fast cores. When a

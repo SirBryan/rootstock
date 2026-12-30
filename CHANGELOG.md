@@ -8,7 +8,11 @@ QEMU, must have the same one.
 
 ## Unreleased
 
-Monitor ABI 8, as before.
+## 0.1.0-beta.6 - 2026-12-30
+
+Monitor ABI 8, as in 0.1.0-beta.5.1. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the
+monitor that saved it. There what is new below begins once macOS has been shut down and started again. The first start after the update translates everything anew. Tried on an AMD and an Intel CPU,
+with macOS 27.3: a machine that was suspended under beta.5.1 goes on.
 
 ### Fixed
 
@@ -16,10 +20,9 @@ Monitor ABI 8, as before.
 - In all betas before this one, up to 900 KB of what was translated last before a machine shut down could be missing from the translation file, once the
   monitor's memory was in small pieces. The next start translated it again. Now it is written, and the monitor's log says so if anything on its way to the
   file is not in it.
-- In all betas before 0.1.0-beta.5.1 a program could run another program's code. That version closed one way in which it could happen. The second and rarer one, which its
-  section below names, is closed now too. So is a third one, which 0.1.0-beta.5.1 has as well: a page of code was taken from one program while another still had it at the
-  same address, and a virtual processor of the first had looked for that page right before. It then ran the page's old code. A test that tries
-  random orders of such steps found it.
+- In very rare cases a program ran outdated code for a moment, or code of another program, and could crash. That was so in all versions before. It took several virtual processors and
+  a page of code that was taken away or thrown out in the very moment in which another of them came to it. Three such ways are closed. 0.1.0-beta.5.1 closed the first of them, and its section
+  names the other two. Our tests found one of those two, as they had found the first, and the other was found by reading; we know of no guest that met any.
 - Once the room for translated code was full, as it is after some minutes with many programs or an iOS simulator, a virtual processor that made room for more finished that
   before it took an interrupt. Now an interrupt can stop it between two pieces of that work, and it goes on afterwards. Where eight wanted room at once, one of them heard nothing
   for up to 2.6 ms in our test, on a Zen 4 with nothing else to do, most of it while it waited for the others.
@@ -41,14 +44,28 @@ Monitor ABI 8, as before.
   `/sys/module/kvm_intel/parameters/enable_ipiv`): it has KVM switch that off for its machine. Our tests don't cover the monitor with it on. If KVM refuses, it says so and goes on.
 - A program in `run-user` that asks which groups it is in is told that it is in none but its own. In all betas before this one Busybox's shell said of a file that belongs to somebody else that it can't be read.
 
+### New
+
+- The header `monitor_abi.h` lists what the monitor asks of a CPU, `MONITOR_NEEDS`, for a program that says beforehand whether a PC can run it.
+- Linux kernels with 48 bits of address start on x86-64, by `run-vm`. Most distributions build their standard arm64 kernel so, and until now you needed another one. In QEMU they
+  need one whose accelerator knows the monitor's call MONITOR_CALL_WIDER, and has a new monitor go on with the machine then. Without that they are refused, as before. With a random place for the kernel (KASLR), which `run-vm` gives now too,
+  Debian 13 takes as long as without.
+  Seldom, where Linux has put itself in a place that the monitor's first layout doesn't have, the start takes about 0.9 s longer for each GiB of the guest's memory.
+- The boot block says how the guest numbers its vCPUs: `cpu_numbers`, until now `reserved`. 0 is as before, by 16, so that vCPU 16 is 0x100. 1 is all in a row, so that vCPU 16 is 0x10, as in macOS's
+  own description of a virtual Mac. With up to 16 vCPUs the two are the same. A monitor that knows the field says so with `MONITOR_NUMBERS_CPUS` in its header, and one from before numbers by 16 without a word. So a program
+  that starts macOS with more than 16 vCPUs has to look for that first. macOS 27.3 comes up with 18, 20 and 24 numbered in a row.
+  With more than 16 numbered the other way its kernel stops as it starts ("No redistributor for CPU 16"), and the monitor's log now has a line about that.
+  So QEMU has to number the CPUs of its Mac board in a row, and tell the monitor so. Up to 16 need nothing new.
+- A line in the log when the guest starts a CPU that the machine doesn't have, with the number that it asked for, and one when the guest resets the machine, with how long after its start.
+- A machine with more vCPUs than the monitor's memory is enough for is refused as it starts, with a sentence that says so. Before, the monitor ended with "memory allocation failed" as one of them was started.
+  The 1 GiB that QEMU gives at the least is enough for 64.
+
 ### Faster
 
 - The kernel's translated code no longer has more room set aside than it takes: 96 MiB at most, where it was an eighth of all. A monitor with 3.5 GiB has 100 MiB more for
   programs that way, so more of them fit before the first translated code has to go.
 - What the monitor keeps about translated code takes less room, and now the code itself gets what that left empty. A monitor with 4 GiB has some 200 MiB more for
   programs' code, an eighth, before the first of it has to go.
-- Linux kernels with 48 bits of address, as most distributions build them, no longer take longer to start for each GiB of the guest's memory. A Debian 13 with 8 GiB is up
-  3.8 s earlier on a Xeon 6973P-C.
 - The first start after an update no longer has the host read up to 4 GiB of the translation file ahead that the version before had written and the new
   one can't use.
 - Loops of a few instructions, such as those that clear or copy memory, went at half speed where their code happened to lie in two of the CPU's cache lines.
@@ -86,29 +103,26 @@ Monitor ABI 8, as before.
 - The same with ARM's instructions for matrices of bytes, SMMLA and USMMLA, which libraries take where the CPU has them: two loops of our own with SMMLA
   take 39 % less time on a Ryzen 7 8745H.
 - Pictures and neural networks that are calculated in numbers of 16 bits take 17 to 19 % less time, in loops of our own on a Core i9-13900H. They still take several
-  times as long as in numbers of 32 bits, as x86 has no arithmetic on these.
+  times as long as in numbers of 32 bits, as x86 has no arithmetic on these. That is for macOS: Linux programs mostly
+  take their code for 32 bits now, see below.
 - On CPUs without AVX-512, code that works on many vectors in long stretches without a branch waits less for memory. Decoding a JPEG and drawing a
   picture by our own programs take 11 % less time each on a Core i9-13900H.
-
-### Added
-
-- The header `monitor_abi.h` lists what the monitor asks of a CPU, `MONITOR_NEEDS`, for a program that says beforehand whether a PC can run it.
-- Linux kernels with 48 bits of address start on x86-64, by `run-vm`. Most distributions build their standard arm64 kernel so, and until now you needed another one. In QEMU they
-  are still refused, until reims-vgpu's QEMU knows the call that this needs. With a random place for the kernel (KASLR), which `run-vm` gives now too,
-  Debian 13 takes as long as without.
-- The boot block says how the guest numbers its vCPUs: `cpu_numbers`, until now `reserved`. 0 is as before, by 16, so that vCPU 16 is 0x100. 1 is all in a row, so that vCPU 16 is 0x10, as in macOS's
-  own description of a virtual Mac. With up to 16 vCPUs the two are the same. A monitor that knows the field says so with `MONITOR_NUMBERS_CPUS` in its header, and one from before numbers by 16 without a word. So a program
-  that starts macOS with more than 16 vCPUs has to look for that first. macOS 27.3 comes up with 18, 20 and 24 numbered in a row.
-  With more than 16 numbered the other way its kernel stops as it starts ("No redistributor for CPU 16"), and the monitor's log now has a line about that.
-- A line in the log when the guest starts a CPU that the machine doesn't have, with the number that it asked for, and one when the guest resets the machine, with how long after its start.
-- A machine with more vCPUs than the monitor's memory is enough for is refused as it starts, with a sentence that says so. Before, the monitor ended with "memory allocation failed" as one of them was started.
-  The 1 GiB that QEMU gives at the least is enough for 64.
 
 ### Changed
 
 - Linux guests on x86-64 are no longer told that the CPU calculates with numbers of 16 bits (`fphp`, `asimdhp` and `asimdfhm` in `/proc/cpuinfo`), as x86 has no such arithmetic but on a few
   CPUs. Programs that ask then take the code that they have for 32 bits, and are faster by it: Geekbench 6 has 923 points for one core's floating point on a Zen 4, where it had 854 and 857,
   and its parts Background Blur and Photo Filter take less than half the cycles. The instructions still work. A machine that was suspended under an older beta goes on and is told what it was. For macOS nothing changes.
+
+### Known limits
+
+- macOS can stand still for moments, as single virtual processors wait for the translation file. The longest that we saw: 1.8 s, soon after a machine went on that had been suspended
+  under 0.1.0-beta.5, on a busy host whose disk is reached over the network.
+- On Windows, while other programs use every core of the PC, macOS can stand still. It goes on once they leave a core free. We have seen this only while macOS starts. Giving the machine fewer virtual processors helps, about a third of the PC's threads.
+- In a virtual machine that is itself a guest, as at cloud providers, the system may stall for moments and could, rarely, run wrong: on one such host, interrupts that go to several virtual processors at once seemed to arrive late or not at all.
+- Pairs of LDXR and STXR that take the first node off a list still stop the other virtual processors, for some microseconds each.
+
+[README.md](README.md#known-limits) has the whole list.
 
 ## 0.1.0-beta.5.1 - 2026-12-29
 
