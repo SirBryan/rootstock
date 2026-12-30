@@ -255,11 +255,12 @@ mod on {
             tell_of_room(cache, us, now);
         }
         // Programs hardly have what this is for. One that had it at every turn made a whole machine five times as slow, and no line said so.
-        let [times, kept] = alone::taken();
+        let [times, kept, longest] = alone::taken();
         if times != 0 {
             log::log!(
-                "monitor: in the same time: a vCPU was alone for a pair of exclusives {times} times, which kept all others out for {} us",
-                us(kept)
+                "monitor: in the same time: a vCPU was alone for a pair of exclusives {times} times, which kept all others out for {} us, {} at the longest",
+                us(kept),
+                us(longest)
             );
         }
     }

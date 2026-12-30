@@ -12,6 +12,9 @@ QEMU, must have the same one.
 
 - A lock-free list, or another pair of exclusive instructions with something in between, waits no longer for a slow device. While one virtual processor read or wrote a device's
   register, such a pair of any other failed again and again until the device had answered: over 6 million times in 3 s in our test. All betas before this one had that.
+- On a host that is a virtual machine itself, a program could stand for good at a lock or a list that it takes something from with a pair of exclusives. It has to be alone for
+  that for a moment, and gave the other virtual processors 50 us to stop, at each try. Where they always take longer, the next try now waits for twice as long. It was seen on one of GitHub's
+  machines (EPYC 9V45), in a test.
 
 ### Faster
 
