@@ -68,6 +68,7 @@ cargo xtask case calls --rounds 20 --before MONITOR --before MONITOR   # only ti
 cargo xtask case turned --rounds 7 --file --before MONITOR   # the same, each on a translation file that a start of its own has filled
 cargo xtask case calls --counts               # what each vCPU and the monitor did with the time
 cargo xtask case opening --code               # what the CPU counted in ARM's code, without the monitor
+cargo xtask case large --small-code           # by turns with a host that has only pages of 4 KiB for the translated code, and with one of 2 MiB
 cargo xtask case far --small-pages            # by turns with a host that has only pages of 4 KiB for the ARM memory
 cargo xtask case apps --file                  # by turns with a translation file that an earlier start has filled
 cargo xtask case ways --rest                  # with an empty translation file, and with what that left there, once after some seconds with nothing to do
@@ -174,6 +175,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `begins` | A large program of 256 pages of code begins again and again, whose pages come one by one and lead to each other: at the same address each time, or at others, on one vCPU and on four at once |
 | `alive` | Up to 40 processes of one large program, 2,000 pages of code in the same memory, each at an address of its own: what a page costs as one more begins, as each runs again in turn, and as one ends beside the others and another begins |
 | `turned` | A loop through 8,192 functions, one of eight in each of 256 pages of a library that has run whole, before 24 other programs have taken the memory for translated code and after that: what its first turn costs then, and each one behind it. With `--file` as in a machine's second start |
+| `large` | 256, 512 and 1,024 functions of 256 instructions, one of eight in a library of 8 MiB that has run whole, after 16 other programs have taken the memory for translated code: what a call costs. With `--small-code` by turns in small and in large pages of the host |
 | `tiny` | Two rows of numbers made into one, by a weight for each, with FPCR.FZ: ordinary numbers, denormal ones, the least normal ones, and NaNs |
 | `stops` | The timer's interrupt somewhere in a long run of the kernel's, at another place each time, with warm and with cold caches. Then a loop over numbers, alone and with a tick each millisecond: what comes after the tick is to be as quick as what was before |
 | `inside` | Three calls, one in the other, and in the last one something that the monitor does: a register read or written, TTBR0 written, a `TLBI` |

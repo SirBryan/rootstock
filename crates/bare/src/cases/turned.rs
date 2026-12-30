@@ -43,7 +43,7 @@ const CHAIN: [u32; 5] = [
     END,
 ];
 /// Calls those of a list from `x0` to `x1`, one at a time.
-const ONE_BY_ONE: [u32; 8] = [
+pub(crate) const ONE_BY_ONE: [u32; 8] = [
     0xaa00_03e2, // mov x2, x0
     0xd280_0000, // mov x0, #0
     0xd280_0004, // mov x4, #0
@@ -89,11 +89,11 @@ const fn behind(n: usize) -> usize {
 }
 const _: () = assert!(LOOP.is_power_of_two());
 
-fn sum_of(functions: impl Iterator<Item = usize>) -> u64 {
+pub(crate) fn sum_of(functions: impl Iterator<Item = usize>) -> u64 {
     functions.fold(0u64, |sum, number| number as u64 ^ sum.rotate_right(7))
 }
 
-fn check(sum: u64, right: u64, what: &str) {
+pub(crate) fn check(sum: u64, right: u64, what: &str) {
     if sum != right {
         say!("{what} came to {sum:#x} and not to {right:#x}");
         crate::psci::off();

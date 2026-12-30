@@ -192,6 +192,11 @@ cycles leaves out runs in which that one took part.
 
 What counts is how much of it there is: 10 % more cache lines of hot code cost `python` and `tcc` about 1 % of their cycles on a Core Ultra 9.
 
+**The host's pages under it are worth more.** With 4 KiB pages the CPU has to look up where code is again and again, as programs' code lies all over the memory for it. macOS 27.3 with 8 vCPUs on a Ryzen 7 8745H, a window dragged at 120 Hz after a browser was
+installed and started twice, 29 December 2026, one start each, pictures a second (the mean of four drags of 12 s) with the programs' code in the host's small and in its large pages: 75 and 89 where the monitor has 2.3 GiB, 83 and 88 to 92 where it has 3.5. Moved into
+large pages in the running machine it went from 1,254 to 1,105 cycles for 1,000 instructions of ring 3 (7 to 12 % fewer in three starts), and from 76 to 92 pictures. A host gives small pages where its memory is in pieces, as it is once the guest has taken its own.
+`cargo xtask case --small-code large` shows the same without macOS, and more of it, as it does nothing but run code: 256, 512 and 1,024 functions all over a full memory took 81, 94 and 171 ns each in small pages and 65, 78 and 123 in large ones (Ryzen 7 7840HS with other work beside it, `dist`).
+
 **Calls and jumps to an address in a register at EL1** wait for the address in ring 0, as Linux's automatic IBRS holds in its guests too (`run-vm`'s example `jumps` measures it). By samples of cycles these branches and what follows them are 8 to 9 % of
 what macOS's kernel takes, and guesses (interfaces.md, section 7) can win 5 to 8 % of it. Two ideas for the same lookups are not in:
 

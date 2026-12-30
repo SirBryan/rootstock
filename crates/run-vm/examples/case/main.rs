@@ -1,4 +1,4 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case [--wide] PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N [--file]]
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case [--wide] PROGRAMS [--counts | --small-pages | --small-code | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N [--file]]
 //! MONITOR... -- [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
 //! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`. With `--rest` each monitor starts with an empty translation
 //! file, once with some seconds of rest in the case and behind it and once with none, and then once more with what is in that file. With `--own`
@@ -103,6 +103,8 @@ mod on_kvm {
     ];
     /// So that three starts have each of them first, second or third.
     const NEXT_START: usize = 3;
+    /// With `--small-code`, a part that takes this much or more of its time in small pages gains nothing by large ones.
+    const NO_GAIN: f64 = 0.97;
     /// A CPU sends off so many operations at most in a cycle.
     const SLOTS: f64 = 6.0;
 
@@ -124,12 +126,13 @@ mod on_kvm {
             [programs, monitors @ ..] => (programs, "", monitors),
             [] => {
                 return Err(
-                    "usage: case [--wide] PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N [--file]] MONITOR... -- [NAME...]"
+                    "usage: case [--wide] PROGRAMS [--counts | --small-pages | --small-code | --code | --file | --forgotten | --rest | --own | --x86 KERNEL | --rounds N [--file]] MONITOR... -- [NAME...]"
                         .into(),
                 );
             }
         };
         let (counts, small) = (how == "--counts", how == "--small-pages");
+        let small_code = how == "--small-code";
         let rings = if how == "--code" { RING_3 } else { 0 };
         // With it nothing is counted, but for a case that leaves the machine only between its parts: a guest with counters pays some
         // microseconds more for each way out of the machine and back.
@@ -174,6 +177,7 @@ mod on_kvm {
                     let place = |which: usize| Place {
                         monitor: &loaded[which],
                         small_pages: false,
+                        small_code: None,
                         is_x86: false,
                         store: rounds_with_file.then(|| (stores[which].as_path(), None)),
                         has_own: false,
@@ -198,6 +202,7 @@ mod on_kvm {
                         let place = Place {
                             monitor,
                             small_pages: false,
+                            small_code: None,
                             is_x86: false,
                             store: None,
                             has_own: false,
@@ -212,7 +217,9 @@ mod on_kvm {
                         tell_parts(&told);
                         let gone = thrown_out(&told.log);
                         // These are about it.
-                        if gone != 0 && !["apps", "full", "day", "turned"].contains(&case.name) {
+                        if gone != 0
+                            && !["apps", "full", "day", "turned", "large"].contains(&case.name)
+                        {
                             return Err(format!(
                                 "the cache was full and threw out {gone} units: the numbers are of that, not of {}",
                                 case.name
@@ -221,7 +228,14 @@ mod on_kvm {
                         }
                     }
                 } else {
-                    let sizes: &[bool] = if small { &[true, false] } else { &[false] };
+                    let sizes: &[(bool, Option<bool>, &str)] = if small {
+                        &[(true, None, ", small pages"), (false, None, "")]
+                    } else if small_code {
+                        let small = (false, Some(true), ", its code in small pages");
+                        &[small, (false, Some(false), ", its code in large pages")]
+                    } else {
+                        &[(false, None, "")]
+                    };
                     let stores: Vec<_> = (0..2 * monitors.len()).map(store).collect();
                     let forgotten = how == "--forgotten";
                     let (has_file, rests) = (how == "--file" || forgotten, how == "--rest");
@@ -229,11 +243,11 @@ mod on_kvm {
                         .iter()
                         .zip(&loaded)
                         .flat_map(|(file, monitor)| {
-                            sizes.iter().map(move |&small_pages| {
-                                let pages = if small_pages { ", small pages" } else { "" };
+                            sizes.iter().map(move |&(small_pages, small_code, pages)| {
                                 let place = Place {
                                     monitor,
                                     small_pages,
+                                    small_code,
                                     is_x86: false,
                                     store: None,
                                     has_own: false,
@@ -264,6 +278,7 @@ mod on_kvm {
                         let place = Place {
                             monitor,
                             small_pages: false,
+                            small_code: None,
                             is_x86: false,
                             store: Some((store, None)),
                             has_own: false,
@@ -301,6 +316,7 @@ mod on_kvm {
                         places.push(Place {
                             monitor: kernel,
                             small_pages: false,
+                            small_code: None,
                             is_x86: true,
                             store: None,
                             has_own: false,
@@ -321,7 +337,15 @@ mod on_kvm {
                     for store in stores.iter().filter(|store| store.exists()) {
                         std::fs::remove_file(store)?;
                     }
-                    told?;
+                    let of_the_first = told?;
+                    if small_code && of_the_first.iter().all(|&by| by > NO_GAIN) {
+                        return Err(format!(
+                            "{}: no part is {:.0} % faster where the host has large pages for the code: it has none, or the monitor leads to its code by small ones",
+                            case.name,
+                            100.0 * (1.0 - NO_GAIN)
+                        )
+                        .into());
+                    }
                 }
             }
         }
@@ -395,6 +419,8 @@ mod on_kvm {
         monitor: &'a [u8],
         /// The host has only small ones for the ARM memory.
         small_pages: bool,
+        /// The same for the monitor's memory, or large ones wherever it can. If `None`, what the host does by itself.
+        small_code: Option<bool>,
         /// Its self-tests do as an x86-64 kernel what the ARM programs do.
         is_x86: bool,
         /// The translation file, and for a new one the seconds of rest in the case and behind it.
@@ -523,6 +549,7 @@ mod on_kvm {
         machine.cpus = case.cpus;
         machine.own_cpu = place.has_own;
         machine.small_pages = place.small_pages;
+        machine.small_own_pages = place.small_code;
         machine.store = place.store.map(|(store, _)| store.to_owned());
         machine.forgets = place.forgotten.then_some(Duration::from_millis(50));
         machine.ram = Span {
@@ -713,13 +740,14 @@ mod on_kvm {
         Ok(lines.iter().filter(|(word, _)| *word == "over").count())
     }
 
-    /// The places take turns, and the middle of each one's starts counts.
+    /// The places take turns, and the middle of each one's starts counts. What comes back is, of each part, how long it took in the last of
+    /// the places for each second in the first.
     fn compare(
         files: &[String],
         places: &[Place<'_>],
         counts_too: bool,
         run: impl Fn(Place<'_>, usize) -> Result<Told, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<f64>, Error> {
         let (mut names, mut times) = (Vec::new(), BTreeMap::new());
         let mut counts = Counts::default();
         for start in 0..STARTS {
@@ -772,6 +800,7 @@ mod on_kvm {
                 println!("  {}: {file}", which + 1);
             }
         }
+        let mut of_the_first = Vec::new();
         for name in &names {
             print!("  {name:56}");
             let mut first = None;
@@ -788,13 +817,16 @@ mod on_kvm {
                 if which > 0 {
                     print!(" x{:.2}", middle / first);
                 }
+                if which > 0 && which == places.len() - 1 {
+                    of_the_first.push(middle / first);
+                }
             }
             println!();
         }
         if counts_too {
             tell_counts(&names, &counts);
         }
-        Ok(())
+        Ok(of_the_first)
     }
 
     /// For each time that something was done, a number from each start, by the part, the monitor, whether it is of all vCPUs

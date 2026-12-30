@@ -6,7 +6,7 @@ use std::process::{Command, ExitCode};
 use crate::vm::{GUEST_TARGET, TARGET, succeeded};
 
 /// `arguments`: `--counts` for a monitor that counts, and shows that in place of a comparison; `--small-pages` for turns in
-/// which the host has only small pages for the ARM memory; `--code` to have the CPU count in ARM's code alone; `--file` for turns
+/// which the host has only small pages for the ARM memory; `--small-code` for turns with small and with large ones for the monitor's, where the translated code is; `--code` to have the CPU count in ARM's code alone; `--file` for turns
 /// with a translation file that an earlier start has filled; `--forgotten` for the same beside turns in which the host has to read that
 /// from the disk again 20 times a second, as one with little memory does; `--rest` to start each case on an empty one, with some seconds of rest in it
 /// and without, and then on what each left there; `--own` to start each with a vCPU of the monitor's own for work that can wait, and without; `--rounds N` to compare the others' times with the first `--before` one's round by round,
@@ -15,6 +15,7 @@ use crate::vm::{GUEST_TARGET, TARGET, succeeded};
 /// names of cases, or none for all.
 pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     let (mut counts, mut small, mut code, mut x86) = (false, false, false, false);
+    let mut small_code = false;
     let (mut stored, mut rest, mut own, mut forgotten) = (false, false, false, false);
     let mut wide = false;
     let (mut others, mut names) = (Vec::new(), Vec::new());
@@ -24,6 +25,7 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
         match argument {
             "--counts" => counts = true,
             "--small-pages" => small = true,
+            "--small-code" => small_code = true,
             "--code" => code = true,
             "--file" => stored = true,
             "--forgotten" => forgotten = true,
@@ -100,6 +102,8 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
         cases.arg("--counts");
     } else if small {
         cases.arg("--small-pages");
+    } else if small_code {
+        cases.arg("--small-code");
     } else if code {
         cases.arg("--code");
     } else if stored && rounds.is_none() {

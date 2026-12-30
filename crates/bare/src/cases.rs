@@ -40,6 +40,7 @@ mod jit;
 mod kernel_calls;
 mod kernel_code;
 mod kicks;
+mod large;
 mod late;
 mod lock;
 mod lookup;
@@ -125,6 +126,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "tiny" => tiny::run(),
         "prefetch" => ahead::run(),
         "turned" => turned::run(),
+        "large" => large::run(),
         "queue" => queue::run(14),
         "queue-of-8" => queue::run(8),
         "range" => range::run(),

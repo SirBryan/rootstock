@@ -255,6 +255,7 @@ pub const CASES: &[Case] = cases! {
     "pairs" 8
     "starts" 8 room 1024
     "turned" 1
+    "large" 1
 };
 
 /// The first line in which two answers differ.

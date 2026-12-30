@@ -192,6 +192,9 @@ pub struct Machine<'a> {
     pub keeps_out: Option<(u32, Duration)>,
     /// The host has small pages for the ARM memory, as one whose free memory is in pieces.
     pub small_pages: bool,
+    /// The same for the monitor's own memory, where the translated code is: small pages alone, or large ones wherever the host can. If
+    /// `None`, what the host does by itself.
+    pub small_own_pages: Option<bool>,
     /// The CPU may wait for a word to change without leaving the machine, if this KVM can have it so.
     pub waits_inside: bool,
     /// The machine is stopped after this long, however it is doing. While a vCPU wants to run and the host has no CPU for
@@ -843,6 +846,7 @@ impl<'a> Machine<'a> {
             without_hyperv: false,
             keeps_out: None,
             small_pages: false,
+            small_own_pages: None,
             waits_inside: true,
             limit: HANGS,
             linux: None,
@@ -1260,7 +1264,11 @@ impl<'a> Machine<'a> {
             ..Boot::default()
         };
         let (boot, end) = start::place(&self.monitor, &boot)?;
-        let low = Memory::new(end)?;
+        let low = match self.small_own_pages {
+            None => Memory::new(end)?,
+            Some(true) => Memory::with(end, libc::MADV_NOHUGEPAGE)?,
+            Some(false) => Memory::with(end, libc::MADV_HUGEPAGE)?,
+        };
         start::fill(&self.monitor, &boot, |at, bytes| low.put(at, bytes))?;
         if let Some(saved) = from {
             low.put(boot.state.at, &saved.state)?;

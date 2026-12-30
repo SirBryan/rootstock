@@ -161,7 +161,11 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
         return Err(Error::new("nothing holds a machine up in QEMU"));
     }
     let has_own_disk = machine.forgets.is_some() || machine.disk_takes.is_some();
-    if has_own_disk || machine.small_pages || !machine.count.is_empty() {
+    if has_own_disk
+        || machine.small_pages
+        || machine.small_own_pages.is_some()
+        || !machine.count.is_empty()
+    {
         return Err(Error::new(
             "QEMU says nothing of its memory, nor of events of the CPU, and reads its files itself",
         ));
