@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn getauxval(what: u64) -> u64;
     fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
     fn ftruncate(file: c_int, len: i64) -> c_int;
+    fn sched_setaffinity(of: c_int, len: usize, cpus: *const u64) -> c_int;
 }
 
 const TESTS: [(&str, fn()); 10] = [
@@ -302,6 +303,11 @@ fn moved_code() {
         .write(true)
         .open("/sys/kernel/mm/page_idle/bitmap")
         .unwrap();
+    let cpus = thread::available_parallelism().unwrap().get().min(64);
+    let on = |cpus: u64| {
+        // SAFETY: it reads the one word.
+        assert_eq!(unsafe { sched_setaffinity(0, 8, &cpus) }, 0, "no such CPU");
+    };
     let marks = [0, 1].map(|copy| {
         let (mut entry, at) = ([0; 8], copies.addr() + copy * PAGE);
         frames
@@ -312,16 +318,22 @@ fn moved_code() {
         let (marks, bit, at) = (&marks, 1_u64 << (frame % 64), frame / 64 * 8);
         let mark = move || marks.write_all_at(&bit.to_le_bytes(), at).unwrap();
         let (mut is_marked, began) = ([0; 8], Instant::now());
-        while u64::from_le_bytes(is_marked) & bit == 0 {
+        for cpu in (0..cpus).cycle() {
             assert!(began.elapsed() < Duration::from_secs(10), "no mark stays");
-            // It marks none that waits for its place in the kernel's lists, and this ends that.
+            // It marks none that waits for its place in the kernel's lists, and this ends that, on the CPU alone that it is called on. The page waits
+            // on the one where it was written first, which this thread may have left since.
+            on(1 << cpu);
             // SAFETY: the page stays as it is.
             assert_eq!(unsafe { madvise(copies, 2 * PAGE, COLD) }, 0);
             mark();
             marks.read_exact_at(&mut is_marked, at).unwrap();
+            if u64::from_le_bytes(is_marked) & bit != 0 {
+                break;
+            }
         }
         mark
     });
+    on(!0);
     let code = map(ptr::null_mut(), PAGE, READ | EXECUTE, SHARED, PAGES * PAGE);
     // SAFETY: that is what stands there, at any time but for what the kernel does within one call.
     let sum = unsafe {
