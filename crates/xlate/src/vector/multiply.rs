@@ -26,6 +26,12 @@ impl Emitter<'_> {
         use V3LongOp::*;
         use V3Op::{Mla, Mls, Mul, Sdot, Smmla, Sudot, Udot, Ummla, Usdot, Usmmla};
         let [_, _, t2] = self.vector_scratch();
+        if !self.plan.features.has(state::Features::DOT)
+            && let Some(add) = self.unsigned_by_signed()
+            && self.dots(add, inst)
+        {
+            return Ok(());
+        }
         match *inst {
             Inst::V3 {
                 op,

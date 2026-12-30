@@ -76,6 +76,8 @@ Monitor ABI 8, as before.
   time in a loop of our own on a Ryzen 7 7840HS.
 - Loops went on slower for as long as they ran once one of their numbers had raised an exception of the CPU, as the root of a number below zero does, or once
   a pointer with a tag had been met. They no longer do. A loop that looks for the ball that a ray meets takes 12 % less time on a Core i9-13900H.
+- Neural networks in numbers of 8 bits, on CPUs that multiply unsigned bytes by signed ones alone, which are all but Intel's newest: a loop of our own as
+  libraries for ARM's SDOT have it takes 37 % less time on a Core i9-13900H, and 24 to 38 % less on a Ryzen 7 8745H with other work.
 - Pictures and neural networks that are calculated in numbers of 16 bits take 17 to 19 % less time, in loops of our own on a Core i9-13900H. They still take several
   times as long as in numbers of 32 bits, as x86 has no arithmetic on these.
 - On CPUs without AVX-512, code that works on many vectors in long stretches without a branch waits less for memory. Decoding a JPEG and drawing a

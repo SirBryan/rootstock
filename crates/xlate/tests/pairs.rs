@@ -367,6 +367,39 @@ fn rounds_of_aes(random: &mut Random) -> Vec<u32> {
     program
 }
 
+/// SDOT or UDOT into several registers, as a layer of a neural network has them.
+fn dots(random: &mut Random) -> Vec<u32> {
+    let first = random.below(2) << 29;
+    let (weights, lanes) = (1 + random.below(3), 1 + random.below(4));
+    let by_lane = random.below(4) != 0;
+    let mut program = Vec::new();
+    for sum in 0..2 + random.below(10) {
+        let mut register = |usual: u32| match random.below(48) {
+            0 => random.register(),
+            _ => usual,
+        };
+        let sums = [16, 17, 18, 19, 8, 9, 28, 31];
+        let d = register(sums[sum as usize % sums.len()]);
+        let n = register([0, 1, 12, 29][(sum % (weights + 1)) as usize]);
+        let m = register([4, 5, 6, 10][(sum / 2 % lanes) as usize]);
+        let kind = if random.below(24) == 0 {
+            first ^ 1 << 29
+        } else {
+            first
+        };
+        // Some have only the lower half.
+        let kind = kind | u32::from(random.below(24) != 0) << 30;
+        let highest = if random.below(3) == 0 { 4 } else { 1 };
+        let lane = random.below(highest);
+        program.push(if by_lane {
+            0x0f80_e000 | kind | (lane & 1) << 21 | (lane >> 1) << 11 | (m & 15) << 16 | n << 5 | d
+        } else {
+            0x0e80_9400 | kind | m << 16 | n << 5 | d
+        });
+    }
+    program
+}
+
 /// Instructions of SHA-1 and SHA-256 between loads and stores of two registers each. On an x86 CPU those are of
 /// 256 bits, and what clears the upper halves for the CPU's own instructions comes between.
 fn hashes_between_pairs(random: &mut Random) -> Vec<u32> {
@@ -790,6 +823,19 @@ fn rounds_of_sha1_do_together_what_they_do_alone() {
 #[test]
 fn rounds_of_aes_do_together_what_they_do_alone() {
     together_as_alone(rounds_of_aes, 3_000, Features::default()).unwrap();
+}
+
+#[test]
+fn sums_of_four_products_do_together_what_they_do_alone() {
+    let has = is_x86_feature_detected!("avxvnni");
+    let least = if has {
+        Features::VNNI
+    } else {
+        Features::default()
+    };
+    let taken_in = compare_many(dots, 3_000, least).unwrap();
+    // Without that each is done alone.
+    assert!(!has || taken_in > 3_000, "{taken_in}");
 }
 
 #[test]

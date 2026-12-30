@@ -6,6 +6,7 @@
 
 mod aes;
 mod arithmetic;
+mod dots;
 mod hash;
 mod lanes;
 mod memory;

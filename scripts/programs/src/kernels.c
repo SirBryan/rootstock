@@ -276,6 +276,41 @@ DOT(mixed, u8, s8, )
 static void dot_mixed(void) { (HAS_I8MM ? mixed_with : mixed)(); }
 static u64 sums_say(void) { return sum(sums, sizeof sums); }
 
+/* network: the innermost loop of a layer of a neural net in bytes, as libraries for ARM's SDOT have it: four rows of input by eight
+   columns of weights, which lie in the order that they are used in, four of each column in turn. */
+FEW static void network(void) {
+	enum { LONG = 256, TILES = 128 };
+	memset(sums, 0, sizeof sums);
+	for (int round = 0; round < 24; round++)
+		for (int tile = 0; tile < TILES; tile++) {
+			const s8 *x = (const s8 *)from + (tile * 7 + round) % 64 * 1024, *y = (const s8 *)from + (1 << 19) + tile * 2048;
+			s32 *into = sums + tile % 8 * 32;
+#ifdef __aarch64__
+			int32x4_t c[8];
+			for (int i = 0; i < 8; i++) c[i] = vld1q_s32(into + 4 * i);
+			for (int k = 0; k < LONG; k += 16, y += 128) {
+				int8x16_t row[4], w0, w1;
+				for (int r = 0; r < 4; r++) row[r] = vld1q_s8(x + r * LONG + k);
+#define STEP(lane) \
+	w0 = vld1q_s8(y + 32 * lane), w1 = vld1q_s8(y + 32 * lane + 16); \
+	for (int r = 0; r < 4; r++) \
+		c[2 * r] = vdotq_laneq_s32(c[2 * r], w0, row[r], lane), c[2 * r + 1] = vdotq_laneq_s32(c[2 * r + 1], w1, row[r], lane);
+				STEP(0) STEP(1) STEP(2) STEP(3)
+#undef STEP
+			}
+			for (int i = 0; i < 8; i++) vst1q_s32(into + 4 * i, c[i]);
+#else
+			for (int r = 0; r < 4; r++)
+				for (int column = 0; column < 8; column++) {
+					s32 sum = 0;
+					for (int k = 0; k < LONG; k += 4)
+						for (int n = 0; n < 4; n++) sum += x[r * LONG + k + n] * y[8 * k + 4 * column + n];
+					into[8 * r + column] += sum;
+				}
+#endif
+		}
+}
+
 /* matrix-bytes: the product of two matrices of bytes, 64 by 512 and 512 by 64, laid out in pieces of 2 by 8. */
 FEW static void product(void) {
 	for (int i = 0; i < 64; i += 2)
@@ -969,6 +1004,7 @@ static const struct {
 	{"dot-signed", bytes_first, dot_signed, 15, sums_say, 0x332afe59a0aa1379},
 	{"dot-unsigned", bytes_first, dot_unsigned, 15, sums_say, 0xceccad61d2fe58df},
 	{"dot-mixed", bytes_first, dot_mixed, 15, sums_say, 0x691615168d13a92e},
+	{"network", bytes_first, network, 15, sums_say, 0x69114aeb2c8c3fd8},
 	{"matrix-bytes", bytes_first, matrix_work, 8, matrix_says, 0x20fe5d9136ffec2e},
 	{"half", half_first, half_work, 100, half_says, SAME(0xf757844889b26f28, 0xdf7e9aa296f437e7)},
 	{"jpeg", jpeg_first, jpeg_work, 12, jpeg_says, 0x20151ddb0d1c21c2},
