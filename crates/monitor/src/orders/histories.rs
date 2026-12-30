@@ -372,10 +372,8 @@ fn try_orders(history: &History, first: u64, count: u64) {
 /// Each goes on to [`FURTHER`] times as many as `most`, unless it has come to its end by then, or waits.
 #[track_caller]
 fn hold_stops(history: &History, order: &[(usize, usize, usize)], last: &[usize]) {
-    if !is_for_this_part() {
-        return;
-    }
-    for history in both_ways(history) {
+    // Each way by itself, as one with three stops takes minutes.
+    for history in both_ways(history).filter(|_| is_for_this_part()) {
         HAD.take();
         hold_stops_of_this(&history, order, last);
     }
@@ -1819,8 +1817,13 @@ fn another_table_is_seen_by_who_runs_the_program_and_by_who_comes_back_to_it() {
     }
 }
 
+in_parts! { two_drops_of_one_asid_at_once_leave_nothing_of_it of 3:
+    two_drops_of_one_asid_at_once_leave_nothing_of_it_1_of_3 1
+    two_drops_of_one_asid_at_once_leave_nothing_of_it_2_of_3 2
+    two_drops_of_one_asid_at_once_leave_nothing_of_it_3_of_3 3
+}
+
 /// One drop begins, the program goes on, the other drop begins, the first ends, and its vCPU goes to another program.
-#[test]
 fn two_drops_of_one_asid_at_once_leave_nothing_of_it() {
     let drop = Tlbi(Drop::Asid(1), EVERYWHERE);
     let runs = [Run(0), Run(PAGE)];
@@ -7932,9 +7935,15 @@ fn a_page_that_is_looked_for_changes_or_one_beside_it_does() {
     }
 }
 
+in_parts! { a_page_joins_no_run_whose_mark_was_lost_since_the_walk_to_it of 4:
+    a_page_joins_no_run_whose_mark_was_lost_since_the_walk_to_it_1_of_4 1
+    a_page_joins_no_run_whose_mark_was_lost_since_the_walk_to_it_2_of_4 2
+    a_page_joins_no_run_whose_mark_was_lost_since_the_walk_to_it_3_of_4 3
+    a_page_joins_no_run_whose_mark_was_lost_since_the_walk_to_it_4_of_4 4
+}
+
 /// A vCPU comes to a page that nobody has run yet, beside others that it finds first, so that the page may join them. Meanwhile one
 /// of those changes for all, or falls out of their run, and what it had found of them counts no more.
-#[test]
 fn a_page_joins_no_run_whose_mark_was_lost_since_the_walk_to_it() {
     let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
     let entry = [
