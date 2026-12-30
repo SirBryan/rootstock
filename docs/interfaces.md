@@ -62,7 +62,7 @@ else has changed (section 7).
 | `rax`, `rcx`, `rdx` | Scratch inside one ARM instruction |
 | 8 of the other 11 | ARM registers, as the `Plan` says, wherever code goes from one unit to another |
 | the last 3 | Nothing there. Inside a unit, the ARM registers that it uses most among the rest: the unit's **own** ones. On a wide machine (section 8) `r10` is none of them: it holds what is added to an ARM address |
-| `xmm0`, `xmm14`, `xmm15`, and `k1` with AVX-512 | Scratch inside one ARM instruction. Upper halves of `ymm` too. Their 128 bits may pass something from one instruction to the next in a straight run, so whoever goes on in a unit gives all of `Frame.v` back |
+| `xmm0`, `xmm14`, `xmm15`, and `k1` with AVX-512 | Scratch inside one ARM instruction. Upper halves of `ymm` too, and with AVX-512 all of `zmm`. Their 128 bits may pass something from one instruction to the next in a straight run, so whoever goes on in a unit gives all of `Frame.v` back |
 | the other 13 `xmm` (29 with AVX-512) | ARM V registers, as the `Plan` says |
 | `gs` base | The monitor's per-vCPU data. Translated code does not use it |
 | `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 (section 8) |
@@ -1277,7 +1277,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    (4) the first load of all is at the lower address, as that is the one ARM tells. This is for memory only: a device's page is never in the tables, so it hears of none of them. CASP and 16-byte exclusives are `lock cmpxchg16b`. LSE2 also makes smaller unaligned
    accesses inside 16 bytes atomic. Intel promises that within a cache line. On AMD it is measured on
    Zen 3, 4 and 5, not promised: AMD promises it within 8 bytes only. `LITMUS_VARIANTS=200 LITMUS_ROUNDS=3000 cargo nextest run --release -p xlate --test litmus` shows it ("8 bytes at once"), so run that on another CPU before it is trusted.
-   **8 bytes inside a wider access.** At an address that is a multiple of 8 and not of 16, ARM still promises that each 8 bytes of an STP or of a Q register are seen whole. We do such an STP or Q register in one x86 access of 16 bytes, and STP and ST1 of two Q registers, and LD2, LD4, ST2 and ST4 of whole ones, in accesses of 32. No maker promises anything of the parts of
+   **8 bytes inside a wider access.** At an address that is a multiple of 8 and not of 16, ARM still promises that each 8 bytes of an STP or of a Q register are seen whole. We do such an STP or Q register in one x86 access of 16 bytes, and STP and ST1 of two Q registers, and LD2, LD4, ST2 and ST4 of whole ones, in accesses of 32. With AVX-512 LD4 and ST4 are one of 64, and LD3 and ST3 one of 32 and one of 16, but for elements of 64 bits. No maker promises anything of the parts of
    such an access, so we rely on what was measured: the test `whole` (crates/xlate/tests) has one thread store and another look, inside a line and over the end of one and of a page. It found no 8 bytes that were of two stores
    in 3 * 10^8 to 5 * 10^9 loads at each of eight places on Zen 4 (two cores, two threads of one) and Coffee Lake, and 10^8 on Raptor Lake (two large cores, two small ones, one of each), on
    28 December 2026, and none in 10^10 at each place on eight machines with a Zen 3 (EPYC 7763; two cores, two threads of one) the day after, nor in 10^9 at each
