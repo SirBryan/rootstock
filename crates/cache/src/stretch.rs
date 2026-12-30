@@ -6,6 +6,11 @@
 //! always the same ones that go. Until its maker comes for it, it is held for it, or others would take a piece out of it, and whoever
 //! comes back late would find it too short each time: see [`Extents::hold`](crate::extents::Extents::hold). Of many stretches to take the one with the fewest units, or with those that sleep, saves nothing: they
 //! are all alike.
+//!
+//! What a unit has beside its own memory, as the gates of its entries, lies on [shelves](crate::extents) that the search passes by, as the whole unit would go
+//! for 64 bytes. A page that comes from the translation file is one unit with hundreds of entries, and while its gates lay in any hole, one of them was in
+//! the way within a second or two: in a start of macOS that was
+//! short of room 944 MiB of units came again in 20 minutes, and 151 MiB since.
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -105,13 +110,14 @@ impl Cache {
         let space = &self.spaces[level];
         space.let_go(Some((key, len)));
         for _ in 0..TAKEN {
-            let stretch = inner.next_stretch(level, len.max(wide));
-            let stretch = stretch.or_else(|| inner.next_stretch(level, len));
+            let stretch = inner.next_stretch(level, len.max(wide), true);
+            let stretch = stretch.or_else(|| inner.next_stretch(level, len, true));
             let stretch = stretch.or_else(|| {
                 // It may all be held for some who never came.
                 space.let_go(None);
-                inner.next_stretch(level, len)
-            })?;
+                inner.next_stretch(level, len, true)
+            });
+            let stretch = stretch.or_else(|| inner.next_stretch(level, len, false))?;
             let its = stretch.start..stretch.start + len.next_multiple_of(GRAIN);
             space.hold(*key, its.clone());
             // Without this lock somebody may have taken a piece of it meanwhile.
@@ -220,14 +226,19 @@ impl Inner {
         true
     }
 
-    /// At least `len` bytes in one piece, all of them units' or free and held for nobody, behind the last ones that this returned.
-    fn next_stretch(&mut self, level: usize, len: u32) -> Option<Range<u32>> {
+    /// At least `len` bytes in one piece, all of them units' or free and held for nobody, behind the last ones that this returned. It `passes`
+    /// by the shelves on which the blocks of units lie, as a whole unit goes for each block.
+    fn next_stretch(&mut self, level: usize, len: u32, passes: bool) -> Option<Range<u32>> {
         let end = self.code[level].area.len() / GRAIN * GRAIN;
         let mut at = self.swept[level];
         let mut start = at;
         for _ in 0..LOOKED {
             if at >= end {
                 (start, at) = (0, 0);
+            }
+            if passes && let Some(end) = self.code[level].space.shelves_at(at) {
+                (start, at) = (end, end);
+                continue;
             }
             match self.part_at(level, at) {
                 Some((to, _)) => at = to,

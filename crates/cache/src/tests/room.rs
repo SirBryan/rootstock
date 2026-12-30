@@ -264,6 +264,58 @@ fn room_is_made_for_several_units_while_somebody_waits_for_some_and_else_for_one
     assert!(beside >= 32 << 10);
 }
 
+/// The file's unit of a whole page is entered at hundreds of words, each by a gate that is not in its own memory. In a start of macOS such units went for one
+/// of those within a second of coming, and came again, for as long as there was little room.
+#[test]
+fn a_large_unit_doesnt_go_for_the_places_of_its_gates() {
+    const WORDS: u32 = 400;
+    let (b, _) = marking_in(bench_of(AREA));
+    let sized = |mut unit: Unit, len: usize| {
+        unit.code.resize(len, 0x90);
+        unit
+    };
+    let short = || sized(piece(0, 0), 2 << 10);
+    for n in 0..AREA as u64 >> 12 {
+        b.place(page(n), &short()).unwrap();
+    }
+    // Some are free again, in between.
+    for n in (0..AREA as u64 >> 12).step_by(40) {
+        b.change(page(n).frame);
+    }
+    b.cache.quiet(0);
+    b.cache.quiet(1);
+    b.cache.free();
+    let large = page(1 << 20);
+    b.place(large, &sized(all_entries(0, WORDS), 64 << 10))
+        .unwrap();
+    let table = b.cache.table(EL0).unwrap();
+    let blocks = || {
+        let inner = b.cache.inner.lock();
+        let slot = inner.pages.get(&large).map(|page| page.starts[0].slot);
+        slot.map_or(0, |slot| inner.blocks(0, slot).count())
+    };
+    for word in 0..WORDS {
+        let found = b.find(&large, word).unwrap();
+        b.cache.enter(table, found);
+    }
+    assert!(blocks() > 100, "{} blocks", blocks());
+    let mut n = 1 << 21;
+    while b.place(page(n), &short()).is_ok() {
+        n += 1;
+    }
+    // A tenth of all goes, which was there before it.
+    for n in 0..(AREA as u64 / 10) >> 15 {
+        let its = page(1 << 22 | n);
+        while let Err(PlaceError::Full(len)) = b.place(its, &sized(piece(0, 0), 32 << 10)) {
+            b.cache.make_room(&its, len, 0, &mut || false);
+            b.cache.quiet(0);
+            b.cache.quiet(1);
+        }
+    }
+    assert!(b.cache.tally().gone_for_code > 100);
+    assert!(b.find(&large, 0).is_some(), "it went");
+}
+
 /// Where all want room, each step of one waits for a step of every other.
 #[test]
 #[cfg(all(target_arch = "x86_64", not(feature = "orders")))]

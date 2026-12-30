@@ -203,7 +203,7 @@ impl Inner {
         let (index, n) = ((count / Guesses::EACH) as usize, count % Guesses::EACH);
         let block = match self.sites.all[id].blocks[index] {
             NONE => {
-                let room = self.code[level].space.take(Guesses::LEN, None)?;
+                let room = self.code[level].space.take_small(Guesses::LEN)?;
                 for at in [0, Guesses::LEN - 4] {
                     displacement(room.run(at), link)?;
                 }

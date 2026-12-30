@@ -248,6 +248,17 @@ impl Space {
         })
     }
 
+    /// The same for a block that a unit has beside its own memory: with others, away from units.
+    pub(crate) fn take_small(&self, len: u32) -> Option<Room<'_>> {
+        let at = self.change(|free| free.take_small(len))?;
+        Some(Room {
+            space: self,
+            at,
+            front: 0,
+            len,
+        })
+    }
+
     /// Gives back what was [kept](Room::keep), once no CPU can be there any more.
     pub(crate) fn give(&self, at: u32, len: u32) {
         #[cfg(all(test, not(feature = "orders")))]
@@ -312,6 +323,11 @@ impl Space {
     /// The bytes that are free.
     pub(crate) fn free(&self) -> u64 {
         self.free.extents.lock().free()
+    }
+
+    /// Where the shelves of blocks end that a place is on, if it is on one.
+    pub(crate) fn shelves_at(&self, at: u32) -> Option<u32> {
+        self.free.extents.lock().shelves_at(at)
     }
 
     /// How far it is free from a place on, if it is.

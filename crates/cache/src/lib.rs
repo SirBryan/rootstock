@@ -4003,7 +4003,7 @@ impl Inner {
             block => Block::read(area, block),
         };
         let (block, before, n) = if n == Block::GATES {
-            let block = space.take(Block::LEN, None)?.keep();
+            let block = space.take_small(Block::LEN)?.keep();
             self.placed
                 .lend(level, block..block + Block::LEN, start.slot);
             self.placed[start.slot].gates = block;

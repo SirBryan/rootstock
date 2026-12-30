@@ -118,8 +118,8 @@ const OTHERS: &[(&str, &[&str])] = &[
         &[
             "cache/chunks.rs EACH",
             "image/image.rs RELOC",
+            "cache/extents.rs SHELF",
             "cache/lib.rs GATES",
-            "cache/lib.rs LEN",
             "cache/lines.rs LINE",
             "cache/lines.rs LINES",
             "cache/pages/record.rs ASLEEP",
@@ -213,6 +213,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/lib.rs CHANGED_AT_ONCE",
             "cache/lib.rs LOOKED_AT",
             "cache/lib.rs STEPS_AT_LEAST",
+            "cache/extents.rs LOOKS",
             "cache/lib.rs PAGES_AHEAD",
             "cache/lib.rs TIRED",
             "cache/lock.rs LEFT",
@@ -365,6 +366,7 @@ const OTHERS: &[(&str, &[&str])] = &[
         "From so much on something is worth its work, or is due. Until then it waits or stays as it is, and nothing goes",
         &[
             "cache/lib.rs most_notes",
+            "cache/extents.rs LEAST",
             "cache/links.rs len",
             "cache/listed.rs FEW",
             "cache/store/kept.rs held",

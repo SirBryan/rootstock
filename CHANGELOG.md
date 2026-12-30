@@ -8,6 +8,11 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+### Faster
+
+- Where the monitor's memory is full, as on a PC with 8 GB, the translated code of pages in use no longer goes for places of 64 bytes that belong to it and lie in the way of other code. In a start of macOS with
+  4 GiB and 8 virtual processors 151 MiB of code that had gone came again in 20 minutes, where it was 944 MiB, one start each.
+
 ## 0.1.0-beta.7 - 2026-12-30
 
 Monitor ABI 8, as in 0.1.0-beta.6. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the
