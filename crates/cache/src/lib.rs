@@ -53,6 +53,7 @@ mod placed;
 mod queue;
 mod regions;
 mod runs;
+mod soon;
 mod stops;
 pub mod store;
 mod stretch;
@@ -102,6 +103,8 @@ use queue::Queue;
 use regions::{Cut, Region};
 pub use runs::{Asked, Look, Mapping, OfTable, Said, Says, Sender, Walks};
 use runs::{Asking, Looks, Names, Runs, Turn};
+pub use soon::Soon;
+use soon::Went;
 use stops::Stops;
 use store::PageDigest;
 use trial::Trial;
@@ -484,6 +487,8 @@ struct Inner {
     gone: [u64; 6],
     /// As [`RoomLeft::back`].
     back: u64,
+    /// For [`RoomLeft::soon`].
+    watch: soon::Watch,
     slept: u64,
     taken_over: u64,
     /// The first of [`Tally::links`].
@@ -591,6 +596,9 @@ pub struct RoomLeft {
     pub gone: [u64; 2],
     /// How many were placed in a page that had lost as many so. Too few if more pages went than are remembered.
     pub back: u64,
+    /// Of the units that went so, one of a thousand: how many of them came again within some 10 s. Those that nobody had used for longest, those that lay
+    /// in the way of another, and those of which only a block lay there.
+    pub soon: Soon,
 }
 
 /// What [`Cache::tally`] says.
@@ -661,6 +669,8 @@ pub struct Tally {
     pub tagged: u64,
     /// Those of a frame that was dropped.
     pub dropped: u64,
+    /// As [`RoomLeft::soon`]. Of all units if this counts.
+    pub soon: Soon,
 }
 
 /// The keys of the pages that are awake, by their address.
@@ -1200,6 +1210,7 @@ impl Cache {
                     cut_regions: Vec::new(),
                     gone: [0; 6],
                     back: 0,
+                    watch: soon::Watch::new(),
                     slept: 0,
                     taken_over: 0,
                     linking: [0; 4],
@@ -2435,6 +2446,7 @@ impl Cache {
             notes: percent(Why::Notes, 0),
             gone: [Why::Notes, Why::Code].map(|why| inner.gone[why as usize]),
             back: inner.back,
+            soon: inner.watch.soon,
         }
     }
 
@@ -2760,18 +2772,30 @@ impl Cache {
     /// Cuts off the units of a key, or those in some slots, in order. All that go for one reason go at once: each time the page gets a new
     /// list of its entries, and the old one, of up to some hundred KiB, waits until every vCPU has been quiet.
     fn cut(&self, inner: &mut Inner, key: Key, only: Option<&[u32]>, why: Why) {
+        let is_for_room = matches!(why, Why::Notes | Why::Code);
+        self.cut_for(inner, key, only, why, is_for_room.then_some(Went::Oldest));
+    }
+
+    /// The same, and why it went if that was to make room.
+    fn cut_for(
+        &self,
+        inner: &mut Inner,
+        key: Key,
+        only: Option<&[u32]>,
+        why: Why,
+        went: Option<Went>,
+    ) {
         let wide = inner.wide(&key);
         // Before the page itself goes: it may still be run.
         inner.places.parts.add(key.va_page);
         // Its words are as they were, and so are the others'.
         let is_split = matches!(why, Why::Split | Why::Code);
-        let is_for_room = matches!(why, Why::Notes | Why::Code);
         let owed = inner.pages.get(&key).map_or(0, |page| page.owed);
-        let (first, units, number) = inner.cut(&key, only, is_split, &self.moments);
+        let (first, units, number) = inner.cut(&key, only, is_split, went, &self.moments);
         self.retire_regions(inner);
         self.keep(inner);
         inner.gone[why as usize] += units as u64;
-        if is_for_room {
+        if went.is_some() {
             inner.owe(&key, units as u32, owed);
         }
         // When every cut is written.
@@ -2908,6 +2932,7 @@ impl Cache {
             changed: gone(Why::Changed),
             tagged: gone(Why::Tagged),
             dropped: gone(Why::Dropped),
+            soon: inner.watch.soon,
         }
     }
 
@@ -2925,6 +2950,7 @@ impl Cache {
             ("links", inner.links.bytes()),
             ("pages' records", inner.records.bytes()),
             ("runs", runs),
+            ("what comes again soon", inner.watch.bytes()),
             (
                 "waiting",
                 inner.retired.bytes() + inner.old.bytes() + inner.old_bytes,
@@ -3339,6 +3365,9 @@ impl Inner {
             Some((record, _)) => record,
             None => self.records.enter(&key)?.0,
         };
+        if let Some(entry) = view.entries().next() {
+            self.watch.comes(&key, entry.word, locks::clock());
+        }
         let at = room.keep();
         self.fresh.wrote();
         assert!(
@@ -3751,7 +3780,13 @@ impl Inner {
         let records = kept + self.placed.bytes() + runs;
         let old = self.old.bytes() + self.old_bytes + self.records.bytes();
         let parts = self.places.parts.bytes();
-        self.notes + self.retired.bytes() + old + records + parts + self.free_notes()
+        self.notes
+            + self.retired.bytes()
+            + old
+            + records
+            + parts
+            + self.free_notes()
+            + self.watch.bytes()
     }
 
     /// Those of them that say which pages made room, and which came back.
@@ -4087,6 +4122,7 @@ impl Inner {
         key: &Key,
         only: Option<&[u32]>,
         is_split: bool,
+        went: Option<Went>,
         moments: &Moments,
     ) -> (u32, usize, Option<u32>) {
         let some = only.filter(|slots| self.has_others(key, slots));
@@ -4133,7 +4169,13 @@ impl Inner {
         }
         let slots = slots_of(cut);
         let mut first = NONE;
+        let now = locks::clock();
         for &slot in slots.iter().rev() {
+            if let Some(went) = went
+                && let Some(entry) = self.placed.of(slot).entries().all().next()
+            {
+                self.watch.goes(key, entry.word, went, now);
+            }
             self.cut_links(level, slot, None);
             self.placed[slot].go(core::mem::replace(&mut first, slot));
             let (len, notes) = (self.memory_of(slot).1, self.placed.of(slot).kept());

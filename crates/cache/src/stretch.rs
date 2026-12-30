@@ -17,6 +17,7 @@ use core::ops::Range;
 
 use crate::lock::Guard;
 use crate::pages::Number;
+use crate::soon::Went;
 use crate::x86::Guesses;
 use crate::{BITE, Block, Cache, GRAIN, Inner, Key, LINKS_AT_ONCE, Moment, Steps, Why};
 
@@ -89,7 +90,16 @@ impl Cache {
                 }
             }
             let before = inner.unfreed[level];
-            self.cut_some(&mut inner, &mut slots);
+            let is_in_the_way = |unit: &Lying| {
+                let (from, len) = inner.memory_of(unit.slot);
+                (from..from + len).contains(&unit.at)
+            };
+            let how = if its.iter().any(is_in_the_way) {
+                Went::InTheWay
+            } else {
+                Went::ByBlock
+            };
+            self.cut_some(&mut inner, &mut slots, how);
             went += u64::from(inner.unfreed[level] - before);
             inner = inner.give_way();
         }
@@ -130,7 +140,7 @@ impl Cache {
     }
 
     /// Cuts off units of one page for their room, and regions that begin there.
-    fn cut_some(&self, inner: &mut Inner, slots: &mut Vec<u32>) {
+    fn cut_some(&self, inner: &mut Inner, slots: &mut Vec<u32>, went: Went) {
         let Some(&first) = slots.first() else {
             return;
         };
@@ -149,7 +159,7 @@ impl Cache {
             if !inner.has_others(&key, slots) {
                 inner.remember(&key);
             }
-            self.cut(inner, key, Some(slots), Why::Code);
+            self.cut_for(inner, key, Some(slots), Why::Code, Some(went));
         }
     }
 }

@@ -402,6 +402,10 @@ const OTHERS: &[(&str, &[&str])] = &[
         &["monitor/hearing.rs TOLD"],
     ),
     (
+        "Of a sample that is counted for the log. What it misses is missing there alone",
+        &["cache/soon.rs MOST", "cache/soon.rs SOON"],
+    ),
+    (
         "What does not go to the file for it, or leaves it, is made again by the next start. The file's own tally says how much and why",
         &[
             "cache/store/kept.rs has_room",

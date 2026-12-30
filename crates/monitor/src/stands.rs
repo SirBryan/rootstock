@@ -305,6 +305,7 @@ mod on {
             notes,
             gone,
             back,
+            soon,
         } = room;
         let gone = gone[0] + gone[1];
         let went = gone - GONE.swap(gone, Relaxed);
@@ -317,6 +318,21 @@ mod on {
             us(room),
             When { at: until, now }
         );
+        static SOON: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+        let since = |(now, before): (&u64, &AtomicU64)| now - before.swap(*now, Relaxed);
+        let [oldest, in_the_way, by_block] =
+            [0, 1, 2].map(|how| [0, 1].map(|n| since((&soon[how][n], &SOON[how][n]))));
+        if oldest[0] + in_the_way[0] + by_block[0] != 0 {
+            log::log!(
+                "monitor: in the same time, of one unit in a thousand that went to make room: {} of {} came again within some 10 s that nobody had used for longest, {} of {} that lay in the way of another, and {} of {} of which only a block did",
+                oldest[1],
+                oldest[0],
+                in_the_way[1],
+                in_the_way[0],
+                by_block[1],
+                by_block[0]
+            );
+        }
     }
 
     /// Cycles of the longest wait and of the longest stretch so far, and where the lock was held in that wait.
