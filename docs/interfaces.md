@@ -430,7 +430,9 @@ pub trait Host: Memory {
     fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool;                    // RAM as the context may read it, for `Peek`; never a device, never a fault
     fn is_shared(&mut self, vcpu: &Vcpu, va: u64) -> bool;                              // whether all programs have the code there: its mapping is global
     fn target(&self, vcpu: &Vcpu, pc: u64) -> u64;                                      // the PC after a jump to `pc`: without a tag
-    fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc, unaligned access
+    fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc, unaligned access, the end of a step
+    fn to_step(&mut self, vcpu: &mut Vcpu) -> Option<bool>;                             // PSTATE.SS of a vCPU whose context has `single_step`. None: steps are off where it is now, and the bit is gone
+    fn has_stepped(&mut self, vcpu: &mut Vcpu);                                         // clears it
     fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault;   // of the instruction `word`, at `pc`
     fn sys_read(&mut self, vcpu: &mut Vcpu, r: SysReg) -> Option<u64>;                  // None: undefined
     fn sys_write(&mut self, vcpu: &mut Vcpu, r: SysReg, v: u64) -> Option<Next>;
@@ -949,6 +951,13 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
 - The first `LDTR` or `STTR` of the low half that is done by hand closes them, for as long as they exist: the monitor takes out what they have of the low half, if any such page is there, and
   `low_end` is 2^47 from then on. An EL1 access to such a page faults now, and the monitor does it through its own walk.
 - `low_end` goes with the tables in use: the host sets it at every entry into units. The tables are this vCPU's alone, and it writes them outside of units, so nobody else is told.
+
+**A step is a unit of one instruction**, in a context of its own (`single_step`), which a vCPU has only where MDSCR_EL1.SS counts: at EL0, and at EL1 with KDE set and PSTATE.D clear.
+- The runtime sees to PSTATE.SS. If it is clear, `Exception::Stepped` comes before anything else. If it is set, the vCPU runs one unit, and the runtime clears it once the instruction is done: before an SVC or HVC is
+  told of, as those are done then, and not at all if the instruction has another exception or is to be tried again.
+- The vCPU comes back to the runtime behind each. So no exit of such a unit is linked, no lookup table leads to one, and the host does nothing by itself behind what leaves it (`Frame::ALONE`). None is kept in the file or made better.
+- Others pay nothing for it: that MDSCR_EL1.SS is set stands in the word that has PSTATE, which `ERET` looks at for IL anyway. An exception leads to EL1 with PSTATE.D set, where steps are off, and leaves the bit in the
+  context until `to_step` takes it away: only the runtime runs a vCPU whose context has it.
 
 **PAN is SMAP**, and no part of `Ctx`: plain loads and stores are the same code either way.
 - `Private.pan` is the truth and AC follows it, but for the stretches below. Every entry into EL1 code sets AC if the field is 0. It also does if the vCPU goes on **where it was**, in the same unit
