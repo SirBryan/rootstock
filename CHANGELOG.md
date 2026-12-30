@@ -21,6 +21,9 @@ QEMU, must have the same one.
   found at once that the room for the code that replaces single instructions was full. We found it by reading, and have seen it only with a pause made on purpose.
 - On arm64 hosts, as that room was full, a page of code made in that very moment could lead into replacing code that was gone. No run has shown a wrong result
   from it. Found by [SirBryan](https://github.com/SirBryan) in [#2](https://github.com/steelbrain/rootstock/issues/2).
+- On arm64 hosts a program or a kernel could also be told that its code is missing if the host took a virtual processor's CPU away for a moment just as the
+  system mapped something near that code. This too was seen only with a pause made on purpose. Found and mended by [SirBryan](https://github.com/SirBryan) in
+  [#2](https://github.com/steelbrain/rootstock/issues/2).
 
 ### Faster
 
