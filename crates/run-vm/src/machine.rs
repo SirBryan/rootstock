@@ -243,7 +243,7 @@ pub struct Outcome {
     pub log: String,
     /// What the ARM system wrote to its serial port.
     pub console: String,
-    /// Every vCPU's registers and what the serial port holds, where the end was neither off nor a reset. From QEMU, its own words:
+    /// Every vCPU's registers, what the serial port holds and who sends interrupts, where the end was neither off nor a reset. From QEMU, its own words:
     /// errors, and the registers of the vCPU that stopped the machine.
     pub cpus: String,
     pub took: Duration,
@@ -1101,13 +1101,15 @@ impl<'a> Machine<'a> {
             start_state(vcpu, n)?;
             counted &= vcpu.count(&self.count);
         }
+        // Each vCPU's CPUID is set by now, and one says it for all of them.
+        let sends = first.send_by_exits();
 
         let (typed, shows) = match &mut self.terminal {
             Some(Terminal { typed, shows }) => (Some(typed), Some(shows.as_mut() as _)),
             None => (None, None),
         };
         let text = Text {
-            log: Log::default(),
+            log: Log::after(sends.as_ref().err().map_or("", String::as_str)),
             // A line that it had begun is still to be heard.
             heard: console
                 .iter()
@@ -1219,7 +1221,9 @@ impl<'a> Machine<'a> {
                 .unwrap_or_default(),
             cpus: match how {
                 End::Off | End::Reset | End::Suspended | End::Fits => String::new(),
-                _ => text.cpus.into_values().collect::<String>() + &port,
+                _ => {
+                    text.cpus.into_values().collect::<String>() + &port + sends.unwrap_or_default()
+                }
             },
             end: how,
             log,

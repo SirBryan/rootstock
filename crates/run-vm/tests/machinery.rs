@@ -202,6 +202,21 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
+    fn the_cpu_sends_no_interrupt_by_itself() {
+        let is_on = |file| std::fs::read(file).is_ok_and(|is| matches!(is[..], [b'Y' | b'1', ..]));
+        let may = is_on("/sys/module/kvm_amd/parameters/avic")
+            || is_on("/sys/module/kvm_intel/parameters/enable_ipiv");
+        let outcome = selftest(2, 1).run().unwrap();
+        ends(&outcome, &End::Crash);
+        // QEMU says it in other words.
+        let log = outcome.log + &outcome.cpus;
+        assert_eq!(log.contains("switched off for this machine"), may, "{log}");
+        assert!(!log.contains("refused to switch it off"), "{log}");
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
     fn a_stack_that_runs_over_ends_the_machine_with_a_message() {

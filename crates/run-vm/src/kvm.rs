@@ -35,6 +35,7 @@ const IOEVENTFD: c_ulong = 0x4040_ae79;
 pub(crate) const CAP_TSC_DEADLINE_TIMER: c_ulong = 72;
 pub(crate) const CAP_SPLIT_IRQCHIP: u32 = 121;
 pub(crate) const CAP_DISABLE_EXITS: u32 = 143;
+const CAP_HYPERV_SYNIC2: u32 = 148;
 /// The rate at which the timers of its APICs count, if nobody asks for another one.
 pub(crate) const APIC_HZ: u64 = 1_000_000_000;
 /// Of these, `mwait` and `mwaitx`.
@@ -281,6 +282,12 @@ const TSC_DEADLINE: u32 = 0x6e0;
 /// One of KVM's three kinds of file: the system, a machine, a vCPU.
 pub(crate) struct Fd(OwnedFd);
 
+/// What says that KVM has the CPU send interrupts from one vCPU to another without an exit: AMD's AVIC, and Intel's IPI virtualization.
+const SENDS_BY_ITSELF: [&str; 2] = [
+    "/sys/module/kvm_amd/parameters/avic",
+    "/sys/module/kvm_intel/parameters/enable_ipiv",
+];
+
 fn failed(what: &str) -> Error {
     Error::new(format!("{what}: {}", io::Error::last_os_error()))
 }
@@ -433,6 +440,39 @@ impl Fd {
         };
         // SAFETY: the structure is the one the request reads.
         unsafe { self.with("KVM_ENABLE_CAP", ENABLE_CAP, &mut cap) }
+    }
+
+    /// Has every interrupt that a vCPU of this one's machine sends leave the guest, as our QEMU does, so that both run the monitor in
+    /// the same way. Gives the line that says how it is, as an error where the CPU goes on sending them.
+    ///
+    /// KVM gives up all of its APICs' acceleration, for the whole machine, once a vCPU has an interrupt of Hyper-V's that ends itself.
+    /// This one never comes: its vector is one of those that x86 keeps for exceptions, and which no device and no vCPU may send.
+    pub(crate) fn send_by_exits(&self) -> Result<&'static str, String> {
+        /// Hyper-V's first synthetic interrupt.
+        const SINT0: u32 = 0x4000_0090;
+        const ENDS_ITSELF: u64 = 1 << 17;
+        const VECTOR: u64 = 31;
+        let is_on = |file| {
+            let is = std::fs::read(file).unwrap_or_default();
+            matches!(is.first(), Some(b'Y' | b'1'))
+        };
+        if !SENDS_BY_ITSELF.into_iter().any(is_on) {
+            return Ok("run-vm: this host's KVM doesn't have the CPU send interrupts by itself\n");
+        }
+        let enabled = self.enable(CAP_HYPERV_SYNIC2, 0);
+        let set = enabled.and_then(|()| {
+            let set = self.set_msrs(&[(SINT0, ENDS_ITSELF | VECTOR)]);
+            set.then_some(())
+                .ok_or_else(|| failed("KVM_SET_MSRS of an interrupt of Hyper-V's"))
+        });
+        match set {
+            Ok(()) => Ok(
+                "run-vm: this host's CPU can send interrupts by itself: switched off for this machine\n",
+            ),
+            Err(error) => Err(format!(
+                "run-vm: warning: this host's CPU can send interrupts by itself, which is untested, and KVM refused to switch it off: {error}\n"
+            )),
+        }
     }
 
     pub(crate) fn interrupt(&self, cpu: u32, vector: u8) -> Result<(), Error> {

@@ -74,6 +74,14 @@ pub(crate) struct Log {
 }
 
 impl Log {
+    /// One that begins with a line of our own.
+    pub(crate) fn after(line: &str) -> Log {
+        Log {
+            bytes: line.as_bytes().to_vec(),
+            ..Log::default()
+        }
+    }
+
     pub(crate) fn take(&mut self, shared: &Shared) {
         let end = shared.log_end.load(SeqCst);
         if end - self.taken > abi::LOG_LEN as u64 {

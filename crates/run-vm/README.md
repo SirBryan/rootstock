@@ -13,6 +13,9 @@ Every run ends: the machine is stopped once `limit` has passed. The time doesn't
 a vCPU, but only so far that no run takes ten times its limit. It keeps to [`abi`](../abi) and offers nothing beyond
 it, so what works here is what QEMU has to provide as well.
 
+On hosts whose CPU can send interrupts from one vCPU to another without KVM, AMD's with AVIC and Intel's with IPI virtualization, it has KVM switch that off for its
+machine, as our QEMU does: so the tests run as users do. What a test that fell says of the vCPUs says too whether it had to.
+
 It also starts ARM systems. A flat program goes into `load`, with its first instruction in `arm_entry`. A Linux kernel
 (`Linux`, `Machine::boot`) is placed as arm64's boot protocol asks, with a device tree of this machine and an archive of
 first programs. `Machine::listen` hears each line of the serial port, and `Control::send` types into it.

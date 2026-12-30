@@ -170,6 +170,12 @@ mod on_kvm {
         });
 
         let (types, typed) = channel();
+        let machine = machine.watch(|line, _| {
+            if let Some(warning) = line.strip_prefix("run-vm: warning: ") {
+                // The terminal is raw by now.
+                eprint!("linux: {warning}\r\n");
+            }
+        });
         let machine = machine.terminal(typed, |bytes| {
             let mut screen = std::io::stdout().lock();
             // Whoever closed the screen has seen enough, and the machine goes on.
