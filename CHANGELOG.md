@@ -38,7 +38,7 @@ Monitor ABI 8, as before.
 - On arm64 hosts a virtual processor could stop at one access for good, if the system had cleared the access flag of the code that ran, as macOS does.
   Also found and mended by [SirBryan](https://github.com/SirBryan) in [#1](https://github.com/steelbrain/rootstock/pull/1).
 - `bin/linux` runs the monitor as QEMU does on hosts whose CPU can send interrupts from one virtual processor to another by itself (`Y` or `1` in `/sys/module/kvm_amd/parameters/avic` or
-  `/sys/module/kvm_intel/parameters/enable_ipiv`): it has KVM switch that off for its machine. Nobody had tested the monitor with it on. If KVM refuses, it says so and goes on.
+  `/sys/module/kvm_intel/parameters/enable_ipiv`): it has KVM switch that off for its machine. Our tests don't cover the monitor with it on. If KVM refuses, it says so and goes on.
 - A program in `run-user` that asks which groups it is in is told that it is in none but its own. In all betas before this one Busybox's shell said of a file that belongs to somebody else that it can't be read.
 
 ### Faster
