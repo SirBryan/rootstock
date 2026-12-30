@@ -167,7 +167,7 @@ fn search(history: &History, mut orders: Range<u64>) -> Option<(u64, String)> {
 }
 
 /// The history without the steps that the fault does not need, as far as that is found in some seconds. One where everybody
-/// waits since a step is gone has another fault.
+/// waits since a step is gone has another fault: so where they do, no step goes that others [wait for](Do::Await).
 fn shrink(mut history: History, mut fault: (u64, String)) -> String {
     let waits = |why: &str| why.contains(EVERYBODY_WAITS);
     let first = waits(&fault.1);
@@ -177,6 +177,10 @@ fn shrink(mut history: History, mut fault: (u64, String)) -> String {
         for cpu in 0..history.cpus.len() {
             let mut at = 0;
             while at < history.cpus[cpu].1.len() && Instant::now() < end {
+                if first && matches!(history.cpus[cpu].1[at], Tell | Start) {
+                    at += 1;
+                    continue;
+                }
                 let mut smaller = history.clone();
                 smaller.cpus[cpu].1.remove(at);
                 let still = search(&smaller, 0..100);

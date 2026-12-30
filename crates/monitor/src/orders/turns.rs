@@ -12,8 +12,12 @@ mod stacks;
 
 use stacks::{Paused, Stack};
 
-/// More steps than any history takes, unless everyone waits for each other.
-const MOST: usize = 200_000;
+/// More steps than any history takes, unless everyone waits for each other. The longest known takes 220,000: one looks for free memory in 4,096
+/// parts of an area, three times, where the area has a dozen. It is no more than that it takes long, and with 200,000 here it was said to be a
+/// stand.
+const MOST: usize = 1_000_000;
+/// Of so many before that it is told who waited and who went on. If one goes on in most of them, it may be a long way and no stand.
+const TOLD: usize = 1000;
 /// So many bytes, and so of anything else as many as no history has.
 const OF_A_PAGE: usize = super::tlb::PAGE as usize;
 pub(crate) const EVERYBODY_WAITS: &str = "everybody waits";
@@ -98,6 +102,8 @@ struct State {
     few: usize,
     /// Whether that made a difference: some code asked for it.
     few_asked: bool,
+    /// How often each has waited and gone on in the [last steps](TOLD).
+    told: Vec<[usize; 2]>,
 }
 
 struct Turns {
@@ -214,6 +220,7 @@ pub(crate) fn run(choice: Choice, all_are_few: bool, tasks: Vec<Box<dyn FnOnce()
             has_looked: false,
             few,
             few_asked: false,
+            told: vec![[0; 2]; count],
         }),
         paused: (0..=count).map(|_| Paused::default()).collect(),
         failed: Cell::new(None),
@@ -264,7 +271,14 @@ impl Turns {
             let state = &mut *self.state.borrow_mut();
             let me = state.now;
             state.steps += 1;
-            assert!(state.steps < MOST, "{EVERYBODY_WAITS}");
+            if state.steps + TOLD >= MOST {
+                state.told[me][usize::from(!waits)] += 1;
+                assert!(
+                    state.steps < MOST,
+                    "{EVERYBODY_WAITS}, or one goes a long way: in the last {TOLD} steps each has waited and gone on {:?} times",
+                    state.told
+                );
+            }
             let at = state.steps;
             if waits {
                 state.ready = state.ready.but(Tasks::one(me));
