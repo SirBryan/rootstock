@@ -17,6 +17,7 @@
 //! the next [`enter`] comes back at once to report it. [`enter`] is a hot path.
 use core::arch::naked_asm;
 use core::cell::Cell;
+use core::hint::cold_path;
 use core::mem::{offset_of, size_of};
 
 use cache::Addresses;
@@ -1480,15 +1481,20 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
         return None;
     }
     // SAFETY: the vCPU was in the unit, and has let go of nothing since.
-    let (known, pc) = unsafe { host.known(f.rip) }?;
+    let (known, pc) = unsafe { host.known(vcpu, f.rip) }?;
     let gpr = registers(f);
     known.homes.take(&mut vcpu.cpu, &gpr, f.flags);
     vcpu.cpu.pc = pc;
     let (inst, mended) = (known.inst, known.mended);
+    let reach = by_hand::reach(vcpu, &inst);
+    if !known.is_units && !reach.is_some_and(|reach| reach.explains(access)) {
+        cold_path();
+        return None;
+    }
     let (place, homes) = (known.place, known.homes);
     host.stops_at(vcpu, place, homes);
     vcpu.private.ready[el as usize].returns = f.rsp;
-    let Access { va, write } = runtime::as_arm_has_it(access, by_hand::reach(vcpu, &inst));
+    let Access { va, write } = runtime::as_arm_has_it(access, reach);
     let after = host.refused(
         vcpu,
         || inst,
@@ -1552,7 +1558,7 @@ fn device(
     (vcpu, host): (&mut Vcpu, &mut Monitor),
 ) -> Option<Back> {
     // SAFETY: the vCPU was in the unit, and has let go of nothing since.
-    let site = *unsafe { host.site(f.rip) }?;
+    let site = *unsafe { host.site(vcpu, f.rip) }?;
     let mut value = |slot| match slot {
         Slot::Host(n) => *f.general(n),
         Slot::X(n) => vcpu.cpu.x[usize::from(n)],

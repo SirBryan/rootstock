@@ -139,3 +139,133 @@ fn a_region_is_left_behind_an_instruction_done_by_hand() {
         }
     }
 }
+
+/// Longer than what a unit has all words of.
+const LONG: [u32; 12] = long(word(LOAD, 0, 2));
+
+/// X0 and X1 point to different places when `load` comes. All that it uses is in registers of the CPU.
+const fn long(load: u32) -> [u32; 12] {
+    [
+        word(ADD, 8, 0),
+        word(ADD, 80, 1),
+        word(ADD, 1, 19),
+        word(ADD, 1, 19),
+        word(ADD, 1, 19),
+        load,
+        word(ADD, 1, 19),
+        word(ADD, 8, 0),
+        word(LOAD, 0, 19),
+        word(ADD, 1, 19),
+        word(ADD, 1, 19),
+        word(SVC, 2, 0),
+    ]
+}
+
+#[test]
+fn a_load_whose_word_its_unit_does_not_have_is_done_whoever_tells_it() {
+    for (device, tells) in [(false, false), (false, true), (true, false), (true, true)] {
+        for tries in [1, 2] {
+            let setup = Setup {
+                program: &LONG,
+                device,
+                ..DEVICE
+            };
+            ready(setup, None, |machine, vcpu, runtime, translator| {
+                (machine.tries, machine.tells) = (tries, tells);
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                assert_eq!(translator.made, 1);
+                // Without a word from the host the page is copied, once for each load however often it faults.
+                let copies = if tells { 1 } else { 3 };
+                assert_eq!(machine.copies, copies);
+            });
+        }
+    }
+}
+
+/// The CPU was refused what the unit's load is for, and meanwhile the program has written something else there without a word. An ARM CPU may do either.
+#[test]
+fn what_a_program_has_written_over_a_load_that_faults_is_done_whole_or_not_at_all() {
+    // From the same place, but to another register; from another place; no load.
+    const OTHERS: [[u32; 12]; 3] = [
+        long(word(LOAD, 0, 1)),
+        long(word(LOAD, 3, 2)),
+        long(word(ADD, 5, 2)),
+    ];
+    for (others, is_same) in OTHERS.iter().zip([true, false, false]) {
+        for (device, tells) in [(false, false), (false, true), (true, false), (true, true)] {
+            let setup = Setup {
+                program: &LONG,
+                device,
+                ..DEVICE
+            };
+            ready(setup, None, |machine, vcpu, runtime, translator| {
+                machine.tells = tells;
+                machine.rewrites = Some(others);
+                let new = expected(others, seen(&vcpu.cpu));
+                let ends = [machine.expected.last().copied(), new.last().copied()];
+                machine.expected.extend(new);
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                let end = Some(seen(&vcpu.cpu));
+                assert!(ends.contains(&end), "{end:x?}");
+                // The word that is there now explains the fault or not. Then, or where nobody tells it, the unit is found to be of others.
+                assert_eq!(translator.made, if is_same && tells { 1 } else { 2 });
+            });
+        }
+    }
+}
+
+/// As above, for a load that a stub does. A unit of few words has all of them, and one that the translation file has made of such ones doesn't have
+/// this word.
+#[test]
+fn what_a_program_has_written_over_a_load_by_hand_is_done_whole_or_not_at_all() {
+    const fn with(load: u32) -> [u32; 12] {
+        let mut program = long(load);
+        program[8] = word(ADD, 1, 19);
+        program
+    }
+    const OLD: [u32; 12] = with(word(MEM, 0, 4));
+    const OTHERS: [[u32; 12]; 2] = [with(word(MEM, 0, 5)), with(word(ADD, 5, 2))];
+    let disk = Disk::default();
+    let kept = || Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+    let setup = Setup {
+        program: &OLD,
+        limit: 4,
+        ..DEVICE
+    };
+    let first = kept();
+    ready(setup, Some(&first), |machine, vcpu, runtime, translator| {
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        assert_eq!(translator.made, 3);
+    });
+    assert!(first.save());
+    for tells in [false, true] {
+        ready(
+            setup,
+            Some(&kept()),
+            |machine, vcpu, runtime, translator| {
+                machine.tells = tells;
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                assert_eq!(translator.made, 0, "the file has them all");
+                assert_eq!(machine.copies, if tells { 1 } else { 2 }, "{tells}");
+            },
+        );
+        for (others, is_same) in OTHERS.iter().zip([true, false]) {
+            ready(
+                setup,
+                Some(&kept()),
+                |machine, vcpu, runtime, translator| {
+                    machine.tells = tells;
+                    machine.rewrites = Some(others);
+                    let new = expected(others, seen(&vcpu.cpu));
+                    let end = new.last().copied();
+                    machine.expected.extend(new);
+                    assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                    assert_eq!(Some(seen(&vcpu.cpu)), end);
+                    assert_eq!(translator.made == 0, is_same && tells);
+                },
+            );
+        }
+    }
+}

@@ -86,6 +86,17 @@ pub struct Reach {
     pub user: bool,
 }
 
+impl Reach {
+    /// Whether the CPU can have refused this access to the instruction. Another one may be there than its unit was made from, if the guest has
+    /// written it and not said so yet.
+    #[must_use]
+    pub const fn explains(&self, Access { va, write }: Access) -> bool {
+        /// Without a tag, which the unit may have taken out.
+        const PLACE: u64 = (1 << 56) - 1;
+        (va.wrapping_sub(self.va) & PLACE) < self.bytes && (self.write || !write)
+    }
+}
+
 /// How a vCPU goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -303,6 +314,13 @@ pub trait Host: Memory {
         page: &CodePage,
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<(), Fault>;
+
+    /// The word at [`Cpu::pc`], if a fetch would find it in the page of code at `frame` now. `None`: it would not, or the host doesn't say, and then
+    /// the runtime copies the page.
+    fn word(&mut self, vcpu: &Vcpu, frame: u64) -> Option<u32> {
+        let _ = (vcpu, frame);
+        None
+    }
 
     /// Runs a part of the work for code that a vCPU has come to. For a host that counts where time goes.
     fn part<T>(&mut self, part: Part, run: impl FnOnce() -> T) -> T

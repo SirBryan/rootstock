@@ -82,6 +82,7 @@ use fresh::Fresh;
 pub use guesses::SiteId;
 use guesses::Sites;
 pub use image::maps::Homes;
+pub use image::source::is_read_again;
 use image::{GRAIN, Notes, View};
 pub use image::{Image, PAGE, REGION_PAGES};
 pub use leads::Lead;
@@ -230,8 +231,8 @@ pub struct Origin {
     pub low: [u32; 2],
     /// If the unit is a [region](unit::Unit::is_region): whoever has taken the registers from there goes on in other code.
     pub region: Option<InRegion>,
-    /// The ARM instruction's address, and its word. `None` for integer arithmetic and branches: they are always
-    /// done by their code.
+    /// The ARM instruction's address, and its word if the unit has it. `None` for most loads and stores, whose word is
+    /// [read again](image::source::is_read_again), and for integer arithmetic and branches, which are always done by their code.
     pub pc: u64,
     pub instruction: Option<u32>,
 }
@@ -3014,6 +3015,15 @@ impl Cache {
     #[must_use]
     pub fn is_still(&self, unit: UnitId) -> bool {
         self.left.generation(unit.slot) == unit.generation
+    }
+
+    /// Whether a unit of one page was made from these words of it. `None`: it is gone.
+    #[must_use]
+    pub fn is_from(&self, unit: UnitId, words: &[u32]) -> Option<bool> {
+        let inner = self.inner.lock();
+        // Nobody drops it while this has the lock.
+        self.is_still(unit)
+            .then(|| inner.placed.of(unit.slot).notes().source.is_of(words))
     }
 
     /// The first byte of the unit's code that has this one.

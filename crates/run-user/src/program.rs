@@ -239,6 +239,14 @@ impl<O: Os> Host for Running<'_, O> {
         copied.map_err(|_| Fault(0))
     }
 
+    fn word(&mut self, vcpu: &Vcpu, frame: u64) -> Option<u32> {
+        let pc = vcpu.cpu.pc;
+        let mut word = [0; 4];
+        let is_there = pc & !(PAGE - 1) == frame && self.memory.guest.may_run(frame).is_ok();
+        (is_there && self.memory.guest.read(pc, &mut word).is_ok())
+            .then(|| u32::from_le_bytes(word))
+    }
+
     fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {
         self.memory.guest.read(va, to).is_ok()
     }

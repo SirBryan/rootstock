@@ -2,7 +2,8 @@
 //!
 //! Many units are kept that nobody runs for a while, and their words took a fifth of what is kept about one.
 //! So of more than a few of them there is a SHA-256 digest alone, which is as good as the words to compare with. The
-//! words themselves are there for the instructions that the runtime may have to do, or tell of, by hand.
+//! words themselves are there for the instructions that the runtime may have to do, or tell of, by hand, but not those of loads and stores:
+//! nearly all are such, few of them ever fault, and then the word is [read again](is_read_again) from the guest's memory.
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -14,8 +15,8 @@ use crate::reader::{Reader, Short, number, varint};
 use crate::sha256::Hash;
 
 /// How many words there are and in how many ranges. The start and end of each range, in 2 bytes each. Then all words, if
-/// they are not more than `FEW`. Otherwise their digest, for each a bit, set if it is kept, and those that are, behind
-/// how many.
+/// they are not more than `FEW`. Otherwise their digest, how many are kept, and if any, for each word a bit, set if it is
+/// kept, and those that are.
 #[derive(Clone, Copy)]
 pub struct Source<'a> {
     count: u32,
@@ -79,7 +80,7 @@ pub fn kept_of(unit: &Unit, words: &[u32]) -> Words {
         // Whether one is kept is as good as random, so this is no branch.
         let word = words.get(row.word as usize).copied().unwrap_or_default();
         if let Some(bits) = kept.0.get_mut(row.word as usize / 64) {
-            *bits |= u64::from(may_be_asked_for(word)) << (row.word % 64);
+            *bits |= u64::from(may_be_asked_for(word, unit.is_region)) << (row.word % 64);
         }
     }
     for reloc in &unit.relocs {
@@ -111,22 +112,24 @@ pub fn pack(bytes: &mut Vec<u8>, used: &[Range<u32>], kept: &Words, words: &[u32
         return;
     }
     bytes.extend(digest(its));
-    let bits = bytes.len();
-    bytes.resize(bits + count.div_ceil(8), 0);
+    let mut bits = vec![0; count.div_ceil(8)];
     let (mut n, mut there) = (0, 0);
     // One more than there can be, as each goes to the next place and stays there if it is kept.
     let mut its = vec![0; 4 * (count + 1)];
     for range in used {
         for at in range.clone() {
             let is_kept = kept.has(at);
-            bytes[bits + n / 8] |= u8::from(is_kept) << (n % 8);
+            bits[n / 8] |= u8::from(is_kept) << (n % 8);
             n += 1;
             its[4 * there..][..4].copy_from_slice(&words[at as usize].to_le_bytes());
             there += usize::from(is_kept);
         }
     }
     varint(bytes, there as u32);
-    bytes.extend(&its[..4 * there]);
+    if there > 0 {
+        bytes.extend(bits);
+        bytes.extend(&its[..4 * there]);
+    }
 }
 
 impl<'a> Source<'a> {
@@ -144,8 +147,9 @@ impl<'a> Source<'a> {
             });
         }
         let digest = read.bytes(DIGEST)?.as_array().ok_or(Short)?;
-        let bits = read.bytes(count.div_ceil(8) as usize)?;
         let kept = read.varint()?;
+        let bits = if kept > 0 { count.div_ceil(8) } else { 0 };
+        let bits = read.bytes(bits as usize)?;
         Ok(Source {
             count,
             ranges,
@@ -253,11 +257,19 @@ impl<'a> Source<'a> {
         self.kept.get(index).map(|word| u32::from_le_bytes(*word))
     }
 
-    /// The words that [`Source::word`] has.
+    /// The words that [`Source::word`] has. Those that it has only as they are few, and that are [read again](is_read_again) otherwise, are not
+    /// among them.
     pub fn kept(&self) -> impl Iterator<Item = u32> + use<'a> {
-        let (few, bits) = (self.digest.is_none(), self.bits);
+        let (few, bits, kept) = (self.digest.is_none(), self.bits, self.kept);
         let words = self.ranges().flat_map(|(start, end)| start..end);
-        let is_kept = move |n: usize| few || bits.get(n / 8).is_some_and(|b| b >> (n % 8) & 1 != 0);
+        let is_kept = move |n: usize| {
+            if few {
+                kept.get(n)
+                    .is_some_and(|word| !is_read_again(u32::from_le_bytes(*word)))
+            } else {
+                bits.get(n / 8).is_some_and(|b| b >> (n % 8) & 1 != 0)
+            }
+        };
         words
             .enumerate()
             .filter_map(move |(n, word)| is_kept(n).then_some(word))
@@ -286,9 +298,16 @@ fn place(ranges: impl Iterator<Item = (u32, u32)>, word: u32) -> Option<usize> {
     None
 }
 
-/// Whether the CPU may leave the code of an instruction where it stands, for a fault or a trap: not that of
+/// Whether it is a load or a store of any kind, whose word no unit keeps but a region, or one of a few words: whoever needs it reads it where the
+/// unit is from, and sees to it that it is still the one.
+#[must_use]
+pub const fn is_read_again(word: u32) -> bool {
+    word >> 27 & 1 == 1 && word >> 25 & 1 == 0
+}
+
+/// Whether the CPU may leave the code of an instruction where it stands, for a fault or a trap, and its word is kept for that: not that of
 /// integer arithmetic, nor of a branch. Where the translator had such a one done by hand, there is a stub.
-fn may_be_asked_for(word: u32) -> bool {
+fn may_be_asked_for(word: u32, by_region: bool) -> bool {
     /// By the highest 8 bits.
     static MAY: [bool; 256] = {
         /// Data processing with an immediate, and with registers.
@@ -306,7 +325,7 @@ fn may_be_asked_for(word: u32) -> bool {
         }
         may
     };
-    MAY[(word >> 24) as usize]
+    MAY[(word >> 24) as usize] && (by_region || !is_read_again(word))
 }
 
 #[cfg(test)]
@@ -370,7 +389,24 @@ mod tests {
         let source = Source::read(&mut Reader(&bytes)).unwrap();
         assert!(source.is_sound(98) && !source.is_sound(97));
         let there: Vec<u32> = (0..4096).filter(|&n| source.word(n).is_some()).collect();
-        // The last one is arithmetic with a stub.
+        // The last one is arithmetic with a stub. The loads and the store are read again.
+        assert_eq!(there, [9, 90, 92, 94, 96, 97]);
+        for word in [LDR, STP, LDR_V] {
+            assert!(is_read_again(word));
+        }
+        for word in [ADD, MOV, B, CBZ, FADD, MSR, SVC, UDF] {
+            assert!(!is_read_again(word));
+        }
+    }
+
+    #[test]
+    fn a_region_keeps_the_words_of_its_loads() {
+        let (words, mut unit) = page();
+        unit.is_region = true;
+        let mut bytes = Vec::new();
+        pack(&mut bytes, &unit.used, &kept_of(&unit, &words), &words);
+        let source = Source::read(&mut Reader(&bytes)).unwrap();
+        let there: Vec<u32> = (0..4096).filter(|&n| source.word(n).is_some()).collect();
         assert_eq!(there, [5, 7, 9, 90, 92, 93, 94, 96, 97]);
         for n in there {
             assert_eq!(source.word(n), Some(words[n as usize]));

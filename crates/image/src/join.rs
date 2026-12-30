@@ -193,6 +193,7 @@ fn id_of(maps: &mut Vec<Homes>, map: Homes) -> MapId {
 
 #[cfg(test)]
 mod tests {
+    use crate::source::is_read_again;
     use alloc::collections::BTreeMap;
     use alloc::sync::Arc;
 
@@ -380,7 +381,10 @@ mod tests {
                 assert!(!newest.contains_key(&word) || one.uses(word));
                 let its = of(&all[0], word);
                 assert!(its.is_none_or(|its| its == words[word as usize]));
-                let asked = parts.iter().any(|(_, image)| of(image, word).is_some());
+                // But for loads and stores, which are read again.
+                let asked = parts
+                    .iter()
+                    .any(|(_, image)| of(image, word).is_some_and(|word| !is_read_again(word)));
                 assert!(!asked || its.is_some());
             }
             // It takes no more than the units did, but for the digest that a few words do without.

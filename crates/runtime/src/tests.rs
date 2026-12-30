@@ -45,8 +45,10 @@ const ADD: u32 = 1;
 const B: u32 = 2;
 const SVC: u32 = 3;
 /// From where X0 points. With 1 it is allowed for this one access alone, as LDTR is at EL1. With 2 its code counts on something behind
-/// the access that it has made before, and that nobody gives back to a vCPU that was away.
-const LOAD: u32 = 4;
+/// the access that it has made before, and that nobody gives back to a vCPU that was away. With 3 it is from where X1 points. It is a load for
+/// [`is_read_again`] too, so a unit of more than a few words doesn't have it.
+const LOAD: u32 = 24;
+const _: () = assert!(is_read_again(LOAD << 24));
 /// `Stub::Op`: X3 += X0, or with an operand the register += X0.
 const OP: u32 = 5;
 const MRS: u32 = 6;
@@ -55,13 +57,14 @@ const BR: u32 = 7;
 const MSR: u32 = 8;
 /// Counts the register down, and goes to a word of the page unless it is 0 now.
 const LOOP: u32 = 9;
-/// `Stub::Mem`: a load from where X0 points, into a register that is in memory.
-const MEM: u32 = 10;
+/// `Stub::Mem`: a load from where X0 points, into a register that is in memory. It is one for [`is_read_again`] as well.
+const MEM: u32 = 25;
+const _: () = assert!(is_read_again(MEM << 24));
 const TLBI: u32 = 11;
 /// X3 += X0 again, by an instruction that the CPU does not do.
-const FLOAT: u32 = 12;
+const FLOAT: u32 = 30;
 /// The same, and in one row with the ADD behind it.
-const FLOAT_ADD: u32 = 13;
+const FLOAT_ADD: u32 = 31;
 /// What the host does for it is X5 += 1.
 const FLOAT_TRAPPED: u32 = 14;
 /// Does nothing. Its host code stores the register in the vCPU.
@@ -138,6 +141,7 @@ fn expected(program: &[u32], (pc, mut x): Seen) -> Vec<Seen> {
         pc += 1;
         match op {
             ADD | ADD_LOAD => x[register] += operand,
+            LOAD if operand == 3 => x[register] = memory(x[1]),
             LOAD | MEM => x[register] = memory(x[0]),
             OP if operand != 0 => x[register] += x[0],
             OP | FLOAT | FLOAT_ADD | EVICT => x[3] += x[0],
@@ -409,6 +413,12 @@ impl Translate for Translator {
                         .extend([HALF, LOADR, 0, self.home(0), WITH_HALF, register, 0]);
                     commit = 2;
                 }
+                LOAD if operand == 3 => {
+                    let register = self.home(register);
+                    out.code
+                        .extend([NOP, LOADR, 0, self.home(1), MOVE, register, 0]);
+                    commit = 1;
+                }
                 LOAD => {
                     // As if its first byte were a store, so that an interrupt waits while it loads.
                     out.code
@@ -565,7 +575,8 @@ impl Translate for Translator {
             return Err(Undone::Unknown);
         }
         let mut value = [0; 8];
-        host.read(vcpu, vcpu.cpu.x[0], &mut value)
+        let from = usize::from(word >> 5 & 0xffff == 3);
+        host.read(vcpu, vcpu.cpu.x[from], &mut value)
             .map_err(|va| Undone::Fault(Access { va, write: false }))?;
         vcpu.cpu.x[(word & 31) as usize] = u64::from_le_bytes(value);
         Ok(())
@@ -573,7 +584,7 @@ impl Translate for Translator {
 
     fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
         (word >> 24 == LOAD).then_some(Reach {
-            va: vcpu.cpu.x[0],
+            va: vcpu.cpu.x[usize::from(word >> 5 & 0xffff == 3)],
             bytes: 8,
             read: true,
             write: false,
@@ -668,6 +679,10 @@ struct Machine<'a> {
     ctx: Ctx,
     /// At this one of the moments of a run another vCPU has this program on the page.
     change: Option<(u32, &'static [u32], Change)>,
+    /// At the next fault or [`MEM`] this program is on the page, and nobody has said so.
+    rewrites: Option<&'static [u32]>,
+    /// Whether it says which [word](Host::word) is on the page.
+    tells: bool,
     /// The page's frame, and what was there before it had [`OTHER_FRAME`].
     frame: u64,
     before: &'static [u32],
@@ -997,6 +1012,11 @@ impl Host for Machine<'_> {
             return Left::Back;
         }
         let left = self.execute(frame, &mut vcpu.cpu);
+        if let Left::Fault(_) | Left::Stub(Stub::Mem(_)) = left
+            && let Some(program) = self.rewrites.take()
+        {
+            self.program = program;
+        }
         frame.eflags &= !Frame::TRAP;
         left
     }
@@ -1059,6 +1079,11 @@ impl Host for Machine<'_> {
         Ok(())
     }
 
+    fn word(&mut self, vcpu: &Vcpu, frame: u64) -> Option<u32> {
+        let is_there = frame == cache::frame(self.frame, PAGE_WORDS);
+        (self.tells && is_there).then(|| self.at(vcpu.cpu.pc))
+    }
+
     fn part<T>(&mut self, _: Part, run: impl FnOnce() -> T) -> T {
         self.moment();
         let done = run();
@@ -1109,7 +1134,8 @@ impl Host for Machine<'_> {
         self.check(vcpu);
         assert_eq!(word, self.at(vcpu.cpu.pc), "the one at `pc`");
         assert!([LOAD, MEM].contains(&(word >> 24)), "no access of its own");
-        assert_eq!((va, write), (vcpu.cpu.x[0], false));
+        let from = usize::from(word >> 5 & 0xffff == 3);
+        assert_eq!((va, write), (vcpu.cpu.x[from], false));
         if self.device && !core::mem::take(&mut self.failed) {
             self.by_hand += 1;
             return AfterFault::ByHand;
@@ -1520,6 +1546,8 @@ fn ready<T>(
         both_ready: false,
         ctx: Ctx(0),
         change: None,
+        rewrites: None,
+        tells: true,
         frame: FRAME,
         before: &[],
         writes: None,

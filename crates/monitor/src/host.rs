@@ -377,6 +377,8 @@ pub(crate) struct Known {
     pub(crate) place: Option<cache::Middle>,
     pub(crate) homes: Homes,
     pub(crate) inst: Inst,
+    /// Whether that is the unit's, and not one that was [read again](cache::is_read_again), which has to explain each fault.
+    pub(crate) is_units: bool,
 }
 
 /// Where an exception stopped the vCPU in the middle of a unit, and what it takes to go on there. The `ERET` comes soon, mostly.
@@ -441,9 +443,12 @@ impl Reached {
     /// # Safety
     /// That of [`Cache::origin`].
     #[cold]
-    unsafe fn find(rip: u64) -> Option<Reached> {
+    unsafe fn find(rip: u64, read: impl FnOnce(&Origin) -> Option<u32>) -> Option<Reached> {
         // SAFETY: the caller's word.
-        let origin = unsafe { cache().origin(rip) }?;
+        let mut origin = unsafe { cache().origin(rip) }?;
+        if origin.instruction.is_none() {
+            origin.instruction = read(&origin);
+        }
         Some(Reached {
             rip,
             unit: origin.unit,
@@ -599,13 +604,13 @@ impl Monitor {
 
     /// What the vCPU is at. `None`: it has gone meanwhile.
     fn instruction(&mut self, vcpu: &Vcpu) -> Option<Inst> {
-        let user = El::of(vcpu.private.ctx) == El::El0;
-        let regime = &self.regime;
-        let word = self.shadow.look(&self.here, |here| {
-            let leaf = walk(*here, regime, vcpu, vcpu.cpu.pc, Access::Fetch, user).ok()?;
-            word(leaf.at(vcpu.cpu.pc))
-        });
-        word.map(a64::decode)
+        let found = fetched(
+            &mut self.shadow,
+            (&self.here, &self.regime),
+            vcpu,
+            vcpu.cpu.pc,
+        );
+        found.map(|(_, word)| a64::decode(word))
     }
 
     /// The vCPU's.
@@ -639,7 +644,7 @@ impl Monitor {
     ///
     /// # Safety
     /// That of [`Cache::origin`].
-    pub(crate) unsafe fn known(&mut self, rip: u64) -> Option<(&Known, u64)> {
+    pub(crate) unsafe fn known(&mut self, vcpu: &Vcpu, rip: u64) -> Option<(&Known, u64)> {
         let set = (rip ^ rip >> 7 ^ rip >> 14) as usize % (KNOWN / WAYS) * WAYS;
         let set = &mut self.known[set..set + WAYS];
         let at = set
@@ -667,6 +672,9 @@ impl Monitor {
             let since = regret::now();
             // SAFETY: as above.
             let origin = unsafe { cache().origin(rip) }?;
+            let is_units = origin.instruction.is_some();
+            let read = || word_of(&mut self.shadow, (&self.here, &self.regime), vcpu, &origin);
+            let word = origin.instruction.or_else(read)?;
             set[0] = Some(Known {
                 rip,
                 mended: origin.mended(rip),
@@ -675,7 +683,8 @@ impl Monitor {
                 // SAFETY: the caller's word: the vCPU was there just now.
                 place: unsafe { cache().left_at(&origin) },
                 homes: Homes::of(&origin, homes())?,
-                inst: a64::decode(origin.instruction?),
+                inst: a64::decode(word),
+                is_units,
             });
             let name = regret::hash(&[self.here.number as u64, rip]);
             regret::needed(Bound::Faults, name).took(since);
@@ -689,14 +698,18 @@ impl Monitor {
     ///
     /// # Safety
     /// That of [`Cache::origin`].
-    pub(crate) unsafe fn site(&mut self, rip: u64) -> Option<&Site> {
+    pub(crate) unsafe fn site(&mut self, vcpu: &Vcpu, rip: u64) -> Option<&Site> {
         let at = (rip ^ rip >> 6 ^ rip >> 12) as usize % REACHED;
         let still = |it: &Reached| it.rip == rip && cache().is_still(it.unit);
         if !self.reached[at].as_ref().is_some_and(still) {
             let since = regret::now();
             let name = |rip| regret::hash(&[self.here.number as u64, rip]);
             // SAFETY: the caller's word.
-            let new = unsafe { Reached::find(rip) }?;
+            let new = unsafe {
+                Reached::find(rip, |origin| {
+                    word_of(&mut self.shadow, (&self.here, &self.regime), vcpu, origin)
+                })
+            }?;
             let old = self.reached[at].replace(new);
             if let Some(old) = old.filter(|old| old.rip != rip) {
                 regret::thrown(Bound::Reached, name(old.rip));
@@ -1810,6 +1823,12 @@ impl Host for Monitor {
         })
     }
 
+    fn word(&mut self, vcpu: &Vcpu, frame: u64) -> Option<u32> {
+        let pc = vcpu.cpu.pc;
+        let found = fetched(&mut self.shadow, (&self.here, &self.regime), vcpu, pc);
+        found.filter(|its| its.0 == frame).map(|its| its.1)
+    }
+
     fn part<T>(&mut self, part: Part, run: impl FnOnce() -> T) -> T {
         counts::part(What::Of(part), run)
     }
@@ -2119,6 +2138,28 @@ pub(crate) fn layout() -> Layout {
 /// What a wide machine adds to the ARM system's addresses, for accesses with EL0's rights or with EL1's.
 pub(crate) fn added(users: bool) -> u64 {
     layout().added(users)
+}
+
+/// What a fetch at `pc` would find now: the page, as [`cache::frame`] names it, and the word.
+fn fetched(
+    shadow: &mut Shadow,
+    (here, regime): (&Here, &Regime),
+    vcpu: &Vcpu,
+    pc: u64,
+) -> Option<(u64, u32)> {
+    let user = El::of(vcpu.private.ctx) == El::El0;
+    shadow.look(here, |here| {
+        let leaf = walk(*here, regime, vcpu, pc, Access::Fetch, user).ok()?;
+        let at = leaf.at(pc);
+        Some((cache::frame(at, codes::words(regime, &leaf)), word(at)?))
+    })
+}
+
+/// The word of a load or store that its unit doesn't have, if the address still leads to the page that the unit is from, and there is such an
+/// instruction.
+fn word_of(shadow: &mut Shadow, by: (&Here, &Regime), vcpu: &Vcpu, origin: &Origin) -> Option<u32> {
+    let (frame, word) = fetched(shadow, by, vcpu, origin.pc)?;
+    (frame == origin.key.frame && cache::is_read_again(word)).then_some(word)
 }
 
 /// A word of the ARM system's memory, at a multiple of 4.

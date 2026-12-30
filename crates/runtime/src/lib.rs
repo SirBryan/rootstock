@@ -21,7 +21,7 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 use cache::store::{Kept, PageDigest};
 use cache::{
     Addresses, Asked, Cache, ExitId, Found, Image, Key, Look, Lookups, Middle, Moment, Origin,
-    PlaceError, SiteId, Table, Took, Walks, WayBack,
+    PlaceError, SiteId, Table, Took, Walks, WayBack, is_read_again,
 };
 use regret::{Bound, locks};
 use state::host::{ADDED, RETURNS};
@@ -1065,14 +1065,14 @@ impl<'a> Runtime<'a> {
                 }
                 Left::Stub(stub) => {
                     // The call is in the instruction's row; what follows it may not be.
-                    let Some(at) = self.exit(rip.wrapping_sub(1)) else {
+                    let Some(mut at) = self.exit(rip.wrapping_sub(1)) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &at.origin, &at.moves);
                     if let Some(behind) = stub.behind() {
                         self.frame.rip = rip.wrapping_add(behind);
                     }
-                    let way = self.stub(vcpu, host, translator, stub, &at);
+                    let way = self.stub(vcpu, host, translator, stub, &mut at);
                     let quick = at.origin.region.is_none();
                     assert!(quick || way.is_some(), "a region has a stub that returns");
                     self.exits.keep(at);
@@ -1082,12 +1082,17 @@ impl<'a> Runtime<'a> {
                     let Some(mut at) = self.exit(rip) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
-                    let origin = &at.origin;
-                    self.take(vcpu, origin, &at.moves);
-                    // What has none is arithmetic or a branch, which reach no memory of the guest's.
-                    let Some(word) = origin.instruction else {
-                        return Way::Stop(Stopped::Lost(rip));
+                    self.take(vcpu, &at.origin, &at.moves);
+                    let explains = |vcpu: &Vcpu, word| {
+                        let reach = translator.reach(vcpu, word);
+                        reach
+                            .is_some_and(|reach| access.is_none_or(|access| reach.explains(access)))
                     };
+                    let word = match self.word(vcpu, host, &mut at, explains) {
+                        Ok(word) => word,
+                        Err(way) => return way,
+                    };
+                    let origin = &at.origin;
                     let reach = translator.reach(vcpu, word);
                     // Some that are done as one begin with an instruction that accesses nothing. If the guest is to hear of the
                     // fault, or it is a device's, they go one by one from now on, and the one it belongs to has it.
@@ -1304,6 +1309,50 @@ impl<'a> Runtime<'a> {
         }
     }
 
+    /// The word of the instruction that the vCPU is at, whose unit it left at `at`: the unit's, or if that has none, of a load or store the
+    /// one that is there now. That is the unit's as well, unless the guest has written another one and not said so yet, and
+    /// then the vCPU may do either, if it does it whole. But it has to be one that `explains` why the unit was left. If not, the
+    /// page is looked at as a whole: either the unit is still right, or it goes, and the vCPU goes on in another.
+    fn word(
+        &mut self,
+        vcpu: &Vcpu,
+        host: &mut impl Host,
+        at: &mut Exit,
+        mut explains: impl FnMut(&Vcpu, u32) -> bool,
+    ) -> Result<u32, Way> {
+        let origin = &at.origin;
+        if let Some(word) = origin.instruction.or(at.word) {
+            return Ok(word);
+        }
+        let frame = origin.key.frame;
+        if let Some(word) = host.word(vcpu, frame)
+            && explains(vcpu, word)
+        {
+            return Ok(word);
+        }
+        let again = Way::To(origin.pc, None);
+        let n = (origin.pc - origin.key.va_page) as usize / 4;
+        let page = match host.code_page(vcpu, origin.pc) {
+            Ok(page) if cache::frame(page.frame, page.words) == frame => page,
+            _ => return Err(again),
+        };
+        if host.copy_code(vcpu, &page, &mut self.words).is_err() {
+            return Err(again);
+        }
+        let words = &self.words[..page.words];
+        let is_from = self.cache.is_from(origin.unit, words);
+        if is_from == Some(false) {
+            self.cache.drop_frame(frame);
+        }
+        if is_from != Some(true) {
+            return Err(again);
+        }
+        // Any other that the unit doesn't have is arithmetic or a branch, which reach no memory of the guest's.
+        let word = words.get(n).copied().filter(|word| is_read_again(*word));
+        at.word = word;
+        word.ok_or(Way::Stop(Stopped::Lost(self.frame.rip)))
+    }
+
     /// Does what a stub is for. `None`: the unit goes on where the frame says.
     fn stub(
         &mut self,
@@ -1311,12 +1360,13 @@ impl<'a> Runtime<'a> {
         host: &mut impl Host,
         translator: &mut impl Translate,
         stub: Stub,
-        exit: &Exit,
+        exit: &mut Exit,
     ) -> Option<Way> {
-        let Exit { origin, moves, .. } = exit;
-        let Some(word) = origin.instruction else {
-            return Some(Way::Stop(Stopped::Lost(self.frame.rip)));
+        let word = match self.word(vcpu, host, exit, |_, word| is_read_again(word)) {
+            Ok(word) => word,
+            Err(way) => return Some(way),
         };
+        let Exit { origin, moves, .. } = exit;
         let immediate = (word >> 5) as u16;
         let value = self.frame.gpr[0];
         let raise = |vcpu: &mut Vcpu, host: &mut dyn Host, exception| {

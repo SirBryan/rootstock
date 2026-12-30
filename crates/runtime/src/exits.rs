@@ -24,6 +24,8 @@ pub(crate) struct Exit {
     pub(crate) moves: Moves,
     /// The way on once the runtime has done the instruction by hand, from the first time on.
     pub(crate) behind: Option<Behind>,
+    /// The instruction's word, if the unit doesn't have it and it was the unit's for sure: [`crate::Runtime::word`].
+    pub(crate) word: Option<u32>,
 }
 
 /// Where a unit goes on behind an instruction that the runtime has done.
@@ -110,6 +112,7 @@ impl<'a> Exits<'a> {
             moves: self.moves(&origin),
             origin,
             behind: None,
+            word: None,
         });
         regret::needed(Bound::Exits, self.name(host)).took(since);
         Some(exit)
