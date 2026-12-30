@@ -105,8 +105,8 @@ with macOS 27.3: a machine that was suspended under beta.5.1 goes on.
 - Pictures and neural networks that are calculated in numbers of 16 bits take 17 to 19 % less time, in loops of our own on a Core i9-13900H. They still take several
   times as long as in numbers of 32 bits, as x86 has no arithmetic on these. That is for macOS: Linux programs mostly
   take their code for 32 bits now, see below.
-- On CPUs without AVX-512, code that works on many vectors in long stretches without a branch waits less for memory. Decoding a JPEG and drawing a
-  picture by our own programs take 11 % less time each on a Core i9-13900H.
+- On CPUs without AVX-512, code with hundreds of instructions between two branches that works on many vectors, as that for pictures often does, waits less for memory.
+  Decoding a JPEG and drawing a picture by our own programs take 11 % less time each on a Core i9-13900H.
 
 ### Changed
 
