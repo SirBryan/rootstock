@@ -156,7 +156,7 @@ as such a count hardly changes. **Cycles were not compared, so this says nothing
 
 The last two lines are what ours would lose by a change of ours. These three things are most of it, and none is in:
 
-- **Theirs takes the flags for undefined behind a call and a return.** ARM's architecture doesn't say so, and some code reads them there ([below](#flags)). With a setting it keeps them, as ours does, and then runs 3 to 13 % more in seven of the nine.
+- **Theirs takes the flags for undefined behind a call and a return.** ARM's architecture doesn't say so, and some code reads them there ([below](#flags)). With a setting it keeps them, as ours does, and then runs 2 to 13 % more in seven of the nine.
 - **X29 has no home**, neither in Linux's nor in macOS's plan. These small programs are LLVM's, with a frame pointer in each function. Real programs run more instructions if X2 gives its home to X29: `sort` 4.2 %, SQLite 2.0, Lua 1.7, awk 1.3, gzip 1.1, Python 0.2, and only the C compiler 0.4 % fewer. The units of an opening of
   Preview, made again with macOS's homes, have 0.3 % fewer at best, with X29 for X9.
 - **A lookup by a table of each thread's own**, which compares and jumps through memory, takes 4.6 % of the instructions from Lua, 3.6 from Python, 2.8 from SQLite, 2.7 from `sort`, 0.8 from the C compiler and nothing from gzip. The same with a table that has a place for every address took 1.2 % off the cycles of Python and 3.2 off
