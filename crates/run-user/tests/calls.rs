@@ -117,6 +117,22 @@ fn writes(times: u32) -> Vec<u8> {
 /// for a while. No call is lost or done twice.
 #[test]
 fn a_call_that_is_interrupted_is_done_once() {
+    // Where the host gives the program a CPU at once and the sender none, it is through before many have come.
+    let (mut sent, mut turns) = (0, 0);
+    while sent <= 100 {
+        sent += signals_while_it_writes();
+        turns += 1;
+        assert!(turns < 50, "{sent} signals");
+    }
+}
+
+/// How many were sent to one run of the program.
+#[expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a helper of the test above"
+)]
+fn signals_while_it_writes() -> u32 {
     const TIMES: u32 = 100_000;
     let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("interrupted");
     std::fs::write(&file, writes(TIMES)).unwrap();
@@ -153,7 +169,7 @@ fn a_call_that_is_interrupted_is_done_once() {
     let written = reader.join().unwrap().unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(7), "a register changed");
     assert_eq!(written.len(), TIMES as usize);
-    assert!(sent > 100, "{sent} signals");
+    sent
 }
 
 /// The second time around the program ends inside the call.
