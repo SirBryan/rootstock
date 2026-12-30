@@ -16,9 +16,9 @@
 #   release.sh may nightly|weekly|versioned|rehearsal VERSION COMMIT
 #                                    ends with 1 and says why, if `publish` would refuse that. The workflow asks before it builds anything
 #
-#   release.sh word COMMIT [asked]   the workflow's question right before it publishes anything. Waits as long as there is a branch public/hold, five hours at most, and
-#                                    with `asked`, for a run that was told to wait, until the branch public/publish is at COMMIT. So whoever still tests
-#                                    a commit can keep even the nightly of it back, by a push alone, and lets it go by deleting public/hold
+#   release.sh word COMMIT [asked]   the workflow's question right before it publishes anything, for five hours at most. With `asked`, for a run that was told to wait: is the
+#                                    branch public/publish at COMMIT? For all others: is there no branch public/hold? So whoever still tests a commit
+#                                    keeps even the nightly of it back by a push alone, and lets it go by deleting public/hold
 #
 #   release.sh publish nightly|weekly|versioned|rehearsal VERSION COMMIT DIR
 #   release.sh prune                 deletes nightlies older than 14 days, but never the newest or one in .github/kept-nightlies, and nothing else
@@ -417,6 +417,12 @@ EOF
   done <<'EOF'
 workflow_dispatch master versioned yes
 workflow_dispatch public/beta4 versioned no
+workflow_dispatch public/release-0.1.0-beta.5.1 versioned yes
+push public/release-0.1.0-beta.5.1 versioned no
+workflow_dispatch public/release-rehearsal versioned no
+workflow_dispatch public/release-0.1.0-beta.5.1 nightly no
+workflow_dispatch public/release-0.1.0-beta.5.1 page no
+workflow_dispatch master page yes
 schedule master versioned no
 schedule master nightly yes
 schedule master weekly yes
@@ -424,6 +430,16 @@ workflow_dispatch master weekly no
 workflow_dispatch public/beta4 nightly no
 push public/release-rehearsal rehearsal yes
 push master rehearsal no
+EOF
+  while read -r at version of; do
+    same "what $version mends on $at" "$(GITHUB_REF=refs/heads/$at mended "$version")" "${of:-}"
+  done <<'EOF'
+public/release-0.1.0-beta.5.1 0.1.0-beta.5.1 0.1.0-beta.5
+public/release-0.1.0-beta.5.12 0.1.0-beta.5.12 0.1.0-beta.5
+public/release-0.1.0-beta.5.1 0.1.0-beta.5.2
+public/release-0.1.0-beta.6 0.1.0-beta.6
+public/release-0.1.0-beta.5.0 0.1.0-beta.5.0
+master 0.1.0-beta.5.1
 EOF
   ! (GITHUB_ACTIONS=true GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/public/beta4 does versioned true) 2>/dev/null ||
     die "selftest: a run on GitHub that may not publish ends as if it had"
@@ -436,7 +452,8 @@ EOF
 ours() {
   case $1 in
     rehearsal) [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/public/release-rehearsal ]] ;;
-    versioned) [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/master ]] ;;
+    versioned) [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} =~ ^refs/heads/(master|public/release-[0-9].*)$ ]] ;;
+    page) [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/master ]] ;;
     nightly) [[ ${GITHUB_EVENT_NAME:-} =~ ^(schedule|workflow_dispatch)$ && ${GITHUB_REF:-} =~ ^refs/heads/(master|development)$ ]] ;;
     *) [[ ${GITHUB_EVENT_NAME:-} == schedule && ${GITHUB_REF:-} =~ ^refs/heads/(master|development)$ ]] ;;
   esac
@@ -466,24 +483,40 @@ tag_of() { # nightly|weekly|versioned|rehearsal VERSION
   esac
 }
 
+# mended VERSION: the released version that VERSION mends, 0.1.0-beta.5 for 0.1.0-beta.5.1, if this run is on its own branch, public/release-VERSION. Else nothing.
+mended() {
+  [[ ${GITHUB_REF:-} == "refs/heads/public/release-$1" && $1 =~ ^([0-9]+\.[0-9]+\.[0-9]+-[a-z]+\.[0-9]+)\.[1-9][0-9]*$ ]] || return 0
+  echo "${BASH_REMATCH[1]}"
+}
+
 may() { # nightly|weekly|versioned|rehearsal VERSION COMMIT
-  local tag
+  local tag of=''
   tag=$(tag_of "$1" "$2")
   ours "$1" || refused "$1"
-  [[ $1 == rehearsal || $(gh api "repos/$GH_REPO/compare/$3...master" --jq .status) =~ ^(identical|ahead)$ ]] || die "$3 isn't on master"
+  if [[ $1 == versioned ]]; then
+    of=$(mended "$2")
+    [[ -n $of || $GITHUB_REF == refs/heads/master ]] || die "$GITHUB_REF isn't the branch of a mend that is called $2"
+  fi
+  # What is released is on master, but for a mend of a released version, which has that one below it and none of what master got since.
+  if [[ -n $of ]]; then
+    [[ $(gh api "repos/$GH_REPO/compare/v$of...$3" --jq .status) == ahead ]] || die "$3 doesn't begin at the released v$of"
+  else
+    [[ $1 == rehearsal || $(gh api "repos/$GH_REPO/compare/$3...master" --jq .status) =~ ^(identical|ahead)$ ]] || die "$3 isn't on master"
+  fi
   [[ -z $(git -C "$root" ls-remote --tags "https://github.com/$GH_REPO" "refs/tags/$tag") ]] || die "$tag is there already"
 }
 
 word() { # COMMIT [asked]
-  local now held why
+  local now why branch=hold
+  [[ ${2:-} != asked ]] || branch=publish
   for _ in $(seq 900); do
     # Without an answer it waits too.
-    if now=$(git ls-remote "https://github.com/$GH_REPO" refs/heads/public/hold refs/heads/public/publish); then
-      held=$(awk '$2 == "refs/heads/public/hold" { print $1 }' <<<"$now")
-      now=$(awk '$2 == "refs/heads/public/publish" { print $1 }' <<<"$now")
-      if [[ -n $held ]]; then why="public/hold is there"
-      elif [[ ${2:-} == asked && $now != "$1" ]]; then why="public/publish is at ${now:-nothing}, not at $1"
-      else echo "nothing keeps $1 back"; return; fi
+    if now=$(git ls-remote "https://github.com/$GH_REPO" "refs/heads/public/$branch" | cut -f1); then
+      case $branch in
+        publish) [[ $now != "$1" ]] || { echo "public/publish is at $1"; return; } ;;
+        hold) [[ -n $now ]] || { echo "nothing holds $1 back"; return; } ;;
+      esac
+      why="public/$branch is at ${now:-nothing}"
     else why="GitHub doesn't say whether it may"; fi
     sleep 20
   done
@@ -589,7 +622,7 @@ text() { # VERSION
   notes versioned "$1" "$commit" >"$scratch/words"
   page <"$scratch/words" >"$scratch/new"
   diff "$scratch/page" "$scratch/new" || true
-  does versioned gh release edit "v$1" --notes-file "$scratch/new"
+  does page gh release edit "v$1" --notes-file "$scratch/new"
 }
 
 unrehearse() { # VERSION

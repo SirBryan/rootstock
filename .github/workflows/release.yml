@@ -1,5 +1,6 @@
 # Publishes what `.github/release.sh` builds: nightlies each day that master has a new commit, and weeklies on Mondays.
 # Started by hand on master, it publishes the version that it is given, or without one the nightly of a commit that has none. A push to public/release-rehearsal publishes a pre-release, reads it back and deletes it.
+# On a branch public/release-VERSION, which begins at the tag of a released version, it publishes a mend of that one: 0.1.0-beta.5.1 of 0.1.0-beta.5.
 name: Release
 
 on:
@@ -211,7 +212,9 @@ jobs:
         with:
           name: release
           path: out
-      - run: .github/release.sh word "$GITHUB_SHA" ${{ inputs.wait && 'asked' || '' }}
+      # A rehearsal goes away at once.
+      - if: github.event_name != 'push'
+        run: .github/release.sh word "$GITHUB_SHA" ${{ inputs.wait && 'asked' || '' }}
       - if: needs.due.outputs.nightly == 'true'
         run: .github/release.sh publish nightly "$VERSION" "$GITHUB_SHA" out
       - if: needs.due.outputs.weekly == 'true'
