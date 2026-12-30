@@ -728,15 +728,17 @@ mod tests {
             println!("start {start}: {told}");
             let words = told.split_whitespace();
             let numbers: Vec<u64> = words.filter_map(|word| word.parse().ok()).collect();
-            let [pages, regions] = numbers[..] else {
+            let [pages, regions, calls] = numbers[..] else {
                 panic!("{told}")
             };
             // The first one may come to a page of this kind again too, with another address.
             assert!(pages > 0 || start == 0, "{told}");
-            let only = lines().rfind(|line| line.contains(" times only an earlier start knew"));
-            println!("start {start}: {only:?}");
-            let (times, _) = only.unwrap().split_once(" times only").unwrap();
-            assert!(start == 0 || !times.ends_with("walks: 0"), "{times}");
+            assert!(calls > 0 || start == 0, "{told}");
+            // How often nothing else did hangs on what was sampled by then: 1 to 173 times in 40 starts, so it says nothing here.
+            let noted = lines().rfind(|line| line.contains(" times the notes knew who calls"));
+            println!("start {start}: {noted:?}");
+            let (times, _) = noted.unwrap().split_once(" times the notes").unwrap();
+            assert!(!times.ends_with("walks: 0"), "{times}");
             // By the counts these loops are seldom worth a region. The monitor of --better makes all that can be.
             assert!(
                 regions > 0 || start == 0 || !outcome.log.contains(IN_ALL),

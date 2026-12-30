@@ -69,8 +69,9 @@ static OWN: Place = Place(UnsafeCell::new(Own {
     refused: BTreeMap::new(),
 }));
 
-/// Pages that had their turn for what earlier starts knew of them, and regions of the translation file that these had already.
-static KNOWN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Pages that had their turn for what earlier starts knew of them, regions of the translation file that these had already, and words of
+/// theirs that are known to call or to be called.
+static KNOWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn own() -> &'static mut Own {
     // SAFETY: one vCPU at a time does the work, and goes on with it only where it was. Whoever has this lets go of it before it calls
@@ -167,6 +168,8 @@ pub(crate) fn look_at(key: &Key, has: &mut impl FnMut(&Key, Box<Words>, u32)) {
         return;
     }
     KNOWN[0].fetch_add(1, Relaxed);
+    let calls = notes.jumps.len() + notes.callers.len();
+    KNOWN[2].fetch_add(calls as u64, Relaxed);
     for (pages, image) in host::kept().regions(digest, key.ctx) {
         let entry = image.entries().next().unwrap_or(0);
         // Those that are entered in this page. The runtime has placed them with its units, if their other pages were there.
@@ -366,21 +369,25 @@ impl Known {
     }
 }
 
-/// Adds the places of a page's notes to those that this start has met.
-fn with(mut met: Vec<(Site, u32)>, key: &Key, jump: &Jump) -> Vec<(Site, u32)> {
+/// Adds the places of a page's notes to those that this start has met. Whether there are any.
+fn add(met: &mut Vec<(Site, u32)>, key: &Key, jump: &Jump) -> bool {
+    let mut was_known = false;
     for (target, times) in &jump.to {
         if let Some(site) = site_of(key, target) {
-            calls::add(&mut met, site, (*times).into());
+            calls::add(met, site, (*times).into());
+            was_known = true;
         }
     }
-    met
+    was_known
 }
 
-/// How often only an earlier start knew who calls, or where a call leads.
-static ONLY_BEFORE: AtomicU64 = AtomicU64::new(0);
+/// How often a page's notes, of an earlier start or of this one, knew who calls, or where a call leads, and how often nothing else did. The
+/// second hangs on what has been sampled by then.
+static NOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn answer(is_met: bool, all: Vec<(Site, u32)>) -> Usual {
-    ONLY_BEFORE.fetch_add(u64::from(!is_met && !all.is_empty()), Relaxed);
+fn answer(is_met: bool, was_known: bool, all: Vec<(Site, u32)>) -> Usual {
+    NOTED[0].fetch_add(was_known.into(), Relaxed);
+    NOTED[1].fetch_add((was_known && !is_met).into(), Relaxed);
     usual(&calls::Usual::of(all))
 }
 
@@ -396,6 +403,7 @@ impl Land for Known {
     fn callers(&mut self, key: &Key, has: &dyn Fn(u32) -> bool) -> Usual {
         let mut met = hot::calls().callers(key, |word| has(word.into()), &mut words_of);
         let is_met = !met.is_empty();
+        let mut was_known = false;
         for jump in &self.before(key)[1] {
             let first = Site {
                 key: *key,
@@ -403,10 +411,10 @@ impl Land for Known {
             };
             let mut its = hot::calls().words_of(first, &mut words_of);
             if its.any(|word| has(word.into())) {
-                met = with(met, key, jump);
+                was_known |= add(&mut met, key, jump);
             }
         }
-        answer(is_met, met)
+        answer(is_met, was_known, met)
     }
 
     fn called(&mut self, key: &Key, word: u16) -> Usual {
@@ -414,10 +422,9 @@ impl Land for Known {
         let mut met = hot::calls().targets(&call, &mut words_of);
         let is_met = !met.is_empty();
         let mut before = self.before(key)[0].iter();
-        if let Some(jump) = before.find(|jump| jump.word == word) {
-            met = with(met, key, jump);
-        }
-        answer(is_met, met)
+        let jump = before.find(|jump| jump.word == word);
+        let was_known = jump.is_some_and(|jump| add(&mut met, key, jump));
+        answer(is_met, was_known, met)
     }
 }
 
@@ -458,17 +465,19 @@ fn note_end(walk: &Walk<'_>, samples: u16) {
 /// The same for the log.
 pub(crate) fn tell() {
     log::log!(
-        "walks: {} times only an earlier start knew who calls, or where a call leads",
-        ONLY_BEFORE.load(Relaxed)
+        "walks: {} times the notes knew who calls, or where a call leads, {} times nothing else",
+        NOTED[0].load(Relaxed),
+        NOTED[1].load(Relaxed)
     );
     let [long, ret, register, link, page, other] =
         ENDED.each_ref().map(|count| count.load(Relaxed));
     log::log!(
-        "walks: goes by samples: {long} long enough, {ret} ended at a return without a call, {register} at a register without a link, {link} at an exit without one, {page} at a page that isn't known, {other} otherwise; {} pages known, {} asked; of earlier starts {} pages were hot, with {} regions of the file",
+        "walks: goes by samples: {long} long enough, {ret} ended at a return without a call, {register} at a register without a link, {link} at an exit without one, {page} at a page that isn't known, {other} otherwise; {} pages known, {} asked; of earlier starts {} pages were hot, with {} regions of the file and {} words that call or are called",
         own().ways.len(),
         own().asked.len(),
         KNOWN[0].load(Relaxed),
-        KNOWN[1].load(Relaxed)
+        KNOWN[1].load(Relaxed),
+        KNOWN[2].load(Relaxed)
     );
     // SAFETY: as said there.
     let ends = unsafe { &*ENDS.0.get() };
