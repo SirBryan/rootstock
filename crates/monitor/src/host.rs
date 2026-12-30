@@ -988,7 +988,7 @@ impl Monitor {
         Ok(mapped)
     }
 
-    /// The vCPU goes back to the access of `va` at `rip`, or looks for another way to do it. If that goes on for ever, the log says where.
+    /// The vCPU goes back to the access of `va` at `rip`, or looks for another way to do it. If that goes on for ever, the log says where, and a monitor with checks ends the machine.
     ///
     /// # Safety
     /// That of [`Cache::origin`].
@@ -1010,12 +1010,14 @@ impl Monitor {
         let now = fetched(&mut self.shadow, (&self.here, &self.regime), vcpu, pc);
         let now = now.map(|(frame, _)| frame);
         let by = self.here.number;
-        system::once(
-            Said::Stands(pc),
-            format_args!(
-                "cpu {by} does not get beyond {pc:#x} ({rip:#x}), whose access to {va:#x} faults again and again. The code is of the page {frame:#x}, and a fetch finds {now:x?}"
-            ),
+        let what = format_args!(
+            "cpu {by} does not get beyond {pc:#x} ({rip:#x}), whose access to {va:#x} faults again and again. The code is of the page {frame:#x}, and a fetch finds {now:x?}"
         );
+        // A test is to fail there and then, not to run into its time limit, which says nothing.
+        if cfg!(feature = "checks") {
+            log::crash(what);
+        }
+        system::once(Said::Stands(pc), what);
     }
 
     /// The ARM address that code of a level meant by one of x86's. `open`: EL1 may reach the pages of programs.
