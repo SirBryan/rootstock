@@ -679,11 +679,13 @@ mod tests {
             let at = 0x1000_0000 + ((page as u64) << 12);
             let first = mmu::unwritten(&on, &shape, at);
             let now: Vec<_> = entries.into_iter().map(|at| (at, on.read(at))).collect();
+            // Before the second look at the word, as in the cache. Behind that another CPU may note under the old word what it read behind a write.
+            let noted = on.step().noted.get(&page).cloned();
             let then = mmu::unwritten(&on, &shape, at);
             let mut w = on.step();
             // What he read himself is as old as the first look at the word: others may have written, and all kept the page again, before the second.
             let is_known = |word| first == Some(word) && then == Some(word);
-            if let Some((_, noted)) = w.noted.get(&page).filter(|(word, _)| is_known(*word)) {
+            if let Some((_, noted)) = noted.filter(|(word, _)| is_known(*word)) {
                 let was = |(at, entry): &(u64, _)| noted.get(at).filter(|was| *was != entry);
                 let other = now.iter().find_map(|it| Some((it.0, *was(it)?, it.1)));
                 w.guest.counts.by_word += 1;
