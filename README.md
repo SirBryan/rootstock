@@ -33,7 +33,8 @@ It is tested on these CPUs:
 | CPU | What has run there |
 |---|---|
 | AMD Zen 4 | Every test, Linux, macOS 26 and 27. macOS 14.6.1 and 15.6.1: installed or started, a few programs, shut down and started again |
-| AMD Zen 3 (EPYC 7763) | Every test that starts virtual machines, small Linux systems among them, inside a cloud host's own virtual machine. No macOS |
+| AMD Zen 3 (EPYC 7763) | Every test that starts virtual machines, small Linux systems among them, inside a cloud host's own virtual machine |
+| AMD Zen 3 (Ryzen 7 5700X) | macOS 27.3.1 for an hour, on beta.5.1, as [a user reported](https://github.com/steelbrain/rootstock/issues/3) |
 | Intel Core, 13th generation | Every test, Linux, macOS 26 and 27. macOS 14.6.1: started, a few programs, shut down |
 | Intel Core, 8th generation (i7-8700B) | macOS 27.3 and a small Linux, under Windows 11 only |
 | Intel Core Ultra 9 | Programs in a process. No virtual machine |
