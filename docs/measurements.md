@@ -112,6 +112,36 @@ with calls that comes round a few times, so what a unit does where it is entered
 - *Pairs of X registers that are only passed on are rare.* Of the programs' LDP of two X registers, 0.4 % are stored whole and read by nothing else; 83 % give a caller its registers back. The kernel has its loop for copying pages, 1 % of its time. Compilers copy with Q registers.
 - *Native versions of library functions, by name, would bring little.* Copies, fills, comparisons, compression, hashes and pixels are 6 % of the time in translated code. If each ran like code for this CPU, 2 to 3 % would go, and half as much of all CPU time.
 
+### Beside a build for x86-64
+
+For 100 ARM instructions, by what each x86-64 instruction is there for, in translated code of 1e67603d1 and in the same source built for x86-64 at the same level of optimization (30 December 2026). Ours is exact: how often
+each recipe ran, times its instructions. The native build was stepped one instruction at a time, in windows spread evenly over its run. The first three are programs of `crates/speed`, the others real ones under `run-user`.
+
+| | json | script | interp | lua | python | sqlite | tcc |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| Ours, all | 167 | 281 | 303 | 200 | 189 | 185 | 184 |
+| Native, all | 104 | 109 | 88 | 110 | 104 | 96 | 98 |
+| Registers from and to the vCPU | 34 | 34 | 111 | 33 | 29 | 31 | 28 |
+| Flags kept | 13 | 18 | 17 | 12 | 14 | 18 | 17 |
+| The program's loads and stores, beyond native | 5 | 21 | 3 | 11 | 12 | 15 | 16 |
+| Calls and returns, beyond native | 4 | 16 | 0 | 9 | 8 | 5 | 7 |
+| Links, and lookups at a jump by a register | 1 | 1 | 49 | 13 | 8 | 5 | 4 |
+| Jumps of checks that ARM doesn't have | 3 | 13 | 10 | 5 | 4 | 3 | 2 |
+| Moves, addresses, extensions and constants together | 10 | 45 | 11 | 12 | 10 | 11 | 10 |
+| Arithmetic and comparisons, beyond native | -4 | 26 | 10 | -6 | -3 | -2 | 1 |
+
+The loads and stores beyond native are mostly ARM's own, as x86 takes an operand of its arithmetic from memory; an LDP counts as two on both sides. In `script` 43 of the 281 are one form, FCVTZS to 32 bits of numbers that these can't
+hold, at 17 instructions each.
+
+**No kind of these is worth a change of its own.** What all of a kind would give, as the most there can be:
+
+- *Registers in the vCPU*, 12 to 20 % of the instructions, 37 in `interp`. With no load and no store of them 5 to 9 % of the cycles would go, 13 in `interp`, by a model of a Zen 4 on the stepped instructions. Nobody has a way to a real part of it.
+- *Flags*, 6 to 10 % of the instructions: 1.6 to 2.6 % of the cycles by the same model, and only for some of the saves can it be proved that nobody reads them (below).
+- *Calls and returns*, 3 to 6 %: at most 3 % of the cycles by the model. A return checked behind the call, with two instructions fewer for both, gave 0 to 1.1 cycles a call on Zen 4 and nothing on a Core.
+- *Lookups*, 7 % in `lua`, 16 in `interp`, under 5 elsewhere: a trial with 6 of its 14 instructions fewer, which wasn't safe with several vCPUs, took 1.1 % off the cycles of `lua` and 2.1 off those of `python`.
+
+The model has 6 instructions a cycle, 320 in flight, two caches of data and guessed branches, but nothing that limits fetching code, and it saw windows of 25,000 instructions with a predictor that had learnt nothing before them.
+
 ### Flags
 
 **What is left of the flags.** A save is three instructions, there because something overwrites EFLAGS before the next comparison, or because a call or a return leaves the unit, and hardly anybody reads
