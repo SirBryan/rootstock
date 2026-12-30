@@ -53,11 +53,11 @@ pub(crate) struct Shares {
 }
 
 /// Where the memory for translated code is to begin, if the VMM gave the heap in `heap` and right behind it that for code up to `end`: where
-/// one ends and the other begins is for the monitor to say.
-pub(crate) fn divide(heap: u64, end: u64, cpus: u64) -> u64 {
+/// one ends and the other begins is for the monitor to say. The ARM system has `ram` bytes of memory, for whose pages the heap has a table.
+pub(crate) fn divide(heap: u64, end: u64, cpus: u64, ram: u64) -> u64 {
     let all = end - heap;
     let least = (all / 2).min(64 * MIB);
-    let is_enough = |code: &u64| 2 * programs(*code) >= 3 * notes(all - code, cpus);
+    let is_enough = |code: &u64| 2 * programs(*code) >= 3 * notes(all - code, cpus, ram);
     let code = (least..all).step_by(LARGE as usize).find(is_enough);
     (end - code.unwrap_or(least)).next_multiple_of(LARGE)
 }
@@ -69,9 +69,14 @@ fn programs(code: u64) -> u64 {
 }
 
 /// How much of a heap of so many bytes there is for what is kept about units.
-fn notes(heap: u64, cpus: u64) -> u64 {
+fn notes(heap: u64, cpus: u64, ram: u64) -> u64 {
     let page_tables = (FRAME * cpus) << page_tables(heap / FRAME, cpus);
-    Shares::of(heap - page_tables, cpus).notes
+    Shares::of((heap - page_tables).saturating_sub(of_pages(ram)), cpus).notes
+}
+
+/// What [`tables::make`](crate::tables::make) takes for each page of the ARM system's memory.
+fn of_pages(ram: u64) -> u64 {
+    ram / FRAME * size_of::<u64>() as u64
 }
 
 /// How many frames of x86 page tables each vCPU has if so many are free, as a power of two.
@@ -157,11 +162,11 @@ mod tests {
     #[test]
     fn there_is_better_code_on_the_smallest_machines_that_macos_gets() {
         // 1 GiB of memory for the monitor, and eight vCPUs with their page tables.
-        let heap = divide(0, 1024 * MIB, 8);
+        let heap = divide(0, 1024 * MIB, 8, 0);
         assert!(has_better(heap - 8 * 32 * MIB));
         // The tests of whole machines have so much, and no more room for these. Those of `cargo xtask vm --better` have more.
         assert!(!has_better(64 * MIB));
-        let heap = divide(0, 576 * MIB, 4);
+        let heap = divide(0, 576 * MIB, 4, 0);
         assert!(has_better(heap - 4 * 32 * MIB));
     }
 
@@ -169,8 +174,8 @@ mod tests {
     fn all_vcpus_can_make_the_largest_unit_at_once_while_a_page_goes() {
         for (heap, cpus) in [
             (512, 12),
-            (divide(0, 1024 * MIB, 8) / MIB, 8),
-            (divide(0, 1024 * MIB, 32) / MIB, 32),
+            (divide(0, 1024 * MIB, 8, 0) / MIB, 8),
+            (divide(0, 1024 * MIB, 32, 0) / MIB, 32),
         ] {
             let page_tables = (FRAME * cpus) << page_tables(heap * MIB / FRAME, cpus);
             let work = Shares::of(heap * MIB - page_tables, cpus).work;
@@ -185,7 +190,7 @@ mod tests {
     fn as_many_vcpus_as_there_can_be_have_enough_of_the_least_that_a_monitor_gets() {
         // QEMU gives 1 GiB or more, and each vCPU has 256 KiB of stacks.
         let rest = |all: u64, cpus: u64| {
-            let heap = divide(0, all * MIB, cpus) - cpus * MIB / 4;
+            let heap = divide(0, all * MIB, cpus, 0) - cpus * MIB / 4;
             heap - ((FRAME * cpus) << page_tables(heap / FRAME, cpus))
         };
         assert!(is_enough(rest(1024, 64), 64));
@@ -196,18 +201,21 @@ mod tests {
 
     #[test]
     fn notes_have_two_thirds_of_the_room_of_programs_code() {
-        for (all, cpus) in [
-            (4096, 8),
-            (4096, 2),
-            (2048, 4),
-            (1024, 2),
-            (512, 4),
-            (288, 1),
-            (256, 1),
+        for (all, cpus, ram) in [
+            (4096, 8, 8192),
+            // With as little as QEMU gives, and a table of 72 MiB for the pages of the guest.
+            (1024, 10, 36 << 10),
+            (4096, 2, 0),
+            (2048, 4, 0),
+            (1024, 2, 0),
+            (512, 4, 0),
+            (288, 1, 0),
+            (256, 1, 0),
         ] {
-            let start = divide(7 * MIB, all * MIB, cpus);
+            let ram = ram * MIB;
+            let start = divide(7 * MIB, all * MIB, cpus, ram);
             assert_eq!(start % LARGE, 0);
-            let (code, notes) = (all * MIB - start, notes(start - 7 * MIB, cpus));
+            let (code, notes) = (all * MIB - start, notes(start - 7 * MIB, cpus, ram));
             let programs = programs(code);
             assert!(
                 (programs * 2 / 3).abs_diff(notes) <= 4 * MIB,
@@ -218,7 +226,7 @@ mod tests {
 
     #[test]
     fn macos_has_half_for_code() {
-        let code = 4096 * MIB - divide(7 * MIB, 4096 * MIB, 8);
+        let code = 4096 * MIB - divide(7 * MIB, 4096 * MIB, 8, 0);
         assert!(code.abs_diff(2046 * MIB) < 32 * MIB, "{} MiB", code / MIB);
         let kernel = kernel(code);
         assert_eq!(kernel, KERNELS);
@@ -230,7 +238,7 @@ mod tests {
     #[test]
     fn a_machine_with_little_memory_has_enough_for_its_lookup_tables() {
         // What the tests' machines have: 64 MiB of each.
-        let start = divide(8 * MIB, 136 * MIB, 2);
+        let start = divide(8 * MIB, 136 * MIB, 2, 0);
         let code = 136 * MIB - start;
         let kernel = kernel(code);
         let parts = [code - kernel, kernel];
