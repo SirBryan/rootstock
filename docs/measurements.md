@@ -223,9 +223,23 @@ cycles leaves out runs in which that one took part.
 What counts is how much of it there is: 10 % more cache lines of hot code cost `python` and `tcc` about 1 % of their cycles on a Core Ultra 9.
 
 **The host's pages under it are worth more.** With 4 KiB pages the CPU has to look up where code is again and again, as programs' code lies all over the memory for it. macOS 27.3 with 8 vCPUs on a Ryzen 7 8745H, a window dragged at 120 Hz after a browser was
-installed and started twice, 29 December 2026, one start each, pictures a second (the mean of four drags of 12 s) with the programs' code in the host's small and in its large pages: 75 and 89 where the monitor has 2.3 GiB, 83 and 88 to 92 where it has 3.5. Moved into
+installed and started twice, 29 December 2026, five starts, pictures a second (the mean of four drags of 12 s) with the programs' code in the host's small and in its large pages: 75 and 89 where the monitor has 2.3 GiB, 83 and 88 to 92 where it has 3.5. Moved into
 large pages in the running machine it went from 1,254 to 1,105 cycles for 1,000 instructions of ring 3 (7 to 12 % fewer in three starts), and from 76 to 92 pictures. A host gives small pages where its memory is in pieces, as it is once the guest has taken its own.
 `cargo xtask case --small-code large` shows the same without macOS, and more of it, as it does nothing but run code: 256, 512 and 1,024 functions all over a full memory took 81, 94 and 171 ns each in small pages and 65, 78 and 123 in large ones (Ryzen 7 7840HS with other work beside it, `dist`).
+
+How much of it has to be large was asked on 30 December 2026, on the same machine with 8 GiB of guest, by turns inside each start: pieces of 2 MiB were moved between small and large pages, and each form was compared with the nearest
+turn that had none. Programs' cycles for 1,000 instructions, by the CPU's own counters in ring 3, and pictures a second of a window dragged at 120 Hz:
+
+| | pairs | all of it | the kernel's 24 pieces and the programs' first 40 | the kernel's 24 and the programs' first 8 |
+|---|--:|--:|--:|--:|
+| First starts, a room of 2.3 GiB that is full (4) | 9, 6, 8 | -8.8 %, +8 % | -1.6 %, +2 % | -1.6 %, +2 % |
+| A first start, 4 GiB | 4 each | -8.1 %, +17 % | -4.1 %, +8 % | -0.6 %, +2 % |
+| A second start with its translation file, 4 GiB | 4 each | -9.0 %, +20 % | -5.2 %, +9 % | -1.9 %, +4 % |
+| The same after half an hour of programs opened and closed | 3 each | -7.2 %, +13 % | | -2.6 %, +2 % |
+
+Single pairs lie up to 5 % from the mean. Which pieces are enough depends on where the hot code lies. With 4 GiB the programs' first 8 pieces had 44 to 50 % of their cycles, and the best 40 of 140 to 180 had some 88 %. In the room that was full the first 8 had 15 %, the best 40
+of 390 had 50 %, and only 128 had 77 %. The kernel's 24 pieces hold nearly all that its code runs: large, they took 95 % of its missed lookups away and about 8 % of its cycles, by samples in ring 0. Once 1.9 GiB of programs' code were in large pages, all but 1 % of it still
+was half an hour later. To move it took 2.2 s in the running machine, 1.4 ms for the longest piece. The guest pays for it where the host has few whole pieces left; what that costs it isn't measured.
 
 **Calls and jumps to an address in a register at EL1** wait for the address in ring 0, as Linux's automatic IBRS holds in its guests too (`run-vm`'s example `jumps` measures it). By samples of cycles these branches and what follows them are 8 to 9 % of
 what macOS's kernel takes, and guesses (interfaces.md, section 7) can win 5 to 8 % of it. Two ideas for the same lookups are not in:
