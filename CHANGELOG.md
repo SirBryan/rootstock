@@ -8,6 +8,11 @@ QEMU, must have the same one.
 
 ## Unreleased
 
+## 0.1.0-beta.7 - 2026-12-30
+
+Monitor ABI 8, as in 0.1.0-beta.6. A machine that was suspended under beta.3 or a later one can go on with this one. But reims-vgpu's `reims-ctl` resumes it with the
+monitor that saved it. There what is new below begins once macOS has been shut down and started again. The first start after the update translates everything anew.
+
 ### Fixed
 
 - A program that writes code as it runs could find other values in ten of its vector registers (V0 to V7, V16 and V17), if it had something in them between telling
@@ -17,10 +22,11 @@ QEMU, must have the same one.
 - A lock-free list, or another pair of exclusive instructions with something in between, waits no longer for a slow device. While one virtual processor read or wrote a device's
   register, such a pair of any other failed again and again until the device had answered: over 6 million times in 3 s in our test. All betas before this one had that.
 - On a host that is a virtual machine itself, a program could stand for good at a lock or a list that it takes something from with a pair of exclusives. It has to be alone for
-  that for a moment, and gave the other virtual processors 50 us to stop, at each try. Where they always take longer, the next try now waits for twice as long. It was seen on one of GitHub's
-  machines (EPYC 9V45), in a test.
+  that for a moment, and gave the other virtual processors 50 us to stop, at each try. Where they always take longer, the next try now waits for twice as long. Most likely that is why one of our tests stood
+  for five minutes on one of GitHub's machines (EPYC 9V45).
 - Under Windows macOS could stand still for minutes while other programs used all of the PC's CPUs: its virtual processors slept in a row for one lock of the
   kernel's, and each was given a CPU only some 3 ms after it was woken. While wakes are that late, one that waits for a lock stays awake for a while first.
+  In both of two starts beside 12 busy programs macOS then came to its desktop, after 89 and 93 s, on a PC with 12 threads.
 - On arm64 hosts a program or a kernel could be told that its code is missing, at an address where it never was. That could happen when two virtual processors
   found at once that the room for the code that replaces single instructions was full. We found it by reading, and have seen it only with a pause made on purpose.
 - On arm64 hosts, as that room was full, a page of code made in that very moment could lead into replacing code that was gone. No run has shown a wrong result
@@ -29,6 +35,11 @@ QEMU, must have the same one.
   system mapped something near that code. This too was seen only with a pause made on purpose. Found and mended by [SirBryan](https://github.com/SirBryan) in
   [#2](https://github.com/steelbrain/rootstock/issues/2).
 
+### New
+
+- The boot block says what `MIDR_EL1` reads: `midr`, behind the fields that were there. 0 is the monitor's own number, as before. For macOS machines it is to be that of Apple's own virtual machines, `0x610f0000`. A machine that was suspended keeps the number that it knows until it starts again.
+- The monitor writes into the boot block, as it starts, where its memory for translated code begins and how long it is, for a program that wants to put that memory into large pages.
+
 ### Faster
 
 - How much of its memory the monitor gives to translated code, and how much to what it keeps about that, goes by the last four starts with the same translation file in
@@ -36,7 +47,7 @@ QEMU, must have the same one.
   A first start, with no such file, gives translated code 6 % more than before where the monitor has 3.4 GiB, as that is what ran full in all 14 starts of macOS that we looked at.
 - Code that calculates what has no answer again and again, such as zero times infinity or zero by zero, no longer stops the virtual processor for each, which took
   0.6 to 0.8 us. After 100 at one place the translated code does it by itself. Ray tracers do so where they look whether a ray that runs along an axis meets a box.
-- Such places learn that however many there are by turns. With over sixteen of them none ever did. macOS draws a dragged window with products of matrices that have a NaN, some 200
+- Code learns that at any number of places. Before, none of them learned if more than sixteen came up by turns, as with comparisons and sums of products that meet a NaN. macOS draws a dragged window with products of matrices that have a NaN, some 200
   times a picture, which was 0.15 ms of the 8.3 that a picture at 120 Hz may take. The monitor's line a minute says how often an instruction raised such an exception.
 - The monitor's file says where the translated code of the guest's kernel will be, so that a program that starts it can have that code, which runs more than any other, in the host's large
   pages before the guest takes them all: `MONITOR_KERNELS_CODE` in the monitor's header. In 48 MiB of large pages macOS's kernel takes 9 % fewer cycles for the same work, which is 2 % of all
@@ -44,17 +55,24 @@ QEMU, must have the same one.
 - On CPUs without AVX-512 code that uses more vector registers than there is room for keeps in the CPU what it writes often, before what it only reads. The product of matrices with four rows
   by eight columns takes 29 % less time on a Core i9-13900H, with six rows 6 %, and a loop that sums something up while it uses 15 other registers 16 %.
 - Code that uses ARM's rarer instructions for flags (`RMIF`, `SETF8`, `SETF16`, `AXFLAG` and `XAFLAG`) no longer leaves for the slow way of the monitor at each. They
-  took some 175 ns each and now take 0.5 to 4.3 ns, measured on an EPYC 7763. Programs that act as another kind of CPU have them.
+  took some 175 ns each and now take 0.5 to 4.3 ns, measured on an EPYC 7763.
 - Programs that turn numbers into integers no longer stop the virtual processor at some common ones: at the least integer itself, which a program that keeps numbers within 32 bits
   has for all that are below; from 2^63 on and between 0 and -1 for integers without a sign; at 2^31 - 1 where FPCR says how to round; and at large ones for `FRINTA`.
 - Programs that write code as they run, as Java and browsers do, wait less: the first of the two `DSB`s around each `IC IVAU` no longer stops the virtual processor.
-- Pictures with three or four bytes a pixel, as libjpeg-turbo and OpenCV read and write them, and other data by threes: an LD3 or ST3 takes 1.4 to 4 times less time on a Ryzen 7 8745H, and
-  with 32 or 64 bits an element 1.4 to 3.6 times less on a Core i9-13900H. A program of ours that
+- Pictures with three or four bytes a pixel, as libjpeg-turbo and OpenCV read and write them, and other data by threes: an LD3 or ST3 is 1.4 to 4 times as fast on a Ryzen 7 8745H, and
+  with 32 or 64 bits an element 1.4 to 3.6 times as fast on a Core i9-13900H. A program of ours that
   changes the order of a picture's colours and lays it over another takes 19 % less on the Ryzen.
+- A program that comes to code which is translated already, but for another address, as libraries of a browser's processes are, takes it over in half the time: 7 us for a page in place of 15, in a
+  bench of ours on an EPYC 7763. And where more than 32 programs have the same page, it finds a copy that an ended one has left, where all of the page could be translated anew for each.
 
-### Added
+### Known limits
 
-- The boot block says what `MIDR_EL1` reads: `midr`, behind the fields that were there. 0 is the monitor's own number, as before. For macOS machines it is to be that of Apple's own virtual machines, `0x610f0000`. A machine that was suspended keeps the number that it knows until it starts again.
+- macOS can stand still for moments, as single virtual processors wait for the translation file. The longest that we saw: 1.8 s, soon after a machine went on that had been suspended
+  under 0.1.0-beta.5, on a busy host whose disk is reached over the network.
+- In a virtual machine that is itself a guest, as at cloud providers, the system may stall for moments and could, rarely, run wrong: on one such host, interrupts that go to several virtual processors at once seemed to arrive late or not at all.
+- Pairs of LDXR and STXR that take the first node off a list still stop the other virtual processors, for some microseconds each.
+
+[README.md](README.md#known-limits) has the whole list.
 
 ## 0.1.0-beta.6 - 2026-12-30
 
