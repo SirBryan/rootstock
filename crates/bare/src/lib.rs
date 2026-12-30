@@ -209,6 +209,7 @@ pub const CASES: &[Case] = cases! {
     "far" 1
     "prefetch" 1
     "full" 8
+    "rush" 8
     "kernel-calls" 1
     "kernel-code" 1 room 1024
     "kicks" 4

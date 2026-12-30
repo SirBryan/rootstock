@@ -5,6 +5,8 @@
 //! where there were short ones. All of them call the small functions of a library that every app has at the same address, a few of those most
 //! of the time: what goes to make room has many jumps that lead to it, and leads to others.
 //!
+//! `rush` is the same with all eight at it and nobody at rest: several want room at once, and whoever does asks all others to let go.
+//!
 //! On a real chip it makes no difference. Those that rest may help to make room, and are not to be in the way of the three. Each function
 //! changes the sum by a number of its own, so code that is not the right one shows too.
 use crate::cases::apps::{A_DAY, Spread, VISITS, by_chance, can_sleep};
@@ -16,10 +18,25 @@ use crate::cases::{Samples, now};
 use crate::gic;
 use crate::mmu::{Granule, climb, fresh};
 
-const NAME: &str = "thirty apps, three at once";
-/// The vCPUs, and those of them that go from app to app.
+/// The vCPUs.
 const ALL: u64 = 8;
-const GO: usize = 3;
+
+struct How {
+    name: &'static str,
+    /// So many vCPUs go from app to app, and each so often.
+    go: usize,
+    visits: usize,
+}
+const FULL: How = How {
+    name: "thirty apps, three at once",
+    go: 3,
+    visits: VISITS,
+};
+const RUSH: How = How {
+    name: "thirty apps, eight at once",
+    go: ALL as usize,
+    visits: VISITS / 3,
+};
 /// Where the apps are, once they are there, and how many vCPUs have done all their visits.
 static APPS: Line = Line::new();
 static DONE: Line = Line::new();
@@ -191,10 +208,22 @@ fn call(number: usize, page: u64) -> u64 {
 }
 
 pub(crate) fn run() -> ! {
-    climb(Granule::K16, main)
+    climb(Granule::K16, full)
 }
 
-extern "C" fn main() {
+pub(crate) fn rush() -> ! {
+    climb(Granule::K16, all_at_once)
+}
+
+extern "C" fn full() {
+    main(&FULL);
+}
+
+extern "C" fn all_at_once() {
+    main(&RUSH);
+}
+
+fn main(how: &How) {
     gic::start();
     can_sleep();
     let apps = install();
@@ -204,11 +233,11 @@ extern "C" fn main() {
         (0..PAGES).for_each(|page| _ = call(number, page));
     }
     let (mut by_page, mut by_visit) = (Spread::new(), Spread::new());
-    let mut samples = Samples::begin(NAME);
+    let mut samples = Samples::begin(how.name);
     APPS.set(apps.as_ptr() as u64);
     together(ALL);
     go_among(
-        &apps,
+        (&apps, how.visits),
         1,
         |took| by_page.add(took),
         |took| {
@@ -216,20 +245,28 @@ extern "C" fn main() {
             samples.add(took, PAGES);
         },
     );
-    DONE.wait_for(|done| done == GO as u64);
+    DONE.wait_for(|done| done == how.go as u64);
     samples.tell();
-    by_page.tell(NAME, "a page");
-    by_visit.tell(NAME, "a visit");
+    by_page.tell(how.name, "a page");
+    by_visit.tell(how.name, "a visit");
 }
 
 pub(crate) fn others(number: usize) -> ! {
+    others_of(number, &FULL)
+}
+
+pub(crate) fn others_in_the_rush(number: usize) -> ! {
+    others_of(number, &RUSH)
+}
+
+fn others_of(number: usize, how: &How) -> ! {
     can_sleep();
     let apps = APPS.wait_for(|apps| apps != 0) as *const [Program; A_DAY];
     // SAFETY: the first vCPU has made them, changes them no more, and stays where they are until all are done.
     let apps = unsafe { &*apps };
-    if number < GO {
+    if number < how.go {
         apps[0].go_first();
-        go_among(apps, number as u64 + 1, |_| {}, |_| {});
+        go_among((apps, how.visits), number as u64 + 1, |_| {}, |_| {});
     }
     loop {
         sleep(1);
@@ -238,13 +275,13 @@ pub(crate) fn others(number: usize) -> ! {
 
 /// Goes to one after the other. Says how long each page and each visit took.
 fn go_among(
-    apps: &[Program; A_DAY],
+    (apps, visits): (&[Program; A_DAY], usize),
     chance: u64,
     mut a_page: impl FnMut(u64),
     mut a_visit: impl FnMut(u64),
 ) {
     let mut next = by_chance(chance);
-    for _ in 0..VISITS {
+    for _ in 0..visits {
         let number = next();
         apps[number].go();
         let mut visit = 0;
