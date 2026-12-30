@@ -379,6 +379,37 @@ mod tests {
         start();
     }
 
+    /// The largest file has a table of 1 GiB. None of it is there but what was written.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; in QEMU too"]
+    fn a_translation_file_may_have_64_gib() {
+        use std::os::unix::fs::MetadataExt;
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let (_file, path) = in_memory();
+        let (number, program) = (0..)
+            .zip(PROGRAMS)
+            .find(|(_, program)| program.name == "exceptions")
+            .unwrap();
+        let start = || {
+            let set = |machine: &mut Machine<'_>| {
+                machine.store = Some(path.clone());
+                machine.store_len = 64 << 30;
+                machine.own_cpu = false;
+            };
+            let (wrong, log) = run_told(&monitor, &programs, number, program, set, |_, _| ());
+            assert_eq!(wrong, None);
+            println!("{log}");
+            // Linux counts them by 512 bytes.
+            std::fs::metadata(&path).unwrap().blocks() * 512
+        };
+        let once = start();
+        assert!(once > 10_000, "{once} bytes");
+        let added = start() - once;
+        println!("{once} bytes, and {added} at the second start");
+        assert!(added < once / 10, "{added} added to {once}");
+    }
+
     /// However long the disk takes, a vCPU is out of the guest for one question at a time, and hears its interrupts between two. Here each read takes
     /// half a second, and nobody has any page in memory.
     #[test]
@@ -1588,6 +1619,38 @@ mod tests {
         });
     }
 
+    /// What it stored 32 GiB on is there for the next monitor, which has a table of all pages to make for that size too.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it shows no registers"]
+    fn a_machine_with_more_than_32_gib_is_suspended_and_goes_on() {
+        let program = [
+            0x1000_0001_u32, // adr x1, .
+            0xd2c0_0102,     // mov x2, #0x800000000: 32 GiB
+            0x8b02_0021,     // add x1, x1, x2
+            0xd282_4684,     // mov x4, #0x1234
+            0xf900_0024,     // str x4, [x1]
+            0xd53b_e042,     // mrs x2, cntvct_el0
+            0xd2a0_0483,     // mov x3, #0x240000: 98 ms
+            0x8b03_0042,     // add x2, x2, x3
+            0xd53b_e043,     // 1: mrs x3, cntvct_el0
+            0xeb02_007f,     // cmp x3, x2
+            0x54ff_ffc3,     // b.lo 1b
+            0xf940_0023,     // ldr x3, [x1]
+            0xcb04_0063,     // sub x3, x3, x4
+            0xb500_0003,     // cbnz x3, . : for ever if it is another
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
+            0xd400_0002,     // hvc #0
+        ];
+        let with = |mut machine: Machine<'static>| {
+            of_size(&mut machine, 33);
+            machine
+        };
+        goes_on(&[(0, &program)], &with, |vcpus, entry| {
+            (entry + 4 * 8..entry + 4 * 11).contains(&vcpus[0].pc)
+        });
+    }
+
     /// The vCPU remembers where an interrupt stopped it in the middle of a unit, with where the registers were there. The machine that goes on
     /// has only what ARM knows of that, and nothing of this: the handler, in which it was suspended, goes back by the registers all the same.
     #[test]
@@ -2203,19 +2266,20 @@ mod tests {
     /// What it can't have it says in a sentence, before the guest does anything.
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it asks the host for all of the memory at once"]
-    fn a_machine_that_is_too_large_says_what_is_too_much() {
-        // GiB, vCPUs, the monitor's heap in MiB.
-        for (gib, cpus, heap, says) in [
-            (192, 1, 1024, "192 GiB of memory: 191 GiB is the most"),
+    fn a_machine_whose_memory_does_not_fit_says_why() {
+        // MiB, vCPUs, the monitor's heap in MiB.
+        for (mib, cpus, heap, says) in [
+            (1025, 1, 64, "it takes whole pieces of 2 MiB"),
+            (192 << 10, 1, 1024, "192 GiB of memory: 191 GiB is the most"),
             (
-                70,
+                70 << 10,
                 32,
                 256,
                 "too little for a guest with 70 GiB of memory and 32 vCPUs",
             ),
         ] {
             let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
-            of_size(&mut machine, gib);
+            machine.ram.len = mib << 20;
             (machine.cpus, machine.heap) = (cpus, heap << 20);
             machine.own_cpu = false;
             let outcome = machine.run().unwrap();
@@ -2714,6 +2778,8 @@ mod tests {
             (24, abi::CPUS_BY_16),
             (18, abi::CPUS_IN_A_ROW),
             (32, abi::CPUS_IN_A_ROW),
+            // With the monitor's own the most that there may be.
+            (63, abi::CPUS_BY_16),
         ];
         for ((cpus, numbers), kernel) in of.into_iter().zip(kernels.iter().cycle()) {
             let guest = (kernel.clone(), cpus);
