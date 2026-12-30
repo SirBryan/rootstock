@@ -114,7 +114,7 @@ mod on {
     };
 
     use cache::{Cache, RoomLeft, Took};
-    use regret::locks::{Longest, Place, Waited};
+    use regret::locks::{Holders, Longest, Place, Waited};
 
     use super::{APART, Stretch, Utc, Waiter};
     use crate::kicks::Sum;
@@ -124,6 +124,7 @@ mod on {
     /// Cycles that they waited since the last telling, all together; the longest wait, and the longest stretch.
     static ALL: AtomicU64 = AtomicU64::new(0);
     static WAIT: Longest = Longest::new();
+    static FOR: Holders = Holders::new();
     static STOOD: Longest = Longest::new();
 
     /// When to look again; whether somebody does; and the [`Stretch`], word by word, which is his meanwhile.
@@ -151,6 +152,7 @@ mod on {
         let cycles = wait.until.saturating_sub(wait.since);
         ALL.fetch_add(cycles, Relaxed);
         WAIT.note(cycles, wait.holder, wait.until);
+        FOR.note(wait.holder, cycles);
     }
 
     /// Whether any vCPU is in ARM code now, and for how long none has been. For one that waits, at some of its turns.
@@ -236,6 +238,20 @@ mod on {
         }
     }
 
+    /// What was waited for the most since the last telling.
+    struct Most;
+
+    impl Display for Most {
+        fn fmt(&self, to: &mut Formatter<'_>) -> core::fmt::Result {
+            for (n, sum) in FOR.take::<5>().enumerate() {
+                let between = if n == 0 { "; the most for " } else { ", " };
+                let (at, ms) = (Where(sum.holder), hearing::milliseconds(sum.cycles));
+                write!(to, "{between}{at} {ms} ms in {}", sum.times)?;
+            }
+            Ok(())
+        }
+    }
+
     /// Says it in one line, and begins anew.
     pub(crate) fn tell() {
         let all = ALL.swap(0, Relaxed);
@@ -243,7 +259,7 @@ mod on {
         let us = |cycles: u64| cycles / (start::boot().tsc_hz / 1_000_000).max(1);
         let now = x86::time_of_day();
         log::log!(
-            "monitor: from the last of these lines until {} ms after the start: vCPUs with something to do waited for the monitor's own locks for {} ms in all, {} us at the longest, for {}, until {}; the longest that none ran ARM code though one waited to was {} us, until {}",
+            "monitor: from the last of these lines until {} ms after the start: vCPUs with something to do waited for the monitor's own locks for {} ms in all, {} us at the longest, for {}, until {}; the longest that none ran ARM code though one waited to was {} us, until {}{Most}",
             hearing::since_start(),
             hearing::milliseconds(all),
             us(wait),
