@@ -8,7 +8,7 @@ use core::convert::Infallible;
 use core::hint::cold_path;
 use core::mem::replace;
 use core::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32,
+    AtomicBool, AtomicU32,
     Ordering::{Acquire, Relaxed, SeqCst},
 };
 
@@ -32,6 +32,7 @@ use crate::aes::Quick;
 use crate::codes::{Around, Codes, Shared};
 use crate::counts::{Target, What};
 use crate::guest::Piece;
+use crate::kicks::Kick;
 use crate::lock::Once;
 use crate::shares::{self, Shares};
 use crate::suspend;
@@ -84,11 +85,7 @@ const APPLES_FIRMWARE: u64 = 1 << 20;
 static EVENTS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether each vCPU has been kicked, or sleeps until it is.
-static KICKS: [AtomicU8; abi::MAX_CPUS as usize] =
-    [const { AtomicU8::new(NOTHING) }; abi::MAX_CPUS as usize];
-const NOTHING: u8 = 0;
-const KICKED: u8 = 1;
-const SLEEPS: u8 = 2;
+static KICKS: [Kick; abi::MAX_CPUS as usize] = [const { Kick::new() }; abi::MAX_CPUS as usize];
 
 /// The vCPUs may look at their switches.
 static MADE: AtomicBool = AtomicBool::new(false);
@@ -247,12 +244,12 @@ fn away<T>(number: usize, does: impl FnOnce() -> T) -> T {
 
 /// Whether vCPU `number` has a kick that it hasn't had, for [`Monitor::await_kick`].
 pub(crate) fn is_kicked(number: usize) -> bool {
-    KICKS[number].load(SeqCst) == KICKED
+    KICKS[number].is_there()
 }
 
 /// The same for a vCPU that hasn't begun.
 pub(crate) fn set_kicked(number: usize, is_kicked: bool) {
-    KICKS[number].store(if is_kicked { KICKED } else { NOTHING }, SeqCst);
+    KICKS[number].set(is_kicked);
 }
 
 /// Runs the ARM system on this vCPU, once its switch says so: from where the orders say, or from where it was when the machine was saved.
@@ -1347,20 +1344,17 @@ impl Monitor {
         let is_full = cfg!(any(feature = "checks", feature = "selftest")) || patience::is_crowded();
         let limit =
             (is_full && el1::masks_all(vcpu)).then(|| x86::rdtsc() + start::boot().tsc_hz / 200);
-        if kick
-            .compare_exchange(NOTHING, SLEEPS, SeqCst, SeqCst)
-            .is_ok()
-        {
+        if kick.begins() {
             patience::woken(|| {
                 self.sleep(vcpu, After::Next, limit, |system, vcpu| {
                     // Asked in any case: it also tells the ARM system of a timer that is due, which then sets no deadline any more.
                     let wakes = system.wakes(vcpu);
                     let ends = limit.map_or(wakes, |limit| x86::rdtsc() >= limit);
-                    (kick.load(SeqCst) == KICKED || ends).then_some(())
+                    (kick.is_there() || ends).then_some(())
                 });
             });
         }
-        kick.store(NOTHING, SeqCst);
+        kick.ends();
         // The next `wfe`s are the first ones of a row again.
         self.row = Row::default();
     }
@@ -1676,7 +1670,7 @@ impl Monitor {
                 return self.system.go_on(vcpu, behind, Next::Resume);
             }
             Call::Kick(cpu) => {
-                if KICKS[cpu].swap(KICKED, SeqCst) == SLEEPS {
+                if KICKS[cpu].kick() {
                     system::wake(cpu);
                     patience::run_next(cpu);
                 }
