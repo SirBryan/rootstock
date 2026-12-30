@@ -81,6 +81,7 @@ and so does one that was suspended under this version.
 
 ### Known limits
 
+- On x86-64 a guest with more than 32 GiB of memory doesn't start, in this beta and in all before it: the log says "the heap has no room for page tables". With 32 GiB or less it does.
 - macOS can stand still for moments, as single virtual processors wait for the translation file or do work that the monitor has put off. The longest that we saw in this version: 1.4 s, while
   an iOS simulator started for the first time. In beta.4: 0.7 s, soon after a suspended machine went on.
 - Pairs that take the first node off a list still stop the others, for some microseconds each: there STXR has to fail if the list has changed meanwhile.
