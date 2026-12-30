@@ -34,6 +34,8 @@ QEMU, must have the same one.
 - The monitor's file says where the translated code of the guest's kernel will be, so that a program that starts it can have that code, which runs more than any other, in the host's large
   pages before the guest takes them all: `MONITOR_KERNELS_CODE` in the monitor's header. In 48 MiB of large pages macOS's kernel takes 9 % fewer cycles for the same work, which is 2 % of all
   that macOS's translated code takes, measured on a Zen 4 with windows dragged beside a browser. A program that doesn't look at it goes on as before.
+- On the same CPUs a short loop that sums something up in a vector register while it uses 15 others or more takes half the time, in a loop of our own on
+  a Ryzen 7 8745H with AVX-512 left out. The sum went through memory each time round.
 
 ### Changed
 

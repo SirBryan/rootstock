@@ -2,6 +2,7 @@
 //! numbers are none, and some that programs have often are out of reach: times in milliseconds, infinity, no number at all. A loop does one
 //! such instruction and nothing else, with a number that is in reach and with others. Then the same for 4 at once, as programs for images
 //! do it, and to numbers of 16 bits; and the other way, from an integer without a sign; and how compilers count the ones of an integer.
+//! At last a sum that goes round a loop which uses as many vector registers as a CPU without AVX-512 has: from memory it would be late.
 use core::arch::asm;
 
 use crate::cases::{Samples, now};
@@ -22,6 +23,8 @@ macro_rules! part {
                 asm!(".arch_extension fp", ".arch_extension simd", "fmov d1, {number}", "fcvt s2, d1", "dup v3.4s, v2.s[0]", ".balign 64", "2:", $code,
                     "subs {n}, {n}, #1", "b.ne 2b", ".arch_extension nosimd", ".arch_extension nofp",
                     number = in(reg) number.to_bits(), n = inout(reg) TIMES => _, out("x4") _, out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                    out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                    out("v20") _, out("v21") _, out("v22") _, out("v23") _,
                     options(nostack))
             }
         };
@@ -82,4 +85,18 @@ extern "C" fn main() {
     );
     part!("BFCVT of 3.51", 3.51, ".inst 0x1e634040");
     part!("4 at once: BFCVTN of 3.51", 3.51, ".inst 0x0ea16860");
+    part!(
+        "4 at once: FMLA beside 21 others of 15 registers",
+        3.5,
+        "fmla v0.4s, v2.4s, v3.4s
+        .rept 3
+        eor v1.16b, v2.16b, v3.16b
+        eor v1.16b, v4.16b, v5.16b
+        eor v1.16b, v6.16b, v7.16b
+        eor v1.16b, v16.16b, v17.16b
+        eor v1.16b, v18.16b, v19.16b
+        eor v1.16b, v20.16b, v21.16b
+        eor v1.16b, v22.16b, v23.16b
+        .endr"
+    );
 }

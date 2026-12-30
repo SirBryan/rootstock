@@ -52,6 +52,12 @@ const SMALL: usize = 6;
 const FEW: usize = 16;
 /// A long stretch that uses more vector registers than have a home is cut into parts of so many instructions, each with homes of its own.
 const PIECE: usize = 48;
+/// In a loop of at most so many instructions a turn may be shorter than the way of 16 bytes to memory and back, which takes 5 to 9 cycles.
+const TIGHT: usize = 64;
+/// There a register that each turn has from the one before counts as so many others, as in memory that way is on the chain of all turns.
+/// With all of them at home the rest may be used so many times as often as one of them, outside: on Zen 4 each read and write of a sum in memory
+/// made a turn 6.5 cycles longer, and each access to another register 0.8.
+const CARRIED: u32 = 8;
 /// So many registers are stored or loaded before a branch, and more on the way to its target.
 const LEAN: u32 = 2;
 
@@ -514,6 +520,8 @@ struct Part {
     homes: u16,
     /// What is written in it. Of the whole region it doesn't say that.
     writes: Set,
+    /// The vector registers that each turn of a [`TIGHT`] loop has from the one before, or of the one around a [`PIECE`].
+    carried: Set,
 }
 
 /// In [`Part::head`]: this is none.
@@ -535,6 +543,7 @@ impl Part {
             plan: 0,
             homes: PLAN,
             writes: 0,
+            carried: 0,
         }
     }
 
@@ -557,6 +566,25 @@ impl Part {
 
     fn moves(&self, register: usize) -> u32 {
         (self.counts[register] >> 32) as u32
+    }
+
+    /// These `carried` ones, or none of them if so many `homes` are enough for all vectors, too few for them, or leave out others that are
+    /// used too often for that. One of them outside makes a turn as long as all of them there, so it is all or none.
+    fn first_home(&self, carried: Set, homes: usize) -> Set {
+        let count = carried.count_ones() as usize;
+        let used = self.used & VECTORS;
+        if carried == 0 || count > homes || used.count_ones() as usize <= homes {
+            return 0;
+        }
+        let mut others = [0; 32];
+        for at in members(used & !carried) {
+            others[at - 32] = self.uses(at);
+        }
+        others.sort_unstable_by(|a, b| b.cmp(a));
+        let outside: u32 = others[homes - count..].iter().sum();
+        let least = members(carried).map(|at| self.uses(at)).min();
+        let is_worth = least.is_some_and(|least| outside <= least.saturating_mul(CARRIED));
+        all_if(is_worth) & carried
     }
 
     /// These are loaded or stored so often more.
@@ -820,6 +848,17 @@ pub(crate) fn choose(
             before.is_piece() && part.is_piece() && is_same
         });
         let around = parts[before.unwrap_or(parts[at].parent)].homes;
+        let part = &parts[at];
+        parts[at].carried = if part.is_piece() {
+            parts[part.parent].carried
+        } else if part.is_loop() && part.end - part.start <= TIGHT {
+            part.first_home(
+                blocks.all[part.head].wanted & part.writes & VECTORS,
+                has_few.count_ones() as usize,
+            )
+        } else {
+            0
+        };
         parts[at].homes = own(&parts[at], around, kept, &mut maps.homes, gains);
     }
     if maps.homes.len() != 1 {
@@ -1505,16 +1544,22 @@ fn exchange(
     kept: u32,
     gains: &mut Vec<u64>,
 ) -> bool {
-    let gain = |at: usize| part.uses(at).saturating_sub(part.moves(at));
+    let uses = |at: usize| {
+        let weight = if part.carried >> at & 1 != 0 {
+            CARRIED
+        } else {
+            1
+        };
+        part.uses(at).saturating_mul(weight)
+    };
+    let gain = |at: usize| uses(at).saturating_sub(part.moves(at));
     // One that has none around the part comes in and goes out besides.
     let gain_alone = |at: usize| gain(at).saturating_sub(part.crosses[at]);
     // What one that has a home loses without it: its uses, and the moves out and in at each border, or at
     // the ways in and out of the part.
     let loss = |at: usize, in_plan: bool| {
         if in_plan {
-            part.uses(at)
-                .saturating_add(part.ways)
-                .saturating_add(part.plan)
+            uses(at).saturating_add(part.ways).saturating_add(part.plan)
         } else {
             gain(at).saturating_add(part.crosses[at])
         }
@@ -1524,7 +1569,7 @@ fn exchange(
     gains.clear();
     for at in members(part.used & !held & class) {
         let gain = if plan.host(at).is_some() {
-            part.uses(at)
+            uses(at)
         } else {
             gain_alone(at)
         };
@@ -1856,6 +1901,69 @@ mod tests {
         // There are more homes than it uses.
         let homes = choose(Features::AVX512).homes[usize::from(PLAN)].plan & VECTORS;
         assert!(!lacks_homes(&region, homes));
+    }
+
+    /// Those that have a home in the part of the first step.
+    fn at_home(maps: &Maps) -> Set {
+        let homes = &maps.homes[usize::from(maps.part[0])];
+        homes.own | homes.plan
+    }
+
+    /// A sum in memory would make each turn wait for the one before to come back from there, and a factor in memory makes nobody wait.
+    #[test]
+    fn a_sum_that_goes_round_a_tight_loop_is_at_home_before_factors_that_are_used_more_often() {
+        // fmla v0.4s, v2.4s, v3.4s; eor v1.16b of two of 14 others, each of which is read three times; and cbnz.
+        let others: Vec<u32> = (2..8).chain(16..24).collect();
+        let mut code = vec![0x4e20_cc00 | 3 << 16 | 2 << 5];
+        code.extend((0..21).map(|at| {
+            let [n, m] = [at * 2, at * 2 + 1].map(|at: usize| others[at % others.len()]);
+            0x6e20_1c01 | m << 16 | n << 5
+        }));
+        code.extend([cbnz(-(code.len() as i32)), RET]);
+        let plan = Plan::new(Features::default()).map;
+        let maps = choose(&reach(&code), 0, &plan, 0, &mut Buffers::default());
+        let home = at_home(&maps);
+        assert!(home >> 32 & 1 != 0);
+        assert!(others.iter().any(|other| home >> (32 + other) & 1 == 0));
+    }
+
+    /// So many rows of input by eight columns of weights: 2 sums for each row, 1 register of input, which is read by lanes, and 2 of weights.
+    fn matrices(rows: u32) -> Vec<u32> {
+        let sum = |at: u32| if at < 8 { at } else { at + 8 };
+        let input = |row: u32| 28 - row;
+        let mut code: Vec<u32> = (0..rows)
+            .map(|row| 0x3dc0_0000 | row << 10 | input(row))
+            .collect();
+        for lane in 0..4 {
+            // ldp q29, q30, [x1]; and fmla by the lane.
+            code.push(0xad40_0000 | 30 << 10 | 1 << 5 | 29);
+            for at in 0..2 * rows {
+                let lane = (lane & 1) << 21 | (lane >> 1) << 11;
+                code.push(0x4f80_1000 | lane | input(at / 2) << 16 | (29 + at % 2) << 5 | sum(at));
+            }
+        }
+        code.extend([cbnz(-(code.len() as i32)), RET]);
+        code
+    }
+
+    /// With 12 sums at home there is one home left for 8 others, which are read 96 times a turn: from memory all of that took longer than
+    /// the way of two sums through it.
+    #[test]
+    fn sums_come_first_only_where_they_leave_enough_homes_for_what_is_added() {
+        let away = |rows: u32| {
+            let code = matrices(rows);
+            let plan = Plan::new(Features::default()).map;
+            let maps = choose(&reach(&code), 0, &plan, 0, &mut Buffers::default());
+            let home = |register: u32| at_home(&maps) >> (32 + register) & 1 != 0;
+            let sums = (0..2 * rows).map(|at| if at < 8 { at } else { at + 8 });
+            let out = sums.filter(|&sum| !home(sum)).count();
+            let weights = [29, 30].map(home);
+            (out, weights)
+        };
+        assert_eq!(away(4), (0, [true; 2]));
+        let (out, weights) = away(6);
+        assert!(out > 0);
+        assert_eq!(weights, [true; 2]);
     }
 
     #[test]
