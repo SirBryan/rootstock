@@ -447,9 +447,12 @@ fn refusals(t: &Test, b: &mut Bench) {
         assert_eq!(done.err(), (!write).then_some(fault));
     }
     // A register of a device, and what the kernel wrote to its own page.
-    let pc = t.program(b, 0, &[ldr_w(2, 0, FLAGS.0 as u32), svc(WELL)]);
-    b.run(pc, &[(0, LOW + 4 * size)]);
-    assert_eq!(b.vcpu.cpu.x[2], FLAGS.1);
+    // X17 is in the vCPU alone, so the instruction behind the load has it from where the load has left it.
+    let program = [ldr_w(17, 0, FLAGS.0 as u32), add(5, 17, 1), svc(WELL)];
+    let pc = t.program(b, 0, &program);
+    b.run(pc, &[(0, LOW + 4 * size), (17, 0)]);
+    let x = &b.vcpu.cpu.x;
+    assert_eq!((x[17], x[5]), (FLAGS.1, FLAGS.1 + 1));
     if el1 {
         let place = 128 + b.number * 8;
         let pc = t.program(b, 0, &[str(2, 0, place), svc(WELL)]);
