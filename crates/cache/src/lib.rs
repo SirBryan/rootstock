@@ -1060,7 +1060,9 @@ const REMEMBERED: usize = 1 << 16;
 /// than a program has at work at once.
 const MET: usize = 1 << 10;
 
-/// At how many pages of one frame somebody looks who wants to take one over.
+/// Whoever comes to a page at another address looks at so many copies of it that sleep for one to take over, and puts so many of those that
+/// nobody uses to sleep. Copies in use are not counted: a page of a library that 40 programs had for themselves was made anew for each that
+/// came, as one that had ended was never seen behind the first 32. To look at one in use takes some 50 ns.
 const LOOKED_AT: usize = 32;
 
 /// So many links of a page that is about to sleep, to go or to leave its run are cut before others may have the cache's lock: some 20 us.
@@ -3112,9 +3114,10 @@ impl Inner {
         if self.pages.contains_key(key) || self.compared.contains(&(key.frame & !(PAGE - 1))) {
             return;
         }
-        let anywhere = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
-        let mut asleep = anywhere
-            .filter(|(from, page)| from.frame == key.frame && from.ctx == key.ctx && page.asleep);
+        let its = self.pages.range(first_of(key.frame)..);
+        let its = its.take_while(|(from, _)| from.frame == key.frame);
+        let asleep = its.filter(|(from, page)| from.ctx == key.ctx && page.asleep);
+        let mut asleep = asleep.take(LOOKED_AT);
         let mut wanted = None;
         let from = asleep.find(|(_, page)| {
             let is_idle = moments.passed(page.slept);
@@ -3168,13 +3171,12 @@ impl Inner {
         let Some(names) = &self.runs else {
             return Vec::new();
         };
-        let pages = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
-        let its = pages.take_while(|(other, _)| other.frame == key.frame);
+        let its = self.pages.range(first_of(key.frame)..);
+        let its = its.take_while(|(other, _)| other.frame == key.frame);
         let its = its.filter(|(other, _)| other.ctx == key.ctx);
-        let awake: Vec<(Key, u32)> = its
-            .filter_map(|(key, page)| Some((*key, page.number?)))
-            .collect();
-        let is_unused = |&(key, number): &(Key, u32)| {
+        let mut count = 0;
+        let awake = its.filter_map(|(key, page)| Some((*key, page.number?)));
+        let is_unused = |(key, number)| {
             let left = names.runs.is_left_since(number)?;
             if moments.passed(left) {
                 return Some(key);
@@ -3182,9 +3184,10 @@ impl Inner {
             moments.want(left);
             None
         };
-        let unused: Vec<Key> = awake.iter().filter_map(is_unused).collect();
+        let awake = awake.inspect(|_| count += 1);
+        let unused: Vec<Key> = awake.filter_map(is_unused).take(LOOKED_AT).collect();
         self.copies[0] += 1;
-        self.copies[1] += awake.len() as u64;
+        self.copies[1] += count;
         self.copies[2] += unused.len() as u64;
         unused
     }

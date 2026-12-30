@@ -2919,6 +2919,33 @@ fn a_vcpu_that_is_called_puts_one_unused_copy_of_a_page_to_sleep() {
     }
 }
 
+/// A library's page in 40 programs that run, each with it at an address of its own, and in one that ended, behind them all.
+#[test]
+fn a_copy_that_nobody_uses_is_found_behind_forty_in_use() {
+    const RUN: u32 = 40;
+    let (b, _) = marking();
+    for n in 0..=RUN {
+        b.cache.go_to(0, SpaceId(10 + n));
+        // So far apart that they are of different runs.
+        let copy = key(2, u64::from(8 + n) << 25);
+        b.place(copy, &piece(0, 0)).unwrap();
+        assert!(b.find(&copy, 0).is_some());
+    }
+    b.cache.forget(None, only(10 + RUN), EVERYWHERE);
+    b.cache.go_to(0, SpaceId(5));
+    (0..2).for_each(|cpu| b.cache.quiet(cpu));
+
+    let new = key(2, FAR);
+    assert!(b.find(&new, 0).is_none(), "no copy slept before");
+    let tally = b.cache.tally();
+    assert_eq!((tally.asleep, tally.copies), (1, [1, 41, 1]));
+    (0..2).for_each(|cpu| b.cache.quiet(cpu));
+    assert!(b.find(&new, 0).is_some());
+    let tally = b.cache.tally();
+    let has = (tally.taken_over, tally.asleep, tally.units);
+    assert_eq!(has, (1, 0, u64::from(RUN) + 1));
+}
+
 /// Tables of a vCPU, and what another one does as it is at them for the `at`th time.
 struct Meanwhile<'a> {
     own: Own,
