@@ -45,11 +45,10 @@ It works on two areas of memory for each exception level that its user maps, and
 
 ## Counting what rows say
 
-A row of a unit takes one byte if its form is in the table of the most frequent ones, `crates/image/src/side/frequent.rs`, and 5 if not. When the
-translator changes what it makes, other forms become frequent: while that happens daily, the table loses some ten points of a hundred a day,
-which cost 0.4 bytes a row. So it is counted anew before each package that users get, and not after each landing. A test of `xlate` fails if so few
-rows are in the table that it can't be age alone (`most_rows_have_a_form_that_takes_one_byte`). The file has to be one that a monitor with the
-table of this very commit has written:
+A row of a unit takes one byte if its form is among the 252 most frequent ones of `crates/image/src/side/frequent.rs`, two if it is one of the 512
+others there, and five if not. When the translator changes what it makes, other forms become frequent: while that happens daily, the table gets old, so it
+is counted anew before each package that users get, and not after each landing. A test of `xlate` fails if so few rows have one byte that it can't be age
+alone (`most_rows_have_a_form_that_takes_one_byte`). The file has to be one that a monitor with the table of this very commit has written:
 
 ```sh
 cargo run --release -p cache --example forms FILE > new.rs && mv new.rs crates/image/src/side/frequent.rs

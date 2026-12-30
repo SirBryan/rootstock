@@ -138,6 +138,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "image/side.rs WIDE",
             "image/side.rs WIDE",
             "image/side/forms.rs COUNT",
+            "image/side/forms.rs ONES",
             "image/source.rs DIGEST",
             "image/source.rs FEW",
             "image/trail.rs ALL",

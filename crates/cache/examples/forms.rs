@@ -11,9 +11,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 
 use cache::store::{File, units};
-
-/// So many have a number: the others stand for what isn't in the table.
-const COUNT: usize = 254;
+use image::side::{FORMS as COUNT, SHORT_FORMS};
 
 struct OnDisk(fs::File, usize);
 
@@ -36,13 +34,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let size = usize::try_from(file.metadata()?.len())?;
 
     let mut forms: BTreeMap<[u8; 4], u64> = BTreeMap::new();
-    let (mut rows, mut bytes, mut frequent) = (0, 0, 0);
+    let (mut rows, mut bytes, mut of_forms) = (0, 0, 0);
     units(&OnDisk(file, size), |unit| {
         let side = unit.view().notes().side;
         rows += side.count() as u64;
         bytes += side.parts()[0] as u64;
-        for (form, is_frequent) in side.forms() {
-            frequent += u64::from(is_frequent);
+        for (form, bytes) in side.forms() {
+            of_forms += bytes as u64;
             if let Some(form) = form {
                 *forms.entry(form).or_default() += 1;
             }
@@ -55,20 +53,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut all: Vec<_> = forms.into_iter().collect();
     all.sort_by_key(|&(form, times)| (Reverse(times), form));
     all.truncate(COUNT);
-    let percent = |part: u64| part as f64 * 100.0 / rows as f64;
-    let with = all.iter().map(|(_, times)| times).sum();
+    let each = |bytes: u64| bytes as f64 / rows as f64;
+    let times = |some: &[(_, u64)]| some.iter().map(|(_, times)| times).sum::<u64>();
+    let (short, known) = (times(&all[..SHORT_FORMS]), times(&all));
+    let anew = short + 2 * (known - short) + 5 * (rows - known);
     eprintln!(
-        "{rows} rows of {:.2} bytes: {:.1} % have a form of today's table, and {:.1} % one of the new table",
-        bytes as f64 / rows as f64,
-        percent(frequent),
-        percent(with),
+        "{rows} rows of {:.2} bytes, {:.3} of them for the forms by today's table, and {:.3} by the new one: {:.1} % of the rows have one byte there, {:.1} % two",
+        each(bytes),
+        each(of_forms),
+        each(anew),
+        100.0 * each(short),
+        100.0 * each(known - short),
     );
 
     println!(
         "//! The most frequent things that rows say: made by `cargo run --release -p cache --example forms FILE`, which README.md is about."
     );
     println!("\n/// As `Form::of` reads them, the most frequent first.\n#[rustfmt::skip]");
-    println!("pub(super) const FORMS: [[u8; 4]; {COUNT}] = [");
+    println!("pub(super) const FORMS: [[u8; 4]; super::FORMS] = [");
     for line in all.chunks(8) {
         let line: Vec<_> = line.iter().map(|(form, _)| format!("{form:?}")).collect();
         println!("    {},", line.join(", "));

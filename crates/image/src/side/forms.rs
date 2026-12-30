@@ -78,8 +78,9 @@ impl Form {
         })
     }
 
-    pub(super) fn with(number: u8) -> Option<Form> {
-        *DECODED.get(usize::from(number))?
+    /// By its place in the table.
+    pub(super) fn with(place: usize) -> Option<Form> {
+        *DECODED.get(place)?
     }
 }
 
@@ -108,24 +109,52 @@ pub(super) const fn state(flags: FlagsAt) -> u32 {
 
 pub(super) const OTHER: u32 = 8;
 
-/// The number of a form, by the bytes that [`Form::of`] reads, if it is one of the frequent ones, or [`super::RARE`].
+/// So many of the most frequent forms are a row's first byte. The next ones take two: the page, and which of its 256 forms it is.
+pub const ONES: usize = 252;
+const PAGES: usize = 2;
+/// How many forms the table has.
+pub const COUNT: usize = ONES + PAGES * 256;
+const _: () = assert!(ONES + PAGES == super::RARE as usize);
+
+/// The bytes that a row with this form begins with, the first one lowest, and how many, by the bytes that [`Form::of`] reads.
+#[inline(always)]
+pub(super) fn begins(code: u32) -> (u64, usize) {
+    let number = usize::from(number(code));
+    if number == usize::from(FREE) {
+        return (u64::from(super::RARE) | u64::from(code) << 8, 5);
+    }
+    let further = number.wrapping_sub(ONES);
+    let is_far = number >= ONES;
+    let far = (ONES + further / 256) as u64 | (further as u64 % 256) << 8;
+    (
+        if is_far { far } else { number as u64 },
+        1 + usize::from(is_far),
+    )
+}
+
+/// The place of a form in the table if its first byte is one of a page: the second one says which.
+pub(super) const fn far(first: u8, second: u8) -> usize {
+    first as usize * 256 + second as usize + ONES - ONES * 256
+}
+
+/// The place in the table of the form with these bytes, or [`FREE`].
 #[inline]
-pub(super) fn number(code: u32) -> u8 {
+fn number(code: u32) -> u16 {
     let mut place = place(code);
     loop {
         let number = NUMBERS[place];
-        let is_it = CODES[usize::from(number)] == code;
-        // Nearly every form that has a number is at its own place, and one that has none finds nothing there.
+        let is_it = CODES[usize::from(number) % CODES.len()] == code;
+        // Nearly every form that is in the table is at its own place, and one that isn't finds nothing there.
         if is_it | (number == FREE) {
-            return if is_it { number } else { super::RARE };
+            return if is_it { number } else { FREE };
         }
         place = (place + 1) % NUMBERS.len();
     }
 }
 
-/// The form with this number, as [`Form::of`] reads it.
-pub(super) fn code(number: u8) -> Option<[u8; 4]> {
-    FORMS.get(usize::from(number)).copied()
+/// The form at this place of the table, as [`Form::of`] reads it.
+pub(super) fn code(place: usize) -> Option<[u8; 4]> {
+    FORMS.get(place).copied()
 }
 
 /// How a row leads on to the next one.
@@ -136,7 +165,7 @@ pub(super) struct Step {
     pub(super) word: u8,
     /// The bits of the map that stay.
     pub(super) map: u16,
-    /// Nothing else is in the row than its number. If not, the rest means nothing.
+    /// Nothing else is in the row than this byte. If not, the rest means nothing.
     pub(super) is_plain: bool,
 }
 
@@ -150,7 +179,7 @@ pub(super) fn step(number: u8) -> Step {
             is_plain: false,
         }; 256];
         let mut n = 0;
-        while n < COUNT {
+        while n < ONES {
             if let Some(form) = DECODED[n] {
                 let again = matches!(form.word, WordIs::Again) as u8;
                 steps[n] = Step {
@@ -173,12 +202,9 @@ pub(super) fn step(number: u8) -> Step {
     STEPS[usize::from(number)]
 }
 
-/// How many forms have a number.
-const COUNT: usize = FORMS.len();
-
-/// The forms with a number, by it. The other numbers have one that means nothing.
-static CODES: [u32; 256] = {
-    let mut codes = [u32::MAX; 256];
+/// The forms of the table, and behind them some that mean nothing.
+static CODES: [u32; 1024] = {
+    let mut codes = [u32::MAX; 1024];
     let mut n = 0;
     while n < COUNT {
         codes[n] = u32::from_le_bytes(FORMS[n]);
@@ -186,6 +212,8 @@ static CODES: [u32; 256] = {
     }
     codes
 };
+
+const _: () = assert!(COUNT < CODES.len());
 
 static DECODED: [Option<Form>; COUNT] = {
     let mut all = [None; COUNT];
@@ -198,9 +226,9 @@ static DECODED: [Option<Form>; COUNT] = {
     all
 };
 
-/// The number of each form at its [`place`], or at the next one that was free. [`FREE`] ends a search.
-static NUMBERS: [u8; 1024] = {
-    let mut numbers = [FREE; 1024];
+/// The place in the table of each form at its [`place`], or at the next one that was free. [`FREE`] ends a search.
+static NUMBERS: [u16; 4096] = {
+    let mut numbers = [FREE; 4096];
     let mut n = 0;
     while n < COUNT {
         let mut at = place(CODES[n]);
@@ -211,16 +239,15 @@ static NUMBERS: [u8; 1024] = {
             );
             at = (at + 1) % numbers.len();
         }
-        numbers[at] = n as u8;
+        numbers[at] = n as u16;
         n += 1;
     }
     numbers
 };
-const FREE: u8 = u8::MAX;
-const _: () = assert!(COUNT <= super::RARE as usize);
+const FREE: u16 = u16::MAX;
 
 const fn place(code: u32) -> usize {
-    (code.wrapping_mul(0x9e37_79b1) >> 22) as usize
+    (code.wrapping_mul(0x9e37_79b1) >> 20) as usize
 }
 
 /// Flags as two bytes, all there are.

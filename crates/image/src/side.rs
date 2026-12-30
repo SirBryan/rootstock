@@ -17,6 +17,8 @@ use crate::reader::{Reader, Short, number, short, varint};
 mod forms;
 mod frequent;
 
+pub use forms::{COUNT as FORMS, ONES as SHORT_FORMS};
+
 use forms::{Form, MapIs, WordIs};
 
 /// Rows in the order of their host offsets.
@@ -29,7 +31,8 @@ pub struct Side<'a> {
     index: &'a [u8],
     /// Whether these have 12 bytes each and not 8: the code or the rows are too long.
     is_wide: bool,
-    /// The rows. The first byte of each is the number of its form in [`forms`], or one of these:
+    /// The rows. The first byte of each is the number of its form in [`forms`], or of a page of the less frequent ones, whose second byte is
+    /// the number there, or one of these:
     /// - [`RARE`]: the form itself follows, in 4 bytes.
     /// - [`WIDE`]: all that is in a row, in 16 bytes.
     ///
@@ -277,12 +280,7 @@ impl Start {
         // Two of three rows go on from the one before, and that takes less than half.
         if row.word ^ u32::from(self.word) | u32::from(row.map.0 ^ self.map) == 0 {
             let form = its | is_odd(false);
-            let number = forms::number(form);
-            return if number == RARE {
-                (u64::from(RARE) | u64::from(form) << 8, 5)
-            } else {
-                (number.into(), 1)
-            };
+            return forms::begins(form);
         }
         let map = u32::from(row.map.0);
         let is_new = u32::from(map != self.map.into());
@@ -294,19 +292,12 @@ impl Start {
         let is_away = u32::from(ahead.wrapping_add(1) > 1);
         let word_is = is_away + is_far + u32::from(ahead != 0);
         let form = its | (map_is << 3 | word_is << 5) << 24 | is_odd(ahead == u32::MAX);
-        let number = forms::number(form);
+        let (first, len) = forms::begins(form);
         // What follows the form: the map's number, and the word or how far ahead it is.
         let word = if is_far == 0 { ahead & 255 } else { row.word };
         let more = (map * is_other) | ((word * is_away) << (8 * is_other));
-        let len = (is_other + is_away + is_far) as usize;
-        if number == RARE {
-            (
-                u64::from(RARE) | u64::from(form) << 8 | u64::from(more) << 40,
-                5 + len,
-            )
-        } else {
-            (u64::from(number) | u64::from(more) << 8, 1 + len)
-        }
+        let follows = (is_other + is_away + is_far) as usize;
+        (first | u64::from(more) << (8 * len), len + follows)
     }
 }
 
@@ -387,9 +378,9 @@ impl<'a> Side<'a> {
         self.count as usize
     }
 
-    /// What each row says beside numbers of its own, as `Form::of` reads it, and whether it is in the table of the frequent ones. `None`: more than
-    /// a form can say. For whoever counts which are frequent, and how many rows are.
-    pub fn forms(self) -> impl Iterator<Item = (Option<[u8; 4]>, bool)> + use<'a> {
+    /// What each row says beside numbers of its own, as `Form::of` reads it, and how many bytes that takes. `None`: more than a form can say. For
+    /// whoever counts which are frequent, and how many rows are.
+    pub fn forms(self) -> impl Iterator<Item = (Option<[u8; 4]>, usize)> + use<'a> {
         let blocks = self.index.len() / Start::len(self.is_wide);
         (0..=blocks).flat_map(move |block| {
             let (mut bytes, mut now) = self.block(block);
@@ -397,8 +388,12 @@ impl<'a> Side<'a> {
                 let row = bytes;
                 unpack(&mut bytes, &mut now)?;
                 Some(match *row {
-                    [RARE, a, b, c, d, ..] => (Some([a, b, c, d]), false),
-                    [number, ..] => (forms::code(number), number != WIDE),
+                    [WIDE, ..] => (None, 16),
+                    [RARE, a, b, c, d, ..] => (Some([a, b, c, d]), 5),
+                    [first, second, ..] if usize::from(first) >= forms::ONES => {
+                        (forms::code(forms::far(first, second)), 2)
+                    }
+                    [number, ..] => (forms::code(number.into()), 1),
                     [] => return None,
                 })
             })
@@ -516,7 +511,11 @@ fn unpack(bytes: &mut &[u8], now: &mut Start) -> Option<Row> {
     } else {
         let form = match first {
             RARE => Form::of(take(bytes)?)?,
-            number => Form::with(number)?,
+            number if usize::from(number) < forms::ONES => Form::with(number.into())?,
+            page => {
+                let [number] = take(bytes)?;
+                Form::with(forms::far(page, number))?
+            }
         };
         let map = match form.map {
             MapIs::Same => now.map,
@@ -728,6 +727,52 @@ mod tests {
                 let found = rows.iter().find(|row| row.word == word && row.enter);
                 assert_eq!(side.way_in_any(word), found.copied());
             }
+        }
+    }
+
+    #[test]
+    fn each_form_of_the_table_takes_one_byte_or_two_and_comes_back() {
+        let row = |host, word, map| Row {
+            host,
+            word,
+            len: 1,
+            flags: FlagsAt::Saved,
+            map: MapId(map),
+            commit: u16::MAX,
+            enter: true,
+        };
+        for place in 0..FORMS {
+            let code = forms::code(place).unwrap();
+            let form = Form::of(code).unwrap();
+            let commit = match form.commit {
+                NEVER => u16::MAX,
+                commit => commit.into(),
+            };
+            let its = Row {
+                word: match form.word {
+                    WordIs::Next => 1001,
+                    WordIs::Again => 1000,
+                    WordIs::Near => 990,
+                    WordIs::Far => 3000,
+                },
+                map: MapId(match form.map {
+                    MapIs::Same => 7,
+                    MapIs::Plan => 0,
+                    MapIs::Other => 200,
+                }),
+                len: form.len,
+                flags: form.flags,
+                commit,
+                enter: forms::enters(commit, form.word == WordIs::Again) != form.is_odd,
+                ..row(4, 0, 0)
+            };
+            let rows = [row(0, 1000, 7), its, row(4 + u32::from(form.own), 5, 0)];
+            let bytes = packed(&rows);
+            let side = Side::read(&mut Reader(&bytes)).unwrap();
+            assert!(side.rows().eq(rows), "{place}: {form:?}");
+            let its = side.forms().nth(1);
+            let len = if place < SHORT_FORMS { 1 } else { 2 };
+            assert_eq!(its, Some((Some(code), len)), "{place}");
         }
     }
 

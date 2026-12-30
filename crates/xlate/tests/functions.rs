@@ -420,7 +420,8 @@ fn compiled_functions_give_what_they_give_natively() {
     assert_eq!(arm.call(CHAIN, &[40]), native::chain(40));
 }
 
-/// A row takes one byte, and a number behind it at times, if `image` has its form in the table of the frequent ones, and 4 bytes more if not.
+/// A row takes one byte, and a number behind it at times, if its form is one of the most frequent ones in `image`'s table, two if it is one of the
+/// others there, and five if not.
 /// The rows were two thirds of all that is kept of units, and twice as large as they need be, for two days in which the translator had
 /// changed and the table hadn't.
 ///
@@ -443,7 +444,7 @@ fn most_rows_have_a_form_that_takes_one_byte() {
         assert!(translator.translate(CODE, entry, Ctx(0), &Hints::NONE, peek, &mut unit));
         let image = image::Image::new(&unit, CODE).unwrap();
         let side = image.view().notes().side;
-        frequent += side.forms().filter(|(_, is_frequent)| *is_frequent).count();
+        frequent += side.forms().filter(|&(_, bytes)| bytes == 1).count();
         all += side.count();
     }
     let share = frequent as f64 * 100.0 / all as f64;
