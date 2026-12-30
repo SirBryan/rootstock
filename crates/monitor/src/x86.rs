@@ -150,6 +150,38 @@ pub(crate) unsafe fn store_16(at: *mut u8, value: u128) {
     };
 }
 
+/// What `ymm0` to `ymm15` have.
+pub(crate) type Vectors = [[u128; 2]; 16];
+
+/// Runs something that may use vector registers where the ARM program's are still in the CPU. The first 16 are as they were behind it,
+/// all 256 bits of them. Without AVX-512 there are no others, and nothing of the monitor's touches those.
+pub(crate) fn keep_vectors<T>(run: impl FnOnce() -> T) -> T {
+    let kept = vectors();
+    let done = run();
+    set_vectors(&kept);
+    done
+}
+
+/// Reads them.
+pub(crate) fn vectors() -> Vectors {
+    let mut now = Vectors::default();
+    // SAFETY: there is room for 16 of 32 bytes each, nothing else changes, and the start has checked that the CPU has AVX.
+    unsafe {
+        asm!(".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15", "vmovups [{to} + \\n * 32], ymm\\n", ".endr",
+            to = in(reg) &raw mut now, options(nostack, preserves_flags));
+    }
+    now
+}
+
+/// Writes them.
+pub(crate) fn set_vectors(to: &Vectors) {
+    // SAFETY: it only reads, and Rust has nothing in these registers: the monitor's target has none for it.
+    unsafe {
+        asm!(".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15", "vmovups ymm\\n, [{to} + \\n * 32]", ".endr",
+            to = in(reg) to, options(nostack, preserves_flags, readonly));
+    }
+}
+
 /// Copies aligned words that may change meanwhile: each is whole, as it is at some moment.
 ///
 /// # Safety

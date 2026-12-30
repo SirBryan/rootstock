@@ -250,8 +250,9 @@ fn one(state: &mut [u32; 8], block: &[u8; BLOCK]) {
 /// `count` blocks from `from` on.
 ///
 /// # Safety
-/// The CPU has the instructions, and AVX, and the caller's caller needs no `xmm0` to `xmm10`: the monitor's target has
-/// none for Rust to know of, and to all others they are the callee's to change.
+/// The CPU has the instructions, and AVX, and nobody needs `xmm0` to `xmm10`, nor the upper halves of any `ymm`: to all targets but the
+/// monitor's they are the callee's to change. That one has none for Rust to know of, so whoever hashes there while the ARM program's are still
+/// in the CPU keeps them (`x86::keep_vectors`).
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "sysv64" fn by_cpu(state: &mut [u32; 8], from: *const u8, count: usize) {

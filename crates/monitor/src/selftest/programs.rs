@@ -141,6 +141,7 @@ fn tests(number: u32, b: &mut Bench) -> ! {
     stripped(b);
     noted(b);
     kept(b);
+    vectors(b);
     meet();
     if number != 0 {
         x86::halt();
@@ -629,6 +630,44 @@ fn noted(b: &mut Bench) {
     assert!(!way::eret_leaves(&mut vcpu, &mut b.host, false));
     assert_eq!(vcpu.private.switched, 0);
     assert_eq!(El::of(vcpu.private.ctx), El::El0);
+}
+
+/// A kernel may change the page tables and go back to a program that is between its `ic ivau` and its `dsb`, with the program's vector
+/// registers in the CPU all the while. What was named is compared then, and by the CPU's SHA-256 where that is of more than a few words.
+fn vectors(b: &mut Bench) {
+    let el = core::mem::replace(&mut b.el, El::El0);
+    let at = own(b.number);
+    let function_at = at + ARM_PAGE;
+    let program = [
+        bl((ARM_PAGE / 4) as i32),
+        ic_ivau(3),
+        svc(WELL),
+        DSB_ISH,
+        svc(WELL),
+    ];
+    load(at, &program);
+    let mut function = [add(1, 1, 1); 24];
+    function[23] = RET;
+    load(function_at, &function);
+    b.run(b.base + at, &[(1, 0), (3, b.base + function_at)]);
+    assert_eq!(b.vcpu.cpu.x[1], 23);
+    assert!(b.host.has_named(), "nothing is left to compare");
+    let mut vcpu = copy(b.vcpu);
+    vcpu.private.ctx = Ctx::EL1;
+    vcpu.private.regs[el1::Place::Spsr as usize] = 0;
+    vcpu.private.switched = 1;
+    let its = core::array::from_fn(|n| [n as u128 + 1, !(n as u128)]);
+    let before = x86::vectors();
+    x86::set_vectors(&its);
+    let leaves = way::eret_leaves(&mut vcpu, &mut b.host, false);
+    let now = x86::vectors();
+    x86::set_vectors(&before);
+    assert!(!leaves, "this took the long way");
+    assert!(!b.host.has_named(), "nothing was compared");
+    assert_eq!(now, its);
+    // The `dsb` for that.
+    b.run(b.base + at + 12, &[]);
+    b.el = el;
 }
 
 /// An interrupt that comes in the middle of an instruction and is not taken has that instruction start again: it may have asked

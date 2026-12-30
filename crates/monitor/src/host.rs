@@ -1430,7 +1430,17 @@ impl Monitor {
         counts::tables(registers.ttbr0);
         self.translate(vcpu, &registers);
         vcpu.private.recalled = Private::NO_PAGE;
-        self.codes.work_off(shared(), copy);
+        if self.codes.has_named() {
+            // On a short way the vector registers are the ARM program's, and what was named is compared by the CPU's SHA-256, which uses
+            // them (`image::sha256`).
+            x86::keep_vectors(|| self.codes.work_off(shared(), copy));
+        }
+    }
+
+    /// Whether EL0 has named lines that nobody has worked off yet.
+    #[cfg(feature = "selftest")]
+    pub(crate) const fn has_named(&self) -> bool {
+        self.codes.has_named()
     }
 
     /// Calls `each` with every aligned piece of `len` bytes from `va` on: where it is, how far that is from `va`, and its length of 1, 2, 4 or 8 bytes. An access of such a size to a multiple
