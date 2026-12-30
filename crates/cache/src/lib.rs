@@ -3954,6 +3954,7 @@ impl Inner {
         let has_region = self.placed[to.unit.slot].has_region();
         let region = has_region.then(|| self.region_at(key, to.pc)).flatten();
         if let Some(region) = region {
+            self.list(key, to.unit.slot, to.pc);
             return Some(self.way_to_region(region));
         }
         self.way_to(key, to)
@@ -3964,6 +3965,7 @@ impl Inner {
     fn way_to(&mut self, key: &Key, to: Found) -> Option<u64> {
         let unit = self.placed.of(to.unit.slot);
         let Some(number) = self.placed.run(to.unit.slot) else {
+            self.list(key, to.unit.slot, to.pc);
             return Some(to.host);
         };
         let (level, at) = (level(key.ctx), unit.at);
@@ -4050,9 +4052,10 @@ impl Inner {
         if self.tables[level].area.run(at) != table.at {
             return false;
         }
-        self.list(&key, to.unit.slot, to.pc);
+        // This has it in the page's list, which cuts what is known.
+        let host = self.best_way_to(&key, to);
         self.placed.know(&key, to, since);
-        let Some(host) = self.best_way_to(&key, to) else {
+        let Some(host) = host else {
             return false;
         };
         let entry = Entry { pc: to.pc, host };

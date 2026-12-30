@@ -158,6 +158,10 @@ impl Inner {
         if self.placed[slot].is_way_to(word) {
             return;
         }
+        // Then it has all in the list: the unit says so itself, without a look for its page.
+        if self.placed.of(slot).entries().count() <= FEW {
+            return;
+        }
         let Some(page) = self.pages.get(key) else {
             return;
         };
