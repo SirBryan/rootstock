@@ -1098,6 +1098,9 @@ impl Monitor {
     /// Compares what the vCPU may enter with ARM's tables.
     #[cfg(feature = "checks")]
     fn check(&mut self, vcpu: &Vcpu, frame: &Frame) {
+        let Some(began) = self.checks.begin() else {
+            return;
+        };
         let mut around = Waits {
             shadow: &mut self.shadow,
             here: &self.here,
@@ -1107,6 +1110,7 @@ impl Monitor {
         let at = (vcpu.private.ctx.with(vcpu.cpu.float_ctx()), frame.rip, rsp);
         self.checks.look(who, &self.regime, &mut around, at);
         self.make_again(vcpu, frame.rip);
+        self.checks.end(began);
     }
 
     /// Makes a unit again that is there, and compares.
