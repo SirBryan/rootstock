@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 use unit::{CALL_NEXT, Ctx, JMP, Reloc};
 
 use crate::links::{displacement_of, word_of};
-use crate::pages::Gate;
+use crate::pages::{Gate, Start};
 use crate::runs::{Mapping, Runs};
 use crate::x86::{
     EXIT_CALL, FRONT, FRONT_GATE_LEN, INT3, SHUT_LEN, displacement, front_gate, gate_to,
@@ -418,7 +418,7 @@ impl Inner {
                 if self.placed.of(to).region().is_some() {
                     return Some(self.is_way_to_region(to, pc, host));
                 }
-                let (start, target) = (self.start_of(to, pc)?, self.placed.of(to));
+                let (code, target) = (self.host_at(to, pc)?, self.placed.of(to));
                 let page = self.pages.get(&target.key())?;
                 let is_same = target.key() == unit.key();
                 if page.asleep && !is_same || target.ctx != unit.ctx {
@@ -427,8 +427,16 @@ impl Inner {
                 let is_straight = is_same
                     || self.placed.run(to) == self.placed.run(slot)
                     || page.number.is_none();
-                let goes_straight = host == self.host_of(level, start);
-                let goes_by_gate = start.way().is_err_and(|Gate(gate)| host == area.run(gate));
+                let goes_straight = host == code;
+                let word = ((pc - target.va_page()) / 4) as u32;
+                let mut its = page
+                    .starts
+                    .entries()
+                    .of(word)
+                    .filter(|start| start.slot == to);
+                let is_way =
+                    |start: &Start| start.way().is_err_and(|Gate(gate)| host == area.run(gate));
+                let goes_by_gate = its.any(is_way);
                 let is_listed = link.is_straight() == goes_straight;
                 Some(is_listed && (goes_straight && is_straight || goes_by_gate))
             };
@@ -452,8 +460,8 @@ impl Inner {
             .all()
             .filter(|start| start.slot == slot)
             .find_map(|start| {
-                let pc = unit.key().pc(start.word);
-                let entry = view.entries().find(|entry| entry.word == start.word);
+                let pc = unit.key().pc(start.word());
+                let entry = view.entries().find(|entry| entry.word == start.word());
                 let host = entry.map(|entry| unit.at + entry.host);
                 let is_right = |host: u32| {
                     let Err(Gate(gate)) = start.way() else {

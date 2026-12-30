@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use unit::notes::{Notes, Ways};
 use unit::{
-    CALL, Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId, Stub, Unit,
+    CALL, EntryPoint, Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId,
+    Stub, Unit,
 };
 
 use super::*;
@@ -352,6 +353,54 @@ fn all_entries(word: u32, words: u32) -> Unit {
     unit
 }
 
+#[cfg(not(feature = "orders"))]
+#[test]
+fn an_entry_is_found_by_its_unit_and_listed_once_something_leads_there() {
+    let b = bench();
+    let page = key(1, A);
+    let unit = b.place(page, &all_entries(8, 12)).unwrap().unit;
+    let entries = || b.cache.inner.lock().pages[&page].starts.len();
+    assert_eq!(entries(), 1);
+    let first = b.find(&page, 8).unwrap();
+    for word in 0..32 {
+        let found = b.find(&page, word);
+        let is_its = (8..20).contains(&word);
+        assert_eq!(
+            found.map(|found| found.unit),
+            is_its.then_some(unit),
+            "{word}"
+        );
+        if let Some(found) = found {
+            let there = (first.host + u64::from(word - 8), page.pc(word));
+            assert_eq!((found.host, found.pc), there);
+        }
+    }
+    assert_eq!(entries(), 1, "to look is not to lead");
+    // One that is there already is made for nothing.
+    let more = images(&[all_entries(12, 4)]);
+    assert!(b.cache.place_more(page, b.cache.now(), &more, &b.at));
+    assert_eq!(b.cache.tally().units, 1);
+    let table = b.cache.table(page.ctx).unwrap();
+    let to = b.find(&page, 13).unwrap();
+    for _ in 0..2 {
+        assert!(b.cache.enter(table, to));
+        assert_eq!(entries(), 2);
+    }
+    b.cache.assert_books(&b.at);
+    // As the page falls asleep nothing leads there any more.
+    b.cache.inner.lock().sleep(&page);
+    assert_eq!(entries(), 1);
+    b.cache.inner.lock().wake(&page);
+    let to = b.find(&page, 13).unwrap();
+    assert!(b.cache.enter(table, to));
+    assert_eq!(entries(), 2);
+    b.cache.assert_books(&b.at);
+    // And it goes with its unit.
+    b.cache.drop_frame(page.frame);
+    assert_eq!(b.find(&page, 13), None);
+    b.cache.assert_books(&b.at);
+}
+
 #[test]
 fn a_page_with_many_entries_for_each_word_goes_before_it_gets_more() {
     const WORDS: u32 = 1024;
@@ -361,17 +410,22 @@ fn a_page_with_many_entries_for_each_word_goes_before_it_gets_more() {
     let entries = || b.cache.inner.lock().pages[&page].starts.len() as u32;
     for n in 0..most {
         b.place(page, &all_entries(n, WORDS)).unwrap();
+        assert_eq!(entries(), n * WORDS + 1, "only the first");
+        // Somebody comes to each word.
+        let mut inner = b.cache.inner.lock();
+        let slot = *slots_of(&inner.pages[&page].starts).last().unwrap();
+        (n..n + WORDS).for_each(|word| inner.list(&page, slot, page.pc(word)));
     }
     assert_eq!(entries(), MOST_STARTS as u32);
     // Of those that nobody has asked for, none.
     let more = images(&[all_entries(2 * WORDS, WORDS)]);
     assert!(!b.cache.place_more(page, b.cache.now(), &more, &b.at));
     let last = b.place(page, &all_entries(most, WORDS)).unwrap();
-    assert_eq!((entries(), last.pc), (WORDS, page.pc(most)));
+    assert_eq!((entries(), last.pc), (1, page.pc(most)));
     assert_eq!(b.find(&page, 0), None);
     assert_eq!(b.cache.tally().gone_for_notes, u64::from(most));
     assert!(b.cache.place_more(page, b.cache.now(), &more, &b.at));
-    assert_eq!(entries(), 2 * WORDS);
+    assert_eq!(entries(), 2);
 }
 
 /// Of words 4 to 5, 8 to 9 and 5 to 6. The last of each is in a row that can be entered.

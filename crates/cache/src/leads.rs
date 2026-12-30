@@ -68,12 +68,14 @@ impl Cache {
         let inner = self.inner.lock();
         let slot = inner.placed.find_host(host)?.0.slot;
         let key = inner.placed.of(slot).key();
-        let level = level(key.ctx);
-        let starts = inner.pages.get(&key)?.starts.entries().all();
-        let its = starts.filter(|start| start.slot == slot);
-        let before = its.filter_map(|start| {
-            let behind = host.checked_sub(inner.host_of(level, start))?;
-            Some((behind, start.word as u16))
+        let (unit, area) = (inner.placed.of(slot), &inner.code[level(key.ctx)].area);
+        let its = unit
+            .entries()
+            .all()
+            .filter(|_| inner.placed[slot].is_live());
+        let before = its.filter_map(|entry| {
+            let behind = host.checked_sub(area.run(unit.at + entry.host))?;
+            Some((behind, entry.word as u16))
         });
         before.min().map(|(_, word)| (key, word))
     }

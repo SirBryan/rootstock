@@ -18,7 +18,9 @@ use image::rounded;
 
 /// Where a live unit can be entered.
 pub(crate) struct Start {
-    pub(crate) word: u32,
+    word: u16,
+    /// This is its unit's first, which has others beside those that are [listed](mod@crate::listed).
+    pub(crate) has_more: bool,
     pub(crate) slot: u32,
     /// Offset of its code in the area, or with [`Start::GATE`] that of the gate in front of it.
     way: AtomicU32,
@@ -30,10 +32,15 @@ impl Start {
 
     pub(crate) fn new(word: u32, slot: u32, code: u32) -> Start {
         Start {
-            word,
+            word: word as u16,
+            has_more: false,
             slot,
             way: AtomicU32::new(code),
         }
+    }
+
+    pub(crate) fn word(&self) -> u32 {
+        self.word.into()
     }
 
     /// Where the code is, or the gate that is in front of it, if anybody has come from elsewhere yet.
@@ -119,22 +126,22 @@ impl<'a> Entries<'a> {
 
     /// Those for a word.
     pub(crate) fn of(self, word: u32) -> impl Iterator<Item = &'a Start> {
-        let first = self.sorted.partition_point(|start| start.word < word);
+        let first = self.sorted.partition_point(|start| start.word() < word);
         let sorted = self.sorted[first..].iter();
-        let others = self.others.iter().filter(move |start| start.word == word);
+        let others = self.others.iter().filter(move |start| start.word() == word);
         sorted
-            .take_while(move |start| start.word == word)
+            .take_while(move |start| start.word() == word)
             .chain(others)
     }
 
     /// The last ones before a word, the last one first.
     pub(crate) fn before(self, word: u32) -> [Option<&'a Start>; 4] {
         let mut last = [None; 4];
-        let first = self.sorted.partition_point(|start| start.word < word);
+        let first = self.sorted.partition_point(|start| start.word() < word);
         let sorted = self.sorted[..first].iter().rev().take(last.len());
-        let others = self.others.iter().filter(|start| start.word < word);
+        let others = self.others.iter().filter(|start| start.word() < word);
         for start in sorted.chain(others) {
-            let is_later = |other: &Option<&Start>| other.is_none_or(|it| it.word < start.word);
+            let is_later = |other: &Option<&Start>| other.is_none_or(|it| it.word() < start.word());
             if let Some(at) = last.iter().position(is_later) {
                 last[at..].rotate_right(1);
                 last[at] = Some(start);
@@ -161,24 +168,30 @@ impl Starts {
 
     /// These, and room for some more.
     pub(crate) fn new(mut starts: Vec<Start>) -> Starts {
-        starts.sort_by_key(|start| start.word);
+        starts.sort_by_key(|start| start.word());
         let count = starts.len() as u32;
         if count == 0 {
             return Starts::NONE;
         }
-        let most = Starts::with_more(count);
+        let most = Starts::with_more(count, starts.iter());
         let Some(list) = Starts::of(starts.into_iter(), [count; 2], most) else {
             handle_alloc_error(Starts::layout(most));
         };
         list
     }
 
-    /// How many there is to be room for if so many are sorted.
-    fn with_more(sorted: u32) -> u32 {
+    /// How many there is to be room for if so many of these are sorted.
+    fn with_more<'a>(sorted: u32, mut starts: impl Iterator<Item = &'a Start>) -> u32 {
         /// So many are looked through at most by whoever finds nothing among the sorted ones.
         const OTHERS: u32 = 16;
+        // Those that such a unit has beside come one by one. Most pages have none, and room for nobody would be most of their list.
+        let one_by_one = if starts.any(|start| start.has_more) {
+            3
+        } else {
+            0
+        };
         // A new list for each eighth that comes, so all of them together cost a few copies of the last.
-        sorted + (sorted / 8).min(OTHERS)
+        sorted + (sorted / 8 + one_by_one).min(OTHERS)
     }
 
     /// As many as there are, the first of which are sorted, with room for `most`. `None`: there is no memory.
@@ -223,9 +236,30 @@ impl Starts {
         if count == 0 {
             return Some((Starts::NONE, some));
         }
-        let left = self.iter().filter(|start| !goes(start)).cloned();
-        let most = Starts::with_more(stay[0]).max(count);
-        Some((Starts::of(left, [stay[0], count], most)?, some))
+        let left = || self.iter().filter(|start| !goes(start));
+        let most = Starts::with_more(stay[0], left()).max(count);
+        Some((Starts::of(left().cloned(), [stay[0], count], most)?, some))
+    }
+
+    /// The list without the entries that their units [have as well](Start::has_more). `None` if it has none, or if there is no memory: it may stay
+    /// as it is.
+    pub(crate) fn short(&self) -> Option<Starts> {
+        let mut units: Vec<u32> = Vec::new();
+        for start in self.iter().filter(|start| start.has_more) {
+            units.try_reserve(1).ok()?;
+            units.push(start.slot);
+        }
+        units.sort_unstable();
+        let stays = |start: &&Start| start.has_more || units.binary_search(&start.slot).is_err();
+        let Entries { sorted, others } = self.entries();
+        let [sorted, others] = [sorted, others].map(|of| of.iter().filter(stays).count() as u32);
+        let count = sorted + others;
+        if count as usize == self.len() {
+            return None;
+        }
+        let its = || self.iter().filter(stays);
+        let most = Starts::with_more(sorted, its()).max(count);
+        Starts::of(its().cloned(), [sorted, count], most)
     }
 
     /// Writes an entry.
@@ -366,6 +400,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_page_whose_units_have_more_has_room_for_others() {
+        let room = |has_more: bool| {
+            let mut start = Start::new(7, 1, 64);
+            start.has_more = has_more;
+            Starts::new([start].into()).bytes()
+        };
+        assert_eq!(room(false), rounded(size_of::<Head>() + size_of::<Start>()));
+        assert!(room(true) > room(false));
+    }
+
+    #[test]
     fn what_comes_one_by_one_is_found_in_a_few_lists() {
         const MOST: u32 = 1000;
         let (mut starts, mut lists) = (Starts::NONE, 0);
@@ -384,7 +429,7 @@ mod tests {
             let its = slots(&starts, word);
             assert!(its.len() == 2 && its[0] < its[1], "{word}: {its:?}");
             let before = starts.entries().before(word);
-            let words = before.map(|start| start.map(|start| start.word));
+            let words = before.map(|start| start.map(|start| start.word()));
             assert_eq!(words, [1, 1, 2, 2].map(|back| word.checked_sub(back)));
         }
     }

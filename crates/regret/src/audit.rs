@@ -122,6 +122,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/links.rs EACH",
             "cache/placed.rs EACH",
             "cache/placed.rs IS_REGION",
+            "cache/placed.rs KEPT",
             "cache/queue.rs BLOCK",
             "cache/queue.rs EACH",
             "monitor/apart.rs ORDER",
@@ -352,6 +353,7 @@ const OTHERS: &[(&str, &[&str])] = &[
         &[
             "cache/lib.rs most_notes",
             "cache/links.rs len",
+            "cache/listed.rs FEW",
             "cache/store/kept.rs held",
             "cache/store/kept.rs held",
             "cache/store/kept.rs held",

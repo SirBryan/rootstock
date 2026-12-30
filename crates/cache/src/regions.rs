@@ -308,15 +308,7 @@ impl Inner {
     /// lookup tables' entries.
     fn lead_to_region(&mut self, region: u32, key: &Key, word: u32) {
         let (level, pc) = (level(key.ctx), key.pc(word));
-        let Some(page) = self.pages.get(key) else {
-            return;
-        };
-        let quick: Vec<u32> = page
-            .starts
-            .entries()
-            .of(word)
-            .map(|start| start.slot)
-            .collect();
+        let quick: Vec<u32> = self.entered_at(key, word).map(|(slot, _)| slot).collect();
         for slot in quick {
             self.placed[slot].set_region(true);
             let mut links = self.linked_to(slot);
@@ -433,7 +425,7 @@ impl Inner {
         for region in regions.unwrap_or_default() {
             let its = self.placed.of(region);
             let pc = its.region().map(|region| region.pc);
-            if its.key() == *key && pc.is_some_and(|pc| self.start_of(unit, pc).is_some()) {
+            if its.key() == *key && pc.is_some_and(|pc| self.host_at(unit, pc).is_some()) {
                 self.cut_region(region);
             }
         }

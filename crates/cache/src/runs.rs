@@ -3491,7 +3491,7 @@ impl Inner {
             if !goes {
                 continue;
             }
-            let (pc, host) = (key.pc(start.word), self.host_of(level, start));
+            let (pc, host) = (key.pc(start.word()), self.host_of(level, start));
             assert!(
                 !self.placed.knows(key.ctx, pc, host),
                 "vCPUs may still find {pc:#x} of {key:x?} as it leaves the run"

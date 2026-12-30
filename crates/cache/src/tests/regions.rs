@@ -1,7 +1,7 @@
 //! Units with words of several pages.
 
 use super::*;
-use unit::Made;
+use unit::{EntryPoint, Made};
 
 use crate::{InRegion, Lines};
 

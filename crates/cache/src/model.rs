@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant};
 use std::vec;
 
-use unit::{CALL, Exit, FlagsAt, JMP, MapId, Reloc, SpaceId, Unit};
+use unit::{CALL, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, SpaceId, Unit};
 
 use super::*;
 use crate::area::load_16;
@@ -340,6 +340,36 @@ fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
     }
 }
 
+/// The units of some words one behind the other as one that is entered at each, as the file has those of a page. Nobody goes from one to the
+/// next, so whoever is there finds what he would in a unit of its own.
+fn together(units: &[Unit]) -> Unit {
+    let mut all = Unit::default();
+    for unit in units {
+        let at = all.code.len() as u32;
+        assert!(at.is_multiple_of(4), "the jumps' displacements");
+        all.code.extend(&unit.code);
+        let word = unit.used[0].start;
+        match all.used.last_mut() {
+            Some(last) => last.end = word + 1,
+            None => all.used.push(word..word + 1),
+        }
+        all.entries.push(EntryPoint { word, host: at });
+        all.side.extend(unit.side.iter().map(|row| Row {
+            host: at + row.host,
+            ..*row
+        }));
+        all.exits.extend(unit.exits.iter().map(|exit| Exit {
+            host: at + exit.host,
+            ..*exit
+        }));
+        all.relocs.push(Reloc::GuestPc {
+            at,
+            add: i64::from(word) * 4,
+        });
+    }
+    all
+}
+
 /// A unit of the same word in all these pages, each of which is given with its frame and the version of that.
 fn region(
     world: &World,
@@ -607,6 +637,15 @@ impl Vcpu<'_> {
             let target = self.random_target(page);
             let more = self.random_size();
             let mut unit = translate(word, target, frame, version);
+            if self.world.sizes == Sizes::One && self.random.below(2) == 0 {
+                // From this word on, or from an earlier one.
+                let first = self.random.below(u64::from(word) + 1) as u32;
+                let all = (first..self.world.words).map(|word| {
+                    let target = self.random_target(page);
+                    translate(word, target, frame, version)
+                });
+                unit = together(&all.collect::<Vec<_>>());
+            }
             fill(&mut unit, seed(frame, version, word), more);
             let unit = Image::new(&unit, &words).unwrap();
             match self.cache.place(key, since, None, &unit, &self.at) {

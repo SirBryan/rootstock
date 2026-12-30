@@ -378,7 +378,7 @@ impl Inner {
             .zip(self.exit(level, exit).map(|(.., pc)| pc))
             .and_then(|(slot, pc)| {
                 let key = self.placed.of(slot).key();
-                let host = self.host_of(level, self.start_of(slot, pc)?);
+                let host = self.host_at(slot, pc)?;
                 let generation = self.placed.generation(slot);
                 let unit = UnitId { slot, generation };
                 self.way_to(&key, Found { unit, pc, host })

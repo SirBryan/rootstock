@@ -24,6 +24,7 @@ use crate::orders::step;
 use crate::regions::Region;
 use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses, REGION_FRONT, SHUT_LEN};
 use crate::{Area, Found, InRegion, Key, NONE, Origin, State, UnitId, level};
+use image::entered::Entered;
 use image::{GRAIN, Named, Notes};
 
 pub(crate) struct Placed {
@@ -194,6 +195,11 @@ impl Placed {
 
     pub(crate) fn notes(&self) -> Notes<'_> {
         Notes::of(&self.notes)
+    }
+
+    /// Where it is entered.
+    pub(crate) fn entries(&self) -> Entered<'_> {
+        Notes::entered(&self.notes)
     }
 
     /// Where its memory begins, in which there is a gate in front of the code.
@@ -575,9 +581,12 @@ pub(crate) struct Units {
     free: u32,
 }
 
+/// What is known of a unit takes this, beside its notes.
+pub(crate) const KEPT: usize = image::rounded(size_of::<Held>());
+
 /// What the allocations of a unit with these notes take, but for what a [region](Region::KEPT) has beside.
 pub(crate) fn kept(notes: &[u8]) -> usize {
-    image::rounded(size_of::<Held>()) + image::block(notes)
+    KEPT + image::block(notes)
 }
 
 impl Units {
@@ -907,6 +916,16 @@ impl Left {
         // SAFETY: the caller's word.
         let at = unsafe { self.0.at(host) };
         at.is_some_and(|(_, unit, _)| unit.notes().trail.is_region())
+    }
+
+    /// The unit of a slot.
+    ///
+    /// # Safety
+    ///
+    /// Nobody frees it while the reference is there.
+    pub(crate) unsafe fn unit(&self, slot: u32) -> Option<&Placed> {
+        // SAFETY: the caller's word.
+        unsafe { self.0.slot(slot)?.unit() }
     }
 
     /// The unit that a host address is in: its slot, the level, where in the area it begins, and how far into it that is.

@@ -5,6 +5,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod entered;
 mod image;
 mod join;
 pub mod lows;

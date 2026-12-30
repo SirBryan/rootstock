@@ -4,7 +4,6 @@
 //! |---|---|
 //! | Length | of all that follows, 4 bytes |
 //! | Notes | their length and then what is kept beside the code: [`Notes`] |
-//! | Entries | a word and where its code is |
 //! | Ways out | where the branch is in the code, and the ARM word it goes to, counted from the page's first |
 //! | Relocations | the places that depend on where the code lies, or on its page's address |
 //! | Words | those it was made from, unless they are left out: the digest in the notes does as well to compare |
@@ -27,6 +26,7 @@ use unit::{
     Unit,
 };
 
+use crate::entered::{self, Entered};
 use crate::lows::{self, Lows};
 use crate::maps::{Homes, Maps};
 use crate::reader::{Reader, Short, list, number, pair, varint};
@@ -68,7 +68,6 @@ pub struct Image {
 #[derive(Clone, Copy)]
 pub struct View<'a> {
     pub notes: &'a [u8],
-    entries: &'a [[u8; 8]],
     exits: &'a [[u8; 8]],
     relocs: &'a [[u8; RELOC]],
     words: &'a [[u8; 4]],
@@ -151,9 +150,7 @@ impl Image {
     /// Where the code of a word begins, if the unit can be entered there.
     #[must_use]
     pub fn entry(&self, word: u32) -> Option<u32> {
-        let entries = self.view().entries;
-        let at = entries.binary_search_by_key(&word, |entry| number(entry, 0));
-        at.ok().map(|at| number(&entries[at], 4))
+        self.view().entered().of(word)
     }
 
     /// The words that it can be entered at.
@@ -296,6 +293,11 @@ impl Parts<'_> {
         bytes.reserve(self.code.len() * 2 + 13 * self.relocs.len() + 256);
         let start = bytes.len();
         bytes.extend([0; 8]);
+        let entries = self.entries.iter().map(|entry| EntryPoint {
+            word: number(entry, 0),
+            host: number(entry, 4),
+        });
+        entered::pack(bytes, entries);
         source::pack(bytes, self.used, self.kept, self.words);
         self.rows.finish(bytes);
         maps::pack(bytes, self.maps.iter().copied());
@@ -315,7 +317,6 @@ impl Parts<'_> {
         }
         fill(bytes, start + 4);
 
-        list(bytes, self.entries.iter().copied());
         list(bytes, self.exits.iter().copied());
         list(bytes, self.relocs.iter().copied());
         let words = bytes.len();
@@ -361,7 +362,6 @@ impl<'a> View<'a> {
         let len = read.u32()? as usize;
         Ok(View {
             notes: read.bytes(len)?,
-            entries: read.list()?,
             exits: read.list()?,
             relocs: read.list()?,
             words: read.list()?,
@@ -400,15 +400,8 @@ impl<'a> View<'a> {
         };
         need(relocs.all(sized), Malformed::Relocs)?;
 
-        let entries = self.entries();
         let good = |entry: EntryPoint| inside(entry.host, 1) && notes.source.uses(entry.word);
-        let sorted = self.entries.is_sorted_by_key(|entry| number(entry, 0));
-        let twice = |two: &[[u8; 8]; 2]| number(&two[0], 0) == number(&two[1], 0);
-        let sorted = sorted && !self.entries.array_windows().any(twice);
-        need(
-            sorted && !self.entries.is_empty() && entries.clone().all(good),
-            Malformed::Entries,
-        )?;
+        need(notes.entered.is_sound(good), Malformed::Entries)?;
 
         let is_branch = |at: u32| match self.code[at as usize] {
             JMP | CALL => true,
@@ -425,10 +418,11 @@ impl<'a> View<'a> {
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryPoint> + Clone + use<'a> {
-        self.entries.iter().map(|entry| EntryPoint {
-            word: number(entry, 0),
-            host: number(entry, 4),
-        })
+        self.entered().all()
+    }
+
+    fn entered(&self) -> Entered<'a> {
+        Notes::entered(self.notes)
     }
 
     pub fn exits(&self) -> impl ExactSizeIterator<Item = Way> + Clone + use<'a> {
@@ -486,6 +480,8 @@ impl<'a> View<'a> {
 /// code has an ARM address, in 8 bytes that go with its page's.
 #[derive(Clone, Copy)]
 pub struct Notes<'a> {
+    /// The words that it is entered at.
+    pub entered: Entered<'a>,
     pub source: Source<'a>,
     pub side: Side<'a>,
     pub maps: Maps<'a>,
@@ -503,7 +499,8 @@ pub struct Notes<'a> {
 pub static UNPACKED: AtomicU64 = AtomicU64::new(0);
 
 /// What a unit's notes are made of.
-pub const PARTS: [&str; 9] = [
+pub const PARTS: [&str; 10] = [
+    "entries",
     "digests",
     "words",
     "which words",
@@ -520,6 +517,7 @@ impl<'a> Notes<'a> {
         #[cfg(debug_assertions)]
         UNPACKED.fetch_add(1, Relaxed);
         let mut read = Reader(bytes);
+        let entered = Entered::read(&mut read)?;
         let source = Source::read(&mut read)?;
         let side = Side::read(&mut read)?;
         let maps = Maps::read(&mut read)?;
@@ -530,6 +528,7 @@ impl<'a> Notes<'a> {
             Lows::default()
         };
         Ok(Notes {
+            entered,
             source,
             side,
             maps,
@@ -545,10 +544,13 @@ impl<'a> Notes<'a> {
         let [digest, words, bits] = notes.source.parts();
         let [rows, index] = notes.side.parts();
         let (maps, pcs) = (notes.maps.bytes(), notes.pcs.len());
-        let known = digest + words + bits + rows + index + maps + pcs;
+        let entries = notes.entered.bytes();
+        let known = entries + digest + words + bits + rows + index + maps + pcs;
         let lengths = bytes.len() - known;
         let added = block(bytes) - bytes.len();
-        [digest, words, bits, rows, index, maps, pcs, lengths, added]
+        [
+            entries, digest, words, bits, rows, index, maps, pcs, lengths, added,
+        ]
     }
 
     /// The row that holds a host offset.
@@ -587,6 +589,11 @@ impl<'a> Notes<'a> {
             at = at.wrapping_add(read.varint().ok()?);
             Some(at)
         })
+    }
+
+    /// [`Notes::entered`] of a unit that was checked, without a look at the rest.
+    pub fn entered(bytes: &'a [u8]) -> Entered<'a> {
+        Entered::read(&mut Reader(bytes)).unwrap_or_default()
     }
 
     /// The notes of a unit that was checked.
@@ -688,7 +695,7 @@ pub fn unpack(view: &View<'_>) -> Option<Unit> {
     Some(Unit {
         code: listed(view.code.len(), view.code.iter().copied())?,
         used: listed(notes.source.ranges().count(), ranges)?,
-        entries: listed(view.entries().len(), view.entries())?,
+        entries: listed(notes.entered.count(), view.entries())?,
         side,
         maps,
         exits: listed(exits.len(), exits)?,

@@ -35,6 +35,7 @@ mod guesses;
 mod leads;
 mod lines;
 mod links;
+mod listed;
 mod lock;
 mod look;
 mod marks;
@@ -70,7 +71,7 @@ use core::ops::{Bound, RangeInclusive};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use regret::locks::{self, Longest};
-use unit::{Ctx, EntryPoint, JMP, Row, Stub, Words};
+use unit::{Ctx, JMP, Row, Stub, Words};
 
 pub use area::{Area, Entry};
 use area::{Entries, Room, Space};
@@ -81,11 +82,12 @@ use fresh::Fresh;
 pub use guesses::SiteId;
 use guesses::Sites;
 pub use image::maps::Homes;
-use image::{GRAIN, View};
+use image::{GRAIN, Notes, View};
 pub use image::{Image, PAGE, REGION_PAGES};
 pub use leads::Lead;
 pub use lines::{LINE, Lines};
 use links::{Link, Links, Straightened, displacement_of};
+use listed::listed;
 pub use lock::Waits;
 use lock::{Guard, Line, Lock};
 use marks::Marks;
@@ -1263,7 +1265,7 @@ impl Cache {
         walks: &mut dyn Walks,
     ) -> Option<Found> {
         self.find_among((cpu, key, since), walks, |_, entries| {
-            Some(self.found(key, entries.of(word).next()?))
+            self.entry(key, entries, word)
         })
     }
 
@@ -1278,13 +1280,12 @@ impl Cache {
         walks: &mut dyn Walks,
     ) -> Option<WayBack> {
         self.find_among((cpu, key, since), walks, |(number, life), entries| {
-            let found = |start: &Start| self.found(key, start);
-            Some(match entries.of(word).next() {
-                Some(start) => WayBack::Entry(found(start)),
+            Some(match self.entry(key, entries, word) {
+                Some(entry) => WayBack::Entry(entry),
                 None => WayBack::Near(Near {
                     number,
                     life,
-                    entries: entries.before(word).map(|start| start.map(found)),
+                    entries: self.entries_before(key, entries, word),
                 }),
             })
         })
@@ -1357,7 +1358,7 @@ impl Cache {
             // Others may have begun in between.
             let mut all = near.chain(entries.all());
             let its = all.find(|start| start.slot == origin.unit.slot);
-            its.map(|start| start.word)
+            its.map(Start::word)
         })?;
         Some(Middle {
             number,
@@ -1753,6 +1754,10 @@ impl Cache {
         let mut inner = self.inner.lock();
         self.reclaim(&mut inner);
         let mut starts: Vec<Start> = Vec::new();
+        let mut entered = Words::NONE;
+        if let Some(page) = inner.pages.get(&key) {
+            self.add_entries(page.starts.entries(), &mut entered);
+        }
         // `place` may have made room for others meanwhile. With the lock nobody does, nor changes the page, so this is asked once for all units.
         let is_overtaken =
             inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, since);
@@ -1768,17 +1773,14 @@ impl Cache {
                 has_room = false;
                 break;
             }
-            let entries = page.starts.entries();
-            let is_there = |entry: EntryPoint| {
-                let is_it = |start: &Start| start.word == entry.word;
-                entries.of(entry.word).next().is_some() || starts.iter().any(is_it)
-            };
-            if ready.view.entries().all(is_there) {
+            let its = ready.view.entries();
+            if its.clone().all(|entry| entered.has(entry.word)) {
                 continue;
             }
             let page = Some(page.numbers());
             if let Some((unit, ..)) = inner.place((key, page), ready, written, &mut starts) {
                 inner.placed.of(unit.slot).is_right(since);
+                its.for_each(|entry| entered.add(entry.word));
             }
         }
         // All at once, as each time the page gets a new list.
@@ -1802,6 +1804,7 @@ impl Cache {
             for &slot in slots {
                 inner.link_own(key, slot, &self.moments);
             }
+            self.keep_lists(&mut inner);
             inner = inner.give_way();
         }
     }
@@ -1926,7 +1929,7 @@ impl Cache {
         // They may be another page's by now. That is no harm, as a unit is right whatever `to` has.
         // SAFETY: the vCPU is not away, and what is read goes no further than this call.
         let starts = unsafe { code.starts() };
-        starts.all().for_each(|start| to.add(start.word));
+        self.add_entries(starts, to);
     }
 
     /// Where an exit goes. It answers for a dropped unit too.
@@ -1957,6 +1960,7 @@ impl Cache {
             if let Some(mut inner) = self.lock_for(exit.0) {
                 inner.know(to, since);
                 inner.link(place, to, true, &self.moments);
+                self.keep_lists(&mut inner);
             }
             return Some((pc, Some(to)));
         }
@@ -1981,9 +1985,8 @@ impl Cache {
             let run = Some(code.run()).filter(|&run| run != Code::OPEN);
             if found.is_none()
                 && self.may(cpu)(run.filter(|&run| run != Code::ASLEEP))
-                && let Some((run, to)) = self.entries((code, life), |entries| {
-                    Some(self.found(key, entries.of(word).next()?))
-                })
+                && let Some((run, to)) =
+                    self.entries((code, life), |entries| self.entry(key, entries, word))
                 && self.may(cpu)(run)
             {
                 found = to;
@@ -2021,8 +2024,15 @@ impl Cache {
                 slot: start.slot,
                 generation: self.left.generation(start.slot),
             },
-            pc: key.pc(start.word),
+            pc: key.pc(start.word()),
             host: area.run(start.way().unwrap_or_else(gate)),
+        }
+    }
+
+    /// [`Cache::keep`] for lists alone that another one [took the place of](Inner::list): nearly always there are none.
+    fn keep_lists(&self, inner: &mut Inner) {
+        if !inner.replaced.is_empty() {
+            self.keep(inner);
         }
     }
 
@@ -2082,6 +2092,7 @@ impl Cache {
         if linked {
             inner.know(to, regret::now());
         }
+        self.keep_lists(&mut inner);
         linked
     }
 
@@ -2154,8 +2165,12 @@ impl Cache {
     /// Writes `to` into a lookup table. False, and nothing changes, if the unit or the table is gone
     /// or the unit is of another context, or if somebody else has the lock and few have come before: the vCPU can go there without.
     pub fn enter(&self, table: Table, to: Found) -> bool {
-        let inner = self.lock_for(to.pc);
-        inner.is_some_and(|mut inner| inner.enter(table, to, regret::now()))
+        let Some(mut inner) = self.lock_for(to.pc) else {
+            return false;
+        };
+        let is_there = inner.enter(table, to, regret::now());
+        self.keep_lists(&mut inner);
+        is_there
     }
 
     /// The code of an address that a vCPU goes to, as [`Cache::follow`] finds it. Its `table` leads there from then on, unless
@@ -2177,6 +2192,7 @@ impl Cache {
                 && let Some(mut inner) = self.lock_for(pc)
             {
                 inner.enter(table, to, since);
+                self.keep_lists(&mut inner);
             }
             return Some(to);
         }
@@ -2665,6 +2681,7 @@ impl Cache {
         let (number, wide) = (inner.number(&key), inner.wide(&key));
         let sleeps = inner.sleep(&key);
         self.retire_regions(inner);
+        self.keep_lists(inner);
         if sleeps {
             inner.places.parts.add(key.va_page);
             // When all is written, as for a cut. There is nothing to free then.
@@ -2842,7 +2859,8 @@ impl Cache {
         let others = [
             ("trees of free code", inner.free_notes()),
             ("pages", inner.pages.len() * PAGE_NOTES),
-            ("places of units", inner.placed.bytes()),
+            ("slots, and whose code is where", inner.placed.bytes()),
+            ("what is known of units", inner.units * placed::KEPT),
             ("links", inner.links.bytes()),
             ("pages' records", inner.records.bytes()),
             ("runs", runs),
@@ -2852,7 +2870,7 @@ impl Cache {
             ),
         ];
         let known = own + others.iter().map(|(_, bytes)| bytes).sum::<usize>();
-        let entries = ("entries", all.saturating_sub(known));
+        let entries = ("pages' lists of entries", all.saturating_sub(known));
         let parts = units.chain(others).chain([entries]);
         parts
             .map(|(name, bytes)| (name, bytes as u64))
@@ -3185,14 +3203,14 @@ impl Inner {
 
     /// The code of a page's word, whether the page is awake or not.
     fn start(&self, key: &Key, word: u32) -> Option<Found> {
-        let start = self.pages.get(key)?.starts.entries().of(word).next()?;
+        let (slot, code) = self.entered_at(key, word).next()?;
         Some(Found {
             unit: UnitId {
-                slot: start.slot,
-                generation: self.placed.generation(start.slot),
+                slot,
+                generation: self.placed.generation(slot),
             },
             pc: key.pc(word),
-            host: self.host_of(level(key.ctx), start),
+            host: self.code[level(key.ctx)].area.run(code),
         })
     }
 
@@ -3304,12 +3322,11 @@ impl Inner {
             }
             self.pages.insert(key, page);
         }
-        starts.extend(view.entries().map(|entry| {
-            let start = Start::new(entry.word, slot, at + entry.host);
-            if first.map(u32::from) == Some(entry.word) {
+        let entries = Notes::entered(view.notes);
+        starts.extend(listed(slot, at, entries, first).inspect(|start| {
+            if first.map(u32::from) == Some(start.word()) {
                 start.set_way(Err(Gate(at - FRONT_GATE_LEN)));
             }
-            start
         }));
         if let Some(word) = first {
             let (pc, gate) = (key.pc(word.into()), at - FRONT_GATE_LEN);
@@ -3345,6 +3362,7 @@ impl Inner {
     /// Notes where a vCPU goes. What is only linked beforehand is not noted: it would take the place of what runs.
     fn know(&mut self, to: Found, since: u64) {
         if let Some(key) = self.live(to.unit).map(Placed::key) {
+            self.list(&key, to.unit.slot, to.pc);
             self.placed.know(&key, to, since);
         }
     }
@@ -3552,19 +3570,8 @@ impl Inner {
         if !self.may_go_straight((from_slot, from), (slot, to), moments) {
             return false;
         }
-        let host = self
-            .start_of(slot, pc)
-            .map(|start| self.host_of(level, start));
+        let host = self.host_at(slot, pc);
         host.is_some_and(|host| self.turn_link(level, exit, host, true))
-    }
-
-    /// The entry of a unit at an address.
-    fn start_of(&self, slot: u32, pc: u64) -> Option<&Start> {
-        let key = self.placed.of(slot).key();
-        let word = (pc.wrapping_sub(key.va_page) / 4) as u32;
-        let starts = &self.pages.get(&key)?.starts;
-        let mut of_word = starts.entries().of(word);
-        of_word.find(|start| start.slot == slot)
     }
 
     fn table(&mut self, ctx: Ctx) -> Lookups {
@@ -3678,7 +3685,7 @@ impl Inner {
     /// Counts what the parts of a new unit's notes take, if anybody wants to know.
     fn count_parts(&mut self, notes: &[u8]) {
         if regret::ON {
-            let its = image::Notes::parts(notes);
+            let its = Notes::parts(notes);
             self.parts
                 .iter_mut()
                 .zip(its)
@@ -3865,6 +3872,7 @@ impl Inner {
         if slot.front == Front::Way && u32::from(slot.first) == word {
             return Some(self.code[level].area.run(at - FRONT_GATE_LEN));
         }
+        self.list(key, to.unit.slot, to.pc);
         let starts = &self.pages.get(key)?.starts;
         let mut of_word = starts.entries().of(word);
         let start = of_word.find(|start| start.slot == to.unit.slot)?;
@@ -3942,6 +3950,7 @@ impl Inner {
         if self.tables[level].area.run(at) != table.at {
             return false;
         }
+        self.list(&key, to.unit.slot, to.pc);
         self.placed.know(&key, to, since);
         let Some(host) = self.best_way_to(&key, to) else {
             return false;
@@ -4079,6 +4088,16 @@ impl Inner {
         if can {
             page.number = None;
             without_gates(area, &page.starts, &mut self.placed);
+            // Nothing leads there now, but the links of the page's own units, straight. Else a page would have ever more of them.
+            if let Some(short) = page.starts.short() {
+                if let Some(code) = self.records.code(page.code) {
+                    code.publish(&short);
+                }
+                self.notes = self.notes + short.bytes() - page.starts.bytes();
+                let before = core::mem::replace(&mut page.starts, short);
+                self.old_bytes += before.bytes();
+                self.replaced.push(Old::Starts(before));
+            }
         }
         if can {
             let [awake, asleep] = &mut self.by_age;
@@ -4099,7 +4118,7 @@ impl Inner {
         let level = level(key.ctx);
         for start in starts {
             let host = self.host_of(level, start);
-            self.placed.forget(key.ctx, key.pc(start.word), host);
+            self.placed.forget(key.ctx, key.pc(start.word()), host);
         }
         // No table has a unit of a page with a number but by its gate.
         let is_gated = self.runs.is_some();
@@ -4114,7 +4133,7 @@ impl Inner {
         };
         let table = table.at;
         for start in ways {
-            let pc = key.pc(start.word);
+            let pc = key.pc(start.word());
             let offset = entry_offset(pc, mask);
             let host = self.code[level].area.run(host(start));
             let second = self.second_place((level, table), pc);
@@ -4190,7 +4209,7 @@ impl Inner {
             self.notes -= unit.kept();
             self.unfreed_notes -= unit.kept();
             if regret::ON {
-                let parts = image::Notes::parts(&unit.notes);
+                let parts = Notes::parts(&unit.notes);
                 self.parts
                     .iter_mut()
                     .zip(parts)
