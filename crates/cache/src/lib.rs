@@ -846,6 +846,11 @@ impl State {
         }
     }
 
+    /// Whether whoever comes to this word from elsewhere goes by the gate in front of the unit.
+    fn is_way_to(&self, word: u32) -> bool {
+        self.front == Front::Way && u32::from(self.first) == word
+    }
+
     /// Whether it can still be found.
     fn is_live(&self) -> bool {
         self.stands != Stands::No
@@ -3913,8 +3918,7 @@ impl Inner {
         let (level, at) = (level(key.ctx), unit.at);
         // Nearly always. The page's entries are not to be searched for it.
         let word = (to.pc.wrapping_sub(key.va_page) / 4) as u32;
-        let slot = &self.placed[to.unit.slot];
-        if slot.front == Front::Way && u32::from(slot.first) == word {
+        if self.placed[to.unit.slot].is_way_to(word) {
             return Some(self.code[level].area.run(at - FRONT_GATE_LEN));
         }
         self.list(key, to.unit.slot, to.pc);

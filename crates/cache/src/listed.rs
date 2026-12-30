@@ -154,6 +154,10 @@ impl Inner {
     /// Has the list have an entry that something is to lead to.
     pub(crate) fn list(&mut self, key: &Key, slot: u32, pc: u64) {
         let word = (pc.wrapping_sub(key.va_page) / 4) as u32;
+        // Nearly always: what has its gate in front of the unit is in the list for as long.
+        if self.placed[slot].is_way_to(word) {
+            return;
+        }
         let Some(page) = self.pages.get(key) else {
             return;
         };
