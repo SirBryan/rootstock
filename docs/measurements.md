@@ -532,4 +532,17 @@ so times say nothing, and ratios say something from about three on.
    | The host's watching before a sleep, switched off as the monitor watches itself | Nothing found, and by item 2 there is nothing to switch off |
    | The end of an interrupt told in memory, without an exit | The same: a bit in the page that a vCPU shares with the hypervisor ("EOI assist"), taken out by the same `btr`. The write that it saves takes 0.4 us here |
 
+**vCPUs that only try the lock of the threads that read the translation file gain a user nothing** (30 December 2026, macOS with 12 vCPUs on a CPU with 12 threads, Windows, a filled file). In our QEMU for Windows all vCPUs and the
+eight threads that read share one lock. A trial had a vCPU that finds it taken go on at once and ask again later, as on Linux. The two QEMUs differed in nothing else, and a simulated slow disk took 6 ms longer for each first read, with 16 MB/s for all:
+
+| start | lock | desktop after | a look into the file | all vCPUs' looks in the first minute, of 720 vCPU-seconds |
+|---|---|---|---|---|
+| 1 | waited for | 166.9 s | 20.2 us | 6.2 s |
+| 2 | tried | 161.7 s | 11.7 us | 3.4 s |
+| 3 | tried | 150.8 s | 12.9 us | 2.9 s |
+| 4 | waited for | 151.0 s | 21.5 us | 5.2 s |
+
+A look takes a little over half as long, which is 3 of 720 seconds, and the desktop comes no sooner than two starts of one kind differ: 159.0 s and 156.3 s in the middle. So it was left out. What had led there, 571 of 720 vCPU-seconds in such looks at 5.7 ms each, came mostly from
+the QEMU of that trial: started again with the same monitor and file, its looks took 104 and 114 us, and 11 us in the QEMU before it. By reading, its switches for the trial were asked for with `getenv` under that lock.
+
 Not measured: many vCPUs on few CPUs, where the missing mark costs most; Zen; and Windows on Arm.
