@@ -1,5 +1,5 @@
 # CASE | PART | the best middle time that it ever took on GitHub's machines, whose /dev/kvm is itself in a virtual machine: speed.yml, "SPEED took".
-# They are of several kinds, up to 1.6 times apart: this is the slowest kind's best.
+# They are of several kinds, up to 1.6 times apart, in `turned` nine times: this is the slowest kind's best.
 # Whoever makes a part faster lowers its time here in the same commit. Whoever raises one, or takes it out, gives the reason in the commit.
 begin | all these | 416667 ns
 begin | the end | 57880 ns
@@ -86,3 +86,10 @@ retain | 2 of 8 have objects, a stretch of the others' code | 5555 ns
 retain | 4 of 8 have objects, a holder counted | 27.7 ns
 retain | 4 of 8 have objects, a stretch of the others' code | 4973 ns
 retain | 7 of 8 have objects, a holder counted | 30.1 ns
+starts | a program of 160 that begin at once with new code | 15148326 ns
+starts | the same again | 1796955 ns
+starts | and again | 1756770 ns
+turned | a loop before others come | 19.4 ns
+turned | its first turn behind them | 5710 ns
+turned | the loop behind them | 16.3 ns
+turned | the loop if it had turns beside them | 17.2 ns
