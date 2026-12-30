@@ -52,6 +52,12 @@ pub(crate) fn numbering() -> Numbering {
     }
 }
 
+/// Whether the machine is laid out as Apple's virtual ones. macOS stops without their engine for AES, which the program that starts the machine may
+/// have itself and not name, and with other numbers for its vCPUs. Nothing else needs either.
+fn is_for_macos(boot: &abi::Boot) -> bool {
+    boot.engine.at != 0 || numbering() == Numbering::InARow
+}
+
 /// What the CPUs say about themselves, in a machine that starts anew.
 pub(crate) fn own_identity() -> Identity {
     let boot = start::boot();
@@ -61,7 +67,7 @@ pub(crate) fn own_identity() -> Identity {
         counter_hz: boot.counter_hz,
         midr: identity::MIDR,
         code_line: 64,
-        absent: identity::Absent::default(),
+        absent: identity::Absent::of_slow_halves(is_for_macos(boot)),
         numbering: numbering(),
         before: None,
     }

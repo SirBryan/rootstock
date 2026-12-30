@@ -83,6 +83,9 @@ Monitor ABI 8, as before.
 
 ### Changed
 
+- Linux guests on x86-64 are no longer told that the CPU calculates with numbers of 16 bits (`fphp`, `asimdhp` and `asimdfhm` in `/proc/cpuinfo`), as x86 has no such arithmetic but on a few
+  CPUs. Programs that ask then take the code that they have for 32 bits, and are faster by it: Geekbench 6 has 923 points for one core's floating point on a Zen 4, where it had 854 and 857,
+  and its parts Background Blur and Photo Filter take less than half the cycles. The instructions still work. A machine that was suspended under an older beta goes on and is told what it was. For macOS nothing changes.
 - The state of a suspended machine has a new form. This version still goes on from one that an older beta saved, but an older version can't go on from one that
   this version saved, and says so.
 

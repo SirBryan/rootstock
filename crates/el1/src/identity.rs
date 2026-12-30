@@ -5,7 +5,7 @@
 //!
 //! | Feature | What it obliges to |
 //! |---|---|
-//! | FEAT_FP16 | Half-precision arithmetic, scalar and vector, and FPCR.FZ16 |
+//! | FEAT_FP16 | Half-precision arithmetic, scalar and vector, and FPCR.FZ16. Done everywhere, but on x86-64 only machines for macOS are told of it, and of FEAT_FHM: [`Absent::halves`] |
 //! | FEAT_AES, FEAT_PMULL, FEAT_SHA1, FEAT_SHA256, FEAT_SHA512, FEAT_SHA3 | Their instructions |
 //! | FEAT_CRC32 | Its instructions |
 //! | FEAT_LSE | Atomics that are atomic between vCPUs, CASP included |
@@ -105,12 +105,26 @@ pub struct Absent {
     /// without them is far faster. Some look for them by trying one, so they are undefined as well. Those of FEAT_SHA3
     /// are only not told of: compilers write EOR3 by themselves in code for Apple's CPUs, which doesn't ask.
     pub cryptography: bool,
+    /// FEAT_FP16 and FEAT_FHM, which are only not told of, for the guests that are better off so ([`Absent::of_slow_halves`]). Their instructions are
+    /// defined all the same, as a program may use them without asking, or has asked before its machine was saved.
+    pub halves: bool,
     /// What Apple's CPUs have for Intel programs: x86's order of memory and two more flags. It is no claim yet: AIDR_EL1, where macOS
     /// looks for it, says that there is none. But ACTLR_EL1 keeps the bits that switch it on, and they do what they say.
     pub intel: bool,
 }
 
 impl Absent {
+    /// What a guest on x86-64 is not told of. Where the CPU has no arithmetic in half precision, each operation is one in single precision with a conversion
+    /// before and behind it. A program that knows of none converts once, calculates in single precision, and is up to three times as fast.
+    /// `needs_all`: macOS and the programs for it are made for CPUs that all have it, and don't ask.
+    #[must_use]
+    pub fn of_slow_halves(needs_all: bool) -> Absent {
+        Absent {
+            halves: !needs_all,
+            ..Absent::default()
+        }
+    }
+
     /// The bits of [`Absent::pan`], [`Absent::uao`] and [`Absent::intel`] in `Place::Absent`.
     pub const PAN: u32 = 1 << 0;
     pub const UAO: u32 = 1 << 1;
@@ -151,7 +165,12 @@ impl Absent {
 
     /// Whether the registers leave this claim out.
     fn hides(self, claim: &Claim) -> bool {
-        self.has(claim) || self.cryptography && (claim.register, claim.at) == (ISAR0, 32)
+        let is_untold = match (claim.register, claim.at) {
+            (ISAR0, 32) => self.cryptography,
+            (PFR0, 16 | 20) | (ISAR0, 48) => self.halves,
+            _ => false,
+        };
+        is_untold || self.has(claim)
     }
 
     pub(crate) fn offers(self, need: Need) -> bool {
@@ -351,6 +370,7 @@ mod tests {
             uao: false,
             lse2: false,
             cryptography: false,
+            halves: false,
             intel: false,
         },
         numbering: Numbering::By16,
@@ -423,6 +443,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_guest_that_is_not_told_of_half_precision_has_it_and_all_else_reads_the_same() {
+        let untold = Identity {
+            absent: Absent::of_slow_halves(false),
+            ..IDENTITY
+        };
+        assert_eq!(untold.read(PFR0, 0), Some(0x1001_0000_0100_0011));
+        assert_eq!(untold.read(ISAR0, 0), Some(0x0220_1001_1021_2120));
+        for register in [PFR1, ISAR1, MMFR0, MMFR1, MMFR2, DFR0] {
+            assert_eq!(untold.read(register, 0), IDENTITY.read(register, 0));
+        }
+        assert!(untold.offers(Need::Fp16) && untold.offers(Need::Fhm));
+        assert_eq!(Absent::of_slow_halves(true), IDENTITY.absent);
+    }
+
     /// Field by field, against the recording.
     #[test]
     fn the_docs_name_every_field_that_differs_from_apples_hypervisor() {
@@ -486,6 +521,7 @@ mod tests {
                 uao,
                 lse2,
                 cryptography: false,
+                halves: false,
                 intel: false,
             },
             ..IDENTITY

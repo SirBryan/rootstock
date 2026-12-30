@@ -2560,6 +2560,48 @@ mod tests {
         assert!(of("another vCPU").contains("500 of 500"));
     }
 
+    /// The program compares what the registers say of half precision with X0, behind two instructions of it.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: its `virt` has no AES engine"]
+    fn only_a_machine_for_macos_is_told_of_half_precision_and_any_can_use_it() {
+        let program = [
+            0xd2a0_0602_u32, // mov x2, #0x300000
+            0xd518_1042,     // msr cpacr_el1, x2
+            0xd503_3fdf,     // isb
+            0x1ee2_2820,     // fadd h0, h1, h2
+            0x0e22_ec20,     // fmlal v0.2s, v1.2h, v2.2h
+            0xd538_0401,     // mrs x1, id_aa64pfr0_el1
+            0xd350_5c21,     // ubfx x1, x1, #16, #8
+            0xd538_0602,     // mrs x2, id_aa64isar0_el1
+            0xd370_cc42,     // ubfx x2, x2, #48, #4
+            0xaa02_2021,     // orr x1, x1, x2, lsl #8
+            0xeb00_003f,     // cmp x1, x0
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8
+            0x9a80_0400,     // cinc x0, x0, ne
+            0xd400_0002,     // hvc #0
+        ];
+        for (engine, numbers, told) in [
+            (0x3022_0000, abi::CPUS_BY_16, 0x111),
+            (0, abi::CPUS_IN_A_ROW, 0x111),
+            (0, abi::CPUS_BY_16, 0),
+        ] {
+            let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+            (machine.engine.at, machine.engine.spi) = (engine, 18);
+            machine.cpu_numbers = numbers;
+            machine.arm_x0 = told;
+            let bytes = program.iter().flat_map(|word| word.to_le_bytes()).collect();
+            machine.load.push((machine.arm_entry, bytes));
+            let outcome = machine.run().unwrap();
+            assert_eq!(
+                outcome.end,
+                End::Off,
+                "{engine:#x}, {numbers}: {}",
+                outcome.log
+            );
+        }
+    }
+
     /// Most of its time the program is between two words of a command. The state has all that the engine was told, but not the machine's key.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm; not in QEMU: its `virt` has no AES engine"]
@@ -3099,6 +3141,8 @@ mod tests {
     ///
     /// The second answer says how often the serial port's interrupt was taken. Its line is high until the driver has
     /// read what came, so a machine that misses the fall takes it for ever: a handful is right, not thousands.
+    ///
+    /// The third has what programs go by when they choose their code: dot products are there, and arithmetic in half precision isn't told of.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm; in QEMU too"]
     fn linux_starts_to_a_shell_that_answers() {
@@ -3113,18 +3157,27 @@ mod tests {
                 let machine = start(&monitor, &guest, &initramfs, " guest.shell");
                 let began = Instant::now();
                 let (mut asked, mut answered, mut interrupts) = (None, None, None);
+                let mut is_told_right = false;
                 let listening = machine.listen(|line, control| match line {
                     "guest: shell" => {
                         asked = Some(began.elapsed());
-                        let typed = b"echo $((6 * 7))\rgrep pl011 /proc/interrupts\rexit\r";
+                        let typed = b"echo $((6 * 7))\rgrep pl011 /proc/interrupts\rgrep -m1 Features /proc/cpuinfo\rexit\r";
                         control.send(typed).unwrap();
                     }
                     "42" => answered = Some(began.elapsed()),
+                    _ if line.starts_with("Features") => {
+                        let has = |feature| line.split_whitespace().any(|word| word == feature);
+                        is_told_right = has("asimddp") && !["fphp", "asimdhp", "asimdfhm"].map(has).contains(&true);
+                    }
                     _ => interrupts = interrupts.or_else(|| taken(line)),
                 });
                 let outcome = listening.run().unwrap();
                 match answered {
-                    Some(time) if is_well(&outcome) && interrupts.is_some_and(|n| n < 1000) => {
+                    Some(time)
+                        if is_well(&outcome)
+                            && is_told_right
+                            && interrupts.is_some_and(|n| n < 1000) =>
+                    {
                         println!(
                             "{name}, start {n}: a shell after {asked:.2?}, its answer after {time:.2?}, {interrupts:?} interrupts"
                         );

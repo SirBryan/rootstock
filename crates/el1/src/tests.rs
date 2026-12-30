@@ -30,6 +30,7 @@ const IDENTITY: Identity = Identity {
         uao: false,
         lse2: false,
         cryptography: false,
+        halves: false,
         intel: false,
     },
     numbering: Numbering::By16,
@@ -2097,6 +2098,7 @@ fn a_feature_that_the_host_cannot_give_is_nowhere() {
         uao: true,
         lse2: true,
         cryptography: false,
+        halves: false,
         intel: true,
     };
     let (vcpu, machine) = fixture.parts();

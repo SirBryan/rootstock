@@ -3,10 +3,12 @@
 //!
 //! **Whether it may** is decided field by field: [`Identity::covers`]. Arm orders most fields, so that a higher value has all that a lower one
 //! has. There this CPU may have more than was said, which nobody who goes by the old value can notice. A field of
-//! another kind has to be the same. So a new feature here ends no saved session, and taking one away ends those that were told of it.
+//! another kind has to be the same. So a new feature here ends no saved session. Not telling of a feature any more ends none either, as long as its
+//! instructions are there: what counts is what this CPU can do, and not what it tells a guest that starts anew. Taking the instructions away ends those
+//! that were told.
 use a64::SysReg;
 
-use crate::{Identity, identity::PA_RANGE_WIDE};
+use crate::{Absent, Identity, identity::PA_RANGE_WIDE};
 
 /// The registers outside of the range that Arm keeps for identification, and those in it: S3_0_C0_C1_0 to S3_0_C0_C7_7.
 const APART: [SysReg; 5] = [
@@ -99,7 +101,7 @@ impl Identity {
         core::array::from_fn(|at| self.read(register(at), 0).unwrap_or(0))
     }
 
-    /// Whether this CPU by itself can go on as one that has shown these.
+    /// Whether this CPU by itself can go on as one that has shown these. What it only doesn't tell of it can do.
     ///
     /// # Errors
     /// The first field that it can't have.
@@ -107,6 +109,10 @@ impl Identity {
         let own = Identity {
             before: None,
             wide: false,
+            absent: Absent {
+                halves: false,
+                ..self.absent
+            },
             ..*self
         };
         for (at, (&was, is)) in before.iter().zip(own.shown()).enumerate() {
@@ -146,8 +152,10 @@ mod tests {
 
     use std::sync::LazyLock;
 
+    use a64::Need;
+
     use super::*;
-    use crate::{Absent, identity::MIDR};
+    use crate::identity::MIDR;
 
     const HERE: Identity = Identity {
         pa_bits: 40,
@@ -160,6 +168,7 @@ mod tests {
             uao: false,
             lse2: false,
             cryptography: false,
+            halves: false,
             intel: false,
         },
         numbering: gic::Numbering::By16,
@@ -245,6 +254,24 @@ mod tests {
         }
         // It is measured by what it can do, not by what it shows.
         assert_eq!(on.covers(&HERE.shown()), Ok(()));
+    }
+
+    /// Its programs have chosen their code in half precision when they began.
+    #[test]
+    fn a_guest_that_was_told_of_half_precision_goes_on_where_nobody_is_told() {
+        static TOLD: LazyLock<Shown> = LazyLock::new(|| HERE.shown());
+        let on = Identity {
+            absent: Absent::of_slow_halves(false),
+            before: Some(&*TOLD),
+            ..HERE
+        };
+        assert_eq!(on.covers(&TOLD), Ok(()));
+        assert_eq!(on.shown(), *TOLD);
+        assert!(on.offers(Need::Fp16) && on.offers(Need::Fhm));
+        // And the other way: a monitor from before goes on with a guest that wasn't told.
+        let untold = Identity { before: None, ..on }.shown();
+        assert_ne!(untold, *TOLD);
+        assert_eq!(lacks(&untold), None);
     }
 
     #[test]
