@@ -223,6 +223,7 @@ pub const CASES: &[Case] = cases! {
     "range" 2
     "relay" 2 x86 18
     "remainder" 1
+    "words" 1
     "page" 4
     "parts" 1
     "fill" 4
@@ -329,6 +330,10 @@ mod tests {
             if path.is_dir() {
                 let inside = std::fs::read_dir(path).unwrap();
                 left.extend(inside.map(|entry| entry.unwrap().path()));
+                continue;
+            }
+            // Beside them lies what some include.
+            if path.extension().is_none_or(|kind| kind != "rs") {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();

@@ -65,6 +65,7 @@ mod turned;
 mod visits;
 mod wake;
 mod ways;
+mod words;
 
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -132,6 +133,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "range" => range::run(),
         "relay" => relay::run(),
         "remainder" => remainder::run(),
+        "words" => words::run(),
         "retain" => retain::run(8),
         "retain-on-14" => retain::run(14),
         "take" => retain::takes(8),
