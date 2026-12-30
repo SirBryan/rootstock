@@ -259,6 +259,9 @@ pub struct Outcome {
     pub saved: Option<Saved>,
     /// What each vCPU did when, if the monitor counts and this machine is no QEMU's: `timeline.rs` in the monitor has its form.
     pub timeline: Vec<u8>,
+    /// How many bytes of code the monitor's own page tables lead to at the end by entries of 2 MiB and how many by entries of 4 KiB, with
+    /// [`Machine::small_own_pages`].
+    pub code: Option<[u64; 2]>,
 }
 
 /// What a watcher can do to the running machine.
@@ -455,6 +458,39 @@ impl Memory {
         // SAFETY: the range is inside the mapping, checked above, and `bytes` is not part of it.
         unsafe { from.copy_to_nonoverlapping(NonNull::from(&mut *bytes).cast(), len) };
         Some(bytes)
+    }
+
+    /// How many bytes that may run, the monitor's own, the page tables from `cr3` on lead to by entries of 2 MiB, and how many by those of
+    /// 4 KiB.
+    fn code(&self, cr3: u64) -> [u64; 2] {
+        const PRESENT: u64 = 1;
+        const LEAF: u64 = 1 << 7;
+        const NO_EXECUTE: u64 = 1 << 63;
+        const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+        let entries = |table: u64| {
+            let bytes = self.copy(table & ADDRESS, PAGE).unwrap_or_default();
+            let (words, _) = bytes.as_chunks::<8>();
+            let words: Vec<_> = words.iter().map(|word| u64::from_le_bytes(*word)).collect();
+            words.into_iter().filter(|entry| entry & PRESENT != 0)
+        };
+        let top = self.copy(cr3 & ADDRESS, PAGE).unwrap_or_default();
+        let (top, _) = top.as_chunks::<8>();
+        let own = abi::MONITOR_SLOTS.chain([abi::WIDE_SLOT]);
+        let own = own.filter_map(|slot| Some(u64::from_le_bytes(*top.get(slot as usize)?)));
+        let runs = |entry: &u64| entry & NO_EXECUTE == 0;
+        let mut code = [0; 2];
+        for entry in own
+            .filter(|entry| entry & PRESENT != 0)
+            .flat_map(entries)
+            .flat_map(entries)
+        {
+            if entry & LEAF == 0 {
+                code[1] += PAGE * entries(entry).filter(runs).count() as u64;
+            } else if runs(&entry) {
+                code[0] += 2 * MIB;
+            }
+        }
+        code
     }
 
     /// Reads what an item says from the file. Whether all of it is there.
@@ -1221,7 +1257,12 @@ impl<'a> Machine<'a> {
         if let Some(late) = common.store.as_ref().and_then(|stored| stored.late.told()) {
             let _ = writeln!(log, "run-vm: {late}");
         }
+        let code = match (self.small_own_pages, vcpus.first()) {
+            (Some(_), Some(vcpu)) => Some(common.low.code(vcpu.sregs()?.cr3)),
+            _ => None,
+        };
         let outcome = Outcome {
+            code,
             timeline: timeline(&log)
                 .and_then(|(at, len)| common.low.copy(at, len))
                 .unwrap_or_default(),
@@ -1823,6 +1864,29 @@ fn registers(number: u32, vcpu: &Fd) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_monitors_code_is_counted_by_the_pages_that_lead_to_it() -> Result<(), Error> {
+        const NO_EXECUTE: u64 = 1 << 63;
+        let low = Memory::new(6 * PAGE)?;
+        let lead = |table: u64, slot: u64, entry: u64| {
+            low.put(table * PAGE + 8 * slot, &(entry | 1).to_le_bytes())
+        };
+        // Table 0 is the top one. One of the monitor's slots and one of the ARM system's lead to the same.
+        lead(0, abi::MONITOR_SLOTS.start, PAGE)?;
+        lead(0, 0, PAGE)?;
+        lead(1, 384, 2 * PAGE)?;
+        for (slot, bits) in [(0, 0), (1, 0), (2, 0), (3, NO_EXECUTE)] {
+            lead(2, slot, 1 << 40 | 1 << 7 | bits)?;
+        }
+        lead(2, 9, 3 * PAGE)?;
+        for (slot, bits) in [(0, 0), (1, 0), (2, NO_EXECUTE)] {
+            lead(3, slot, 1 << 40 | bits)?;
+        }
+        // The number of an address space is in the low bits.
+        assert_eq!(low.code(5), [6 * MIB, 2 * PAGE]);
+        Ok(())
+    }
 
     #[test]
     fn a_monitor_of_another_version_is_refused_by_name() {

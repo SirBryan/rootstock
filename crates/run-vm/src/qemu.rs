@@ -304,6 +304,7 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
         console: String::from_utf8_lossy(&console).into_owned(),
         took,
         timeline: Vec::new(),
+        code: None,
     })
 }
 

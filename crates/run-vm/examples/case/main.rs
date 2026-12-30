@@ -103,8 +103,9 @@ mod on_kvm {
     ];
     /// So that three starts have each of them first, second or third.
     const NEXT_START: usize = 3;
-    /// With `--small-code`, a part that takes this much or more of its time in small pages gains nothing by large ones.
-    const NO_GAIN: f64 = 0.97;
+    /// With `--small-code`, so much of the monitor's code at least is to be led to by entries of 2 MiB: its own text isn't, the translated
+    /// code is. The times are shown and not judged. How much they gain is the CPU's: one with a large second TLB gains nothing by them here.
+    const LARGE_CODE: f64 = 0.9;
     /// A CPU sends off so many operations at most in a cycle.
     const SLOTS: f64 = 6.0;
 
@@ -342,15 +343,7 @@ mod on_kvm {
                     for store in stores.iter().filter(|store| store.exists()) {
                         std::fs::remove_file(store)?;
                     }
-                    let of_the_first = told?;
-                    if small_code && of_the_first.iter().all(|&by| by > NO_GAIN) {
-                        return Err(format!(
-                            "{}: no part is {:.0} % faster where the host has large pages for the code: it has none, or the monitor leads to its code by small ones",
-                            case.name,
-                            100.0 * (1.0 - NO_GAIN)
-                        )
-                        .into());
-                    }
+                    told?;
                 }
             }
         }
@@ -633,6 +626,17 @@ mod on_kvm {
             let (end, log, cpus) = (outcome.end, outcome.log, outcome.cpus);
             return Err(format!("ended by {end:?}\n{}\n{log}{cpus}", outcome.console).into());
         }
+        if let Some([large, small]) = outcome.code {
+            let of = (large + small) as f64;
+            if (large as f64) < LARGE_CODE * of || large == 0 {
+                return Err(format!(
+                    "the monitor leads to {} KiB of code by entries of 2 MiB and to {} KiB by entries of 4 KiB: a host's large pages are of no use to it",
+                    large >> 10,
+                    small >> 10
+                )
+                .into());
+            }
+        }
         for line in outcome.log.lines() {
             if line.contains("more is known of how") {
                 println!("  {line}");
@@ -785,14 +789,13 @@ mod on_kvm {
         Ok(lines.iter().filter(|(word, _)| *word == "over").count())
     }
 
-    /// The places take turns, and the middle of each one's starts counts. What comes back is, of each part, how long it took in the last of
-    /// the places for each second in the first.
+    /// The places take turns, and the middle of each one's starts counts.
     fn compare(
         files: &[String],
         places: &[Place<'_>],
         counts_too: bool,
         run: impl Fn(Place<'_>, usize) -> Result<Told, Error>,
-    ) -> Result<Vec<f64>, Error> {
+    ) -> Result<(), Error> {
         let (mut names, mut times) = (Vec::new(), BTreeMap::new());
         let mut counts = Counts::default();
         for start in 0..STARTS {
@@ -845,7 +848,6 @@ mod on_kvm {
                 println!("  {}: {file}", which + 1);
             }
         }
-        let mut of_the_first = Vec::new();
         for name in &names {
             print!("  {name:56}");
             let mut first = None;
@@ -862,16 +864,13 @@ mod on_kvm {
                 if which > 0 {
                     print!(" x{:.2}", middle / first);
                 }
-                if which > 0 && which == places.len() - 1 {
-                    of_the_first.push(middle / first);
-                }
             }
             println!();
         }
         if counts_too {
             tell_counts(&names, &counts);
         }
-        Ok(of_the_first)
+        Ok(())
     }
 
     /// For each time that something was done, a number from each start, by the part, the monitor, whether it is of all vCPUs
