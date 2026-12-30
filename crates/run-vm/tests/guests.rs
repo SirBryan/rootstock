@@ -1676,6 +1676,42 @@ mod tests {
         });
     }
 
+    /// Nobody kicks this vCPU, and the only one of its interrupts that could come is masked. On a host with too few CPUs, as every one is taken for in
+    /// these tests, such a wait ends by itself. Its timer comes in 45 s at the earliest, or isn't on at all.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; in QEMU too"]
+    fn a_wait_for_a_kick_that_never_comes_ends_by_itself() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        for is_on in [0, 1] {
+            let program = [
+                0xd2a8_0002_u32,          // mov x2, #0x40000000: 45 s
+                0xd53b_e043,              // mrs x3, cntvct_el0
+                0x8b03_0042,              // add x2, x2, x3
+                0xd51b_e342,              // msr cntv_cval_el0, x2
+                0xd280_0002 | is_on << 5, // mov x2, #is_on
+                0xd51b_e322,              // msr cntv_ctl_el0, x2
+                0xd2b8_6000,              // mov x0, #0xc3000000
+                0x9100_1400,              // add x0, x0, #5: waits for a kick
+                0xd400_0002,              // hvc #0
+                0xd2b0_8000,              // mov x0, #0x84000000
+                0x9100_2000,              // add x0, x0, #8: SYSTEM_OFF
+                0xd400_0002,              // hvc #0
+            ];
+            let mut machine = Machine::new(monitor.clone());
+            machine.limit = Duration::from_secs(10);
+            machine.arm_entry = machine.ram.at + 0x8000;
+            let bytes = program.iter().flat_map(|word| word.to_le_bytes());
+            machine.load.push((machine.arm_entry, bytes.collect()));
+            let outcome = machine.run().unwrap();
+            let Outcome { end, log, cpus, .. } = outcome;
+            assert_eq!(
+                end,
+                End::Off,
+                "the timer's control is {is_on}: {log}\n{cpus}"
+            );
+        }
+    }
+
     /// What it stored 32 GiB on is there for the next monitor, which has a table of all pages to make for that size too.
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm; not in QEMU: it shows no registers"]

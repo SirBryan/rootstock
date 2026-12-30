@@ -1,0 +1,11 @@
+# this machine has the call for a kick: true
+wfi, masked, by the virtual timer: too early 0
+wfi, let in, by the virtual timer: too early 0
+cpu_suspend, masked, by the virtual timer: too early 0
+cpu_suspend, let in, by the virtual timer: too early 0
+a wait for a kick, let in, by the virtual timer: too early 0
+wfi, masked, by the physical timer: too early 0
+wfi, let in, by the physical timer: too early 0
+cpu_suspend, masked, by the physical timer: too early 0
+cpu_suspend, let in, by the physical timer: too early 0
+a wait for a kick, let in, by the physical timer: too early 0

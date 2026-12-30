@@ -23,6 +23,7 @@ mod recode;
 mod regions;
 mod registers;
 mod remap;
+mod rests;
 mod signed;
 mod straddle;
 mod tables;
@@ -85,6 +86,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "wide" => wide::run(),
         "handoff" => handoff::run(),
         "kicked" => kicked::run(),
+        "rests" => rests::run(),
         "threads" => threads::run(),
         "floating" => floating::run(),
         "hot" => hot::run(),
@@ -122,6 +124,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "handoff" => handoff::other(number),
         "messages" => messages::other(number),
         "kicked" => kicked::other(number),
+        "rests" => rests::other(),
         "threads" => threads::other(number),
         "pointers" => pointers::other(),
         "keys" => keys::other(),

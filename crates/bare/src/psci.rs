@@ -6,6 +6,7 @@ use crate::cases::now;
 use crate::gic;
 
 const CPU_OFF: u64 = 0x8400_0002;
+pub(crate) const CPU_SUSPEND: u64 = 0xc400_0001;
 pub(crate) const CPU_ON: u64 = 0xc400_0003;
 pub(crate) const AFFINITY_INFO: u64 = 0xc400_0004;
 const SYSTEM_OFF: u64 = 0x8400_0008;
