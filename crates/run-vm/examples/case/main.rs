@@ -200,7 +200,8 @@ mod on_kvm {
                     over += its?;
                 } else if counts {
                     for (file, monitor) in monitors.iter().zip(&loaded) {
-                        let place = Place {
+                        let store = store(0);
+                        let mut place = Place {
                             monitor,
                             small_pages: false,
                             small_code: None,
@@ -209,6 +210,13 @@ mod on_kvm {
                             has_own: false,
                             forgotten: false,
                         };
+                        // A page is one large unit only if it comes from the file.
+                        let has_file = case.name == "in-use";
+                        if has_file {
+                            place.store = Some((&store, Some(REST)));
+                            run(place, &programs, number, case, Look::Times, rings)?;
+                            place.store = Some((&store, None));
+                        }
                         let told = run(place, &programs, number, case, Look::Whose, rings)?;
                         if let Some(file) = std::env::var_os("ROOTSTOCK_TIMELINE") {
                             let file = format!("{}-{}", file.display(), case.name);
@@ -220,10 +228,14 @@ mod on_kvm {
                         if case.name == "rush" && monitors.last() == Some(file) {
                             makes_room_gently(&told.log)?;
                         }
+                        if has_file {
+                            std::fs::remove_file(&store)?;
+                            makes_room_sparingly(&told.log)?;
+                        }
                         let gone = thrown_out(&told.log);
                         // These are about it.
                         if gone != 0
-                            && !["apps", "full", "rush", "day", "turned", "large"]
+                            && !["apps", "full", "rush", "day", "turned", "large", "in-use"]
                                 .contains(&case.name)
                         {
                             return Err(format!(
@@ -427,6 +439,37 @@ mod on_kvm {
             return Err(
                 format!("a vCPU worked for {busy} us without an ear for interrupts").into(),
             );
+        }
+        Ok(())
+    }
+
+    /// Whether units go by their age or for the place that they take themselves, and no more for that than it takes.
+    fn makes_room_sparingly(log: &str) -> Result<(), Error> {
+        /// Of so many that go, at most one may go for a block of its gates or guesses.
+        const BLOCKS: u64 = 100;
+        /// So many go as they lay in the way: 682 on the day this was written, and 1,389 as each search for a place began behind the last unit that
+        /// had gone for the one before, and not behind the place itself.
+        const MOST: u64 = 1_000;
+        let (_, said) = log
+            .rsplit_once(" soon: [[")
+            .ok_or("no count of what came again")?;
+        let said = said.split("]]").next().unwrap_or_default();
+        let counts: Vec<u64> = said
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|count| count.parse().ok())
+            .collect();
+        let &[oldest, its, in_the_way, that, by_block, those] = &counts[..] else {
+            return Err(format!("no counts of what came again: {said}").into());
+        };
+        println!(
+            "  came again soon: {its} of {oldest} that nobody had used for longest, {that} of {in_the_way} that lay in the way, {those} of {by_block} of which only a block did"
+        );
+        let all = oldest + in_the_way + by_block;
+        if in_the_way == 0 {
+            return Err("nothing lay in the way, so this says nothing".into());
+        }
+        if by_block * BLOCKS > all || in_the_way > MOST {
+            return Err(format!("of {all} units that went, {by_block} went for a block, and {in_the_way} lay in the way").into());
         }
         Ok(())
     }

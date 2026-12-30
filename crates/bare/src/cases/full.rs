@@ -78,7 +78,7 @@ const KINDS: [Kind; 2] = [
 ];
 
 /// Calls all functions from `x0` to `x1`, which are `len` words long. The sum comes back in `x0`.
-const fn calls(len: usize) -> [u32; 8] {
+pub(crate) const fn calls(len: usize) -> [u32; 8] {
     let bytes = len as u32 * 4;
     let step = if bytes < 4096 {
         0x9100_0042 | bytes << 10

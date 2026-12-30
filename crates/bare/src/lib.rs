@@ -257,6 +257,7 @@ pub const CASES: &[Case] = cases! {
     "starts" 8 room 1024
     "turned" 1
     "large" 1
+    "in-use" 1
     "sparse" 1
 };
 

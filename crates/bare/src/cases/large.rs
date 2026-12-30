@@ -16,8 +16,8 @@ const APPS: usize = 16;
 /// Of the library.
 const PAGES: usize = 512;
 /// Words of a function, and functions of a page.
-const LEN: usize = 256;
-const EACH: usize = PAGE as usize / 4 / LEN;
+pub(crate) const LEN: usize = 256;
+pub(crate) const EACH: usize = PAGE as usize / 4 / LEN;
 const ALL: usize = PAGES * EACH;
 /// One of so many is in the loop at most.
 const ONE_OF: usize = 8;
@@ -28,7 +28,7 @@ const ROUNDS: usize = 100;
 const LIBRARY: u64 = TEXT + RUN;
 const LIST: u64 = DATA + PAGE;
 
-fn function(number: usize) -> [u32; LEN] {
+pub(crate) fn function(number: usize) -> [u32; LEN] {
     let mut words = [0; LEN];
     let does = [
         0x9100_056b, // add x11, x11, #1

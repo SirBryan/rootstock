@@ -34,6 +34,7 @@ mod fill;
 mod full;
 mod hash;
 mod imports;
+mod in_use;
 mod inside;
 mod invalid;
 mod jit;
@@ -133,6 +134,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "prefetch" => ahead::run(),
         "turned" => turned::run(),
         "large" => large::run(),
+        "in-use" => in_use::run(),
         "queue" => queue::run(14),
         "queue-of-8" => queue::run(8),
         "range" => range::run(),

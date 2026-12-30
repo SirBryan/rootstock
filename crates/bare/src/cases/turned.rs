@@ -20,7 +20,7 @@ use crate::mmu::{Granule, climb, fresh};
 const PAGES: usize = 256;
 /// Words of a function, and functions of a page.
 const LEN: usize = 16;
-const EACH: usize = PAGE as usize / 4 / LEN;
+pub(crate) const EACH: usize = PAGE as usize / 4 / LEN;
 /// One of so many is the loop's.
 const ONE_OF: usize = 8;
 const ALL: usize = PAGES * EACH;
@@ -100,16 +100,16 @@ pub(crate) fn check(sum: u64, right: u64, what: &str) {
     }
 }
 
-struct Library {
+pub(crate) struct Library {
     /// Whose loop it is, and somebody else.
-    mover: Program,
+    pub(crate) mover: Program,
     other: Program,
     list: u64,
     right: u64,
 }
 
 impl Library {
-    fn new() -> Library {
+    pub(crate) fn new() -> Library {
         let mut text = [END; PAGE as usize / 4];
         text[..CHAIN.len()].copy_from_slice(&CHAIN);
         text[BY_LIST..][..ONE_BY_ONE.len()].copy_from_slice(&ONE_BY_ONE);
@@ -151,7 +151,7 @@ impl Library {
     }
 
     /// Calls these functions, one by one.
-    fn call(&self, functions: impl Iterator<Item = usize> + Clone) {
+    pub(crate) fn call(&self, functions: impl Iterator<Item = usize> + Clone) {
         let list = crate::mmu::reach::<u64>(self.list);
         let mut count = 0;
         for function in functions.clone() {
