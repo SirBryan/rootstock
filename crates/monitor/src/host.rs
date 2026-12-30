@@ -2018,7 +2018,7 @@ impl Host for Monitor {
         let next = self.maintenance(vcpu, word, value);
         // Of many in a row, the second one is a sign that the DSB has to wait anyway.
         let unfinished = self.unfinished() && (had || !self.finish_alone(vcpu));
-        vcpu.private.unfinished = unfinished.into();
+        vcpu.shown.unfinished = unfinished.into();
         next
     }
 
@@ -2034,7 +2034,7 @@ impl Host for Monitor {
             here: &self.here,
         };
         self.codes.finish(shared(), &mut around, others);
-        vcpu.private.unfinished = 0;
+        vcpu.shown.unfinished = 0;
         vcpu.private.recalled = Private::NO_PAGE;
         Next::Resume
     }

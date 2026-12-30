@@ -469,17 +469,13 @@ pub(crate) fn is_call(inst: &Inst, ctx: Ctx) -> bool {
 
 /// Whether an instruction that branches nowhere is one the runtime goes on after by itself.
 fn comes_back(inst: &Inst, ctx: Ctx) -> bool {
-    use a64::BarrierOp::{Clrex, Dmb, Dsb, DsbNxs, Isb, Sb};
     match inst {
         Inst::Sys { op, .. } => {
             *op == DC_ZVA
                 || ctx.has(Ctx::EL1) && (cleans_address(*op) || cleans_set(*op) || *op == IC_IVAU)
         }
         Inst::Sve(_) | Inst::Sme(_) | Inst::Amx(_) | Inst::WaitUntil { .. } => false,
-        Inst::Barrier { op, .. } => match op {
-            Dmb | Clrex | Isb | Sb => true,
-            Dsb | DsbNxs => ctx.has(Ctx::EL1),
-        },
+        Inst::Barrier { .. } => true,
         Inst::Hint { op, .. } => !waits(*op),
         _ => true,
     }

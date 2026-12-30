@@ -36,6 +36,7 @@ QEMU, must have the same one.
   that macOS's translated code takes, measured on a Zen 4 with windows dragged beside a browser. A program that doesn't look at it goes on as before.
 - On CPUs without AVX-512 code that uses more vector registers than there is room for keeps in the CPU what it writes often, before what it only reads. The product of matrices with four rows
   by eight columns takes 29 % less time on a Core i9-13900H, with six rows 6 %, and a loop that sums something up while it uses 15 other registers 16 %.
+- Programs that write code as they run, as Java and browsers do, wait less: the first of the two `DSB`s around each `IC IVAU` no longer stops the virtual processor.
 
 ### Changed
 

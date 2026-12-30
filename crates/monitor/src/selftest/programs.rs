@@ -546,17 +546,22 @@ fn stripped(b: &mut Bench) {
     }
 }
 
-/// A DSB finishes what waits for it, and the flags outlive it either way.
+/// A DSB of a program and of a kernel finishes what waits for it, and the flags outlive it either way.
 fn barriers(b: &mut Bench) {
     let at = own(b.number);
     // No other vCPU may be using what a TLBI drops, or one may be. An IC always leaves its DSB something.
     let others = u64::from(start::boot().cpus > 1);
-    for (maintenance, left) in [(TLBI_VAAE1IS | 2, 0..=others), (ic_ivau(6), 1..=1)] {
+    for (el, maintenance, left) in [
+        (El::El0, ic_ivau(6), 1..=1),
+        (El::El1, TLBI_VAAE1IS | 2, 0..=others),
+        (El::El1, ic_ivau(6), 1..=1),
+    ] {
+        b.el = el;
         let mut waits = |program: &[u32]| {
             load(at, program);
             b.run(at, &[(0, 5), (1, 5), (2, 0), (6, at)]);
             let x = &b.vcpu.cpu.x;
-            (x[3], x[4], b.vcpu.private.unfinished)
+            (x[3], x[4], b.vcpu.shown.unfinished)
         };
         waits(&[movz(3, 0, 0), movz(4, 0, 0), maintenance, svc(WELL)]);
         let (x3, x4, unfinished) = waits(&[svc(WELL)]);

@@ -69,7 +69,7 @@ const _: () = {
     assert!(WORK == Vcpu::SAME + offset_of!(Cpu, v) + 27 * 16);
     assert!(offset_of!(Cpu, rounds) == ROUNDS);
     assert!(ROUNDS == Vcpu::SAME + offset_of!(Cpu, v) + 16 * 16);
-    let shown = [offset_of!(Shown, lookup), offset_of!(Shown, cntvct_mul)];
+    let shown = [offset_of!(Shown, lookup), offset_of!(Shown, unfinished)];
     assert!(shown[0] == USED && shown[1] < Vcpu::SAME);
     let private = [offset_of!(Private, ctx), offset_of!(Private, switched)];
     assert!(private[0] == USED && private[1] < Vcpu::SAME);
@@ -156,6 +156,8 @@ pub struct Shown {
     /// The virtual counter is the time stamp counter times `cntvct_mul`, shifted down by 32, plus this.
     pub cntvct_offset: u64,
     pub cntvct_mul: u64,
+    /// Not 0 while the vCPU has asked for maintenance that a DSB has to finish: such a DSB leaves the unit, at either level.
+    pub unfinished: u64,
 }
 
 /// Ring 3 has no address for it.
@@ -174,8 +176,6 @@ pub struct Private {
     pub tpidr_el1: u64,
     /// Units do LDTR and STTR of addresses below it: 0, or the end of the low half. The others go by hand.
     pub low_end: u64,
-    /// Not 0 while the vCPU has asked for maintenance that a DSB has to finish: such a DSB leaves the unit.
-    pub unfinished: u64,
     /// The page of 4 KiB that EL1's last `IC IVAU` was for, by its address, or [`Private::NO_PAGE`] once a DSB
     /// has finished it or the page tables are others. Units pass by the next ones for that page.
     pub recalled: u64,
@@ -186,7 +186,7 @@ pub struct Private {
     pub switched: u64,
     /// For EL0 and EL1: whether code of that level can be entered without the runtime.
     pub ready: [Ready; 2],
-    pub behind: Apart<{ (REGS - USED - 112) / 8 }>,
+    pub behind: Apart<{ (REGS - USED - 104) / 8 }>,
     /// The host's own, numbered as it likes. Those of a host with 48 meet nothing but the places of V8 to V31, see [`Vcpu::SAME`].
     pub regs: [u64; HOST_REGS],
     /// In a wide machine: whose the 512 parts of 512 GiB are, for the tests of a stretch with `LDTR` and `STTR`. The byte of a part of the
@@ -247,6 +247,7 @@ impl Vcpu {
             tpidrro_el0: 0,
             cntvct_offset: 0,
             cntvct_mul: 0,
+            unfinished: 0,
         },
         private: Private {
             apart: Apart([0; _]),
@@ -258,7 +259,6 @@ impl Vcpu {
             lookup_mask: 0,
             tpidr_el1: 0,
             low_end: 0,
-            unfinished: 0,
             recalled: Private::NO_PAGE,
             may_switch: 0,
             switched: 0,

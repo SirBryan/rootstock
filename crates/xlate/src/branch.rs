@@ -8,7 +8,7 @@ use core::mem::offset_of;
 
 use a64::{Auth, BarrierOp, BranchOp, ExcOp, HintOp, Inst, Reg, SysOp, SysReg};
 use el1::psci;
-use state::{Cpu, Private, Shown, Vcpu};
+use state::{Cpu, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
 use crate::asm::{Alu, Asm, Cc, Mem, Near, RAX, RCX, RDX, RSP, Rm, Shift, Width, Xmm};
@@ -134,10 +134,7 @@ impl Emitter<'_> {
                 // x86 keeps the order of loads, and of stores: only a store before a load needs help.
                 BarrierOp::Dmb if matches!(option & 3, 1 | 2) => {}
                 BarrierOp::Dmb => self.asm.barrier(),
-                BarrierOp::Dsb | BarrierOp::DsbNxs if self.ctx.has(Ctx::EL1) => {
-                    self.finish_or_go_on()
-                }
-                BarrierOp::Dsb | BarrierOp::DsbNxs => self.stub(Stub::DsbIsh),
+                BarrierOp::Dsb | BarrierOp::DsbNxs => self.finish_or_go_on(),
                 // Nothing is left to do: a write of a register that changes how code runs leaves the unit,
                 // and so does a DSB that has waited for dropped code, on every vCPU that may be in it. Only
                 // a reading of the counter before it is to come before a load behind it.
@@ -161,11 +158,11 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// `DSB` at EL1, where nearly all have only the order of memory to see to: a TLBI or an IC that waits for
-    /// one, from whichever level, is the host's.
+    /// `DSB`. Nearly all have only the order of memory to see to: a TLBI or an IC that waits for one, from whichever level, is the host's.
+    /// A program that writes code does one in front of each `IC` too.
     fn finish_or_go_on(&mut self) {
         self.asm.barrier();
-        let unfinished = offset_of!(Vcpu, private) + offset_of!(Private, unfinished);
+        let unfinished = offset_of!(Vcpu, shown) + offset_of!(Shown, unfinished);
         self.asm.mov(Width::B64, RCX, Mem::state(unfinished));
         let none = self.asm.skip_if_rcx_zero();
         let jump = self.asm.jump();
@@ -419,6 +416,7 @@ fn maintenance(op: SysOp) -> Option<Stub> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use state::{Features, Plan};
@@ -442,6 +440,19 @@ mod tests {
         };
         translate(&request, &mut NoPeek, &mut unit);
         unit
+    }
+
+    /// A program that writes code has two around each `IC IVAU`, and only the second has something to finish.
+    #[test]
+    fn a_barrier_with_nothing_to_finish_goes_on_in_the_unit() {
+        // dsb ish; dsb sy; dsb osh; mov x0, #1
+        let words = [0xd503_3b9f, 0xd503_3f9f, 0xd503_339f, 0xd280_0020];
+        for ctx in [Ctx::default(), Ctx::EL1] {
+            let unit = unit(ctx, &words);
+            assert_eq!(unit.used, vec![0..4; 1], "{ctx:?}");
+            let barriers = unit.code.iter().filter(|&&byte| byte == 0xf0);
+            assert_eq!(barriers.count(), 3, "{ctx:?}: {:x?}", unit.code);
+        }
     }
 
     #[test]
