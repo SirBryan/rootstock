@@ -133,14 +133,16 @@ each recipe ran, times its instructions. The native build was stepped one instru
 The loads and stores beyond native are mostly ARM's own, as x86 takes an operand of its arithmetic from memory; an LDP counts as two on both sides. In `script` 43 of the 281 are one form, FCVTZS to 32 bits of numbers that these can't
 hold, at 17 instructions each.
 
-**No kind of these is worth a change of its own.** What all of a kind would give, as the most there can be:
+**No kind of these by itself is worth a change.** That is what was judged, and not what all of them together would give. What nothing of a kind would take off the cycles, as the most there can be, by a model of a Zen 4 on stepped instructions of Lua, Python, SQLite and the C compiler:
 
-- *Registers in the vCPU*, 12 to 20 % of the instructions, 37 in `interp`. With no load and no store of them 5 to 9 % of the cycles would go, 13 in `interp`, by a model of a Zen 4 on the stepped instructions. Nobody has a way to a real part of it.
-- *Flags*, 6 to 10 % of the instructions: 1.6 to 2.6 % of the cycles by the same model, and only for some of the saves can it be proved that nobody reads them (below).
-- *Calls and returns*, 3 to 6 %: at most 3 % of the cycles by the model. A return checked behind the call, with two instructions fewer for both, gave 0 to 1.1 cycles a call on Zen 4 and nothing on a Core.
+- *Registers in the vCPU*, 12 to 20 % of the instructions, 37 in `interp`: 5 to 11 % of the cycles. Nobody has a way to a real part of it.
+- *Flags*, 6 to 10 % of the instructions: 3 to 5 % of the cycles, and only for some of the saves can it be proved that nobody reads them (below).
+- *Calls and returns*, 3 to 6 %: 2 to 4 % of the cycles. A return checked behind the call, with two instructions fewer for both, gave 0 to 1.1 cycles a call on Zen 4 and nothing on a Core.
 - *Lookups*, 7 % in `lua`, 16 in `interp`, under 5 elsewhere: a trial with 6 of its 14 instructions fewer, which wasn't safe with several vCPUs, took 1.1 % off the cycles of `lua` and 2.1 off those of `python`.
+- *All four together*: 18 to 23 % in Lua, 14 to 18 in SQLite, 12 to 16 in Python and the C compiler.
 
-The model has 6 instructions a cycle, 320 in flight, two caches of data and guessed branches, but nothing that limits fetching code, and it saw windows of 25,000 instructions with a predictor that had learnt nothing before them.
+**The model is not the CPU, so take these for an order of size.** It has 6 instructions a cycle, 320 in flight and two caches of data, but nothing that limits fetching code, and it goes over 24 windows of 50,000 instructions three times. Its own guesser is wrong up to four times as often as the CPU with ours,
+and then it comes within 15 % of the counted cycles of both builds for Lua and the C compiler alone. With as many wrong guesses as were counted it is 13 to 50 % faster than the CPU in all of them. The ranges are from these two ways.
 
 ### Beside another translator
 
