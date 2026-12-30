@@ -290,9 +290,10 @@ impl Emitter<'_> {
     /// An access that has EL0's rights or not: in EL1's code of a wide machine something else is added to its address then.
     fn with_rights(&mut self, user: bool, access: impl FnOnce(&mut Self)) {
         let before = self.asm.added;
-        if user && self.is_open() {
-            self.asm.added = before.map(|_| Gpr(host::ADDED_FOR_USERS));
+        if !user || before.is_none() || !self.is_open() {
+            return access(self);
         }
+        self.asm.added = Some(Gpr(host::ADDED_FOR_USERS));
         access(self);
         self.asm.added = before;
     }

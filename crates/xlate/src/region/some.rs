@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use a64::Inst;
 
-use super::{ALL, Jump, Kind, Pair, Places, Region, Step};
+use super::{ALL, Jump, Kind, Pair, Places, Region, Step, Stretches};
 
 impl Region {
     /// Some instructions one after the other by themselves, none of them a branch. `live`: the flags that are read behind them.
@@ -40,6 +40,8 @@ impl Region {
             live = step.uses.nzcv | live & !step.defs.nzcv;
             step.needs = live;
         }
+        let mut stretches = Stretches::default();
+        stretches.find(&steps);
         Region {
             entry: 0,
             goes_back: false,
@@ -49,6 +51,7 @@ impl Region {
             pointers: Vec::new(),
             rounds: None,
             places,
+            stretches,
         }
     }
 }

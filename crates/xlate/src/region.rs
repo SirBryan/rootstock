@@ -11,11 +11,11 @@ use core::mem::take;
 use a64::{ExcOp, Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
 use unit::{Ctx, Peek, Words};
 
+use crate::emptied;
 use crate::maps::members;
 use crate::switch::{pointer, targets};
 use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
 use crate::vector::rounds::{self, Rounds};
-use crate::{emptied, empty};
 
 /// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
 /// target to its last.
@@ -247,6 +247,7 @@ pub(crate) struct Region {
     /// Rounds of SHA-512 that are to be done together. Nothing leads into their middle.
     pub(crate) rounds: Option<Box<Rounds>>,
     places: Box<Places>,
+    pub(crate) stretches: Stretches,
 }
 
 impl Region {
@@ -333,6 +334,7 @@ impl Region {
                 steps[at].leader = true;
             }
         }
+        self.stretches.find(&self.steps);
     }
 
     /// For EL1: decides where the pages of programs stay open from one LDTR or STTR to the next, as opening
@@ -586,6 +588,8 @@ impl Buffers {
     /// The region is done with.
     pub(crate) fn take_back(&mut self, region: Region) {
         self.steps = emptied(region.steps);
+        self.stretches.all = emptied(region.stretches.all);
+        self.stretches.number = emptied(region.stretches.number);
         self.take_back_places(region.places);
     }
 
@@ -704,8 +708,12 @@ fn reached(
                 let found = rounds::rounds(words, start, word);
                 together = found.filter(from.together).map(Box::new);
             }
-            let is_one = |all: &Rounds| all.behind_first().contains(&word);
-            count += u32::from(!together.as_deref().is_some_and(is_one));
+            count += 1;
+            if let Some(all) = &together
+                && all.behind_first().contains(&word)
+            {
+                count -= 1;
+            }
             let (after, kind) = ways(raw, word, ctx, sure);
             if kind == Kind::JumpReg {
                 let targets = targets(words, word, peek);
@@ -903,8 +911,10 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         buffers.take_back_places(places);
         return None;
     }
+    let mut stretches = take(&mut buffers.stretches);
+    stretches.find(&steps);
     let every = if intels { ALL | INTEL } else { ALL };
-    flags(&mut steps, every, goes_back, &mut buffers.stretches);
+    flags(&mut steps, every, goes_back, &mut stretches);
     let place = |to: u32| places.of(to.into()).unwrap_or_default() as u32;
     let switches = branches.into_iter().map(|(_, mut targets)| {
         targets.iter_mut().for_each(|to| *to = place(*to));
@@ -923,6 +933,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         leaves,
         rounds,
         places,
+        stretches,
     })
 }
 
@@ -1147,9 +1158,9 @@ fn keeps_intel(inst: &Inst) -> bool {
 
 /// Steps that control goes through from the first to the last, and what they do with the flags.
 #[derive(Clone, Copy, Debug, Default)]
-struct Stretch {
+pub(crate) struct Stretch {
     /// The place of the last.
-    last: u32,
+    pub(crate) last: u32,
     /// The stretch that a branch at the end leads to, or any if none does.
     to: u16,
     /// Those that are read in it before they are written, and those that aren't written.
@@ -1164,49 +1175,60 @@ struct Stretch {
     needs: u8,
 }
 
-/// What [`flags`] works with.
+/// All of a region's, by their places. A leader begins one, and what leads elsewhere ends one.
 #[derive(Clone, Debug, Default)]
-struct Stretches {
-    all: Vec<Stretch>,
-    /// The number of each step's.
-    number: Vec<u16>,
+pub(crate) struct Stretches {
+    pub(crate) all: Vec<Stretch>,
+    /// The number of each step's, and behind them that of one that isn't there.
+    pub(crate) number: Vec<u16>,
+}
+
+/// Every bit or none. Flags that are chosen by it are chosen without a branch: where control goes the CPU would guess wrong at the end of
+/// nearly every stretch.
+const fn all_if(is: bool) -> u8 {
+    u8::MAX * is as u8
+}
+
+impl Stretches {
+    pub(crate) fn find(&mut self, steps: &[Step]) {
+        let Stretches { all, number } = self;
+        all.clear();
+        all.resize(steps.len(), Stretch::default());
+        number.clear();
+        // How many there are so far, and the word that would go on with the last, or one that no step has.
+        let (mut count, mut goes_on) = (0, u32::MAX);
+        let (mut uses, mut keeps) = (0, u8::MAX);
+        number.extend(steps.iter().enumerate().map(|(at, step)| {
+            let begins = step.leader | (step.word != goes_on);
+            let is_open = step.next & !step.jumps();
+            goes_on = select_unpredictable(is_open, step.word + 1, u32::MAX);
+            (uses, keeps) = (uses & all_if(!begins), keeps | all_if(begins));
+            uses |= step.uses.nzcv & keeps;
+            keeps &= !step.defs.nzcv;
+            count += usize::from(begins);
+            let its = &mut all[count - 1];
+            // The next step of the same one writes them again.
+            (its.last, its.uses, its.keeps) = (at as u32, uses, keeps);
+            count as u16 - 1
+        }));
+        all.truncate(count);
+        number.push(count as u16);
+    }
 }
 
 /// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read `every` flag.
-///
-/// Where control goes decides nothing here by a branch: the CPU would guess it wrong at the end of nearly every stretch.
 fn flags(steps: &mut [Step], every: u8, goes_back: bool, stretches: &mut Stretches) {
-    let all_if = |is: bool| every * u8::from(is);
     let Stretches { all, number } = stretches;
-    all.clear();
-    all.resize(steps.len(), Stretch::default());
-    number.clear();
-    // How many there are so far, and the word that would go on with the last, or one that no step has.
-    let (mut count, mut goes_on) = (0, u32::MAX);
-    let (mut uses, mut keeps) = (0, every);
-    number.extend(steps.iter().enumerate().map(|(at, step)| {
-        let begins = step.leader | (step.word != goes_on);
-        let ends = !step.next | step.jumps() | (step.kind == Kind::Call);
-        goes_on = select_unpredictable(ends, u32::MAX, step.word + 1);
-        (uses, keeps) = (uses & all_if(!begins), keeps | all_if(begins));
-        uses |= step.uses.nzcv & keeps;
-        keeps &= !step.defs.nzcv;
-        count += usize::from(begins);
-        let its = &mut all[count - 1];
-        // The next step of the same one writes them again.
-        (its.last, its.uses, its.keeps) = (at as u32, uses, keeps);
-        count as u16 - 1
-    }));
-    all.truncate(count);
     for stretch in &mut *all {
         let at = stretch.last as usize;
         let step = &steps[at];
         let next = steps.get(at + 1).map_or(u32::MAX, |next| next.word);
-        // What a called function does with them is not known, nor what comes behind a step that goes nowhere.
+        // What a called function does with them is not known, nor what comes behind a step that goes nowhere. What comes behind a call is a
+        // leader.
         let is_known = step.kind != Kind::Call && next == step.word + 1;
-        stretch.always = all_if(step.next & !is_known)
-            | all_if(!step.next & !step.jumps())
-            | all_if(step.jump == Jump::OUT);
+        let is_read =
+            (step.next & !is_known) | (!step.next & !step.jumps()) | (step.jump == Jump::OUT);
+        stretch.always = every & all_if(is_read);
         stretch.next = all_if(step.next);
         stretch.jumps = all_if(step.jump.0 < Jump::OUT.0);
         stretch.to = number[step.jump_or(at)];
@@ -1236,8 +1258,6 @@ fn flags(steps: &mut [Step], every: u8, goes_back: bool, stretches: &mut Stretch
         }
         (behind, end) = (live, start);
     }
-    empty(all);
-    empty(number);
 }
 
 impl Stretch {

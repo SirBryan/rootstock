@@ -276,6 +276,10 @@ pub(crate) struct Emitter<'a> {
     open: bool,
     /// What is known of the vector registers.
     pub(crate) zeros: Undo<Zeros>,
+    /// [`Zeros::is_any`], as it was at the start of the last row that has an instruction.
+    knows_zeros: bool,
+    /// The word that the unit's rounds of SHA-512 begin with, or one that no instruction has.
+    rounds_at: u32,
     /// For each step, or none, what the ways to it say of them.
     lows: Vec<Lows>,
     /// [`Unit::low`].
@@ -424,6 +428,8 @@ impl<'a> Emitter<'a> {
             flags: Flags::SAVED,
             open: false,
             zeros: Undo::default(),
+            knows_zeros: false,
+            rounds_at: region.rounds.as_ref().map_or(u32::MAX, |all| all.first),
             // With FPCR.NEP a result keeps what is above it.
             lows: if ctx.is_alternate() {
                 Vec::new()
@@ -736,6 +742,9 @@ impl<'a> Emitter<'a> {
     /// Emits the instruction. One of a wide machine whose code accesses what it hasn't asked about is done by hand
     /// (docs/interfaces.md, section 8).
     fn emit_or_leave(&mut self, inst: &Inst, emit: Emit, before: &Before) -> Done {
+        if !self.plan.wide {
+            return emit(self, inst);
+        }
         self.asm.has_asked();
         let done = emit(self, inst);
         if done.is_ok() && self.asm.has_unasked() {
@@ -913,7 +922,10 @@ impl<'a> Emitter<'a> {
         let before = self.begin_anew();
         // With the pages of programs open, what is known of addresses counts, and nobody finds them so.
         self.row_enters = !self.open;
-        self.known_since = if self.zeros.is_any() || self.flags.saved && self.flags.host.is_some() {
+        if self.zeros.is_new() {
+            self.knows_zeros = self.zeros.is_any();
+        }
+        self.known_since = if self.knows_zeros || self.flags.saved && self.flags.host.is_some() {
             self.known_since.or(Some(self.out.side.len()))
         } else {
             None
@@ -1445,8 +1457,11 @@ impl<'a> Emitter<'a> {
 
     /// The rounds of SHA-512 that begin with this instruction, if they are to be done together: [`crate::vector::rounds`].
     pub(crate) fn begins_rounds(&self) -> Option<&'a Rounds> {
-        let all = self.region.rounds.as_deref()?;
-        (all.first == self.word()).then_some(all)
+        // Asked for each instruction, and hardly any unit has some.
+        if self.word() != self.rounds_at {
+            return None;
+        }
+        self.region.rounds.as_deref()
     }
 
     /// Makes [`Emitter::next`] a part of this instruction.

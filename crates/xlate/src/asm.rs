@@ -763,6 +763,9 @@ impl Asm {
 
     /// The place as the CPU is to have it: if something is added to the ARM system's addresses, with that. The state, the
     /// return stack and constants are the monitor's.
+    ///
+    /// Few machines are wide, so whoever may have a place asks first whether anything is added at all.
+    #[cold]
     fn added(&mut self, memory: Mem) -> Mem {
         let Some(added) = self
             .added
@@ -791,7 +794,9 @@ impl Asm {
     fn legacy_of(&mut self, form: Form, opcode: Bytes, reg: u8, rm: Rm) {
         const LEA: (u64, u32) = (0x8d, 1);
         let rm = match rm {
-            Rm::Mem(memory) if (opcode.bits, opcode.len) != LEA => Rm::Mem(self.added(memory)),
+            Rm::Mem(memory) if self.added.is_some() && (opcode.bits, opcode.len) != LEA => {
+                Rm::Mem(self.added(memory))
+            }
             _ => rm,
         };
         let mut bytes = Bytes::default();
@@ -1758,7 +1763,7 @@ impl Asm {
     ) {
         let rm = match rm {
             Rm::Reg(register) => Vm::Reg(Xmm(register.0)),
-            Rm::Mem(memory) => Vm::Mem(self.added(memory)),
+            Rm::Mem(memory) => self.vector_added(Vm::Mem(memory)),
         };
         let (x, b) = extension(rm);
         self.vex_prefix(prefix, map, width == Width::B64, reg, v, x, b);
@@ -1788,8 +1793,8 @@ impl Asm {
     /// [`Asm::added`] for vector instructions.
     fn vector_added(&mut self, rm: Vm) -> Vm {
         match rm {
-            Vm::Mem(memory) => Vm::Mem(self.added(memory)),
-            Vm::Reg(_) | Vm::Constant(_) => rm,
+            Vm::Mem(memory) if self.added.is_some() => Vm::Mem(self.added(memory)),
+            _ => rm,
         }
     }
 

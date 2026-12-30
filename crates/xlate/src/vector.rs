@@ -176,7 +176,7 @@ impl Zeros {
         }
     }
 
-    /// Asked for each row, so it takes the bytes of `numbers` eight at a time.
+    /// Asked for many rows, so it takes the bytes of `numbers` eight at a time.
     pub(crate) fn is_any(&self) -> bool {
         let Zeros {
             // `Unit::low` tells of these.

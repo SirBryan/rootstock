@@ -25,7 +25,7 @@
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::hint::select_unpredictable;
-use core::mem::take;
+use core::mem::{replace, take};
 use core::ops::Range;
 
 use a64::{ExcOp, Inst, Mask};
@@ -593,7 +593,7 @@ impl Sums {
     }
 }
 
-/// Instructions that run one after the other. Whatever is a border, or leads elsewhere, is the last one.
+/// One of [`Region::stretches`]. Whatever is a border, or leads elsewhere, is the last one.
 #[derive(Clone, Debug, Default)]
 struct Block {
     start: usize,
@@ -685,10 +685,6 @@ struct Blocks {
     /// The ways that some have beside these, and how often each is taken.
     ways: Vec<u16>,
     shares: Vec<u32>,
-    /// The number of the block of each step, and behind them that of the block that isn't there.
-    number: Vec<u16>,
-    /// Where each block begins, and one more: what comes behind the last.
-    starts: Vec<usize>,
     /// Whether [`Block::fails`] says so of some.
     has_checks: bool,
 }
@@ -741,15 +737,11 @@ impl Buffers {
             all,
             ways,
             shares,
-            number,
-            starts,
             has_checks: _,
         } = &mut self.blocks;
         empty(all);
         empty(ways);
         empty(shares);
-        empty(number);
-        empty(starts);
         empty(&mut self.order);
         empty(&mut self.back);
         empty(&mut self.way);
@@ -957,35 +949,22 @@ fn fix(maps: &mut Maps, blocks: &Blocks, parts: &[Part]) {
 /// Finds the blocks, and gives the number of the one that begins at `entry`.
 fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
     let steps = &region.steps[..];
-    let Blocks {
-        all,
-        ways,
-        number,
-        starts,
-        ..
-    } = blocks;
+    let Blocks { all, ways, .. } = blocks;
     all.clear();
     ways.clear();
-    number.clear();
-    starts.clear();
-    // The word that would go on with the block, or one that no step has.
-    let mut goes_on = u32::MAX;
-    number.extend(steps.iter().enumerate().map(|(at, step)| {
-        push_if(starts, at, step.leader | (goes_on != step.word));
-        let is_open = step.next & !step.jumps();
-        goes_on = select_unpredictable(is_open, step.word + 1, u32::MAX);
-        starts.len() as u16 - 1
+    let number = &region.stretches.number[..];
+    let mut start = 0;
+    all.extend(region.stretches.all.iter().map(|stretch| {
+        let end = stretch.last as usize + 1;
+        Block {
+            start: replace(&mut start, end),
+            end,
+            main: NOBODY,
+            loop_writes: !0,
+            ..Block::default()
+        }
     }));
-    let none = starts.len() as u16;
-    starts.push(steps.len());
-    all.extend(starts.windows(2).map(|ends| Block {
-        start: ends[0],
-        end: ends[1],
-        main: NOBODY,
-        loop_writes: !0,
-        ..Block::default()
-    }));
-    number.push(none);
+    let none = all.len() as u16;
     // Whether the last one was a short call, and whether two such came one after the other: few units have that.
     let (mut is_short, mut has_rows) = (false, false);
     for (at, block) in all.iter_mut().enumerate() {
@@ -1033,7 +1012,7 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
     });
     blocks.shares.clear();
     blocks.shares.resize(blocks.ways.len(), 0);
-    usize::from(blocks.number[entry])
+    usize::from(number[entry])
 }
 
 /// Finds the calls that [checks](Block::fails) lead to, and says if there are some.
